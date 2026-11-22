@@ -33,6 +33,8 @@ from app.services.provider_credentials import (
     encrypt_provider_credential,
 )
 from app.services.provider_endpoint_security import (
+    PinnedEndpoint,
+    openai_chat_completions_url,
     resolve_and_pin_endpoint,
     validate_endpoint_syntax,
 )
@@ -406,6 +408,7 @@ def test_profile_validation_rejects_missing_model_secret_options_and_bad_values(
         ("custom_openai_compatible", "https://10.0.0.5/v1", "private_destination"),
         ("custom_openai_compatible", "http://example.com/v1", "https_required"),
         ("ollama", "http://192.168.1.20:11434/v1", "private_destination"),
+        ("ollama", "http://ollama.example.com/v1", "https_required"),
     ],
 )
 def test_unsafe_endpoint_configurations_are_rejected(
@@ -439,6 +442,32 @@ def test_loopback_endpoint_is_supported_without_dns_during_profile_creation(
         endpoint_url="http://127.0.0.1:11434/v1/",
     )
     assert profile.endpoint_url == "http://127.0.0.1:11434/v1"
+
+
+def test_remote_ollama_https_and_ngrok_option_are_supported(provider_context, monkeypatch):
+    profile = _create_profile(
+        provider_context,
+        provider_id="ollama",
+        model_identifier="qwen3",
+        endpoint_url="https://ollama.example.com/",
+        configuration={"ngrok_skip_browser_warning": True},
+    )
+    assert profile.endpoint_url == "https://ollama.example.com"
+    assert profile.configuration == {"ngrok_skip_browser_warning": True}
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ],
+    )
+    pinned = resolve_and_pin_endpoint(
+        "ollama",
+        "https://ollama.example.com",
+    )
+    assert pinned.base_url == "https://93.184.216.34"
+    assert pinned.host_header == "ollama.example.com"
 
 
 def test_missing_required_api_key_skips_provider_request(provider_context, monkeypatch):
@@ -963,3 +992,24 @@ def test_database_constraint_prevents_duplicate_user_role_assignment(provider_co
     with pytest.raises(IntegrityError):
         db.commit()
     db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_path"),
+    [
+        ("https://93.184.216.34", "/v1/chat/completions"),
+        ("https://93.184.216.34/", "/v1/chat/completions"),
+        ("https://93.184.216.34/v1", "/v1/chat/completions"),
+        ("https://93.184.216.34/v1/", "/v1/chat/completions"),
+        ("https://93.184.216.34/v1/chat/completions", "/v1/chat/completions"),
+    ],
+)
+def test_ollama_root_and_v1_completion_urls(base_url, expected_path):
+    endpoint = PinnedEndpoint(
+        base_url=base_url,
+        host_header="ollama.example.com",
+        sni_hostname="ollama.example.com",
+        scheme="https",
+        pinned_ip="93.184.216.34",
+    )
+    assert openai_chat_completions_url(endpoint).endswith(expected_path)

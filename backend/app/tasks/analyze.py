@@ -1,12 +1,11 @@
-"""
-Celery task: full analysis pipeline.
-"""
+"""Celery task: full analysis pipeline."""
 from __future__ import annotations
 
 import logging
 from pathlib import Path
 
 import joblib
+from sqlalchemy import case, update
 
 from app.config.settings import settings
 from app.agents.report_agent.service import generate_report_safely
@@ -25,44 +24,89 @@ from app.worker.worker import celery_app
 logger = logging.getLogger(__name__)
 
 
-def _claim_legacy_analysis(task_id: str) -> tuple[str, str, str]:
-    """Require a persisted owner/session record before doing legacy work."""
+def _claim_legacy_analysis(task_id: str) -> tuple[str, str, str] | None:
+    """Atomically claim a queued legacy run.
+
+    Returns None for a duplicate delivery while the same run is already running.
+    Other non-queued states are rejected so completed/cancelled runs are not
+    accidentally executed again.
+    """
     if not task_id:
         raise RuntimeError("The analysis task has no ownership record.")
+
     db = SessionLocal()
     try:
         run = crud.get_run_by_task_id(db, task_id)
         if run is None:
             raise RuntimeError("The analysis task has no ownership record.")
+
         session = crud.get_session(db, run.session_id)
         if session is None or str(session.user_id) != str(run.requested_by):
             raise RuntimeError("The analysis task ownership record is invalid.")
-        if run.status == "queued":
-            crud.update_run(
-                db,
-                run.id,
+
+        run_model = type(run)
+        claim_result = db.execute(
+            update(run_model)
+            .where(
+                run_model.id == run.id,
+                run_model.session_id == run.session_id,
+                run_model.requested_by == run.requested_by,
+                run_model.status == "queued",
+            )
+            .values(
                 status="running",
                 current_step="loading",
                 progress_percent=0,
                 message="Analysis started.",
             )
-        elif run.status != "running":
-            raise RuntimeError("The analysis task is no longer active.")
+            .execution_options(synchronize_session=False)
+        )
+
+        if claim_result.rowcount != 1:
+            db.rollback()
+            latest_run = crud.get_run_by_task_id(db, task_id)
+            if latest_run is not None and latest_run.status == "running":
+                # A second worker received the same task. Acknowledge this
+                # duplicate without running the pipeline a second time.
+                return None
+            raise RuntimeError("The analysis task is no longer queued or active.")
+
         session.status = "running"
         db.commit()
-        return session.id, str(session.user_id), str(run.id)
+        return str(session.id), str(session.user_id), str(run.id)
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
 
 def _update_legacy_progress(task_id: str, step: str, progress: int) -> None:
+    """Update progress only while the run is still active; never revive a cancelled run."""
     db = SessionLocal()
     try:
         run = crud.get_run_by_task_id(db, task_id)
-        if run is None or run.status != "running":
+        if run is None:
             return
-        run.current_step = step
-        run.progress_percent = max(int(run.progress_percent or 0), min(100, progress))
+
+        run_model = type(run)
+        next_progress = case(
+            (run_model.progress_percent.is_(None), progress),
+            (run_model.progress_percent < progress, progress),
+            else_=run_model.progress_percent,
+        )
+        db.execute(
+            update(run_model)
+            .where(
+                run_model.id == run.id,
+                run_model.status == "running",
+            )
+            .values(
+                current_step=step,
+                progress_percent=next_progress,
+            )
+            .execution_options(synchronize_session=False)
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -79,33 +123,64 @@ def _finish_legacy_analysis(
     target_column: str | None = None,
     task_type: str | None = None,
 ) -> None:
+    """Finish a run only if it is still queued/running.
+
+    The conditional update prevents a late worker from overwriting a run that
+    was cancelled or completed by another process.
+    """
     db = SessionLocal()
     try:
         run = crud.get_run_by_task_id(db, task_id)
         if run is None:
             return
-        session = crud.get_session(db, run.session_id)
-        if run.status in {"queued", "running"}:
-            crud.update_run(
-                db,
-                run.id,
-                status=status,
-                current_step="finished" if status == "succeeded" else "failed",
-                progress_percent=100 if status == "succeeded" else run.progress_percent,
-                message=(
-                    "Analysis completed."
-                    if status == "succeeded"
-                    else "Analysis failed. Check server logs for details."
-                ),
-                error_code=None if status == "succeeded" else "analysis_failed",
-                error_message=None if status == "succeeded" else "Analysis task failed.",
+
+        run_model = type(run)
+        values = {
+            "status": status,
+            "current_step": "finished" if status == "succeeded" else "failed",
+            "message": (
+                "Analysis completed."
+                if status == "succeeded"
+                else "Analysis failed. Check server logs for details."
+            ),
+            "error_code": None if status == "succeeded" else "analysis_failed",
+            "error_message": None if status == "succeeded" else "Analysis task failed.",
+        }
+        if status == "succeeded":
+            values["progress_percent"] = 100
+
+        finish_result = db.execute(
+            update(run_model)
+            .where(
+                run_model.id == run.id,
+                run_model.session_id == run.session_id,
+                run_model.requested_by == run.requested_by,
+                run_model.status.in_(("queued", "running")),
             )
-        if session is not None:
-            session.status = session_status
-            if target_column is not None:
-                session.target_column = target_column
-            if task_type is not None:
-                session.task_type = task_type
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+
+        if finish_result.rowcount != 1:
+            # The run may have been cancelled or finalized elsewhere. Do not
+            # overwrite its session status with a stale worker result.
+            db.rollback()
+            return
+
+        session = crud.get_session(db, run.session_id)
+        if (
+            session is None
+            or str(session.user_id) != str(run.requested_by)
+        ):
+            db.rollback()
+            logger.warning("Could not update legacy session state: ownership mismatch")
+            return
+
+        session.status = session_status
+        if target_column is not None:
+            session.target_column = target_column
+        if task_type is not None:
+            session.task_type = task_type
         db.commit()
     except Exception:
         db.rollback()
@@ -118,19 +193,22 @@ def _record_legacy_artifact(task_id: str, artifact_type: str, file_path: Path) -
     """Persist a generated artifact against the run's owned session."""
     allowed_root = settings.MODEL_DIR if artifact_type == "model" else settings.REPORT_DIR
     try:
-        root = allowed_root.resolve()
-        resolved = file_path.resolve()
+        root = Path(allowed_root).resolve()
+        resolved = Path(file_path).resolve()
         resolved.relative_to(root)
         if not resolved.is_file():
             return
+
         db = SessionLocal()
         try:
             run = crud.get_run_by_task_id(db, task_id)
             if run is None:
                 return
+
             session = crud.get_session(db, run.session_id)
             if session is None or str(session.user_id) != str(run.requested_by):
                 return
+
             existing = [
                 artifact
                 for artifact in crud.list_artifacts(db, session.id)
@@ -138,12 +216,14 @@ def _record_legacy_artifact(task_id: str, artifact_type: str, file_path: Path) -
                 and Path(artifact.file_path).resolve() == resolved
             ]
             if not existing:
-                db.add(Artifact(
-                    session_id=session.id,
-                    artifact_type=artifact_type,
-                    file_path=str(resolved),
-                    meta={"legacy_analysis": True},
-                ))
+                db.add(
+                    Artifact(
+                        session_id=session.id,
+                        artifact_type=artifact_type,
+                        file_path=str(resolved),
+                        meta={"legacy_analysis": True},
+                    )
+                )
                 db.commit()
         finally:
             db.close()
@@ -164,37 +244,62 @@ def analyze_dataset(
     source: str,
     target_column: str | None = None,
 ) -> dict:
-    """
-    source_type: "upload" (local file path) or "url"
+    """Run the legacy full-dataset analysis pipeline.
+
+    source_type must be "upload" (local file path) or "url".
     """
     task_id = str(self.request.id or "")
     session_id: str | None = None
+
     try:
-        session_id, owner_id, run_id = _claim_legacy_analysis(task_id)
+        claim = _claim_legacy_analysis(task_id)
+        if claim is None:
+            return {"status": "already_running", "task_id": task_id}
+
+        session_id, owner_id, run_id = claim
+
+        if source_type not in {"upload", "url"}:
+            raise ValueError("source_type must be either 'upload' or 'url'.")
+        if not source:
+            raise ValueError("A dataset source is required.")
+
         self.update_state(state="PROGRESS", meta={"step": "loading", "progress": 5})
         _update_legacy_progress(task_id, "loading", 5)
         df = load_from_url(source) if source_type == "url" else load_from_path(source)
+
         with SessionLocal() as db:
             persist_legacy_analysis_dataset(db, session_id=session_id, df=df)
 
-        self.update_state(state="PROGRESS", meta={"step": "detecting_target", "progress": 12})
+        self.update_state(
+            state="PROGRESS",
+            meta={"step": "detecting_target", "progress": 12},
+        )
         _update_legacy_progress(task_id, "detecting_target", 12)
         target_result = detect_target_column(df, explicit_target=target_column)
         if target_result["status"] != "selected":
             raise ValueError(target_result["message"])
         target = target_result["selected"]
+
         with SessionLocal() as db:
             session = crud.get_session(db, session_id)
-            if session is not None:
+            if session is not None and str(session.user_id) == owner_id:
                 session.target_column = target
                 db.commit()
+            else:
+                raise RuntimeError("The analysis session is no longer available.")
 
-        self.update_state(state="PROGRESS", meta={"step": "preprocessing", "progress": 40})
+        self.update_state(
+            state="PROGRESS",
+            meta={"step": "preprocessing", "progress": 40},
+        )
         _update_legacy_progress(task_id, "preprocessing", 40)
         X, y, target_ops = prepare_xy_for_training(df, target)
         preprocessor, prep_ops = build_preprocessor(X)
 
-        self.update_state(state="PROGRESS", meta={"step": "task_detection", "progress": 45})
+        self.update_state(
+            state="PROGRESS",
+            meta={"step": "task_detection", "progress": 45},
+        )
         _update_legacy_progress(task_id, "task_detection", 45)
         target_is_categorical = is_categorical_target_schema(df[target])
 
@@ -209,26 +314,33 @@ def analyze_dataset(
             target_name=target,
         )
         task_type = training["task_type"]
+
         with SessionLocal() as db:
             session = crud.get_session(db, session_id)
-            if session is not None:
+            if session is not None and str(session.user_id) == owner_id:
                 session.task_type = task_type
                 db.commit()
+            else:
+                raise RuntimeError("The analysis session is no longer available.")
+
         source_memory = estimate_dataframe_memory(df)
         memory_summary = dict(training.get("memory_summary") or {})
-        memory_summary.update({
-            "source_dataset": source_memory,
-            "dataset_warning_threshold_mb": int(settings.DATASET_MEMORY_WARNING_MB),
-            "dataset_warning": (
-                source_memory["bytes"] > settings.DATASET_MEMORY_WARNING_MB * 1024 * 1024
-            ),
-            "full_memory_loading": True,
-        })
+        memory_summary.update(
+            {
+                "source_dataset": source_memory,
+                "dataset_warning_threshold_mb": int(
+                    settings.DATASET_MEMORY_WARNING_MB
+                ),
+                "dataset_warning": (
+                    source_memory["bytes"]
+                    > settings.DATASET_MEMORY_WARNING_MB * 1024 * 1024
+                ),
+                "full_memory_loading": True,
+            }
+        )
         training["memory_summary"] = memory_summary
         target_encoder = training.get("target_encoder")
-        all_ops = (
-            target_ops + prep_ops + training.get("preprocessing_operations", [])
-        )
+        all_ops = target_ops + prep_ops + training.get("preprocessing_operations", [])
 
         # Full-dataset EDA is descriptive only and runs after evaluation, once
         # Task 07 has resolved the task type from the training partition.
@@ -237,26 +349,40 @@ def analyze_dataset(
         eda = run_eda(df, target, task_type=task_type)
         eda["figures"]["model_comparison"] = training["comparison_chart"]
 
-        self.update_state(state="PROGRESS", meta={"step": "saving_model", "progress": 85})
-        _update_legacy_progress(task_id, "saving_model", 85)
-        model_path = settings.MODEL_DIR / f"{self.request.id}.pkl"
-        joblib.dump(
-            {
-                "artifact_format_version": 1,
-                "pipeline": training["best_model"],
-                "target_encoder": target_encoder,
-                "task_type": task_type,
-                "input_columns": list(X.columns),
-            },
-            model_path,
+        self.update_state(
+            state="PROGRESS",
+            meta={"step": "saving_model", "progress": 85},
         )
+        _update_legacy_progress(task_id, "saving_model", 85)
+        settings.MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        model_path = settings.MODEL_DIR / f"{task_id}.pkl"
+        temporary_model_path = model_path.with_suffix(model_path.suffix + ".tmp")
+        try:
+            joblib.dump(
+                {
+                    "artifact_format_version": 1,
+                    "pipeline": training["best_model"],
+                    "target_encoder": target_encoder,
+                    "task_type": task_type,
+                    "input_columns": list(X.columns),
+                },
+                temporary_model_path,
+            )
+            temporary_model_path.replace(model_path)
+        finally:
+            if temporary_model_path.exists():
+                temporary_model_path.unlink()
+
         _record_legacy_artifact(task_id, "model", model_path)
 
-        self.update_state(state="PROGRESS", meta={"step": "generating_report", "progress": 92})
+        self.update_state(
+            state="PROGRESS",
+            meta={"step": "generating_report", "progress": 92},
+        )
         _update_legacy_progress(task_id, "generating_report", 92)
         report_result = generate_report_safely(
-            report_id=str(self.request.id),
-            analysis_id=str(self.request.id),
+            report_id=task_id,
+            analysis_id=task_id,
             session_id=session_id,
             expected_user_id=owner_id,
             run_id=run_id,
@@ -268,18 +394,21 @@ def analyze_dataset(
             target_column=target,
         )
 
-        report_artifact_exists = False
+        # Check and register each report format independently. A valid HTML
+        # report should not be ignored just because the PDF was not generated.
+        valid_report_paths: list[Path] = []
         for artifact in (report_result.get("pdf_path"), report_result.get("html_path")):
             if not artifact:
                 continue
             try:
                 resolved = Path(str(artifact)).resolve()
-                resolved.relative_to(settings.REPORT_DIR.resolve())
-            except (OSError, ValueError):
+                resolved.relative_to(Path(settings.REPORT_DIR).resolve())
+            except (OSError, RuntimeError, ValueError):
                 continue
             if resolved.is_file():
-                report_artifact_exists = True
-                break
+                valid_report_paths.append(resolved)
+
+        report_artifact_exists = bool(valid_report_paths)
         report_status = (
             "success"
             if report_result.get("status") == "success" and report_artifact_exists
@@ -292,9 +421,9 @@ def analyze_dataset(
                 "error_code": "report_artifact_missing",
                 "message": "The analysis completed, but no report artifact was found.",
             }
-        report_path = report_result.get("pdf_path")
-        if report_path and report_artifact_exists:
-            _record_legacy_artifact(task_id, "report", Path(str(report_path)))
+
+        for report_artifact in valid_report_paths:
+            _record_legacy_artifact(task_id, "report", report_artifact)
 
         _finish_legacy_analysis(
             task_id,
@@ -303,6 +432,7 @@ def analyze_dataset(
             target_column=target,
             task_type=task_type,
         )
+
         return {
             "status": "success",
             "analysis_status": "success",
@@ -316,12 +446,13 @@ def analyze_dataset(
             "memory_summary": memory_summary,
             "loading_metadata": dict(df.attrs.get("loading_metadata", {})),
         }
-    except Exception as exc:
+
+    except Exception:
         if session_id is not None:
             _finish_legacy_analysis(
                 task_id,
                 status="failed",
                 session_status="failed",
             )
-        logger.exception("Analysis failed")
+        logger.exception("Analysis failed (task_id=%s)", task_id)
         raise

@@ -5,10 +5,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.agents.pipeline_agent.llm import supports_native_tool_calling
-from app.agents.pipeline_agent.tools import get_tool_schemas
+from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
-from app.schemas.agent import AgentConfig, ToolInfo
+from app.schemas.agent import AgentConfig
 
 router = APIRouter()
 
@@ -19,28 +18,53 @@ def health() -> dict:
 
 
 @router.get("/agent/config", response_model=AgentConfig)
-def agent_config() -> AgentConfig:
+def agent_config(db: DB, current_user: CurrentUser) -> AgentConfig:
+    """Report the current user's pipeline_agent provider assignment.
+
+    Provider/model/API key are configured per-user via
+    /api/settings/ai-providers, not via environment variables.
+    """
+    from app.services import provider_assignments
+
+    provider = "not-configured"
+    model = "not-configured"
+    has_key = False
+    try:
+        result = provider_assignments.get_assignment(
+            db, user_id=str(current_user.id), agent_role="pipeline_agent"
+        )
+        if result is not None:
+            _, profile, _ = result
+            provider = profile.provider_id
+            model = profile.model_identifier
+            has_key = profile.credential_configured
+    except Exception:
+        pass
+
     return AgentConfig(
-        provider=settings.LLM_PROVIDER,
-        model=settings.LLM_MODEL,
-        temperature=settings.LLM_TEMPERATURE,
+        provider=provider,
+        model=model,
+        temperature=0.0,
         max_iterations=settings.AGENT_MAX_ITERATIONS,
-        has_api_key=bool(settings.LLM_API_KEY) or settings.LLM_PROVIDER == "ollama",
+        has_api_key=has_key,
         max_tool_calls=settings.AGENT_MAX_TOOL_CALLS,
-        model_family_supports_tool_calling=supports_native_tool_calling(
-            settings.LLM_PROVIDER, settings.LLM_MODEL
-        ),
+        model_family_supports_tool_calling=True,
     )
 
 
-@router.get("/agent/tools", response_model=list[ToolInfo])
-def agent_tools() -> list[ToolInfo]:
-    schemas = get_tool_schemas()
-    return [
-        ToolInfo(
-            name=s["function"]["name"],
-            description=s["function"]["description"],
-            parameters=s["function"]["parameters"],
-        )
-        for s in schemas
-    ]
+@router.get("/agent/tools")
+def agent_tools() -> list[dict]:
+    """Tool schemas are loaded lazily to avoid import-time coupling."""
+    try:
+        from app.agents.pipeline_agent.tools import get_tool_schemas
+        schemas = get_tool_schemas()
+        return [
+            {
+                "name": s["function"]["name"],
+                "description": s["function"]["description"],
+                "parameters": s["function"]["parameters"],
+            }
+            for s in schemas
+        ]
+    except Exception:
+        return []

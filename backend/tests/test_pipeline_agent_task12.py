@@ -449,6 +449,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
 
     db = SimpleNamespace(commit=Mock())
     run = SimpleNamespace(id="run-1", task_id=None)
+    monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
     monkeypatch.setattr(
         chat_route.crud,
         "get_session_for_update",
@@ -490,6 +491,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
 
 def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkeypatch):
     from app.api.routes import chat as chat_route
+    monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
 
     db = SimpleNamespace()
     owner = SimpleNamespace(id="user-1")

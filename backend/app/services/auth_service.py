@@ -3,9 +3,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import bcrypt
 import httpx
 from jose import JWTError, jwt
-from passlib.context import CryptContext
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
@@ -13,13 +13,21 @@ from app.db.crud import get_user_by_email, create_user
 from app.db.models import User
 
 logger = logging.getLogger(__name__)
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"),
+            hashed_password.encode("utf-8"),
+        )
+    except (ValueError, TypeError):
+        return False
 
 def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(
+        password.encode("utf-8"),
+        bcrypt.gensalt(rounds=12),
+    ).decode("utf-8")
 
 def create_access_token(data: dict) -> str:
     to_encode = data.copy()
@@ -36,7 +44,7 @@ def decode_token(token: str) -> Optional[dict]:
 
 async def exchange_google_code(code: str, redirect_uri: str = "postmessage") -> dict:
     """Exchange Google Auth code for user info."""
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
         # Exchange code for token
         token_res = await client.post(
             "https://oauth2.googleapis.com/token",
@@ -53,25 +61,38 @@ async def exchange_google_code(code: str, redirect_uri: str = "postmessage") -> 
         
         # Get user info
         user_res = await client.get(
-            "https://www.googleapis.com/oauth2/v2/userinfo",
+            "https://openidconnect.googleapis.com/v1/userinfo",
             headers={"Authorization": f"Bearer {token_data['access_token']}"}
         )
         user_res.raise_for_status()
         return user_res.json()
 
 def get_or_create_google_user(db: DBSession, google_data: dict) -> User:
-    email = google_data["email"]
-    google_id = google_data["id"]
-    
+    # Refuse unverified Google accounts - prevents email takeover.
+    if not google_data.get("verified_email", False) and not google_data.get("email_verified", False):
+        raise ValueError("Google account email is not verified.")
+
+    email = google_data.get("email")
+    google_id = google_data.get("id")
+    if not isinstance(email, str) or not email.strip():
+        raise ValueError("Google account did not provide an email.")
+    if not isinstance(google_id, str) or not google_id:
+        raise ValueError("Google account did not provide an account ID.")
+
     user = get_user_by_email(db, email)
     if user:
-        # Update google_id if not set
         if not user.google_id:
             user.google_id = google_id
-            db.commit()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        elif str(user.google_id) != str(google_id):
+            # Different Google account with same email - reject, do not silently switch.
+            raise ValueError("This email is already linked to a different Google account.")
         return user
-        
-    # Create new user without password (OAuth only)
+
     return create_user(
         db,
         email=email,

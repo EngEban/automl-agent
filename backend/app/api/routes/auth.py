@@ -66,9 +66,14 @@ async def google_login(payload: GoogleAuthRequest, db: DB):
     try:
         google_data = await auth_service.exchange_google_code(payload.code, payload.redirect_uri)
     except Exception as exc:
-        raise HTTPException(400, f"Google auth failed: {exc}")
+        logger.warning("Google auth failed (%s)", type(exc).__name__)
+        raise HTTPException(400, "Google authentication failed")
         
-    user = auth_service.get_or_create_google_user(db, google_data)
+    try:
+        user = auth_service.get_or_create_google_user(db, google_data)
+    except ValueError as exc:
+        logger.warning("Google login rejected: %s", exc)
+        raise HTTPException(401, "Google authentication rejected") from exc
     if not user.is_active:
         user.is_active = True
         db.commit()

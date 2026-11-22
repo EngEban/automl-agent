@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import (
@@ -43,9 +43,13 @@ def update_user(db: DBSession, user_id: str, **updates) -> Optional[User]:
 def create_session(db: DBSession, **kwargs) -> Session:
     obj = Session(**kwargs)
     db.add(obj)
-    db.commit()
-    db.refresh(obj)
-    return obj
+    try:
+        db.commit()
+        db.refresh(obj)
+        return obj
+    except Exception:
+        db.rollback()
+        raise
 
 def get_session(db: DBSession, session_id: str) -> Optional[Session]:
     try:
@@ -226,12 +230,47 @@ def get_active_run_for_session(
         .where(
             AnalysisRun.session_id == session_id,
             AnalysisRun.requested_by == requested_by,
-            AnalysisRun.status.in_(("queued", "running", "cancelling")),
+            or_(
+                AnalysisRun.status.in_((
+                    "running",
+                    "cancelling",
+                    "awaiting_input",
+                    "awaiting_approval",
+                )),
+                and_(AnalysisRun.status == "queued", AnalysisRun.task_id.is_not(None)),
+            ),
         )
         .order_by(AnalysisRun.created_at.desc(), AnalysisRun.id.desc())
         .limit(1)
     )
     return db.scalars(stmt).first()
+
+def reconcile_orphaned_queued_runs(
+    db: DBSession,
+    session_id: str,
+    requested_by: str,
+) -> list[AnalysisRun]:
+    """Move queued records that have no Celery task ID out of active lifecycle."""
+    stmt = (
+        select(AnalysisRun)
+        .where(
+            AnalysisRun.session_id == session_id,
+            AnalysisRun.requested_by == requested_by,
+            AnalysisRun.status == "queued",
+            AnalysisRun.task_id.is_(None),
+        )
+        .with_for_update()
+    )
+    runs = list(db.scalars(stmt).all())
+    for run in runs:
+        transition_run_status(run, "failed")
+        run.error_code = "task_dispatch_failed"
+        run.error_message = "The run was never dispatched to Celery."
+        run.message = run.error_message
+        run.current_step = "dispatch"
+    if runs:
+        db.commit()
+    return runs
 
 def list_runs_for_session(db: DBSession, session_id: str) -> list[AnalysisRun]:
     stmt = (
@@ -254,14 +293,20 @@ def get_latest_run_for_session(db: DBSession, session_id: str) -> Optional[Analy
 # RUN EVENT (SSE)
 # ==========================================
 def create_event(db: DBSession, *, commit: bool = True, **kwargs) -> RunEvent:
-    obj = RunEvent(**kwargs)
-    db.add(obj)
-    if commit:
-        db.commit()
-    else:
-        db.flush()
-    db.refresh(obj)
-    return obj
+    """Compatibility entry point; events must use the locked run append path."""
+    run_id = kwargs.pop("run_id")
+    event_type = kwargs.pop("event_type")
+    from app.services.run_service import emit_event
+
+    return emit_event(
+        db,
+        run_id,
+        event_type,
+        step=kwargs.pop("step", None),
+        progress=kwargs.pop("progress_percent", 0),
+        message=kwargs.pop("message", None),
+        payload=kwargs.pop("payload", None),
+    )
 
 
 def get_event_for_run(db: DBSession, run_id: str, event_id: str) -> Optional[RunEvent]:

@@ -1,6 +1,4 @@
-"""
-Celery application.
-"""
+"""Celery application."""
 from __future__ import annotations
 
 from celery import Celery
@@ -25,4 +23,10 @@ celery_app.conf.update(
     enable_utc=True,
     task_track_started=True,
     broker_connection_retry_on_startup=True,
+    # Dataset training tasks can run for a long time. A low prefetch value
+    # prevents one worker process from reserving many tasks it cannot start.
+    worker_prefetch_multiplier=1,
+    # Keep the application's logging configuration instead of letting Celery
+    # replace root handlers during worker startup.
+    worker_hijack_root_logger=False,
 )

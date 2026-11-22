@@ -675,3 +675,102 @@ def test_provider_failure_errors_and_logs_do_not_echo_credentials(provider_store
     assert SECRET_A not in str(error.value)
     assert SECRET_A not in caplog.text
 
+
+@pytest.mark.parametrize(
+    ("enabled", "expected"),
+    [(True, "true"), (False, None)],
+)
+def test_ollama_async_runtime_sends_configured_ngrok_header(monkeypatch, enabled, expected):
+    endpoint = provider_runtime.PinnedEndpoint(
+        base_url="https://93.184.216.34/v1",
+        host_header="ollama.example.com",
+        sni_hostname="ollama.example.com",
+        scheme="https",
+        pinned_ip="93.184.216.34",
+    )
+    clients = []
+
+    def resolve(_provider_id, _url):
+        return endpoint
+
+    async def resolve_async(_provider_id, _url):
+        return endpoint
+
+    def client_factory(**kwargs):
+        client = _AsyncMockClient(**kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(provider_runtime, "resolve_and_pin_endpoint_async", resolve_async)
+    monkeypatch.setattr(provider_runtime.httpx, "AsyncClient", client_factory)
+    runtime = RuntimeProvider(
+        user_id="owner-1",
+        agent_role="pipeline_agent",
+        provider_id="ollama",
+        model_identifier="qwen3",
+        model="qwen3",
+        endpoint_url="https://ollama.example.com/v1",
+        configuration={
+            "temperature": 0.2,
+            "max_tokens": 100,
+            "ngrok_skip_browser_warning": enabled,
+        },
+        capabilities={name: "supported" for name in CAPABILITIES},
+        unknown_required_capabilities=(),
+        credential=None,
+    )
+    payload = _run_immediate(complete_async(
+        runtime,
+        role="pipeline_agent",
+        messages=[{"role": "user", "content": "inspect"}],
+        timeout=7,
+    ))
+    request = clients[0].requests[0]
+    assert payload == _CHAT_RESPONSE
+    assert request.url.path == "/v1/chat/completions"
+    assert request.headers.get("ngrok-skip-browser-warning") == expected
+
+
+def test_ollama_sync_runtime_sends_same_ngrok_header(monkeypatch):
+    endpoint = provider_runtime.PinnedEndpoint(
+        base_url="http://127.0.0.1:11434/v1",
+        host_header="localhost:11434",
+        sni_hostname=None,
+        scheme="http",
+        pinned_ip="127.0.0.1",
+    )
+    clients = []
+
+    def client_factory(**kwargs):
+        client = _SyncMockClient(**kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(provider_runtime, "resolve_and_pin_endpoint", lambda *_args: endpoint)
+    monkeypatch.setattr(provider_runtime.httpx, "Client", client_factory)
+    runtime = RuntimeProvider(
+        user_id="owner-1",
+        agent_role="pipeline_agent",
+        provider_id="ollama",
+        model_identifier="qwen3",
+        model="qwen3",
+        endpoint_url="http://127.0.0.1:11434/v1",
+        configuration={
+            "temperature": 0.2,
+            "max_tokens": 100,
+            "ngrok_skip_browser_warning": True,
+        },
+        capabilities={name: "supported" for name in CAPABILITIES},
+        unknown_required_capabilities=(),
+        credential=None,
+    )
+    result = complete_sync(
+        runtime,
+        role="pipeline_agent",
+        messages=[{"role": "user", "content": "inspect"}],
+        timeout=7,
+    )
+    request = clients[0].requests[0]
+    assert result == _CHAT_RESPONSE
+    assert request.url.path == "/v1/chat/completions"
+    assert request.headers["ngrok-skip-browser-warning"] == "true"

@@ -695,6 +695,10 @@ function ProviderProfileForm({
   const [displayName, setDisplayName] = useState(profile?.display_name ?? "");
   const [modelIdentifier, setModelIdentifier] = useState(profile?.model_identifier ?? "");
   const [endpointUrl, setEndpointUrl] = useState(profile?.endpoint_url ?? "");
+  const [ngrokSkipWarning, setNgrokSkipWarning] = useState(
+    profile?.provider_id === "ollama"
+      && profile.configuration["ngrok_skip_browser_warning"] === true,
+  );
   const [configuration, setConfiguration] = useState<Record<string, string>>(() => Object.fromEntries(
     Object.entries(profile?.configuration ?? {}).map(([key, value]) => [key, String(value)]),
   ));
@@ -707,9 +711,13 @@ function ProviderProfileForm({
     if (credentialRef.current) credentialRef.current.value = "";
   }, []);
 
-  function parseConfiguration(): Record<string, number> {
-    const result: Record<string, number> = {};
+  function parseConfiguration(): Record<string, number | boolean> {
+    const result: Record<string, number | boolean> = {};
+    if (provider?.provider_id === "ollama") {
+      result.ngrok_skip_browser_warning = ngrokSkipWarning;
+    }
     for (const name of provider?.supported_configuration ?? []) {
+      if (name === "ngrok_skip_browser_warning") continue;
       const value = configuration[name]?.trim();
       if (!value) continue;
       const parsed = Number(value);
@@ -774,6 +782,7 @@ function ProviderProfileForm({
               <select className="input select-input" value={providerId} onChange={(event) => {
                 setProviderId(event.target.value);
                 setEndpointUrl("");
+                setNgrokSkipWarning(false);
                 setConfiguration({});
               }} required>
                 {catalog.map((item) => <option key={item.provider_id} value={item.provider_id}>{item.display_name}</option>)}
@@ -809,6 +818,21 @@ function ProviderProfileForm({
             required
           />
         )}
+        {provider?.provider_id === "ollama" && (
+          <div className="field">
+            <label className="provider-checkbox">
+              <input
+                type="checkbox"
+                checked={ngrokSkipWarning}
+                onChange={(event) => setNgrokSkipWarning(event.target.checked)}
+              />
+              <span>Send ngrok browser warning header</span>
+            </label>
+            <span className="field-hint">
+              Adds ngrok-skip-browser-warning: true for ngrok-hosted Ollama endpoints. Disabled by default.
+            </span>
+          </div>
+        )}
         {provider && provider.api_key_requirement !== "not_used" && (
           <div className="field">
             <label className="field-label" htmlFor={"provider-credential-" + editId}>
@@ -836,7 +860,7 @@ function ProviderProfileForm({
         {!!provider?.supported_configuration.length && (
           <fieldset className="provider-config-fields">
             <legend>Model parameters <span>Optional</span></legend>
-            {provider.supported_configuration.map((name) => {
+            {provider.supported_configuration.filter((name) => name !== "ngrok_skip_browser_warning").map((name) => {
               const bounds: Record<string, { min?: number; max?: number; step?: number }> = {
                 temperature: { min: 0, max: 2, step: 0.1 },
                 max_tokens: { min: 1, max: 131072, step: 1 },

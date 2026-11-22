@@ -1,7 +1,7 @@
 """Run one live Groq Report Agent smoke test using synthetic facts only.
 
 Run from ``backend`` with the existing virtual environment:
-    .\.venv\Scripts\python.exe scripts\smoke_test_report_agent.py
+    python scripts/smoke_test_report_agent.py
 
 This script intentionally makes real Groq requests. Do not run it from pytest.
 """
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+from uuid import uuid4
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
@@ -163,6 +164,13 @@ def _verify_pdf(result: dict, output_dir: Path, api_key: str) -> dict:
 
 
 def main() -> int:
+    original_settings = {
+        "REPORT_DIR": settings.REPORT_DIR,
+        "REPORT_LLM_MAX_TOKENS": settings.REPORT_LLM_MAX_TOKENS,
+        "REPORT_LLM_TIMEOUT_SECONDS": settings.REPORT_LLM_TIMEOUT_SECONDS,
+    }
+    graph_module = None
+    original_max_report_revisions = None
     try:
         if settings.REPORT_LLM_PROVIDER != "groq":
             raise ReportAgentConfigurationError("Set REPORT_LLM_PROVIDER=groq in the local environment.")
@@ -173,13 +181,17 @@ def main() -> int:
         if not settings.REPORT_AGENT_ENABLED:
             raise ReportAgentConfigurationError("Set REPORT_AGENT_ENABLED=true in the local environment.")
 
-        output_dir = settings.REPORT_DIR / "smoke-tests" / datetime.now(timezone.utc).strftime("task11-1-%Y%m%dT%H%M%SZ")
+        run_stamp = datetime.now(timezone.utc).strftime("task11-1-%Y%m%dT%H%M%SZ")
+        report_suffix = uuid4().hex[:8]
+        output_dir = settings.REPORT_DIR / "smoke-tests" / f"{run_stamp}-{report_suffix}"
         output_dir.mkdir(parents=True, exist_ok=False)
         settings.REPORT_DIR = output_dir
         settings.REPORT_LLM_MAX_TOKENS = min(int(settings.REPORT_LLM_MAX_TOKENS), 1400)
         settings.REPORT_LLM_TIMEOUT_SECONDS = min(int(settings.REPORT_LLM_TIMEOUT_SECONDS), 60)
 
         from app.agents.report_agent import graph
+        graph_module = graph
+        original_max_report_revisions = graph.MAX_REPORT_REVISIONS
 
         # Keep this one live verification to a single bounded correction at most.
         graph.MAX_REPORT_REVISIONS = min(graph.MAX_REPORT_REVISIONS, 1)
@@ -196,7 +208,6 @@ def main() -> int:
             "status": result.get("status"),
             "validation_status": result.get("validation_status"),
             "error_code": result.get("error_code"),
-            "message": result.get("message"),
             "html_path": result.get("html_path"),
             "pdf_path": result.get("pdf_path"),
             "pdf_status": result.get("pdf_status"),
@@ -221,6 +232,12 @@ def main() -> int:
         # Never print exception bodies: HTTP client errors may contain request details.
         print(f"smoke_test_failed error_type={type(exc).__name__}")
         return 1
+    finally:
+        settings.REPORT_DIR = original_settings["REPORT_DIR"]
+        settings.REPORT_LLM_MAX_TOKENS = original_settings["REPORT_LLM_MAX_TOKENS"]
+        settings.REPORT_LLM_TIMEOUT_SECONDS = original_settings["REPORT_LLM_TIMEOUT_SECONDS"]
+        if graph_module is not None and original_max_report_revisions is not None:
+            graph_module.MAX_REPORT_REVISIONS = original_max_report_revisions
 
 
 if __name__ == "__main__":

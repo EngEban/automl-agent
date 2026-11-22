@@ -6,7 +6,6 @@ import logging
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
-from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy.orm import Session as DBSession
@@ -20,6 +19,7 @@ from app.services.provider_credentials import (
 )
 from app.services.provider_endpoint_security import (
     PinnedEndpoint,
+    openai_chat_completions_url,
     resolve_and_pin_endpoint,
     resolve_and_pin_endpoint_async,
     validate_endpoint_syntax,
@@ -388,15 +388,7 @@ def _safe_provider_failure(
 
 
 def _completion_url(endpoint: PinnedEndpoint) -> str:
-    parsed = urlsplit(endpoint.base_url)
-    path = parsed.path.rstrip("/")
-    if path.endswith("/chat/completions"):
-        target_path = path
-    elif path.endswith("/v1"):
-        target_path = path + "/chat/completions"
-    else:
-        target_path = path + "/v1/chat/completions"
-    return f"{endpoint.base_url[:len(endpoint.base_url) - len(parsed.path)]}{target_path}"
+    return openai_chat_completions_url(endpoint)
 
 
 def _compatible_payload(
@@ -493,6 +485,11 @@ async def _direct_completion_async(
             }
             if provider.credential:
                 headers["Authorization"] = f"Bearer {provider.credential}"
+            if (
+                provider.provider_id == "ollama"
+                and provider.configuration.get("ngrok_skip_browser_warning") is True
+            ):
+                headers["ngrok-skip-browser-warning"] = "true"
             extensions = {"sni_hostname": endpoint.sni_hostname} if endpoint.sni_hostname else {}
             request = client.build_request(
                 "POST",
@@ -574,6 +571,11 @@ def _direct_completion_sync(
                 "Content-Type": "application/json",
                 "Host": endpoint.host_header,
             }
+            if (
+                provider.provider_id == "ollama"
+                and provider.configuration.get("ngrok_skip_browser_warning") is True
+            ):
+                headers["ngrok-skip-browser-warning"] = "true"
             if provider.credential:
                 headers["Authorization"] = f"Bearer {provider.credential}"
             extensions = {"sni_hostname": endpoint.sni_hostname} if endpoint.sni_hostname else {}

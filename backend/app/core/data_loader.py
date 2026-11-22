@@ -13,11 +13,11 @@ import tempfile
 from numbers import Integral
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import numpy as np
 import pandas as pd
-import requests
+import httpx
 
 from app.config.settings import settings
 
@@ -271,68 +271,114 @@ def load_from_bytes(content: bytes, filename: str) -> pd.DataFrame:
 
 
 def load_from_url(url: str) -> pd.DataFrame:
-    """Load a DataFrame from a URL after SSRF and size checks."""
+    """Load a DataFrame from a URL after SSRF and size checks.
+
+    DNS is resolved once, validated, and then pinned: the actual request
+    targets the validated IP while preserving the original Host header and
+    TLS SNI. This prevents DNS rebinding between validation and connection.
+    """
     max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     current_url = url
+
     with tempfile.TemporaryFile(mode="w+b") as content:
         downloaded_bytes = 0
         for redirect_number in range(MAX_REDIRECTS + 1):
-            _validate_remote_url(current_url)
-            response = None
+            pinned_ip = _validate_remote_url(current_url)
+            parsed = urlparse(current_url)
+            hostname = parsed.hostname
+            scheme = parsed.scheme.lower()
+
+            default_port = 443 if scheme == "https" else 80
             try:
-                # Redirects are handled manually so every destination is checked.
-                response = requests.get(
-                    current_url,
-                    timeout=60,
-                    stream=True,
-                    allow_redirects=False,
-                )
+                port = parsed.port or default_port
+            except ValueError as exc:
+                raise DataLoadError("URL contains an invalid port.") from exc
 
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    location = (
-                        response.headers.get("Location")
-                        or response.headers.get("location")
-                    )
-                    if not location:
-                        raise DataLoadError("URL redirect did not provide a destination.")
-                    if redirect_number >= MAX_REDIRECTS:
-                        raise DataLoadError("Too many URL redirects.")
-                    current_url = urljoin(current_url, location)
-                    continue
+            # Rebuild the URL with the pinned IP in the netloc.
+            pinned_netloc = pinned_ip
+            if port != default_port:
+                pinned_netloc += f":{port}"
+            pinned_url = urlunparse((
+                parsed.scheme,
+                pinned_netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                parsed.fragment,
+            ))
 
-                response.raise_for_status()
-                content_length = (
-                    response.headers.get("Content-Length")
-                    or response.headers.get("content-length")
-                )
-                if content_length:
-                    try:
-                        if int(content_length) > max_bytes:
-                            raise DataLoadError(
-                                f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+            # Preserve the original Host header and (for HTTPS) SNI.
+            host_header = hostname if ":" not in hostname else f"[{hostname}]"
+            if port != default_port:
+                host_header += f":{port}"
+            extensions: dict[str, str] = {}
+            if scheme == "https":
+                extensions["sni_hostname"] = hostname
+
+            try:
+                with httpx.Client(
+                    timeout=httpx.Timeout(60.0),
+                    follow_redirects=False,
+                    trust_env=False,
+                    limits=httpx.Limits(
+                        max_connections=1, max_keepalive_connections=0,
+                    ),
+                ) as client:
+                    with client.stream(
+                        "GET",
+                        pinned_url,
+                        headers={"Host": host_header},
+                        extensions=extensions,
+                    ) as response:
+                        # Redirects are handled manually so every hop is
+                        # validated and pinned independently.
+                        if response.status_code in {301, 302, 303, 307, 308}:
+                            location = (
+                                response.headers.get("Location")
+                                or response.headers.get("location")
                             )
-                    except ValueError:
-                        logger.warning("Ignoring invalid Content-Length header from %s", current_url)
+                            if not location:
+                                raise DataLoadError(
+                                    "URL redirect did not provide a destination."
+                                )
+                            if redirect_number >= MAX_REDIRECTS:
+                                raise DataLoadError("Too many URL redirects.")
+                            current_url = urljoin(current_url, location)
+                            continue
 
-                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
-                    if not chunk:
-                        continue
-                    downloaded_bytes += len(chunk)
-                    if downloaded_bytes > max_bytes:
-                        raise DataLoadError(
-                            f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                        response.raise_for_status()
+                        content_length = (
+                            response.headers.get("Content-Length")
+                            or response.headers.get("content-length")
                         )
-                    content.write(chunk)
-                break
+                        if content_length:
+                            try:
+                                if int(content_length) > max_bytes:
+                                    raise DataLoadError(
+                                        f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                    )
+                            except ValueError:
+                                logger.warning(
+                                    "Ignoring invalid Content-Length header from %s",
+                                    current_url,
+                                )
+
+                        for chunk in response.iter_bytes(
+                            chunk_size=DOWNLOAD_CHUNK_SIZE
+                        ):
+                            if not chunk:
+                                continue
+                            downloaded_bytes += len(chunk)
+                            if downloaded_bytes > max_bytes:
+                                raise DataLoadError(
+                                    f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                )
+                            content.write(chunk)
+                        break
             except DataLoadError:
                 raise
-            except requests.RequestException as exc:
+            except httpx.HTTPError as exc:
                 raise DataLoadError(f"Failed to download URL: {exc}") from exc
-            finally:
-                if response is not None:
-                    close = getattr(response, "close", None)
-                    if callable(close):
-                        close()
 
         fmt = _detect_format(current_url)
         content.seek(0)
@@ -340,8 +386,12 @@ def load_from_url(url: str) -> pd.DataFrame:
     return _post_process(df, source=url)
 
 
-def _validate_remote_url(url: str) -> None:
-    """Reject non-web URLs and destinations that resolve to local networks."""
+def _validate_remote_url(url: str) -> str:
+    """Reject non-web URLs and destinations that resolve to local networks.
+
+    Returns the resolved IP address to pin. Callers MUST use this IP in the
+    actual request (with a Host header) to prevent DNS rebinding.
+    """
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -358,17 +408,23 @@ def _validate_remote_url(url: str) -> None:
     except ValueError as exc:
         raise DataLoadError("URL contains an invalid port.") from exc
 
+    # Literal IPs: validate directly.
     try:
-        addresses = socket.getaddrinfo(
-            hostname,
-            port,
-            type=socket.SOCK_STREAM,
-        )
+        literal_ip = ipaddress.ip_address(hostname)
+        if _is_blocked_ip(literal_ip):
+            raise DataLoadError(f"URL resolves to a blocked address: {literal_ip}")
+        return str(literal_ip)
+    except ValueError:
+        pass
+
+    # Hostname: resolve once, validate every answer.
+    try:
+        addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise DataLoadError(f"Could not resolve URL hostname: {hostname}") from exc
 
     resolved_ips = {
-        ipaddress.ip_address(result[4][0])
+        ipaddress.ip_address(result[4][0].split("%", 1)[0])
         for result in addresses
         if result[4]
     }
@@ -381,6 +437,10 @@ def _validate_remote_url(url: str) -> None:
     )
     if blocked_ip is not None:
         raise DataLoadError(f"URL resolves to a blocked address: {blocked_ip}")
+
+    # Pick the first valid IP; pin it for the actual request.
+    pinned = next(iter(resolved_ips))
+    return str(pinned)
 
 
 def _is_blocked_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

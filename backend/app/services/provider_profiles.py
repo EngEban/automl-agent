@@ -23,6 +23,7 @@ _SENSITIVE_CONFIG_KEY = re.compile(
 )
 _ALLOWED_CONFIGURATION_KEYS = frozenset({
     "temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty",
+    "ngrok_skip_browser_warning",
 })
 
 
@@ -98,6 +99,13 @@ def validate_configuration(configuration: Any, *, provider_id: str | None = None
     ):
         raise ProviderManagementError(
             "invalid_configuration", "max_tokens must be an integer between 1 and 131072.", 422,
+        )
+    ngrok_header = clean.get("ngrok_skip_browser_warning")
+    if ngrok_header is not None and not isinstance(ngrok_header, bool):
+        raise ProviderManagementError(
+        "invalid_configuration",
+        "ngrok_skip_browser_warning must be a boolean.",
+        422,
         )
     for option in ("frequency_penalty", "presence_penalty"):
         value = clean.get(option)

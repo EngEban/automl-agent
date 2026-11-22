@@ -34,6 +34,42 @@ class PinnedEndpoint:
     pinned_ip: str
 
 
+def openai_compatible_headers(
+    endpoint: PinnedEndpoint,
+    *,
+    credential: str | None = None,
+    provider_id: str | None = None,
+    configuration: dict | None = None,
+) -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Host": endpoint.host_header,
+    }
+    
+    if credential:
+        headers["Authorization"] = f"Bearer {credential}"
+    
+    # Force this header for Ollama to bypass ngrok warning pages
+    if provider_id == "ollama":
+        headers["ngrok-skip-browser-warning"] = "true"
+        
+    return headers
+
+
+def openai_chat_completions_url(endpoint: PinnedEndpoint) -> str:
+    parsed = urlsplit(endpoint.base_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        completion_path = path
+    elif path.endswith("/v1"):
+        completion_path = path + "/chat/completions"
+    else:
+        completion_path = path + "/v1/chat/completions"
+    origin = endpoint.base_url[:len(endpoint.base_url) - len(parsed.path)]
+    return origin + completion_path
+
+
 def _parsed_endpoint(provider_id: str, endpoint_url: str):
     definition = get_provider(provider_id)
     if definition is None:
@@ -73,14 +109,18 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         )
 
     host = hostname.rstrip(".").casefold()
+    is_ollama = provider_id == "ollama"
     if host in _BLOCKED_METADATA_NAMES or host.endswith((".internal", ".localhost", ".local")):
-        if definition.endpoint_mode == "custom_openai_compatible":
+        if definition.endpoint_mode == "custom_openai_compatible" or is_ollama:
             raise ProviderManagementError(
                 "unsafe_endpoint", "The endpoint resolves to a reserved internal destination.", 422,
             )
 
-    local_mode = definition.endpoint_mode == "local_openai_compatible"
-    if not local_mode and parsed.scheme.casefold() != "https":
+    local_mode = (
+        definition.endpoint_mode == "local_openai_compatible"
+        and not is_ollama
+    )
+    if not local_mode and not is_ollama and parsed.scheme.casefold() != "https":
         raise ProviderManagementError(
             "https_required", "Remote custom endpoints must use HTTPS.", 422,
         )
@@ -97,13 +137,27 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
             raise ProviderManagementError(
                 "unsafe_endpoint", "Cloud metadata destinations are not allowed.", 422,
             )
+        if is_ollama:
+            if not address.is_loopback and not address.is_global:
+                raise ProviderManagementError(
+                    "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
+                )
+            if not address.is_loopback and parsed.scheme.casefold() != "https":
+                raise ProviderManagementError(
+                    "https_required", "Remote Ollama endpoints must use HTTPS.", 422,
+                )
         if local_mode and not address.is_loopback:
             raise ProviderManagementError(
                 "private_destination", "Local provider endpoints must use a loopback address.", 422,
             )
-        if not local_mode and not address.is_global:
+        if not local_mode and not is_ollama and not address.is_global:
             raise ProviderManagementError(
                 "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
+            )
+    elif is_ollama:
+        if host != "localhost" and parsed.scheme.casefold() != "https":
+            raise ProviderManagementError(
+                "https_required", "Remote Ollama endpoints must use HTTPS.", 422,
             )
     elif local_mode and host != "localhost":
         raise ProviderManagementError(
@@ -143,12 +197,18 @@ def validate_endpoint_syntax(provider_id: str, endpoint_url: str | None) -> str 
     return urlunsplit((parsed.scheme.casefold(), parsed.netloc, path, "", ""))
 
 
-def _destination_is_allowed(address: ipaddress.IPv4Address | ipaddress.IPv6Address, local_mode: bool) -> bool:
+def _destination_is_allowed(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    local_mode: bool,
+    provider_id: str,
+) -> bool:
     normalized = address
     if isinstance(address, ipaddress.IPv6Address):
         normalized = address.ipv4_mapped or address
     if str(normalized) in _BLOCKED_METADATA_IPS:
         return False
+    if provider_id == "ollama":
+        return normalized.is_loopback or normalized.is_global
     if local_mode:
         return normalized.is_loopback
     return normalized.is_global
@@ -192,7 +252,10 @@ def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpo
                 "endpoint_dns_failed", "The endpoint hostname has no usable IP address.", 422,
             )
 
-    if any(not _destination_is_allowed(address, local_mode) for address in addresses):
+    if any(
+        not _destination_is_allowed(address, local_mode, provider_id)
+        for address in addresses
+    ):
         raise ProviderManagementError(
             "private_destination",
             "The endpoint resolves to a private, reserved, or metadata destination.",

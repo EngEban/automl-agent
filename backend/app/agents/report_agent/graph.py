@@ -95,44 +95,46 @@ def plan_report(
 ) -> dict[str, Any]:
     facts = ReportFacts.model_validate(state["facts"])
     catalog = REPORT_SECTIONS[facts.report_type]
-    prompt = PLAN_USER.format(
+    base_prompt = PLAN_USER.format(
         report_type=facts.report_type.replace("_", " "),
         language=facts.language,
         task_type=facts.task_type,
         section_catalog=_json(catalog),
         facts_json=_json(_authoring_facts(facts)),
     )
-    try:
-        outline = report_model.invoke_structured(
-            system_prompt=REPORT_SYSTEM,
-            user_prompt=prompt,
-            response_schema=ReportOutline,
-            provider=provider,
-        )
-        checked = validate_outline(outline, facts)
-        if not checked.valid:
-            return {
-                "status": "failed",
-                "validation_status": "failed",
-                "error_code": "invalid_report_outline",
-                "message": "The report outline failed structural validation.",
-                "validation_errors": checked.errors,
-            }
-        return {"outline": outline.model_dump(mode="json"), "status": "writing"}
-    except report_model.ReportAgentConfigurationError as exc:
-        return {
-            "status": "failed",
-            "validation_status": "not_run",
-            "error_code": "report_configuration_missing",
-            "message": str(exc),
-        }
-    except report_model.ReportProviderError as exc:
-        return {
-            "status": "failed",
-            "validation_status": "not_run",
-            "error_code": exc.error_code,
-            "message": str(exc),
-        }
+    
+    max_attempts = 3
+    last_error = None
+    prompt = base_prompt
+    for attempt in range(max_attempts):
+        try:
+            outline = report_model.invoke_structured(
+                system_prompt=REPORT_SYSTEM,
+                user_prompt=prompt,
+                response_schema=ReportOutline,
+                provider=provider,
+            )
+            checked = validate_outline(outline, facts)
+            if checked.valid:
+                return {"outline": outline.model_dump(mode="json"), "status": "writing"}
+            last_error = checked.errors
+            logger.warning(f"Outline validation failed (attempt {attempt+1}/{max_attempts}): {checked.errors}")
+            prompt = base_prompt + (
+                "\n\nPREVIOUS ATTEMPT FAILED VALIDATION. Errors to fix:\n"
+                + _json(checked.errors)
+                + "\n\nReturn a corrected outline that fixes all errors above."
+            )
+        except report_model.ReportProviderError as exc:
+            last_error = [str(exc)]
+            logger.warning(f"Outline generation failed (attempt {attempt+1}/{max_attempts}): {exc}")
+            
+    return {
+        "status": "failed",
+        "validation_status": "failed",
+        "error_code": "invalid_report_outline",
+        "message": f"The report outline failed structural validation after {max_attempts} attempts.",
+        "validation_errors": last_error or ["Unknown error"],
+    }
 
 
 def route_after_planning(state: ReportAgentState) -> str:

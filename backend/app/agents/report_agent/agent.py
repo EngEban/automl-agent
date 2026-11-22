@@ -79,12 +79,29 @@ def _get(value, name: str, default=None):
 
 
 def _invoke_provider(provider: RuntimeProvider, **kwargs):
-    return complete_sync(
-        provider,
-        role="report_agent",
-        timeout=settings.REPORT_LLM_TIMEOUT_SECONDS,
-        **kwargs,
-    )
+    """Call the report provider with one bounded retry for transient failures."""
+    import time
+    max_attempts = 2
+    last_exc = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return complete_sync(
+                provider,
+                role="report_agent",
+                timeout=settings.REPORT_LLM_TIMEOUT_SECONDS,
+                **kwargs,
+            )
+        except ProviderRuntimeError as exc:
+            last_exc = exc
+            if exc.retryable and attempt < max_attempts:
+                logger.info(
+                    "Report provider transient failure; retrying (provider=%s code=%s attempt=%s)",
+                    provider.provider_id, exc.code, attempt,
+                )
+                time.sleep(0.5)
+                continue
+            raise
+    raise last_exc
 
 
 def _parse_json(content: str) -> dict:

@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8100
     CORS_ORIGINS: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
@@ -38,69 +40,49 @@ class Settings(BaseSettings):
         "postgresql+psycopg2://postgres:postgres@localhost:5433/automl"
     )
 
-    # ---------- Ml Pipeline / Agent ----------
-    LLM_PROVIDER: str = "ollama"
-    LLM_MODEL: str = "qwen3:14b"
-    LLM_API_KEY: str = "ollama"
-    LLM_BASE_URL: str | None = None
-    LLM_TEMPERATURE: float = 0.2
-    LLM_MAX_TOKENS: int = 4096
+    # ---------- Agent Logic Limits ----------
     AGENT_MAX_ITERATIONS: int = Field(default=8, gt=0, le=32)
     AGENT_MAX_TOOL_CALLS: int = Field(default=12, gt=0, le=64)
-    AGENT_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0, le=600)
-    AGENT_TOOL_TIMEOUT_SECONDS: int = Field(default=600, gt=0, le=3600)
-    # ---------- Report Agent (Groq) ----------
-    REPORT_LLM_PROVIDER: str = "groq"
-    REPORT_LLM_MODEL: str = "openai/gpt-oss-20b"
-    REPORT_LLM_API_KEY: str = ""
-    REPORT_AGENT_ENABLED: bool = False
+    
+    # Timeouts (Adjusted for large datasets)
+    AGENT_LLM_TIMEOUT_SECONDS: int = 300       
+    AGENT_TOOL_TIMEOUT_SECONDS: int = 7200     
+    REPORT_LLM_TIMEOUT_SECONDS: int = 300      
+
+    # ---------- Report Agent Config ----------
+    # Note: LLM providers and API keys are managed entirely via the UI and DB.
+    REPORT_AGENT_ENABLED: bool = True          
     REPORT_LLM_MAX_TOKENS: int = Field(default=4096, gt=0, le=16_000)
-    REPORT_LLM_TIMEOUT_SECONDS: int = Field(default=90, gt=0, le=600)
 
     # ---------- User-managed AI providers ----------
     PROVIDER_CREDENTIAL_ENCRYPTION_KEY: str | None = None
-    PROVIDER_TEST_TIMEOUT_SECONDS: int = Field(default=15, gt=0, le=60)
+    PROVIDER_TEST_TIMEOUT_SECONDS: int = Field(default=30, gt=0, le=60)
 
     # ---------- Data limits ----------
     MAX_FILE_SIZE_MB: int = 200
-    MAX_ROWS_SAMPLE: int = Field(
-        default=100_000,
-        gt=0,
-        description="Maximum loaded data rows per dataset after deterministic sampling.",
-    )
-    CSV_CHUNK_SIZE: int = Field(
-        default=10_000,
-        gt=0,
-        le=1_000_000,
-        description="Rows read per CSV parser chunk while loading and sampling.",
-    )
-    DATASET_MEMORY_WARNING_MB: int = Field(
-        default=512,
-        gt=0,
-        description="Warn when the deep pandas estimate for a dataset exceeds this many MiB.",
-    )
+    MAX_ROWS_SAMPLE: int = Field(default=100_000, gt=0)
+    CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
+    DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
 
     # ---------- ML ----------
     RANDOM_STATE: int = 42
     TEST_SIZE: float = 0.2
     VALIDATION_SIZE: float = 0.1
     MAX_CANDIDATE_MODELS: int = 5
-    MAX_DENSE_CONVERSION_MB: int = Field(
-        default=512,
-        gt=0,
-        description="Maximum estimated size of a single sparse-to-dense conversion in MiB.",
-    )
-    PREDICTION_BATCH_SIZE: int = Field(
-        default=256,
-        gt=0,
-        description="Maximum number of records transformed together during prediction.",
-    )
+    MAX_DENSE_CONVERSION_MB: int = Field(default=512, gt=0)
+    PREDICTION_BATCH_SIZE: int = Field(default=256, gt=0)
+    # ---------- Agent LLM Defaults ----------
+
+    # These are fallback defaults. Each user can override temperature/max_tokens
+    # per provider profile via the UI (stored in AIProviderProfile.configuration_json).
+    LLM_TEMPERATURE: float = Field(default=0.2, ge=0, le=2)
+    LLM_MAX_TOKENS: int = Field(default=4096, gt=0, le=131_072)
 
     # ---------- App Settings ----------
     APP_NAME: str = "AutoML Agent"
     ENVIRONMENT: str = "development"
     APP_BASE_URL: str = "http://localhost:8100"
-    FRONTEND_URL: str = "http://localhost:5173"
+    FRONTEND_URL: str = "http://localhost:3000"
 
     # ---------- Auth (JWT) ----------
     SECRET_KEY: str = "CHANGE_ME"
@@ -119,30 +101,26 @@ class Settings(BaseSettings):
     EMAIL_VERIFY_SUBJECT: str = "Verify your Account"
 
     def ensure_dirs(self) -> None:
-        """Create storage directories if they do not exist yet."""
-        for directory in (
-            self.UPLOAD_DIR,
-            self.REPORT_DIR,
-            self.FIGURE_DIR,
-            self.MODEL_DIR,
-        ):
+        for directory in (self.UPLOAD_DIR, self.REPORT_DIR, self.FIGURE_DIR, self.MODEL_DIR):
             directory.mkdir(parents=True, exist_ok=True)
 
 
 settings = Settings()
 
-
 def validate_security_settings(config: Settings) -> None:
-    """Fail fast when production is configured with an unsafe JWT secret."""
     if config.ENVIRONMENT.strip().lower() != "production":
         return
     secret_key = config.SECRET_KEY.strip()
     if secret_key == "CHANGE_ME" or len(secret_key) < 32:
+        raise RuntimeError("SECRET_KEY must be at least 32 characters and must not be 'CHANGE_ME' when ENVIRONMENT=production.")
+
+    enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
+    if len(enc_key) < 32:
         raise RuntimeError(
-            "SECRET_KEY must be at least 32 characters and must not be "
-            "'CHANGE_ME' when ENVIRONMENT=production."
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY must be at least 32 characters in production."
         )
 
-
-validate_security_settings(settings)
-settings.ensure_dirs()
+    if "postgres:postgres@" in config.DATABASE_URL:
+        raise RuntimeError(
+            "Default DB password detected. Set a real password in production."
+        )

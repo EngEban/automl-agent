@@ -25,7 +25,7 @@ class SessionRead(BaseModel):
     target_column: Optional[str] = None
     task_type: Optional[str] = None
     status: str
-    dataset_meta: dict[str, Any] = {}
+    dataset_meta: dict[str, Any] = Field(default_factory=dict)
     notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime

@@ -1,6 +1,4 @@
-"""
-SQLAlchemy ORM models.
-"""
+"""SQLAlchemy ORM models."""
 from __future__ import annotations
 
 import uuid
@@ -8,16 +6,29 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    JSON, Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint,
-    Index, String, Text, UniqueConstraint, func,
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    and_,
+    func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
 
 from app.db.base import Base
 
+
 def _uuid() -> str:
     return str(uuid.uuid4())
+
 
 class User(Base):
     __tablename__ = "users"
@@ -26,24 +37,37 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     hashed_password: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     google_id: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    
-    # حقل إشعارات المتصفح (Web Push)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     push_subscription: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
-    sessions: Mapped[list["Session"]] = relationship("Session", back_populates="user", cascade="all, delete-orphan")
-    analysis_runs: Mapped[list["AnalysisRun"]] = relationship("AnalysisRun", back_populates="user", cascade="all, delete-orphan")
+    sessions: Mapped[list["Session"]] = relationship(
+        "Session", back_populates="user", cascade="all, delete-orphan"
+    )
+    analysis_runs: Mapped[list["AnalysisRun"]] = relationship(
+        "AnalysisRun", back_populates="user", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<User email={self.email!r}>"
 
+
 class Session(Base):
     __tablename__ = "sessions"
+    __table_args__ = (
+        # Required as the target of AnalysisRun's composite ownership FK.
+        UniqueConstraint("id", "user_id", name="uq_sessions_id_user_id"),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     source_type: Mapped[str] = mapped_column(String(20), nullable=False)
     source_path: Mapped[str] = mapped_column(Text, nullable=False)
@@ -52,55 +76,89 @@ class Session(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     dataset_meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
     user: Mapped["User"] = relationship("User", back_populates="sessions")
-    messages: Mapped[list["Message"]] = relationship("Message", back_populates="session", cascade="all, delete-orphan")
-    operations: Mapped[list["Operation"]] = relationship("Operation", back_populates="session", cascade="all, delete-orphan")
-    artifacts: Mapped[list["Artifact"]] = relationship("Artifact", back_populates="session", cascade="all, delete-orphan")
-    analysis_runs: Mapped[list["AnalysisRun"]] = relationship("AnalysisRun", back_populates="session", cascade="all, delete-orphan")
+    messages: Mapped[list["Message"]] = relationship(
+        "Message", back_populates="session", cascade="all, delete-orphan"
+    )
+    operations: Mapped[list["Operation"]] = relationship(
+        "Operation", back_populates="session", cascade="all, delete-orphan"
+    )
+    artifacts: Mapped[list["Artifact"]] = relationship(
+        "Artifact", back_populates="session", cascade="all, delete-orphan"
+    )
+    analysis_runs: Mapped[list["AnalysisRun"]] = relationship(
+        "AnalysisRun",
+        back_populates="session",
+        cascade="all, delete-orphan",
+        primaryjoin=lambda: and_(
+            Session.id == foreign(AnalysisRun.session_id),
+            Session.user_id == AnalysisRun.requested_by,
+        ),
+        foreign_keys=lambda: [AnalysisRun.session_id],
+    )
 
     def __repr__(self) -> str:
         return f"<Session id={self.id} name={self.name!r} status={self.status}>"
 
+
 class Message(Base):
     __tablename__ = "messages"
+
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     tool_calls: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     tool_results: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     session: Mapped["Session"] = relationship("Session", back_populates="messages")
 
+
 class Operation(Base):
     __tablename__ = "operations"
+
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     op_type: Mapped[str] = mapped_column(String(50), nullable=False)
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="applied", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     session: Mapped["Session"] = relationship("Session", back_populates="operations")
 
+
 class Artifact(Base):
     __tablename__ = "artifacts"
+
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     artifact_type: Mapped[str] = mapped_column(String(50), nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     session: Mapped["Session"] = relationship("Session", back_populates="artifacts")
 
-# ==========================================
-# NEW MODELS FOR ASYNCHRONOUS JOB LIFECYCLE
-# ==========================================
 
 class AnalysisRun(Base):
     __tablename__ = "analysis_runs"
@@ -111,34 +169,61 @@ class AnalysisRun(Base):
             "idempotency_key",
             unique=True,
         ),
+        # Supports the composite Experiment FK and enforces run/session pairing.
+        UniqueConstraint("id", "session_id", name="uq_analysis_runs_id_session"),
+        # A run can only target a session owned by the same user.
+        ForeignKeyConstraint(
+            ["session_id", "requested_by"],
+            ["sessions.id", "sessions.user_id"],
+            name="fk_analysis_runs_session_owner",
+            ondelete="CASCADE",
+        ),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    requested_by: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    
-    # Status: queued, running, awaiting_approval, succeeded, failed, cancelled
+    # Ownership is enforced by the composite FK in __table_args__.
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False, index=True)
+    requested_by: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+
+    # Runtime states are validated by the lifecycle service, not a narrow DB enum.
     status: Mapped[str] = mapped_column(String(50), default="queued", nullable=False, index=True)
     current_step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     progress_percent: Mapped[int] = mapped_column(default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    
-    task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    
+
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    
     error_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    session: Mapped["Session"] = relationship("Session", back_populates="analysis_runs")
-    user: Mapped["User"] = relationship("User", back_populates="analysis_runs")
-    events: Mapped[list["RunEvent"]] = relationship("RunEvent", back_populates="run", cascade="all, delete-orphan")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    session: Mapped["Session"] = relationship(
+        "Session",
+        back_populates="analysis_runs",
+        primaryjoin=lambda: and_(
+            Session.id == foreign(AnalysisRun.session_id),
+            Session.user_id == AnalysisRun.requested_by,
+        ),
+        foreign_keys=lambda: [AnalysisRun.session_id],
+    )
+    user: Mapped["User"] = relationship(
+        "User", back_populates="analysis_runs", foreign_keys=lambda: [AnalysisRun.requested_by]
+    )
+    events: Mapped[list["RunEvent"]] = relationship(
+        "RunEvent", back_populates="run", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<AnalysisRun id={self.id} status={self.status}>"
@@ -151,83 +236,151 @@ class RunEvent(Base):
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    run_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False, index=True)
-    sequence: Mapped[int] = mapped_column(nullable=False)
-    
-    # event_type: run.started, step.started, step.progress, run.succeeded, run.failed, run.cancelled
+    run_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # Sequence is assigned transactionally while holding the AnalysisRun row lock.
+    sequence: Mapped[int] = mapped_column(default=0, server_default=text("0"), nullable=False)
     event_type: Mapped[str] = mapped_column(String(50), nullable=False)
     step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     progress_percent: Mapped[int] = mapped_column(default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     run: Mapped["AnalysisRun"] = relationship("AnalysisRun", back_populates="events")
 
     def __repr__(self) -> str:
         return f"<RunEvent id={self.id} type={self.event_type}>"
 
+
 class Experiment(Base):
     __tablename__ = "experiments"
+    __table_args__ = (
+        Index("ix_experiments_run_id", "run_id"),
+        Index("ix_experiments_session_id", "session_id"),
+        # A model experiment cannot claim a session different from its run's session.
+        ForeignKeyConstraint(
+            ["run_id", "session_id"],
+            ["analysis_runs.id", "analysis_runs.session_id"],
+            name="fk_experiments_run_session_analysis_runs",
+            ondelete="CASCADE",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    run_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
-    run: Mapped["AnalysisRun"] = relationship("AnalysisRun")
+    run: Mapped["AnalysisRun"] = relationship(
+        "AnalysisRun",
+        primaryjoin=lambda: and_(
+            AnalysisRun.id == foreign(Experiment.run_id),
+            AnalysisRun.session_id == Experiment.session_id,
+        ),
+        foreign_keys=lambda: [Experiment.run_id],
+    )
     session: Mapped["Session"] = relationship("Session")
-    model_versions: Mapped[list["ModelVersion"]] = relationship("ModelVersion", back_populates="experiment", cascade="all, delete-orphan")
+    model_versions: Mapped[list["ModelVersion"]] = relationship(
+        "ModelVersion", back_populates="experiment", cascade="all, delete-orphan"
+    )
 
 
 class ModelVersion(Base):
     __tablename__ = "model_versions"
+    __table_args__ = (
+        Index("ix_model_versions_experiment_id", "experiment_id"),
+        UniqueConstraint(
+            "experiment_id", "version", name="uq_model_versions_experiment_version"
+        ),
+        CheckConstraint("version > 0", name="ck_model_versions_version_positive"),
+        CheckConstraint(
+            "lifecycle_status IN ('candidate', 'production', 'archived')",
+            name="ck_model_versions_lifecycle_status",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    experiment_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("experiments.id", ondelete="CASCADE"), nullable=False)
-    
+    experiment_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("experiments.id", ondelete="CASCADE"), nullable=False
+    )
     version: Mapped[int] = mapped_column(default=1, nullable=False)
     model_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    artifact_uri: Mapped[str] = mapped_column(Text, nullable=False) # Path to .pkl
-    schema_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False) # Expected input columns
-    metrics_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False) # R2, F1, etc.
-    parameters_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False) # Optuna params
-    lifecycle_status: Mapped[str] = mapped_column(String(20), default="candidate", nullable=False) # candidate, production, archived
-    
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    artifact_uri: Mapped[str] = mapped_column(Text, nullable=False)
+    schema_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    metrics_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    parameters_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(20), default="candidate", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     experiment: Mapped["Experiment"] = relationship("Experiment", back_populates="model_versions")
 
+
 class AnalysisPlan(Base):
     __tablename__ = "analysis_plans"
+    __table_args__ = (
+        Index("ix_analysis_plans_run_id", "run_id"),
+        UniqueConstraint("run_id", "version", name="uq_analysis_plans_run_version"),
+        CheckConstraint("version > 0", name="ck_analysis_plans_version_positive"),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1",
+            name="ck_analysis_plans_confidence_range",
+        ),
+        CheckConstraint(
+            "approval_status IN ('pending', 'approved', 'rejected')",
+            name="ck_analysis_plans_approval_status",
+        ),
+        Index("ix_analysis_plans_approved_by", "approved_by"),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    run_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False
+    )
     version: Mapped[int] = mapped_column(default=1, nullable=False)
     plan_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
-    approval_status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False) # pending, approved, rejected
-    approved_by: Mapped[Optional[str]] = mapped_column(UUID(as_uuid=False), nullable=True)
+    approval_status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    approved_by: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     run: Mapped["AnalysisRun"] = relationship("AnalysisRun")
 
+
 class DatasetSource(Base):
     __tablename__ = "dataset_sources"
+    __table_args__ = (Index("ix_dataset_sources_session_id", "session_id"),)
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
-    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
-    provider: Mapped[str] = mapped_column(String(50), nullable=False) # e.g., kaggle, uci, huggingface, local
-    source_id: Mapped[str] = mapped_column(String(255), nullable=False) # The identifier or URL
+    session_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
     revision: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     license: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     checksum: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    download_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    download_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
     session: Mapped["Session"] = relationship("Session")
 
@@ -247,12 +400,16 @@ class AIProviderProfile(Base):
     __table_args__ = (
         UniqueConstraint("id", "user_id", name="uq_ai_provider_profiles_id_user"),
         Index("ix_ai_provider_profiles_user_updated", "user_id", "updated_at"),
+        CheckConstraint(
+            "(credential_ciphertext IS NULL AND credential_key_version IS NULL) OR "
+            "(credential_ciphertext IS NOT NULL AND credential_key_version IS NOT NULL)",
+            name="ck_ai_provider_profiles_credential_key_pair",
+        ),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(
-        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False, index=True,
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     provider_id: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -262,19 +419,18 @@ class AIProviderProfile(Base):
     credential_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     credential_key_version: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     capability_status_json: Mapped[dict] = mapped_column(
-        JSON, default=_unknown_provider_capabilities, nullable=False,
+        JSON, default=_unknown_provider_capabilities, nullable=False
     )
     connection_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     connection_error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     last_connection_checked_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True,
+        DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False,
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
-        nullable=False,
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
     @property
@@ -293,8 +449,7 @@ class UserAgentProviderAssignment(Base):
             name="ck_user_agent_provider_assignments_role",
         ),
         UniqueConstraint(
-            "user_id", "agent_role",
-            name="uq_user_agent_provider_assignments_user_role",
+            "user_id", "agent_role", name="uq_user_agent_provider_assignments_user_role"
         ),
         ForeignKeyConstraint(
             ["profile_id", "user_id"],
@@ -307,14 +462,13 @@ class UserAgentProviderAssignment(Base):
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(
-        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     profile_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
     agent_role: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False,
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
-        nullable=False,
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )

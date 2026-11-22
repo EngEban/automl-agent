@@ -6,7 +6,6 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -18,6 +17,8 @@ from app.services.provider_credentials import (
 )
 from app.services.provider_endpoint_security import (
     PinnedEndpoint,
+    openai_compatible_headers,
+    openai_chat_completions_url,
     resolve_and_pin_endpoint_async,
 )
 from app.services.provider_errors import ProviderManagementError
@@ -135,7 +136,10 @@ def _litellm_payload(profile: AIProviderProfile, credential: str | None, probe: 
         payload = {
             "messages": [
                 {"role": "system", "content": "Call the requested harmless probe tool."},
-                {"role": "user", "content": "Call the tool now."},
+                {
+                    "role": "user",
+                    "content": "Call the tool now and set probe to the string 'ok'.",
+                },
             ],
             "tools": [{
                 "type": "function",
@@ -144,7 +148,8 @@ def _litellm_payload(profile: AIProviderProfile, credential: str | None, probe: 
                     "description": "Harmless capability check. Do not perform external actions.",
                     "parameters": {
                         "type": "object",
-                        "properties": {},
+                        "properties": {"probe": {"type": "string"}},
+                        "required": ["probe"],
                         "additionalProperties": False,
                     },
                 },
@@ -184,12 +189,20 @@ def _litellm_payload(profile: AIProviderProfile, credential: str | None, probe: 
 
 
 def _compatible_endpoint_payload(profile: AIProviderProfile, probe: str) -> dict:
+    is_ollama = profile.provider_id == "ollama"
     payload: dict[str, Any] = {
         "model": profile.model_identifier,
         "temperature": 0,
-        "max_tokens": 64,
+        # Qwen3 may spend a small token budget on internal reasoning before
+        # producing visible content. Keep the probe bounded but large enough
+        # for a short, useful response.
+        "max_tokens": 256 if is_ollama else 64,
         "stream": False,
     }
+    if is_ollama:
+        # This was verified against the user's Ollama 0.40.16 OpenAI-compatible
+        # endpoint: it prevents thinking tokens from exhausting the probe budget.
+        payload["reasoning_effort"] = "none"
     if probe == "chat":
         payload["messages"] = [
             {"role": "system", "content": "Reply only with the word OK."},
@@ -237,15 +250,7 @@ def _compatible_endpoint_payload(profile: AIProviderProfile, probe: str) -> dict
 
 
 def _completion_url(endpoint: PinnedEndpoint) -> str:
-    parsed = urlsplit(endpoint.base_url)
-    path = parsed.path.rstrip("/")
-    if path.endswith("/chat/completions"):
-        completion_path = path
-    elif path.endswith("/v1"):
-        completion_path = path + "/chat/completions"
-    else:
-        completion_path = path + "/v1/chat/completions"
-    return f"{endpoint.base_url[:len(endpoint.base_url) - len(parsed.path)]}{completion_path}"
+    return openai_chat_completions_url(endpoint)
 
 
 def _create_http_client() -> httpx.AsyncClient:
@@ -267,13 +272,16 @@ async def _post_compatible(
     probe: str,
     profile: AIProviderProfile,
 ) -> dict:
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Host": endpoint.host_header,
-    }
-    if credential:
-        headers["Authorization"] = f"Bearer {credential}"
+    headers = openai_compatible_headers(
+        endpoint,
+        credential=credential,
+        provider_id=profile.provider_id,
+        configuration=(
+            profile.configuration_json
+            if isinstance(profile.configuration_json, dict)
+            else None
+        ),
+    )
     extensions = {}
     if endpoint.sni_hostname:
         extensions["sni_hostname"] = endpoint.sni_hostname
@@ -343,6 +351,19 @@ async def _call_probe(
     except Exception as exc:
         category, message = _classify_provider_exception(exc)
         raise _ProbeFailure(category, message) from None
+
+
+def _chat_probe_succeeded(response: Any) -> bool:
+    message = _first_message(response)
+    if message is None:
+        return False
+    content = _get(message, "content")
+    if isinstance(content, str) and content.strip():
+        return True
+    # Some compatible providers expose a successful assistant tool decision
+    # without textual content. It still represents a non-empty completion.
+    tool_calls = _get(message, "tool_calls", [])
+    return bool(tool_calls)
 
 
 def _tool_probe_succeeded(response: Any) -> bool:
@@ -433,10 +454,9 @@ async def test_provider_profile(
                 chat_response = await _call_probe(
                     profile, credential, "chat", endpoint=endpoint, client=client,
                 )
-                message = _first_message(chat_response)
-                if message is None:
+                if not _chat_probe_succeeded(chat_response):
                     return _failure_outcome(
-                        "invalid_response", "The provider returned no chat response.",
+                        "invalid_response", "The provider returned an empty chat response.",
                     )
                 capabilities["chat_completion"] = "supported"
                 return await _run_capability_probes(
@@ -444,9 +464,9 @@ async def test_provider_profile(
                 )
         else:
             chat_response = await _call_probe(profile, credential, "chat")
-            if _first_message(chat_response) is None:
+            if not _chat_probe_succeeded(chat_response):
                 return _failure_outcome(
-                    "invalid_response", "The provider returned no chat response.",
+                    "invalid_response", "The provider returned an empty chat response.",
                 )
             capabilities["chat_completion"] = "supported"
             return await _run_capability_probes(
@@ -497,7 +517,25 @@ async def _run_capability_probes(
         if exc.category == "capability_failure":
             capabilities["tool_calling"] = "unsupported"
         else:
-            probe_failures.append(exc.category)
+            logger.info(
+                "AI provider capability probe could not complete "
+                "(provider=%s probe=tools category=%s)",
+                profile.provider_id,
+                exc.category,
+            )
+            # A transport failure is not evidence that the capability is
+            # unsupported. Avoid another potentially long request to an
+            # endpoint that has already timed out or disconnected.
+            return ProviderConnectionOutcome(
+                status="connected",
+                category="capability_validation_incomplete",
+                message=(
+                    "Chat completion succeeded, but tool capability validation "
+                    "could not be completed. Remaining probes were skipped."
+                ),
+                capabilities=capabilities,
+                checked_at=datetime.now(timezone.utc),
+            )
 
     try:
         schema_response = await _call_probe(
@@ -515,6 +553,12 @@ async def _run_capability_probes(
             capabilities["structured_output"] = "unsupported"
             capabilities["json_schema"] = "unsupported"
         else:
+            logger.info(
+                "AI provider capability probe could not complete "
+                "(provider=%s probe=json_schema category=%s)",
+                profile.provider_id,
+                exc.category,
+            )
             probe_failures.append(exc.category)
 
     if probe_failures:

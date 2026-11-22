@@ -17,6 +17,8 @@ from app.services import inference_service
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+_MAX_PREDICT_RECORDS = 10_000
+
 
 def _owned_session_or_404(db: DB, session_id: str, user_id: str):
     session = get_session(db, session_id)
@@ -47,6 +49,12 @@ def predict(
         # Keep this response identical to an absent model version so the API
         # does not reveal whether another user's model identifier is valid.
         raise HTTPException(status_code=404, detail="Model version not found.") from exc
+    
+    if len(payload.records) > _MAX_PREDICT_RECORDS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Too many records. Maximum {_MAX_PREDICT_RECORDS} per request.",
+        )
 
     try:
         return inference_service.run_inference(

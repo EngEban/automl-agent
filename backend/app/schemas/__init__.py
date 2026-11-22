@@ -16,6 +16,7 @@ from app.schemas.chat import (
 )
 from app.schemas.common import Err, Ok
 from app.schemas.session import (
+    SessionCreateKaggle,
     SessionCreateURL,
     SessionListItem,
     SessionRead,
@@ -23,7 +24,7 @@ from app.schemas.session import (
 
 __all__ = [
     "AnalyzeURLRequest", "TaskResponse", "TaskStatus",
-    "SessionCreateURL", "SessionRead", "SessionListItem",
+    "SessionCreateURL", "SessionRead", "SessionListItem", "SessionCreateKaggle",
     "AnalysisOptions", "ChatRequest", "ChatResponse", "MessageRead", "ToolCallRecord",
     "AgentConfig", "ToolInfo",
     "Ok", "Err",

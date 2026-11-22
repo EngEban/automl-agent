@@ -6,8 +6,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config.settings import settings
 from app.db.base import Base
-
-from app.db.models import User, Session, Message, Operation, Artifact, AnalysisRun, RunEvent
+from app.db import models as _models  # noqa: F401 - register every model with Base.metadata
 
 config = context.config
 
@@ -15,7 +14,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
@@ -24,7 +23,7 @@ def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
-        url=url,
+        url=settings.DATABASE_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

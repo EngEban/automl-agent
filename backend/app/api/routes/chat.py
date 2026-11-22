@@ -31,6 +31,23 @@ async def send_message(
     if session is None or session.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
 
+    orphaned_runs = crud.reconcile_orphaned_queued_runs(
+        db,
+        session_id,
+        str(current_user.id),
+    )
+    for orphaned in orphaned_runs:
+        emit_event(
+            db,
+            orphaned.id,
+            "run.failed",
+            step="dispatch",
+            progress=int(orphaned.progress_percent or 0),
+            message="The run was never dispatched to Celery.",
+            payload={"error_code": "task_dispatch_failed"},
+        )
+        crud.update_session(db, session_id, status="failed")
+
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
         if not idempotency_key:
@@ -143,6 +160,7 @@ async def send_message(
                 message="The analysis could not be queued. Retry the request.",
                 payload={"error_code": "task_dispatch_failed"},
             )
+            crud.update_session(db, session_id, status="failed")
         raise HTTPException(status_code=503, detail="The analysis could not be queued") from None
 
     return TaskAcceptedResponse(

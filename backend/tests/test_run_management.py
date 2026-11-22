@@ -4,13 +4,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import event
 from fastapi import HTTPException
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import sessionmaker, configure_mappers
 from sqlalchemy.pool import StaticPool
 from sse_starlette.sse import ensure_bytes
 
@@ -19,7 +21,16 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 from app.core.run_lifecycle import InvalidRunTransition, transition_run_status
 from app.db.base import Base
 from app.db import crud
-from app.db.models import AnalysisRun, RunEvent, Session as UserSession, User
+from app.db.models import (
+    AnalysisPlan,
+    AnalysisRun,
+    AIProviderProfile,
+    Experiment,
+    ModelVersion,
+    RunEvent,
+    Session as UserSession,
+    User,
+)
 from app.services import run_service
 
 
@@ -30,6 +41,11 @@ def run_store():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    @event.listens_for(engine, "connect")
+    def enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     db = factory()
@@ -203,6 +219,153 @@ def test_database_lookup_failure_is_not_misreported_as_cancellation(monkeypatch)
     monkeypatch.setattr(run_service, "SessionLocal", BrokenDatabase)
     with pytest.raises(RuntimeError, match="database unavailable"):
         run_service.is_cancellation_requested("run-id")
+
+
+def test_sqlalchemy_mappers_configure_and_owned_relationships_are_valid(run_store):
+    configure_mappers()
+
+
+def test_analysis_run_and_experiment_session_ownership_constraints(run_store):
+    db = run_store.factory()
+    try:
+        mismatched = AnalysisRun(
+            session_id=run_store.other_session_id,
+            requested_by=run_store.user_id,
+            status="queued",
+            config_json={},
+        )
+        db.add(mismatched)
+        with pytest.raises(Exception):
+            db.flush()
+        db.rollback()
+
+        run = AnalysisRun(
+            session_id=run_store.session_id,
+            requested_by=run_store.user_id,
+            status="queued",
+            config_json={},
+        )
+        db.add(run)
+        db.flush()
+        mismatched_experiment = Experiment(
+            run_id=run.id,
+            session_id=run_store.other_session_id,
+            name="mismatched",
+            config_json={},
+        )
+        db.add(mismatched_experiment)
+        with pytest.raises(Exception):
+            db.flush()
+    finally:
+        db.close()
+
+
+def test_plan_model_and_provider_database_constraints(run_store):
+    db = run_store.factory()
+    try:
+        run = AnalysisRun(
+            session_id=run_store.session_id,
+            requested_by=run_store.user_id,
+            status="queued",
+            config_json={},
+        )
+        db.add(run)
+        db.flush()
+
+        db.add(AnalysisPlan(
+            run_id=run.id,
+            version=1,
+            plan_json={},
+            confidence=1.1,
+            approval_status="pending",
+        ))
+        with pytest.raises(Exception):
+            db.flush()
+        db.rollback()
+
+        run = AnalysisRun(
+            session_id=run_store.session_id,
+            requested_by=run_store.user_id,
+            status="queued",
+            config_json={},
+        )
+        experiment = Experiment(
+            session_id=run_store.session_id,
+            name="registry",
+            config_json={},
+        )
+        db.add(run)
+        db.flush()
+        experiment.run_id = run.id
+        db.add(experiment)
+        db.flush()
+        db.add(ModelVersion(
+            experiment_id=experiment.id,
+            version=0,
+            model_name="bad",
+            artifact_uri="memory://bad",
+            schema_json={},
+            metrics_json={},
+            parameters_json={},
+            lifecycle_status="candidate",
+        ))
+        with pytest.raises(Exception):
+            db.flush()
+        db.rollback()
+
+        db.add(AIProviderProfile(
+            user_id=run_store.user_id,
+            display_name="Broken credentials",
+            provider_id="openai",
+            model_identifier="gpt-test",
+            configuration_json={},
+            credential_ciphertext="ciphertext",
+            credential_key_version=None,
+        ))
+        with pytest.raises(Exception):
+            db.flush()
+    finally:
+        db.close()
+
+
+def test_concurrent_event_emits_allocate_distinct_sequences(run_store):
+    if run_store.engine.dialect.name != "postgresql":
+        pytest.skip("Concurrent row-lock sequence test requires PostgreSQL")
+    run_id = _new_run(run_store)
+    barrier = threading.Barrier(2)
+    sequences = []
+    errors = []
+
+    def emit(index):
+        db = run_store.factory()
+        try:
+            barrier.wait(timeout=5)
+            event = run_service.emit_event(
+                db,
+                run_id,
+                "step.progress",
+                step=f"step-{index}",
+                progress=index,
+                message=f"Progress {index}",
+                payload={"index": index},
+            )
+            sequences.append(event.sequence)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            db.close()
+
+    threads = [
+        threading.Thread(target=emit, args=(1,)),
+        threading.Thread(target=emit, args=(2,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert sorted(sequences) == [1, 2]
 
 
 def test_duplicate_worker_delivery_does_not_start_a_second_agent(run_store, monkeypatch):
@@ -444,6 +607,11 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
     run_store, monkeypatch
 ):
     from app.tasks import agent_tasks
+    monkeypatch.setattr(
+        agent_tasks,
+        "resolve_assigned_provider",
+        lambda *_args, **_kwargs: SimpleNamespace(provider_id="test"),
+    )
 
     monkeypatch.setattr(agent_tasks, "SessionLocal", run_store.factory)
     run_id = _new_run(run_store)
@@ -504,4 +672,3 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
         assert failure_events[0].payload == {"error_code": "agent_task_failed"}
     finally:
         db.close()
-

@@ -1,18 +1,17 @@
-# AutoML Agent frontend foundation
+# AutoML Agent frontend
 
-The frontend is a Next.js App Router application using React, TypeScript, Tailwind CSS, and Lucide React. This task provides the shared visual foundation and a development-only design-system preview; product pages and authentication flows are not implemented here.
+The frontend is a Next.js App Router application using React, TypeScript, Tailwind CSS, and Lucide React. It includes authentication, the dashboard, dataset exploration, the AI workspace, run monitoring, results, reports, and AI provider settings. The design-system preview is available during development.
 
 ## Requirements
 
 - Node.js 24 or later.
 - npm 11.12.1. Exact direct dependency versions are pinned in package.json; keep the generated package-lock.json with the manifest after installation.
 
-Install dependencies and start the development server from this directory:
+After dependencies are installed, start the development server from this directory:
 
-    npm install
-    npm run dev
+    npm.cmd run dev -- --hostname 127.0.0.1 --port 3000
 
-Open http://localhost:3000/design-preview to inspect the design system. The route returns not found outside development. The root route links to the preview only in development.
+Open http://localhost:3000 to use the app. Open http://localhost:3000/design-preview to inspect the design system; that route returns not found outside development.
 
 Copy .env.example to .env.local only when you want to configure the API client. NEXT_PUBLIC_API_BASE_URL is the backend origin (default http://localhost:8100); the API client adds the existing /api prefix. It is not a secret. The client accepts a bearer token per request because the backend returns Authorization bearer tokens and does not set an authentication cookie. It does not persist tokens.
 

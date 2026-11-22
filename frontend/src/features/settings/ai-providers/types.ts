@@ -27,7 +27,7 @@ export interface ProviderProfile {
   provider_id: string;
   model_identifier: string;
   endpoint_url: string | null;
-  configuration: Record<string, number>;
+  configuration: Record<string, number | boolean>;
   credential_configured: boolean;
   capability_status: Record<string, CapabilityState>;
   connection_status: "connected" | "failed" | null;
@@ -42,7 +42,7 @@ export interface ProviderProfileCreate {
   provider_id: string;
   model_identifier: string;
   endpoint_url: string | null;
-  configuration: Record<string, number>;
+  configuration: Record<string, number | boolean>;
   credential?: string;
 }
 
@@ -50,7 +50,7 @@ export interface ProviderProfileUpdate {
   display_name?: string;
   model_identifier?: string;
   endpoint_url?: string | null;
-  configuration?: Record<string, number>;
+  configuration?: Record<string, number | boolean>;
 }
 
 export interface ProviderConnectionTest {

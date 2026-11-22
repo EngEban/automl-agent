@@ -756,7 +756,7 @@ def _tool_generate_report(
     db.close()
     report_result = generate_report_safely(
         report_id=session_id,
-        analysis_id=getattr(latest_run, "id", None) or session_id,
+        analysis_id=run_id or getattr(latest_run, "id", None) or session_id,
         report_type=str(args.get("report_type", "machine_learning_analysis")),
         language=str(args.get("language", "English")),
         data=data_desc,
@@ -807,21 +807,26 @@ def _tool_generate_report(
             payload={"report_status": report_result.get("status", "failed")},
         )
     pdf_path = report_result.get("pdf_path")
-    if pdf_path:
+    html_path = report_result.get("html_path")
+    report_status = report_result.get("status")
+
+    if pdf_path or html_path:
         try:
             create_artifact(
                 db,
                 session_id=session_id,
                 artifact_type="report",
-                file_path=str(pdf_path),
+                file_path=str(pdf_path or html_path),
                 meta={
+                    "format": "pdf" if pdf_path else "html",
+                    "pdf_available": bool(pdf_path),
                     "provider": report_result.get("provider"),
                     "model": report_result.get("model"),
                     "report_type": report_result.get("report_type"),
                     "language": report_result.get("language"),
-                    "generation_status": report_result.get("status"),
+                    "generation_status": report_status,
                     "validation_status": report_result.get("validation_status"),
-                    "html_path": report_result.get("html_path"),
+                    "html_path": html_path,
                     "metadata_path": report_result.get("metadata_path"),
                 },
             )
@@ -848,7 +853,7 @@ def _tool_generate_report(
         )
         create_artifact(db, session_id=session_id, artifact_type="notebook", file_path=str(notebook_path), meta={})
 
-    if pdf_path:
+    if report_status in {"success", "html_only"}:
         update_session(db, session_id, status="reported")
     return {
         **report_result,

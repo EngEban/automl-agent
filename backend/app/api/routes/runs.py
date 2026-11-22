@@ -7,7 +7,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import CurrentUser, DB
@@ -25,7 +25,15 @@ _SSE_POLL_SECONDS = 0.75
 
 
 class PlanApprovalRequest(BaseModel):
-    plan_id: str = Field(min_length=1, max_length=64)
+    plan_id: str = Field(min_length=36, max_length=36)
+
+    @field_validator("plan_id")
+    @classmethod
+    def plan_id_must_be_uuid(cls, value: str) -> str:
+        try:
+            return str(uuid.UUID(value))
+        except (ValueError, TypeError):
+            raise ValueError("plan_id must be a valid UUID")
 
 
 def _owned_run(run_id: str, db, current_user):

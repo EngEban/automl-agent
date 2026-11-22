@@ -103,10 +103,17 @@ def _call_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
 def _validate_mode_options(mode: str, analysis_options: dict[str, Any] | None) -> dict[str, Any]:
     if mode not in {"simple", "advanced"}:
         raise ValueError("Mode must be 'simple' or 'advanced'.")
+
     if analysis_options is None:
         return {}
+
     if not isinstance(analysis_options, dict):
         raise ValueError("Analysis options must be an object.")
+
+    # Empty options are valid in both modes.
+    if not analysis_options:
+        return {}
+
     if mode != "advanced":
         raise ValueError("Analysis options are available only in Advanced Mode.")
     unsupported = set(analysis_options) - {"target_column", "task_type", "feature_selection"}

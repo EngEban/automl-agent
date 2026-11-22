@@ -66,6 +66,7 @@ REPORT_HTML = """<!doctype html>
 {% if show_toc %}
 <nav class="toc" aria-label="Table of contents"><h3>Contents</h3><ol>
 {% for section in document.sections %}<li><a href="#{{ section.key }}">{{ section.title }}</a></li>{% endfor %}
+{% if facts.feature_selection.enabled %}<li><a href="#feature-selection">Training feature selection</a></li>{% endif %}
 </ol></nav>
 {% endif %}
 {% for section in document.sections %}

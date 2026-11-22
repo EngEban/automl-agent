@@ -95,11 +95,18 @@ def create_session_from_upload(
         shutil.copyfile(temporary_path, stored)
     else:
         stored.write_bytes(content)
-    return _finish_create(
-        db, user_id=user_id, name=name, source_type="upload", source_path=str(stored),
-        df=df, target_column=target_column, notes=notes, forced_id=session_id,
-        original_filename=safe_filename,
-    )
+    try:
+        return _finish_create(
+            db, user_id=user_id, name=name, source_type="upload", source_path=str(stored),
+            df=df, target_column=target_column, notes=notes, forced_id=session_id,
+            original_filename=safe_filename,
+        )
+    except Exception:
+        stored.unlink(missing_ok=True)
+        sdir = SESSIONS_DIR / session_id
+        if sdir.exists():
+            shutil.rmtree(sdir)
+        raise
 
 
 def _finish_create(
@@ -113,7 +120,11 @@ def _finish_create(
     sdir = _session_dir(session_id)
     
     # Save the raw dataset
-    df.to_pickle(sdir / "raw.pkl")
+    try:
+        df.to_pickle(sdir / "raw.pkl")
+    except Exception:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
 
     meta = describe(df)
     meta["original_filename"] = original_filename
@@ -121,20 +132,24 @@ def _finish_create(
     sample_data = df.head(5).to_dict(orient="records")
     meta["sample_rows"] = _clean_json(sample_data)
 
-    obj = create_session(
-        db,
-        id=session_id,
-        user_id=user_id,
-        name=name,
-        source_type=source_type,
-        source_path=source_path,
-        target_column=target_column,
-        status="created",
-        dataset_meta=meta,
-        notes=notes,
-    )
-    logger.info("Session created: %s by user %s (%d rows)", session_id, user_id, len(df))
-    return obj
+    try:
+        obj = create_session(
+            db,
+            id=session_id,
+            user_id=user_id,
+            name=name,
+            source_type=source_type,
+            source_path=source_path,
+            target_column=target_column,
+            status="created",
+            dataset_meta=meta,
+            notes=notes,
+        )
+        logger.info("Session created: %s by user %s (%d rows)", session_id, user_id, len(df))
+        return obj
+    except Exception:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
 
 
 def persist_legacy_analysis_dataset(
@@ -200,5 +215,7 @@ def create_session_from_kaggle(
         
         return obj
     except Exception as exc:
-        logger.error(f"Kaggle download failed: {exc}")
+        db.rollback()
+        shutil.rmtree(SESSIONS_DIR / session_id, ignore_errors=True)
+        logger.error("Kaggle download failed: %s", exc)
         raise

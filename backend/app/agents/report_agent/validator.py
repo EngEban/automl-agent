@@ -19,14 +19,38 @@ _ACTIVE_MARKUP = re.compile(
     r"<\s*/?\s*(script|iframe|object|embed|form|svg|img|link|meta|style)\b|javascript\s*:",
     re.IGNORECASE,
 )
-_PREPROCESSING_TERMS: dict[str, tuple[str, ...]] = {
-    "imputation": ("imput", "fill missing", "missing-value replacement"),
-    "encoding": ("encod", "one-hot", "label transform"),
-    "scaling": ("scal", "standardiz", "normaliz"),
-    "outlier": ("outlier remov", "outlier eliminat"),
-    "sampling": ("oversampl", "undersampl", "resampl"),
-    "feature engineering": ("feature engineer",),
-    "class imbalance": ("class weight", "class imbalance handling"),
+_PREPROCESSING_TERMS: dict[str, tuple[re.Pattern, ...]] = {
+    "imputation": (
+        re.compile(r"\bimput(e|ed|ing|ation)?\b", re.I),
+        re.compile(r"\bfill(ed|ing)?\s+(missing|na|nan|empty)\b", re.I),
+        re.compile(r"\bmedian\s+(fill|imput)", re.I),
+        re.compile(r"\bmean\s+(fill|imput)", re.I),
+        re.compile(r"\bmissing[\s-]+values?\s+(fill|imput|replac)", re.I),
+    ),
+    "encoding": (
+        re.compile(r"\bencod(e|ed|ing|er)\b", re.I),
+        re.compile(r"\bone[\s-]+hot\b", re.I),
+        re.compile(r"\blabel[\s-]+(transform|encod)", re.I),
+    ),
+    "scaling": (
+        re.compile(r"\bscal(e|ed|ing|er)\b", re.I),
+        re.compile(r"\bstandardiz(e|ed|ation)", re.I),
+        re.compile(r"\bnormaliz(e|ed|ation)", re.I),
+    ),
+    "outlier": (
+        re.compile(r"\boutlier[\s-]+(remov|eliminat|filter|handl)", re.I),
+        re.compile(r"\b(remov|eliminat|filter)\w*\s+(the\s+)?outliers?\b", re.I),
+    ),
+    "sampling": (
+        re.compile(r"\b(over|under|re)[\s-]*sampl", re.I),
+    ),
+    "feature engineering": (
+        re.compile(r"\bfeature[\s-]+engineer", re.I),
+    ),
+    "class imbalance": (
+        re.compile(r"\bclass[\s-]+weight", re.I),
+        re.compile(r"\bclass[\s-]+imbalance[\s-]+handl", re.I),
+    ),
 }
 _KNOWN_MODEL_NAMES = {
     "randomforest", "randomforestclassifier", "logisticregression",
@@ -135,7 +159,8 @@ def validate_outline(value: Any, facts_value: Any) -> ValidationResult:
         errors.append("The outline must include recorded limitations and warnings.")
     known_refs = set(facts.evidence)
     if any(ref not in known_refs for section in outline.sections for ref in section.fact_refs):
-        errors.append("The outline references facts that were not supplied by the analysis.")
+        invalid_refs = set(ref for section in outline.sections for ref in section.fact_refs if ref not in known_refs)
+        errors.append(f"The outline references facts that were not supplied by the analysis. Invalid refs: {invalid_refs}")
     return ValidationResult(valid=not errors, errors=errors)
 
 
@@ -184,6 +209,9 @@ def validate_document(
         )
     if _ACTIVE_MARKUP.search(body):
         errors.append("Authored content contains unsafe markup or a scriptable URL.")
+    if re.search(r"https?://", body, re.I):
+        errors.append("Authored prose contains an external URL; links are not permitted in reports.")
+        
 
     normalized_body = re.sub(r"[^a-z0-9]+", "", body.lower())
     if not facts.preprocessing_operations:
@@ -196,10 +224,16 @@ def validate_document(
     else:
         operation_text = " ".join(facts.preprocessing_operations).lower()
         normalized_operations = re.sub(r"[^a-z0-9]+", "", operation_text)
-        for concept, terms in _PREPROCESSING_TERMS.items():
-            if any(re.sub(r"[^a-z0-9]+", "", term) in normalized_body for term in terms):
-                aliases = (concept, *terms)
-                if not any(re.sub(r"[^a-z0-9]+", "", alias) in normalized_operations for alias in aliases):
+        for concept, patterns in _PREPROCESSING_TERMS.items():
+            if any(pattern.search(body) for pattern in patterns):
+                aliases_concept = [concept] + [
+                    p.pattern.replace(r"\b", "").replace(r"\s+", " ").replace("(e|ed|ing|ation)?", "").strip()
+                    for p in patterns
+                ]
+                if not any(
+                    re.search(re.escape(alias.replace(r"\b", "").replace(r"\s+", " ").strip()), operation_text, re.I)
+                    for alias in aliases_concept
+                ):
                     errors.append(f"The report claims unrecorded {concept}.")
 
     if not facts.explainability_available and re.search(

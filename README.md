@@ -21,7 +21,7 @@ AutoML Agent is a session-based data analysis backend. It profiles datasets, pre
 
 The backend uses the canonical `app.*` Python namespace. Configuration is in `app.config.settings`, the Pipeline Agent is in `app.agents.pipeline_agent`, and the Celery entry point is `app.worker.worker:celery_app`.
 
-The frontend foundation and design-system preview are in [frontend](frontend/README.md). Full product pages are planned for later tasks. See [Architecture](docs/ARCHITECTURE.md), [API reference](docs/API.md), [Agent workflows](docs/AGENT.md), and [Setup](docs/SETUP.md).
+The Next.js frontend includes authentication, dashboard, dataset exploration, AI workspace, run monitoring, results, reports, and AI provider settings. See [frontend setup](frontend/README.md), [Architecture](docs/ARCHITECTURE.md), [API reference](docs/API.md), [Agent workflows](docs/AGENT.md), and [local setup](docs/SETUP.md).
 
 ## Docker Compose
 

@@ -38,7 +38,8 @@ def create_from_url(payload: SessionCreateURL, db: DB, current_user: CurrentUser
             target_column=payload.target_column, notes=payload.notes,
         )
     except Exception as exc:
-        raise HTTPException(400, f"Failed to create session: {exc}") from exc
+        logger.warning("Session creation failed (%s)", type(exc).__name__)
+        raise HTTPException(400, "Failed to create session") from exc
     return SessionRead.model_validate(obj)
 
 

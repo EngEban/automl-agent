@@ -7,28 +7,48 @@ from typing import Any
 
 
 _FULL_RUN = re.compile(
+    # English
     r"\b(run|start|execute|perform|complete)\b.{0,70}\b(full\s+pipeline|pipeline|analysis)\b"
     r"|\b(analyze|analyse)\b.{0,50}\b(dataset|data|file|table)\b"
-    r"|\bautomate\b.{0,50}\bdataset\b",
+    r"|\bautomate\b.{0,50}\bdataset\b"
+    # Arabic
+    r"|(?:شغل|شغّل|نفذ|نفّذ|دير|أجر|اعمل|اعملي)\s.{0,60}(?:البايبلاين|pipeline|التحليل|تحليل\s+كامل|كلها|كله|بالكامل)"
+    r"|(?:حلل|حلّل|أحلل|تحليل)\s.{0,60}(?:البيانات|الداتا|الملف|الجدول|الداتاسيت|كامل|كلها|كله|بالكامل)"
+    r"|تحليل\s+كامل"
+    r"|بايبلاين\s+كامل",
     re.IGNORECASE,
 )
 _TRAIN = re.compile(
+    # English
     r"\b(train|fit|build)\b.{0,60}\b(model|models|classifier|regressor|training)\b"
     r"|\b(train|fit|start|run|execute)\b.{0,40}\b(model\s+)?training\b"
-    r"|\b(train|fit)\s+(a\s+)?(classification|regression)\b",
+    r"|\b(train|fit)\s+(a\s+)?(classification|regression)\b"
+    # Arabic — verb + model, or verb + task type
+    r"|(?:درب|دربت|درّب|تدريب|أدرب|سأدرب|نادرب|يدرب|تدرب|ندرب|تدرّب).{0,60}(?:موديل|نموذج|classifier|regressor|الموديل|النموذج)"
+    r"|(?:ابن|ابنِ|أبني|ابني|بناء|بنيت|سأبني|نبني|يبني|تبني).{0,40}(?:موديل|نموذج|classifier|regressor|الموديل|النموذج)"
+    r"|(?:درب|درّب|تدريب)\s+(?:classification|regression|تصنيف|انحدار)",
     re.IGNORECASE,
 )
 _EXPLANATION = re.compile(
+    # English — anchored to start
     r"^\s*(what|why|how|explain|describe|tell me|can you explain|could you explain|"
-    r"what does|how does|should i)\b",
+    r"what does|how does|should i)\b"
+    # Arabic — question words anywhere (needs boundary)
+    r"|(?:^|[\s،؛؟.,!?])(?:ايش|إيش|وش|شنو|شو|كيف|كيفاش|ليش|لماذا|اشرح|اشرحلي|اشرحي|فسر|وضح|وضحلي|وضحي)(?:[\s،؛؟.,!?]|$)"
+    r"|(?:^|[\s،؛؟.,!?])(?:ما\s+هو|ما\s+هي|ما\s+معنى|شو\s+هو|شو\s+هي|شو\s+معنى)(?:[\s،؛؟.,!?]|$)",
     re.IGNORECASE,
 )
 _TARGET_CHANGE = re.compile(
+    # English
     r"^\s*(set|change|select|choose|switch|use)\b.{0,45}\b(target|label|outcome)\b"
-    r"|\bchange\b.{0,30}\b(target|label|outcome)\b",
+    r"|\bchange\b.{0,30}\b(target|label|outcome)\b"
+    # Arabic — verb + target
+    r"|(?:غير|غيّر|خلي|خلّي|اختار|اختر|بدل|بدّل|حدد|اجعل)\s+.{0,40}(?:الهدف|التارجت|target|label|outcome)"
+    r"|(?:غير|غيّر|بدل|بدّل)\s+(?:الهدف|التارجت)",
     re.IGNORECASE,
 )
 _TARGET_VALUE_PATTERNS = (
+    # English: "target is X", "use X as target"
     re.compile(
         r"\b(?:target|label|outcome)(?:\s+column)?\s*(?:is|=|to|as|:)\s*"
         r"[\"']?([A-Za-z_][A-Za-z0-9 .-]{0,99})",
@@ -39,14 +59,48 @@ _TARGET_VALUE_PATTERNS = (
         r"[\"']?\s+as\s+(?:the\s+)?(?:target|label|outcome)\b",
         re.IGNORECASE,
     ),
+    # Arabic: "الهدف هو X" / "الهدف: X"
+    re.compile(
+        r"(?:الهدف|التارجت|target|label|outcome)\s*(?:هو|هي|يكون|=|:)\s*"
+        r"[\"']?([\u0600-\u06FFA-Za-z_][\u0600-\u06FFA-Za-z0-9 _.-]{0,99})",
+        re.IGNORECASE,
+    ),
+    # Arabic: "استخدم X كهدف" / "خذ X كـ target"
+    re.compile(
+        r"(?:استخدم|اختر|اختار|خذ|خد|اعتبرها|اعتبر)\s+"
+        r"[\"']?([\u0600-\u06FFA-Za-z_][\u0600-\u06FFA-Za-z0-9 _.-]{0,99})"
+        r"[\"']?\s+(?:كهدف|كتارجت|كـ\s*target|كـ\s*label)",
+        re.IGNORECASE,
+    ),
 )
-_PLAN = re.compile(r"\b(plan|planning|recommend a workflow|prepare a workflow)\b", re.IGNORECASE)
-_PROFILE = re.compile(r"\b(profile|profiling|eda|explore|exploratory|inspect|summari[sz]e)\b", re.IGNORECASE)
-_REPORT = re.compile(r"\b(report|pdf|notebook)\b", re.IGNORECASE)
-_KAGGLE = re.compile(r"\b(download|load|import|use)\b.{0,50}\bkaggle\b", re.IGNORECASE)
-_PREDICTION = re.compile(r"\b(predict|prediction|score this row|classify these records)\b", re.IGNORECASE)
+_PLAN = re.compile(
+    r"\b(plan|planning|recommend a workflow|prepare a workflow)\b"
+    r"|(?:خطة|خطط|خطط|اقترح\s+خطة|اعدد|حضر\s+خطة|رتب\s+خطة)",
+    re.IGNORECASE,
+)
+_PROFILE = re.compile(
+    r"\b(profile|profiling|eda|explore|exploratory|inspect|summari[sz]e)\b"
+    r"|(?:استكشف|استكشاف|eda|profile|احصائيات|احصاء|تحليل\s+استكشافي|اعرض\s+وصف)",
+    re.IGNORECASE,
+)
+_REPORT = re.compile(
+    r"\b(report|pdf|notebook)\b"
+    r"|(?:تقرير|ريبورت|notebook|دفتر|ملف\s+pdf)",
+    re.IGNORECASE,
+)
+_KAGGLE = re.compile(
+    r"\b(download|load|import|use)\b.{0,50}\bkaggle\b"
+    r"|(?:نزل|نزّل|حمل|حمّل|جيب|جلب|استورد|استيراد|سحب)\s+.{0,50}(?:kaggle|كاجل|كاجل|كجل)",
+    re.IGNORECASE,
+)
+_PREDICTION = re.compile(
+    r"\b(predict|prediction|score this row|classify these records)\b"
+    r"|(?:توقع|توقّع|توقعات|تنبأ|تنبؤ|predict|prediction)",
+    re.IGNORECASE,
+)
 _COMPARE_RESULTS = re.compile(
-    r"\b(compare|show|summari[sz]e)\b.{0,50}\b(model\s+)?(results|metrics|scores)\b",
+    r"\b(compare|show|summari[sz]e)\b.{0,50}\b(model\s+)?(results|metrics|scores)\b"
+    r"|(?:قارن|مقارنة|اعرض|أظهر|شوف)\s+.{0,50}(?:النتائج|نتائج|المقاييس|metrics|scores)",
     re.IGNORECASE,
 )
 

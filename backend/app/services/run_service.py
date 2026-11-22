@@ -9,7 +9,11 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
-from app.core.run_lifecycle import InvalidRunTransition, transition_run_status
+from app.core.run_lifecycle import (
+    TERMINAL_RUN_STATUSES,
+    InvalidRunTransition,
+    transition_run_status,
+)
 from app.db.models import AnalysisRun, RunEvent
 from app.db.session import SessionLocal
 
@@ -111,14 +115,24 @@ def _append_locked(
     if duplicate is not None:
         return duplicate
 
+    terminal_snapshot = run.status in TERMINAL_RUN_STATUSES
     next_status = _EVENT_STATUS.get(event_type)
-    if next_status is not None:
+    if terminal_snapshot:
+        if next_status is not None and next_status not in TERMINAL_RUN_STATUSES:
+            raise InvalidRunTransition(
+                f"Run is terminal ({run.status}) and cannot be reopened."
+            )
+        if next_status is not None:
+            # Terminal lifecycle events are append-only once terminal.
+            transition_run_status(run, next_status)
+    elif next_status is not None:
         transition_run_status(run, next_status)
-    run.current_step = step
-    run.progress_percent = max(
-        int(run.progress_percent or 0), max(0, min(100, progress))
-    )
-    run.message = (message or "")[:1000] or None
+    if not terminal_snapshot:
+        run.current_step = step
+        run.progress_percent = max(
+            int(run.progress_percent or 0), max(0, min(100, progress))
+        )
+        run.message = (message or "")[:1000] or None
     if event_type == "run.failed":
         run.error_code = str(payload.get("error_code") or "run_failed")[:50]
         run.error_message = run.message
