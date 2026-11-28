@@ -38,3 +38,14 @@ backend/storage/**
 !backend/storage/models/.gitkeep
 !backend/storage/reports/.gitkeep
 !backend/storage/uploads/.gitkeep
+
+# Build artifacts
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# Project analysis outputs
+project_tree.txt
+code_dump.txt
+report_agent_dump.txt
+_BackendBundles/
+_BundleOutput/
