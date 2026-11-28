@@ -282,6 +282,9 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     target = args.get("target_column")
     if not target:
         raise ValueError("target_column is required for preprocessing.")
+    preprocessing_config = prep_mod.normalize_preprocessing_config(
+        args.get("preprocessing")
+    )
     X, y, target_ops = prep_mod.prepare_xy_for_training(df, target)
     
     # Export rows with nonlearning cleanup only. Missing-value statistics are
@@ -296,7 +299,7 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     cleaned_path = _session_dir(session_id) / "cleaned_data.csv"
     cleaned_data.to_csv(cleaned_path, index=False, encoding="utf-8-sig")
 
-    preprocessor, prep_ops = prep_mod.build_preprocessor(X)
+    preprocessor, prep_ops = prep_mod.build_preprocessor(X, preprocessing_config)
     session_dir = _session_dir(session_id)
     y.to_frame(name="__target__").to_pickle(session_dir / "target.pkl")
     # Keep only the schema blueprint here. The model trainer creates fresh
@@ -317,6 +320,7 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     update_session(db, session_id, target_column=target, task_type=None, status="preprocessed")
     return {
         "operations": all_ops,
+        "preprocessing_config": preprocessing_config,
         "task_type": None,
         "task_type_status": "pending_training_inference",
         "cleaned_data_path": str(cleaned_path),
@@ -338,6 +342,17 @@ def _tool_train_models(
     feature_selection_config = trainer_mod.selector_config_dict(
         args.get("feature_selection")
     )
+    preprocessing_config = prep_mod.normalize_preprocessing_config(
+        args.get("preprocessing")
+    )
+    training_controls = {
+        key: args.get(key)
+        for key in (
+            "model_selection", "cv_folds", "cv_scoring",
+            "tuning_enabled", "tuning_trials",
+        )
+        if args.get(key) is not None
+    }
 
     session_dir = _session_dir(session_id)
     df = _load_raw(db, session_id)
@@ -361,7 +376,7 @@ def _tool_train_models(
         _tool_set_target_column(session_id, {"column": target}, db)
 
     X, y, _ = prep_mod.prepare_xy_for_training(df, target)
-    preprocessor, _ = prep_mod.build_preprocessor(X)
+    preprocessor, _ = prep_mod.build_preprocessor(X, preprocessing_config)
     state = _load_state(session_id)
     task_type = args.get("task_type", "auto") if isinstance(args, dict) else "auto"
     if task_type is None:
@@ -385,6 +400,8 @@ def _tool_train_models(
         }
         if feature_selection_config is not None:
             training_kwargs["feature_selection_config"] = feature_selection_config
+        training_kwargs["preprocessing_config"] = preprocessing_config
+        training_kwargs.update(training_controls)
         if run_id is not None:
             training_kwargs["cancel_check"] = lambda: is_cancellation_requested(run_id)
             def progress_callback(event_type: str, details: dict[str, Any]) -> None:
@@ -508,9 +525,12 @@ def _tool_train_models(
     state["final_test_metrics"] = training.get("final_test_metrics")
     state["memory_summary"] = memory_summary
     state["training_failures"] = training.get("failures", [])
+    state["training_controls"] = training.get("training_controls", training_controls)
+    state["preprocessing_config"] = training.get(
+        "preprocessing_config", preprocessing_config
+    )
     state["loading_metadata"] = loading_metadata
-    if training.get("tuning_params"):
-        state["tuning_params"] = training["tuning_params"]
+    state["tuning_params"] = training.get("tuning_params", {})
     _save_state(session_id, state)
 
     if training.get("comparison_chart"):
@@ -529,6 +549,9 @@ def _tool_train_models(
             "task_type": task_type,
             "input_columns": list(X.columns),
             "feature_selection": feature_selection,
+            "preprocessing_config": training.get(
+                "preprocessing_config", preprocessing_config
+            ),
         },
         model_artifact_path,
     )
@@ -552,6 +575,10 @@ def _tool_train_models(
                 "failures": training.get("failures", []),
                 "loading_metadata": loading_metadata,
                 "feature_selection": feature_selection,
+                "training_controls": training.get("training_controls", training_controls),
+                "preprocessing_config": training.get(
+                    "preprocessing_config", preprocessing_config
+                ),
             },
             ensure_ascii=False,
             indent=2,
@@ -582,6 +609,8 @@ def _tool_train_models(
             "failures": training.get("failures", []),
             "loading_metadata": loading_metadata,
             "feature_selection": feature_selection,
+            "training_controls": state.get("training_controls", {}),
+            "preprocessing_config": state.get("preprocessing_config", {}),
         }
         experiment = create_experiment(
             db,
@@ -592,6 +621,10 @@ def _tool_train_models(
                 "target": target,
                 "task_type": task_type,
                 "feature_selection": feature_selection_config,
+                "training_controls": training.get("training_controls", training_controls),
+                "preprocessing_config": training.get(
+                    "preprocessing_config", preprocessing_config
+                ),
             },
             commit=False,
         )
@@ -636,6 +669,10 @@ def _tool_train_models(
         "final_test_metrics": training.get("final_test_metrics"),
         "preprocessing_operations": preprocessing_operations,
         "feature_selection": feature_selection,
+        "training_controls": training.get("training_controls", training_controls),
+        "preprocessing_config": training.get(
+            "preprocessing_config", preprocessing_config
+        ),
         "memory_summary": memory_summary,
         "failures": training.get("failures", []),
         "loading_metadata": loading_metadata,
@@ -718,6 +755,8 @@ def _tool_generate_report(
         "tuning_params": state.get("tuning_params", {}),
         "loading_metadata": state.get("loading_metadata", {}),
         "feature_selection": state.get("feature_selection", {"enabled": False}),
+        "training_controls": state.get("training_controls", {}),
+        "preprocessing_config": state.get("preprocessing_config", {}),
     }
 
     try:
@@ -783,7 +822,7 @@ def _tool_generate_report(
         if artifact_path.is_file():
             report_artifact_exists = True
             break
-    if report_result.get("status") == "success" and not report_artifact_exists:
+    if report_result.get("status") in {"success", "html_only"} and not report_artifact_exists:
         report_result = {
             **report_result,
             "status": "failed",
@@ -792,25 +831,11 @@ def _tool_generate_report(
             "pdf_path": None,
             "html_path": None,
         }
-    if run_id:
-        emit_event(
-            db,
-            run_id,
-            "report.completed" if report_result.get("status") == "success" else "report.failed",
-            step="report",
-            progress=0,
-            message=(
-                "A report artifact was generated."
-                if report_result.get("status") == "success"
-                else "Report generation failed; completed analysis results remain available."
-            ),
-            payload={"report_status": report_result.get("status", "failed")},
-        )
     pdf_path = report_result.get("pdf_path")
     html_path = report_result.get("html_path")
     report_status = report_result.get("status")
 
-    if pdf_path or html_path:
+    if report_status in {"success", "html_only"} and report_artifact_exists:
         try:
             create_artifact(
                 db,
@@ -832,9 +857,38 @@ def _tool_generate_report(
             )
         except Exception as exc:
             logger.warning("Generated report artifact could not be registered (error_type=%s)", type(exc).__name__)
-            report_result["artifact_registered"] = False
+            report_result = {
+                **report_result,
+                "status": "failed",
+                "error_code": "report_artifact_registration_failed",
+                "message": "The report was generated but could not be registered for this session.",
+                "pdf_path": None,
+                "html_path": None,
+                "artifact_registered": False,
+            }
         else:
             report_result["artifact_registered"] = True
+    else:
+        report_result["artifact_registered"] = False
+
+    if run_id:
+        report_completed = (
+            report_result.get("status") in {"success", "html_only"}
+            and report_result.get("artifact_registered") is True
+        )
+        emit_event(
+            db,
+            run_id,
+            "report.completed" if report_completed else "report.failed",
+            step="report",
+            progress=0,
+            message=(
+                "A report artifact was generated and registered for this session."
+                if report_completed
+                else "Report generation or registration failed; completed analysis results remain available."
+            ),
+            payload={"report_status": report_result.get("status", "failed")},
+        )
 
     session = get_session(db, session_id)
     notebook_path = None
@@ -853,7 +907,10 @@ def _tool_generate_report(
         )
         create_artifact(db, session_id=session_id, artifact_type="notebook", file_path=str(notebook_path), meta={})
 
-    if report_status in {"success", "html_only"}:
+    if (
+        report_status in {"success", "html_only"}
+        and report_result.get("artifact_registered") is True
+    ):
         update_session(db, session_id, status="reported")
     return {
         **report_result,
@@ -911,9 +968,26 @@ def _tool_propose_plan(
         )
 
     feature_selection = trainer_mod.selector_config_dict(args.get("feature_selection"))
+    preprocessing_config = prep_mod.normalize_preprocessing_config(
+        args.get("preprocessing")
+    )
+    requested_models = args.get("model_selection")
+    if requested_models is not None:
+        trainer_mod.get_candidate_models(task_type, requested_models=requested_models)
+    training_controls = {
+        key: args.get(key)
+        for key in (
+            "model_selection", "cv_folds", "cv_scoring",
+            "tuning_enabled", "tuning_trials",
+        )
+        if args.get(key) is not None
+    }
     plan_data = {**args, "target_column": target, "task_type": task_type}
     if feature_selection is not None:
         plan_data["feature_selection"] = feature_selection
+    if preprocessing_config:
+        plan_data["preprocessing"] = preprocessing_config
+    plan_data.update(training_controls)
     plan = create_plan(db, run_id=run.id, plan_json=plan_data, approval_status="pending")
     emit_event(
         db,
@@ -930,6 +1004,8 @@ def _tool_propose_plan(
         "target_column": target,
         "task_type": task_type,
         "feature_selection": feature_selection,
+        "preprocessing": preprocessing_config,
+        "training_controls": training_controls,
         "message": f"I have proposed a plan to predict '{target}' using {task_type}. Please approve it to continue."
     }
 
@@ -1020,6 +1096,23 @@ def _tool_rerun_pipeline(
     if feature_selection_for_rerun is None:
         feature_selection_for_rerun = (approved_plan or {}).get("feature_selection")
 
+    preprocessing_for_rerun = args.get("preprocessing")
+    if preprocessing_for_rerun is None:
+        preprocessing_for_rerun = (approved_plan or {}).get("preprocessing")
+    preprocessing_for_rerun = prep_mod.normalize_preprocessing_config(
+        preprocessing_for_rerun
+    )
+
+    training_controls = {}
+    for key in (
+        "model_selection", "cv_folds", "cv_scoring",
+        "tuning_enabled", "tuning_trials",
+    ):
+        if key in args:
+            training_controls[key] = args[key]
+        elif approved_plan and approved_plan.get(key) is not None:
+            training_controls[key] = approved_plan[key]
+
     if args.get("target_column") is not None:
         target_override = args["target_column"]
     else:
@@ -1092,7 +1185,11 @@ def _tool_rerun_pipeline(
             progress=0,
             message="Preprocessing started.",
         )
-    prep_result = _tool_run_preprocessing(session_id, {"target_column": target}, db)
+    prep_result = _tool_run_preprocessing(
+        session_id,
+        {"target_column": target, "preprocessing": preprocessing_for_rerun},
+        db,
+    )
     if "error" in prep_result:
         if run_id:
             emit_event(
@@ -1123,6 +1220,9 @@ def _tool_rerun_pipeline(
     }
     if feature_selection_for_rerun is not None:
         training_arguments["feature_selection"] = feature_selection_for_rerun
+    if preprocessing_for_rerun:
+        training_arguments["preprocessing"] = preprocessing_for_rerun
+    training_arguments.update(training_controls)
     train_result = _tool_train_models(
         session_id,
         training_arguments,

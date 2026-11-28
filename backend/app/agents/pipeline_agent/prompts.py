@@ -21,8 +21,8 @@ SYSTEM_PROMPT = """You are AutoML Agent, an expert assistant for tabular data an
 
 # Pipeline facts
 - Simple Mode uses centralized target detection, Task 07 task inference, existing preprocessing, model selection, evaluation, and memory safeguards.
-- Advanced Mode accepts only validated target and task type options supported by this backend.
-- Candidate models, selection metrics, cross-validation, tuning, and preprocessing strategy remain controlled by the existing AutoML engine.
+- Advanced Mode accepts validated target, task, preprocessing, model-candidate, cross-validation, and bounded tuning options supported by this backend.
+- Any control not supplied in Advanced Mode remains under the existing AutoML engine's safe automatic behavior; preprocessing strategy remains automatic.
 - Training uses the protected backend workflow. Do not ask for or pass ownership identifiers.
 - The Pipeline Agent has no registered prediction-execution tool. Never imply that predictions were submitted or produced in chat.
 - Analysis completion and report generation have separate outcomes.
@@ -38,8 +38,8 @@ def build_system_prompt(
 ) -> str:
     """Return the base instructions with trusted intent and mode context."""
     mode_instructions = (
-        "Advanced Mode: honor the validated target and task type supplied by "
-        "the authenticated request. Explain which settings are automatic."
+        "Advanced Mode: honor every validated structured option supplied by "
+        "the authenticated request and explain which settings remain automatic."
         if mode == "advanced"
         else (
             "Simple Mode: let the backend choose safe automatic defaults and "

@@ -27,7 +27,7 @@ from app.agents.pipeline_agent.tools import (
     validate_tool_arguments,
 )
 from app.config.settings import settings
-from app.schemas.feature_selection import FeatureSelectionConfig
+from app.schemas.chat import AnalysisOptions
 from app.db.crud import create_message, get_run, get_session
 from app.db.session import SessionLocal
 from app.services.run_service import emit_event, is_cancellation_requested
@@ -116,7 +116,8 @@ def _validate_mode_options(mode: str, analysis_options: dict[str, Any] | None) -
 
     if mode != "advanced":
         raise ValueError("Analysis options are available only in Advanced Mode.")
-    unsupported = set(analysis_options) - {"target_column", "task_type", "feature_selection"}
+    supported = set(AnalysisOptions.model_fields)
+    unsupported = set(analysis_options) - supported
     if unsupported:
         raise ValueError(
             "Unsupported advanced option(s): " + ", ".join(sorted(unsupported)) + "."
@@ -127,18 +128,23 @@ def _validate_mode_options(mode: str, analysis_options: dict[str, Any] | None) -
         raise ValueError("Advanced target_column must be a non-empty string.")
     if task_type is not None and task_type not in {"classification", "regression"}:
         raise ValueError("Advanced task_type must be classification or regression.")
-    validated = {
+    normalized = {
         key: value.strip() if isinstance(value, str) else value
         for key, value in analysis_options.items()
     }
-    if validated.get("feature_selection") is not None:
-        try:
-            validated["feature_selection"] = FeatureSelectionConfig.model_validate(
-                validated["feature_selection"]
-            ).model_dump(exclude_none=True)
-        except Exception as exc:
-            raise ValueError(f"Invalid feature-selection configuration: {exc}") from exc
-    return validated
+    try:
+        return AnalysisOptions.model_validate(normalized).model_dump(exclude_none=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid advanced analysis options: {exc}") from exc
+
+
+_STRUCTURED_TRAINING_OPTIONS = (
+    "model_selection",
+    "cv_folds",
+    "cv_scoring",
+    "tuning_enabled",
+    "tuning_trials",
+)
 
 
 def _apply_trusted_options(
@@ -148,7 +154,7 @@ def _apply_trusted_options(
     plan: RequestPlan,
 ) -> dict[str, Any]:
     result = dict(arguments)
-    execution_tools = {"train_models", "rerun_pipeline"}
+    execution_tools = {"train_models", "rerun_pipeline", "run_preprocessing"}
     if tool_name in execution_tools:
         if plan.target_column:
             result["target_column"] = plan.target_column
@@ -161,6 +167,15 @@ def _apply_trusted_options(
             result["feature_selection"] = options["feature_selection"]
         else:
             result.pop("feature_selection", None)
+        if options.get("preprocessing") is not None:
+            result["preprocessing"] = options["preprocessing"]
+        else:
+            result.pop("preprocessing", None)
+        for key in _STRUCTURED_TRAINING_OPTIONS:
+            if tool_name != "run_preprocessing" and options.get(key) is not None:
+                result[key] = options[key]
+            elif tool_name != "run_preprocessing":
+                result.pop(key, None)
     elif tool_name == "set_target_column" and options.get("target_column"):
         # An explicit target named in the current message takes precedence.
         result.setdefault("column", options["target_column"])
@@ -172,6 +187,15 @@ def _apply_trusted_options(
             result["feature_selection"] = options["feature_selection"]
         else:
             result.pop("feature_selection", None)
+        if options.get("preprocessing") is not None:
+            result["preprocessing"] = options["preprocessing"]
+        else:
+            result.pop("preprocessing", None)
+        for key in _STRUCTURED_TRAINING_OPTIONS:
+            if options.get(key) is not None:
+                result[key] = options[key]
+            else:
+                result.pop(key, None)
     return result
 
 
@@ -191,7 +215,8 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
         for key in (
             "target", "target_column", "task_type", "best_model", "best_score",
             "metric", "results", "evaluation", "final_test_metrics",
-            "report_status", "pdf_status", "report_path",
+            "report_status", "pdf_status", "report_path", "training_controls",
+            "preprocessing_config",
         ):
             if key in payload and payload[key] is not None:
                 summary[key] = payload[key]

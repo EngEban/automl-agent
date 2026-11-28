@@ -73,6 +73,17 @@ _TARGET_VALUE_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+
+
+def _explicit_task_type(text: str) -> str | None:
+    """Read an unambiguous task choice from a guided Simple Mode prompt."""
+    classification = bool(re.search(r"\bclassification\b", text, re.IGNORECASE))
+    regression = bool(re.search(r"\bregression\b", text, re.IGNORECASE))
+    if classification == regression:
+        return None
+    return "classification" if classification else "regression"
+
+
 _PLAN = re.compile(
     r"\b(plan|planning|recommend a workflow|prepare a workflow)\b"
     r"|(?:خطة|خطط|خطط|اقترح\s+خطة|اعدد|حضر\s+خطة|رتب\s+خطة)",
@@ -228,7 +239,7 @@ def prepare_request_plan(
         expensive = False
 
     requested_target = explicit_target or None
-    requested_task = options.get("task_type") or None
+    requested_task = options.get("task_type") or _explicit_task_type(text)
     target = requested_target or current_target
     missing: list[str] = []
     if intent == "prepare_plan" and not target:

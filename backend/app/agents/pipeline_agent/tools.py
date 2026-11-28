@@ -33,6 +33,66 @@ _FEATURE_SELECTION_SCHEMA = {
     "additionalProperties": False,
 }
 
+_MODEL_SELECTION_ITEMS = [
+    "LogisticRegression", "LinearRegression", "Ridge", "DecisionTree",
+    "RandomForest", "HistGradientBoosting", "GradientBoosting",
+]
+_CV_SCORING_ITEMS = ["Accuracy", "F1_Weighted", "F1_Macro", "R2", "RMSE", "MAE"]
+_PREPROCESSING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "numeric_imputation": {
+            "type": "string",
+            "enum": ["median", "mean", "most_frequent", "constant"],
+        },
+        "numeric_fill_value": {"type": "number"},
+        "numeric_missing_indicator": {"type": "boolean"},
+        "categorical_imputation": {
+            "type": "string", "enum": ["most_frequent", "constant"],
+        },
+        "categorical_fill_value": {"type": "string"},
+        "categorical_missing_indicator": {"type": "boolean"},
+        "scaling": {
+            "type": "string", "enum": ["automatic", "standard", "none"],
+        },
+        "categorical_unknown_handling": {
+            "type": "string", "enum": ["infrequent_if_exist", "ignore"],
+        },
+        "rare_threshold": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "max_categories": {"type": "integer", "minimum": 2, "maximum": 500},
+    },
+    "additionalProperties": False,
+}
+
+
+def _TRAINING_CONTROLS_SCHEMA() -> dict[str, object]:
+    return {
+        "model_selection": {
+            "type": "array",
+            "items": {"type": "string", "enum": _MODEL_SELECTION_ITEMS},
+            "minItems": 1,
+            "maxItems": 5,
+            "uniqueItems": True,
+            "description": "Optional ordered list of compatible registered model candidates.",
+        },
+        "cv_folds": {
+            "type": "integer", "minimum": 2, "maximum": 5,
+            "description": "Optional training-only cross-validation fold count.",
+        },
+        "cv_scoring": {
+            "type": "string", "enum": _CV_SCORING_ITEMS,
+            "description": "Optional metric used to compare candidates within training folds.",
+        },
+        "tuning_enabled": {
+            "type": "boolean",
+            "description": "Enable or disable the existing bounded Optuna search.",
+        },
+        "tuning_trials": {
+            "type": "integer", "minimum": 1, "maximum": 10,
+            "description": "Optional Optuna trial count within the safe server limit.",
+        },
+    }
+
 TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
@@ -109,6 +169,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         "minLength": 1,
                         "description": "Existing column to predict.",
                     },
+                    "preprocessing": {
+                        **copy.deepcopy(_PREPROCESSING_SCHEMA),
+                        "description": "Validated overrides for the existing leakage-safe preprocessing pipeline.",
+                    },
                 },
                 "required": ["target_column"],
                 "additionalProperties": False,
@@ -143,6 +207,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration. User settings override model-proposed values.",
                     },
+                    "preprocessing": {
+                        **copy.deepcopy(_PREPROCESSING_SCHEMA),
+                        "description": "Trusted Advanced Mode preprocessing configuration.",
+                    },
+                    **_TRAINING_CONTROLS_SCHEMA(),
                 },
                 "required": [],
                 "additionalProperties": False,
@@ -232,6 +301,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted user-selected feature selection to include in the proposed plan.",
                     },
+                    "preprocessing": {
+                        **copy.deepcopy(_PREPROCESSING_SCHEMA),
+                        "description": "Trusted user-selected preprocessing configuration to include in the proposed plan.",
+                    },
+                    **_TRAINING_CONTROLS_SCHEMA(),
                 },
                 "required": ["target_column", "task_type", "reasoning"],
                 "additionalProperties": False,
@@ -269,6 +343,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration.",
                     },
+                    "preprocessing": {
+                        **copy.deepcopy(_PREPROCESSING_SCHEMA),
+                        "description": "Trusted Advanced Mode preprocessing configuration.",
+                    },
+                    **_TRAINING_CONTROLS_SCHEMA(),
                 },
                 "required": [],
                 "additionalProperties": False,
