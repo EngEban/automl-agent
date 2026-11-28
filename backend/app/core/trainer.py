@@ -39,6 +39,10 @@ from app.core.model_selector import (
     model_supports_sparse_input,
 )
 from app.core.memory import SparseToDenseGuard, estimate_dataframe_memory
+from app.core.preprocessing import (
+    normalize_preprocessing_config,
+    validate_preprocessing_compatibility,
+)
 from app.core.feature_selection import (
     FeatureSelectionError,
     TrainingFeatureSelector,
@@ -92,7 +96,8 @@ def _pipeline(
 ) -> Pipeline:
     fitted_preprocessor = _clone_or_copy(preprocessor)
     if hasattr(fitted_preprocessor, "scale_numeric"):
-        fitted_preprocessor.set_params(scale_numeric=model_requires_scaling(model))
+        if getattr(fitted_preprocessor, "scaling", "automatic") == "automatic":
+            fitted_preprocessor.set_params(scale_numeric=model_requires_scaling(model))
     model_input = (
         "passthrough"
         if model_supports_sparse_input(model)
@@ -262,9 +267,23 @@ def _calculate_metrics(y_true, predictions, task_type):
     return {"R2": r2_value if np.isfinite(r2_value) else 0.0, "RMSE": rmse, "MAE": mae}
 
 
-def _cv_configuration(y, task_type):
+def _cv_configuration(y, task_type, requested_folds: int | None = None):
+    if requested_folds is not None and not 2 <= int(requested_folds) <= 5:
+        raise ValueError("cv_folds must be between 2 and 5.")
     if task_type == "classification":
         smallest_class = int(y.value_counts(dropna=False).min())
+        if requested_folds is not None:
+            folds = int(requested_folds)
+            if smallest_class - math.ceil(smallest_class / folds) < 2:
+                raise ValueError(
+                    f"cv_folds={folds} is too high for the rarest class ({smallest_class} training rows); "
+                    "choose fewer folds or add more training data."
+                )
+            return StratifiedKFold(
+                n_splits=folds,
+                shuffle=True,
+                random_state=settings.RANDOM_STATE,
+            )
         # Keep at least two examples of every class in each fold's training
         # partition; otherwise even two-fold CV can reduce a class to a single
         # training example and produce an unstable comparison.
@@ -283,10 +302,35 @@ def _cv_configuration(y, task_type):
             shuffle=True,
             random_state=settings.RANDOM_STATE,
         )
-    folds = min(5, len(y) // 2)
+    folds = int(requested_folds) if requested_folds is not None else min(5, len(y) // 2)
+    if requested_folds is not None and folds > len(y) // 2:
+        raise ValueError(
+            f"cv_folds={folds} requires at least {folds * 2} training rows for regression."
+        )
     if folds < 2:
         return None
     return KFold(n_splits=folds, shuffle=True, random_state=settings.RANDOM_STATE)
+
+
+_CLASSIFICATION_SCORING = {"Accuracy", "F1_Weighted", "F1_Macro"}
+_REGRESSION_SCORING = {"R2", "RMSE", "MAE"}
+
+
+def _selection_score(metrics: dict[str, float], metric: str) -> float:
+    value = float(metrics.get(metric, -np.inf))
+    return -value if metric in {"RMSE", "MAE"} else value
+
+
+def _validated_cv_scoring(task_type: str, requested_scoring: str | None) -> str:
+    default = "F1_Weighted" if task_type == "classification" else "R2"
+    scoring = requested_scoring or default
+    supported = _CLASSIFICATION_SCORING if task_type == "classification" else _REGRESSION_SCORING
+    if scoring not in supported:
+        choices = ", ".join(sorted(supported))
+        raise ValueError(
+            f"cv_scoring '{scoring}' is not compatible with {task_type}. Choose one of: {choices}."
+        )
+    return scoring
 
 
 def _apply_training_class_weights(candidates, y_train, task_type):
@@ -515,6 +559,7 @@ def _fit_full_pipeline(
 def _tune_with_optuna(
     preprocessor, model, X_train, y_train, task_type, primary_metric,
     projected_rows=None, cancel_check=None, feature_selection_config=None,
+    requested_folds=None, n_trials=10,
 ):
     """Tune RandomForest or HistGradientBoosting using Optuna."""
     model_name = type(model).__name__
@@ -523,7 +568,7 @@ def _tune_with_optuna(
     if "RandomForest" not in model_name and "HistGradientBoosting" not in model_name:
         return _clone_or_copy(model), {}
 
-    splitter = _cv_configuration(y_train, task_type)
+    splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds)
     if splitter is None:
         raise ValueError(
             "Optuna tuning requires a defensible cross-validation split inside "
@@ -564,11 +609,11 @@ def _tune_with_optuna(
             splitter,
             **cv_options,
         )
-        return metrics[primary_metric]
+        return _selection_score(metrics, primary_metric)
 
     try:
         study = optuna.create_study(direction="maximize")
-        study.optimize(objective, n_trials=10, timeout=60) # Max 10 trials or 60 seconds
+        study.optimize(objective, n_trials=int(n_trials), timeout=60) # Max 10 trials or 60 seconds
         
         best_params = dict(study.best_params)
         tuned_model = _clone_or_copy(model)
@@ -631,9 +676,16 @@ def train_and_evaluate(
     cancel_check=None,
     progress_callback=None,
     feature_selection_config: dict[str, Any] | None = None,
+    model_selection: list[str] | None = None,
+    preprocessing_config: dict[str, Any] | None = None,
+    cv_folds: int | None = None,
+    cv_scoring: str | None = None,
+    tuning_enabled: bool | None = None,
+    tuning_trials: int | None = None,
 ) -> dict[str, Any]:
     _raise_if_cancelled(cancel_check)
     feature_selection_config = selector_config_dict(feature_selection_config)
+    preprocessing_config = normalize_preprocessing_config(preprocessing_config)
     if not (
         isinstance(X.index, pd.RangeIndex)
         and X.index.start == 0
@@ -702,7 +754,13 @@ def train_and_evaluate(
             target_encoder.transform(y_test), index=y_test.index, name=y.name
         )
         y = pd.Series(target_encoder.transform(y), index=y.index, name=y.name)
-    splitter = _cv_configuration(y_train, task_type)
+    primary_metric = _validated_cv_scoring(task_type, cv_scoring)
+    if tuning_enabled is False and tuning_trials is not None:
+        raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
+    effective_trials = int(tuning_trials or 10)
+    if not 1 <= effective_trials <= 10:
+        raise ValueError("tuning_trials must be between 1 and 10.")
+    splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds)
     if splitter is None:
         raise ValueError(
             "The independent holdout was created, but the remaining training "
@@ -711,18 +769,21 @@ def train_and_evaluate(
         )
 
     n_classes = int(y_train.nunique()) if task_type == "classification" else 2
-    candidates = get_candidate_models(
-        task_type,
-        n_samples=len(X_train),
-        n_classes=n_classes,
+    candidate_kwargs = {"n_samples": len(X_train), "n_classes": n_classes}
+    if model_selection is not None:
+        candidate_kwargs["requested_models"] = model_selection
+    candidates = get_candidate_models(task_type, **candidate_kwargs)
+    preprocessing_config = validate_preprocessing_compatibility(
+        preprocessing_config,
+        candidates,
     )
     candidates, imbalance_operation = _apply_training_class_weights(
         candidates, y_train, task_type
     )
     results, failures = [], []
-    best_score, selected_model, best_name = -np.inf, None, ""
+    best_score, best_comparison_score = -np.inf, -np.inf
+    selected_model, best_name = None, ""
     best_fold_selection: list[dict[str, Any]] = []
-    primary_metric = "F1_Weighted" if task_type == "classification" else "R2"
 
     # Candidate comparison uses only CV folds within the training partition.
     for name, model in candidates:
@@ -756,8 +817,10 @@ def train_and_evaluate(
                 {"model": str(name), "metrics": metrics},
             )
             score = metrics.get(primary_metric, -np.inf)
-            if np.isfinite(score) and score > best_score:
-                best_score, selected_model, best_name = float(score), model, name
+            comparison_score = _selection_score(metrics, primary_metric)
+            if np.isfinite(score) and comparison_score > best_comparison_score:
+                best_score, best_comparison_score = float(score), comparison_score
+                selected_model, best_name = model, name
                 best_fold_selection = fold_selection
         except TrainingCancelled:
             raise
@@ -787,7 +850,10 @@ def train_and_evaluate(
 
     # Tune only on the training partition; the holdout remains inaccessible.
     tuning_params = {}
-    if len(X_train) > 50:
+    should_tune = tuning_enabled is not False and (
+        tuning_enabled is True or tuning_trials is not None or len(X_train) > 50
+    )
+    if should_tune:
         _raise_if_cancelled(cancel_check)
         logger.info("Tuning %s with training-only cross-validation", best_name)
         selected_model_before_tuning = selected_model
@@ -801,6 +867,8 @@ def train_and_evaluate(
             projected_rows=len(X),
             cancel_check=cancel_check,
             feature_selection_config=feature_selection_config,
+            requested_folds=cv_folds,
+            n_trials=effective_trials,
         )
         if tuning_params:
             try:
@@ -969,6 +1037,14 @@ def train_and_evaluate(
 
     return {
         "task_type": task_type,
+        "training_controls": {
+            "model_selection": list(model_selection) if model_selection is not None else None,
+            "cv_folds": int(getattr(splitter, "n_splits", cv_folds or 0)),
+            "cv_scoring": primary_metric,
+            "tuning_enabled": bool(should_tune),
+            "tuning_trials": effective_trials if should_tune else None,
+        },
+        "preprocessing_config": preprocessing_config,
         "target_encoder": target_encoder,
         "preprocessing_operations": fitted_preprocessing,
         "feature_selection": feature_selection,

@@ -16,12 +16,16 @@ TERMINAL_RUN_STATUSES = frozenset({
     "cancelled",
 })
 
-ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "cancelling"})
+WAITING_RUN_STATUSES = frozenset({"awaiting_input", "awaiting_approval"})
+NONTERMINAL_RUN_STATUSES = frozenset({
+    "queued", "running", "cancelling", *WAITING_RUN_STATUSES,
+})
+ACTIVE_RUN_STATUSES = NONTERMINAL_RUN_STATUSES
 
 _ALLOWED_TRANSITIONS = {
     "queued": {"running", "cancelling", "cancelled", "failed"},
     "running": {
-        "awaiting_input", "awaiting_approval", "cancelling", "succeeded",
+        "queued", "awaiting_input", "awaiting_approval", "cancelling", "succeeded",
         "partially_completed", "failed", "cancelled",
     },
     "awaiting_input": {"queued", "cancelling", "cancelled", "failed"},

@@ -469,6 +469,7 @@ def get_candidate_models(
     task_type: TaskType,
     n_samples: int = 1000,
     n_classes: int = 2,
+    requested_models: list[str] | None = None,
 ) -> list[tuple[str, Any]]:
     """
     Select candidate models based on task type and data characteristics.
@@ -477,27 +478,57 @@ def get_candidate_models(
     if task_type not in MODEL_REGISTRY:
         raise ValueError(f"Unsupported task type: {task_type}")
 
-    candidates = MODEL_REGISTRY[task_type].copy()
+    task_specs = MODEL_REGISTRY[task_type]
+    if requested_models is not None:
+        if not requested_models:
+            raise ValueError("Choose at least one model candidate.")
+        if len(requested_models) > settings.MAX_CANDIDATE_MODELS:
+            raise ValueError(
+                f"Choose no more than {settings.MAX_CANDIDATE_MODELS} model candidates."
+            )
+        if len(set(requested_models)) != len(requested_models):
+            raise ValueError("Model candidates must be unique.")
+        all_specs = {
+            spec.name: spec
+            for specs in MODEL_REGISTRY.values()
+            for spec in specs
+        }
+        unknown = [name for name in requested_models if name not in all_specs]
+        if unknown:
+            raise ValueError(
+                "Unsupported model candidate(s): " + ", ".join(unknown) + "."
+            )
+        task_names = {spec.name for spec in task_specs}
+        incompatible = [name for name in requested_models if name not in task_names]
+        if incompatible:
+            raise ValueError(
+                f"Model candidate(s) incompatible with {task_type}: "
+                + ", ".join(incompatible) + "."
+            )
+        task_specs_by_name = {spec.name: spec for spec in task_specs}
+        candidates = [task_specs_by_name[name] for name in requested_models]
+    else:
+        candidates = task_specs.copy()
 
-    # Filter based on multiclass support if needed
-    if task_type == "classification" and n_classes > 2:
-        candidates = [c for c in candidates if c.supports_multiclass]
+    if requested_models is None:
+        # Filter based on multiclass support if needed.
+        if task_type == "classification" and n_classes > 2:
+            candidates = [c for c in candidates if c.supports_multiclass]
 
-    # Resource-aware filtering:
-    # If dataset is huge (> 100k rows), prioritize fast models (like HistGradientBoosting)
-    # and drop slow ones to prevent user timeouts.
-    if n_samples > 100_000:
-        logger.info("Large dataset detected. Prioritizing fast models.")
-        candidates = [c for c in candidates if c.is_fast]
+        # Resource-aware filtering for automatic selection:
+        # If the user explicitly selected a supported candidate, honor that
+        # choice while retaining the bounded candidate-count safeguard.
+        if n_samples > 100_000:
+            logger.info("Large dataset detected. Prioritizing fast models.")
+            candidates = [c for c in candidates if c.is_fast]
+        elif n_samples < 50:
+            logger.info("Small dataset detected. Dropping heavy ensembles.")
+            candidates = [c for c in candidates if c.name in ("LogisticRegression", "LinearRegression", "Ridge", "DecisionTree")]
 
-    # If dataset is tiny (< 50 rows), drop heavy ensemble models that might overfit
-    elif n_samples < 50:
-        logger.info("Small dataset detected. Dropping heavy ensembles.")
-        candidates = [c for c in candidates if c.name in ("LogisticRegression", "LinearRegression", "Ridge", "DecisionTree")]
-
-    # Limit to settings.MAX_CANDIDATE_MODELS (default is 5)
+    # Limit automatic selection to settings.MAX_CANDIDATE_MODELS (default is 5).
+    # Explicit candidates have already been bounded above and preserve user order.
     max_models = settings.MAX_CANDIDATE_MODELS
-    if len(candidates) > max_models:
+    if requested_models is None and len(candidates) > max_models:
         candidates = candidates[:max_models]
 
     return [(spec.name, spec.factory()) for spec in candidates]

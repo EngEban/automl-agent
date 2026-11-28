@@ -8,8 +8,8 @@ import io
 import ipaddress
 import logging
 import random
-import socket
 import tempfile
+import time
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,8 @@ from urllib.parse import urljoin, urlparse, urlunparse
 import numpy as np
 import pandas as pd
 import httpx
+import dns.exception
+import dns.resolver
 
 from app.config.settings import settings
 
@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = {".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".xls"}
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 MAX_REDIRECTS = 5
+DNS_RESOLUTION_TIMEOUT_SECONDS = 2.0
 BLOCKED_HOSTNAMES = {
     "localhost",
     "metadata.google.internal",
@@ -35,6 +38,14 @@ BLOCKED_HOSTNAMES = {
 
 class DataLoadError(Exception):
     """Raised when data cannot be loaded."""
+
+
+class DataSourceTimeout(DataLoadError):
+    """Raised when an external dataset source does not respond in time."""
+
+
+class DataSourceUnavailable(DataLoadError):
+    """Raised when an external dataset source cannot complete a request."""
 
 
 def _detect_format(source: str) -> str:
@@ -257,7 +268,12 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
         loading_metadata["loaded_row_count"] = int(len(df))
     df.attrs["loading_metadata"] = loading_metadata
 
-    logger.info("Loaded %s: shape=%s", source, df.shape)
+    source_label = (
+        "remote URL"
+        if source.startswith(("http://", "https://"))
+        else source
+    )
+    logger.info("Loaded %s: shape=%s", source_label, df.shape)
     return df
 
 
@@ -283,6 +299,7 @@ def load_from_url(url: str) -> pd.DataFrame:
     with tempfile.TemporaryFile(mode="w+b") as content:
         downloaded_bytes = 0
         for redirect_number in range(MAX_REDIRECTS + 1):
+            _validate_remote_file_type(current_url)
             pinned_ip = _validate_remote_url(current_url)
             parsed = urlparse(current_url)
             hostname = parsed.hostname
@@ -317,7 +334,13 @@ def load_from_url(url: str) -> pd.DataFrame:
 
             try:
                 with httpx.Client(
-                    timeout=httpx.Timeout(60.0),
+                    timeout=httpx.Timeout(
+                        60.0,
+                        connect=5.0,
+                        read=60.0,
+                        write=10.0,
+                        pool=5.0,
+                    ),
                     follow_redirects=False,
                     trust_env=False,
                     limits=httpx.Limits(
@@ -359,8 +382,7 @@ def load_from_url(url: str) -> pd.DataFrame:
                                     )
                             except ValueError:
                                 logger.warning(
-                                    "Ignoring invalid Content-Length header from %s",
-                                    current_url,
+                                    "Ignoring invalid Content-Length header from a remote dataset source"
                                 )
 
                         for chunk in response.iter_bytes(
@@ -377,8 +399,22 @@ def load_from_url(url: str) -> pd.DataFrame:
                         break
             except DataLoadError:
                 raise
-            except httpx.HTTPError as exc:
-                raise DataLoadError(f"Failed to download URL: {exc}") from exc
+            except httpx.TimeoutException as exc:
+                raise DataSourceTimeout(
+                    "The remote dataset source timed out."
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 429 or exc.response.status_code >= 500:
+                    raise DataSourceUnavailable(
+                        "The remote dataset source returned an error."
+                    ) from exc
+                raise DataLoadError(
+                    "The remote dataset source rejected the request."
+                ) from exc
+            except httpx.RequestError as exc:
+                raise DataSourceUnavailable(
+                    "The remote dataset source could not be reached."
+                ) from exc
 
         fmt = _detect_format(current_url)
         content.seek(0)
@@ -412,22 +448,42 @@ def _validate_remote_url(url: str) -> str:
     try:
         literal_ip = ipaddress.ip_address(hostname)
         if _is_blocked_ip(literal_ip):
-            raise DataLoadError(f"URL resolves to a blocked address: {literal_ip}")
+            raise DataLoadError("URL resolves to a blocked address.")
         return str(literal_ip)
     except ValueError:
         pass
 
-    # Hostname: resolve once, validate every answer.
+    # Resolve both address families within one total deadline. dnspython's
+    # lifetime bounds the blocking resolver operation itself; socket timeout
+    # handling after getaddrinfo would not provide this guarantee.
+    deadline = time.monotonic() + DNS_RESOLUTION_TIMEOUT_SECONDS
+    resolver = dns.resolver.Resolver(configure=True)
+    resolved_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     try:
-        addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        raise DataLoadError(f"Could not resolve URL hostname: {hostname}") from exc
+        for record_type in ("A", "AAAA"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise dns.exception.Timeout
+            answer = resolver.resolve(
+                f"{hostname}.",
+                record_type,
+                lifetime=remaining,
+                search=False,
+                raise_on_no_answer=False,
+            )
+            for record in answer:
+                address = getattr(record, "address", None)
+                if address:
+                    resolved_ips.add(ipaddress.ip_address(address))
+    except (TimeoutError, dns.exception.Timeout) as exc:
+        raise DataSourceTimeout(
+            "The remote dataset source hostname lookup timed out."
+        ) from exc
+    except (dns.exception.DNSException, OSError, ValueError) as exc:
+        raise DataSourceUnavailable(
+            "The remote dataset source hostname could not be resolved."
+        ) from exc
 
-    resolved_ips = {
-        ipaddress.ip_address(result[4][0].split("%", 1)[0])
-        for result in addresses
-        if result[4]
-    }
     if not resolved_ips:
         raise DataLoadError("URL hostname did not resolve to an address.")
 
@@ -436,11 +492,17 @@ def _validate_remote_url(url: str) -> str:
         None,
     )
     if blocked_ip is not None:
-        raise DataLoadError(f"URL resolves to a blocked address: {blocked_ip}")
+        raise DataLoadError("URL resolves to a blocked address.")
 
     # Pick the first valid IP; pin it for the actual request.
     pinned = next(iter(resolved_ips))
     return str(pinned)
+
+
+def _validate_remote_file_type(url: str) -> None:
+    suffix = Path(urlparse(url).path).suffix.lower()
+    if suffix and suffix not in SUPPORTED_EXTENSIONS:
+        raise DataLoadError("The remote dataset file type is not supported.")
 
 
 def _is_blocked_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

@@ -1,8 +1,11 @@
 from __future__ import annotations
 import logging
+import re
+import requests
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from app.core.connectors.base import DataSourceConnector
 from app.config.settings import settings
@@ -13,14 +16,79 @@ logger = logging.getLogger(__name__)
 _MAX_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024   # 2 GiB uncompressed
 _MAX_EXTRACTED_FILES = 10_000
 _MAX_COMPRESSION_RATIO = 200                     # reject 200:1+
+_KAGGLE_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 
 
 class KaggleConfigurationError(RuntimeError):
     """Raised when the Kaggle API cannot be configured for an operation."""
 
 
+class KaggleAuthenticationError(KaggleConfigurationError):
+    """Raised when Kaggle rejects credentials configured on the server."""
+
+
 class KaggleDownloadError(RuntimeError):
     """Raised when a downloaded Kaggle dataset is unsafe or invalid."""
+
+
+class KaggleSourceTimeout(RuntimeError):
+    """Raised when Kaggle does not respond within the configured timeout."""
+
+
+class KaggleSourceUnavailable(RuntimeError):
+    """Raised when Kaggle cannot complete a dataset request."""
+
+
+def normalize_kaggle_reference(reference: str) -> str:
+    """Accept Kaggle owner/dataset identifiers or canonical dataset URLs."""
+    if not isinstance(reference, str) or not reference.strip():
+        raise ValueError("Enter a Kaggle dataset identifier or URL.")
+    value = reference.strip()
+    if value.startswith(("kaggle.com/", "www.kaggle.com/")):
+        value = "https://" + value
+
+    if "://" in value:
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("The Kaggle dataset URL is invalid.") from exc
+        if (
+            parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() not in {"kaggle.com", "www.kaggle.com"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or port is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Use a Kaggle dataset URL without credentials or extra parameters.")
+        parts = [unquote(part) for part in parsed.path.split("/") if part]
+        if len(parts) not in {3, 5} or parts[0] != "datasets":
+            raise ValueError("Use a Kaggle URL in the form kaggle.com/datasets/owner/dataset.")
+        owner, dataset = parts[1], parts[2]
+        if len(parts) == 5:
+            if parts[3] != "versions" or not parts[4].isdigit() or int(parts[4]) < 1:
+                raise ValueError("The Kaggle dataset URL contains an invalid version.")
+            version = str(int(parts[4]))
+        else:
+            version = None
+    else:
+        parts = value.split("/")
+        if len(parts) not in {2, 3}:
+            raise ValueError("Use a Kaggle dataset identifier in the form owner/dataset.")
+        owner, dataset = parts[:2]
+        if len(parts) == 3:
+            if not parts[2].isdigit() or int(parts[2]) < 1:
+                raise ValueError("The Kaggle dataset identifier contains an invalid version.")
+            version = str(int(parts[2]))
+        else:
+            version = None
+
+    if not _KAGGLE_SLUG.fullmatch(owner) or not _KAGGLE_SLUG.fullmatch(dataset):
+        raise ValueError("The Kaggle dataset identifier is invalid.")
+    normalized = f"{owner.lower()}/{dataset.lower()}"
+    return f"{normalized}/{version}" if version else normalized
 
 
 def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
@@ -85,7 +153,29 @@ class KaggleConnector(DataSourceConnector):
             from kaggle.api.kaggle_api_extended import KaggleApi
 
             self.api = KaggleApi()
+            self._configure_http_timeouts()
             self.api.authenticate()
+        except SystemExit as exc:
+            raise KaggleConfigurationError(
+                "Kaggle credentials are missing or could not be authenticated."
+            ) from exc
+        except requests.Timeout as exc:
+            raise KaggleSourceTimeout(
+                "The Kaggle authentication request timed out."
+            ) from exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in {401, 403}:
+                raise KaggleAuthenticationError(
+                    "Kaggle rejected the configured credentials."
+                ) from exc
+            raise KaggleSourceUnavailable(
+                "Kaggle authentication could not be completed."
+            ) from exc
+        except requests.RequestException as exc:
+            raise KaggleSourceUnavailable(
+                "The Kaggle authentication service could not be reached."
+            ) from exc
         except OSError as exc:
             raise KaggleConfigurationError(
                 "Kaggle credentials are not configured. Configure a Kaggle API "
@@ -93,14 +183,79 @@ class KaggleConnector(DataSourceConnector):
                 "KAGGLE_USERNAME and KAGGLE_KEY environment variables."
             ) from exc
 
+    def _configure_http_timeouts(self) -> None:
+        """Bound calls made by the Kaggle SDK's requests-based HTTP client."""
+        build_client = getattr(self.api, "build_kaggle_client", None)
+        if not callable(build_client):
+            return
+
+        def build_timed_client():
+            client = build_client()
+            http_client = client.http_client()
+            initialize_session = http_client._init_session
+
+            def initialize_timed_session():
+                session = initialize_session()
+                if not getattr(session, "_automl_timeout_configured", False):
+                    send = session.send
+
+                    def send_with_timeout(request, **kwargs):
+                        kwargs.setdefault("timeout", (5.0, 30.0))
+                        return send(request, **kwargs)
+
+                    session.send = send_with_timeout
+                    session._automl_timeout_configured = True
+                return session
+
+            http_client._init_session = initialize_timed_session
+            return client
+
+        self.api.build_kaggle_client = build_timed_client
+        download_file = getattr(self.api, "download_file", None)
+        if callable(download_file):
+            def download_with_timeout(*args, **kwargs):
+                kwargs.setdefault("timeout", (5.0, 120.0))
+                return download_file(*args, **kwargs)
+
+            self.api.download_file = download_with_timeout
+
     def validate_reference(self, reference: str) -> bool:
-        return "/" in reference and not reference.startswith("http")
+        try:
+            normalize_kaggle_reference(reference)
+            return True
+        except (TypeError, ValueError):
+            return False
 
     def download_to_staging(self, reference: str, destination: Path) -> dict[str, Any]:
-        logger.info(f"Downloading Kaggle dataset: {reference}")
+        reference = normalize_kaggle_reference(reference)
+        logger.info("Downloading Kaggle dataset %s", reference)
         destination.mkdir(parents=True, exist_ok=True)
 
-        self.api.dataset_download_files(reference, path=str(destination), unzip=False)
+        try:
+            self.api.dataset_download_files(
+                reference, path=str(destination), unzip=False,
+            )
+        except requests.Timeout as exc:
+            raise KaggleSourceTimeout(
+                "The Kaggle dataset request timed out."
+            ) from exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in {401, 403}:
+                raise KaggleAuthenticationError(
+                    "Kaggle rejected the configured credentials or dataset access."
+                ) from exc
+            if status == 404:
+                raise KaggleDownloadError(
+                    "The Kaggle dataset was not found or is not accessible."
+                ) from exc
+            raise KaggleSourceUnavailable(
+                "The Kaggle dataset source could not complete the request."
+            ) from exc
+        except requests.RequestException as exc:
+            raise KaggleSourceUnavailable(
+                "The Kaggle dataset source could not be reached."
+            ) from exc
 
         zip_path = next(destination.glob("*.zip"), None)
         if zip_path is None:

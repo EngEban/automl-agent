@@ -20,13 +20,48 @@ from sklearn.preprocessing import (
 )
 
 from app.core.data_profiler import is_date_like_series
-from app.core.model_selector import validate_target_column
+from app.core.model_selector import model_requires_scaling, validate_target_column
+from app.schemas.preprocessing import PreprocessingConfig
 
 logger = logging.getLogger(__name__)
 
 MAX_CARDINALITY = 50
 RARE_THRESHOLD = 0.05
 _DATE_PARTS = ("year", "month", "day", "day_of_week")
+
+
+def normalize_preprocessing_config(config: dict[str, Any] | PreprocessingConfig | None) -> dict[str, Any]:
+    """Validate and normalize optional overrides without fitting any transformer."""
+    if config is None:
+        return {}
+    if isinstance(config, PreprocessingConfig):
+        validated = config
+    else:
+        validated = PreprocessingConfig.model_validate(config)
+    normalized = validated.model_dump(exclude_none=True)
+    if "numeric_fill_value" in normalized and not np.isfinite(normalized["numeric_fill_value"]):
+        raise ValueError("numeric_fill_value must be finite.")
+    return normalized
+
+
+def validate_preprocessing_compatibility(
+    config: dict[str, Any] | PreprocessingConfig | None,
+    candidates: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Reject explicit preprocessing choices that conflict with selected estimators."""
+    normalized = normalize_preprocessing_config(config)
+    if normalized.get("scaling") == "none":
+        incompatible = [
+            str(name) for name, model in candidates if model_requires_scaling(model)
+        ]
+        if incompatible:
+            raise ValueError(
+                "Scaling 'none' is incompatible with the selected model candidate(s) "
+                "that use scale-sensitive estimators: "
+                + ", ".join(incompatible)
+                + ". Choose automatic or standard scaling, or select scale-insensitive models."
+            )
+    return normalized
 
 
 def _replace_infinite_values(values):
@@ -132,11 +167,27 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         max_categories: int = MAX_CARDINALITY,
         rare_threshold: float = RARE_THRESHOLD,
         scale_numeric: bool = True,
+        numeric_imputation: str = "median",
+        numeric_fill_value: float = 0.0,
+        numeric_missing_indicator: bool = False,
+        categorical_imputation: str = "most_frequent",
+        categorical_fill_value: str = "__MISSING__",
+        categorical_missing_indicator: bool = False,
+        scaling: str = "automatic",
+        categorical_unknown_handling: str = "infrequent_if_exist",
     ):
         self.feature_columns = feature_columns
         self.max_categories = max_categories
         self.rare_threshold = rare_threshold
         self.scale_numeric = scale_numeric
+        self.numeric_imputation = numeric_imputation
+        self.numeric_fill_value = numeric_fill_value
+        self.numeric_missing_indicator = numeric_missing_indicator
+        self.categorical_imputation = categorical_imputation
+        self.categorical_fill_value = categorical_fill_value
+        self.categorical_missing_indicator = categorical_missing_indicator
+        self.scaling = scaling
+        self.categorical_unknown_handling = categorical_unknown_handling
 
     def _as_frame(self, X) -> pd.DataFrame:
         if isinstance(X, pd.DataFrame):
@@ -172,6 +223,24 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
 
     def _fit_transform_state(self, X, y=None, **fit_params):
         frame = self._as_frame(X)
+        if self.numeric_imputation not in {"median", "mean", "most_frequent", "constant"}:
+            raise ValueError(f"Unsupported numeric imputation strategy: {self.numeric_imputation}")
+        if self.categorical_imputation not in {"most_frequent", "constant"}:
+            raise ValueError(f"Unsupported categorical imputation strategy: {self.categorical_imputation}")
+        if self.scaling not in {"automatic", "standard", "none"}:
+            raise ValueError(f"Unsupported scaling strategy: {self.scaling}")
+        if self.categorical_unknown_handling not in {"infrequent_if_exist", "ignore"}:
+            raise ValueError(
+                "Unsupported categorical unknown handling: "
+                f"{self.categorical_unknown_handling}"
+            )
+        if self.numeric_imputation == "constant" and not np.isfinite(float(self.numeric_fill_value)):
+            raise ValueError("numeric_fill_value must be finite.")
+        self.effective_scale_numeric_ = (
+            bool(self.scale_numeric)
+            if self.scaling == "automatic"
+            else self.scaling == "standard"
+        )
         self.n_features_in_ = len(self.feature_columns)
         self.feature_names_in_ = np.asarray(self.feature_columns, dtype=object)
         self.removed_constant_columns_ = []
@@ -242,8 +311,13 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
                     feature_names_out="one-to-one",
                     validate=False,
                 )),
-                ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
-                ("scaler", StandardScaler() if self.scale_numeric else "passthrough"),
+                ("imputer", SimpleImputer(
+                    strategy=self.numeric_imputation,
+                    fill_value=self.numeric_fill_value if self.numeric_imputation == "constant" else None,
+                    add_indicator=self.numeric_missing_indicator,
+                    keep_empty_features=True,
+                )),
+                ("scaler", StandardScaler() if self.effective_scale_numeric_ else "passthrough"),
             ])
             transformers.append(("num", numeric_pipe, self.numeric_features_))
         if self.categorical_features_:
@@ -253,9 +327,14 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
                     feature_names_out="one-to-one",
                     validate=False,
                 )),
-                ("imputer", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
+                ("imputer", SimpleImputer(
+                    strategy=self.categorical_imputation,
+                    fill_value=self.categorical_fill_value if self.categorical_imputation == "constant" else None,
+                    add_indicator=self.categorical_missing_indicator,
+                    keep_empty_features=True,
+                )),
                 ("encoder", OneHotEncoder(
-                    handle_unknown="infrequent_if_exist",
+                    handle_unknown=self.categorical_unknown_handling,
                     sparse_output=True,
                     min_frequency=self.rare_threshold,
                     max_categories=self.max_categories,
@@ -305,7 +384,8 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         operations: list[dict[str, Any]] = [{
             "type": "numeric_scaling",
             "columns": [str(column) for column in self.numeric_features_],
-            "method": "StandardScaler" if self.scale_numeric else "None (model is scale-insensitive)",
+            "method": "StandardScaler" if self.effective_scale_numeric_ else "None (configured or model is scale-insensitive)",
+            "strategy": self.scaling,
         }]
         source_numeric = [
             str(column) for column in self.kept_columns_
@@ -317,7 +397,9 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
             operations.append({
                 "type": "numeric_imputation",
                 "columns": source_numeric + [str(column) for column in self.date_columns_],
-                "method": "Median fitted on each training fold; empty learned features use the sklearn safe fill.",
+                "method": f"{self.numeric_imputation} fitted on each training fold; empty learned features use the sklearn safe fill.",
+                "fill_value": self.numeric_fill_value if self.numeric_imputation == "constant" else None,
+                "missing_indicator": bool(self.numeric_missing_indicator),
             })
         source_categorical = [
             str(column) for column in self.kept_columns_
@@ -328,9 +410,13 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
             operations.append({
                 "type": "categorical_imputation_encoding",
                 "columns": source_categorical,
-                "imputation": "Most frequent value fitted on each training fold.",
-                "encoding": "One-hot; rare categories are grouped, unknown values are ignored safely.",
+                "imputation": f"{self.categorical_imputation} fitted on each training fold.",
+                "fill_value": self.categorical_fill_value if self.categorical_imputation == "constant" else None,
+                "missing_indicator": bool(self.categorical_missing_indicator),
+                "encoding": "One-hot sparse output; rare categories are grouped and unknown values are handled safely.",
+                "unknown_handling": self.categorical_unknown_handling,
                 "max_categories": self.max_categories,
+                "rare_threshold": self.rare_threshold,
             })
         if self.removed_constant_columns_:
             operations.append({
@@ -396,20 +482,48 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
 
 def build_preprocessor(
     X: pd.DataFrame,
+    config: dict[str, Any] | PreprocessingConfig | None = None,
 ) -> tuple[IntelligentPreprocessor, list[dict[str, Any]]]:
     """Build a schema-only blueprint; all value-based decisions happen in fit."""
     if X.shape[1] == 0:
         raise ValueError("No usable feature columns remain after cleaning.")
 
+    normalized = normalize_preprocessing_config(config)
+    numeric_imputation = normalized.get("numeric_imputation", "median")
+    categorical_imputation = normalized.get("categorical_imputation", "most_frequent")
+    scaling = normalized.get("scaling", "automatic")
+    categorical_unknown_handling = normalized.get(
+        "categorical_unknown_handling", "infrequent_if_exist"
+    )
+    max_categories = normalized.get("max_categories", MAX_CARDINALITY)
+    rare_threshold = normalized.get("rare_threshold", RARE_THRESHOLD)
+    numeric_missing_indicator = normalized.get("numeric_missing_indicator", False)
+    categorical_missing_indicator = normalized.get("categorical_missing_indicator", False)
     operations = [{
         "type": "preprocessing_blueprint",
         "columns": [str(column) for column in X.columns],
         "method": "Feature types and value-based decisions are determined during each training-fold fit.",
-        "numeric_imputation": "median",
-        "categorical_imputation": "most_frequent",
-        "max_categories": MAX_CARDINALITY,
-        "rare_threshold": RARE_THRESHOLD,
+        "numeric_imputation": numeric_imputation,
+        "numeric_missing_indicator": numeric_missing_indicator,
+        "categorical_imputation": categorical_imputation,
+        "categorical_missing_indicator": categorical_missing_indicator,
+        "categorical_unknown_handling": categorical_unknown_handling,
+        "max_categories": max_categories,
+        "rare_threshold": rare_threshold,
+        "scaling": scaling,
         "date_features": list(_DATE_PARTS),
     }]
-    preprocessor = IntelligentPreprocessor(list(X.columns))
+    preprocessor = IntelligentPreprocessor(
+        list(X.columns),
+        max_categories=max_categories,
+        rare_threshold=rare_threshold,
+        numeric_imputation=numeric_imputation,
+        numeric_fill_value=normalized.get("numeric_fill_value", 0.0),
+        numeric_missing_indicator=numeric_missing_indicator,
+        categorical_imputation=categorical_imputation,
+        categorical_fill_value=normalized.get("categorical_fill_value", "__MISSING__"),
+        categorical_missing_indicator=categorical_missing_indicator,
+        scaling=scaling,
+        categorical_unknown_handling=categorical_unknown_handling,
+    )
     return preprocessor, operations
