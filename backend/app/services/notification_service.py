@@ -4,11 +4,28 @@ Notification service for sending updates via Email.
 from __future__ import annotations
 
 import logging
+import requests
 import resend
 from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
 resend.api_key = settings.RESEND_API_KEY
+
+
+def _send_resend_email(payload: dict) -> None:
+    """Send email through Resend with explicit connect/read timeouts."""
+    response = requests.post(
+        f"{resend.api_url.rstrip('/')}/emails",
+        json=payload,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+            "User-Agent": f"resend-python:{resend.get_version()}",
+        },
+        timeout=(3.0, 15.0),
+    )
+    response.raise_for_status()
+
 
 def send_verification_email(email: str, token: str) -> bool:
     """Send a verification link via Resend."""
@@ -26,7 +43,7 @@ def send_verification_email(email: str, token: str) -> bool:
     """
     
     try:
-        resend.Emails.send({
+        _send_resend_email({
             "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM}>",
             "to": email,
             "subject": settings.EMAIL_VERIFY_SUBJECT,
@@ -35,7 +52,7 @@ def send_verification_email(email: str, token: str) -> bool:
         logger.info(f"Verification email sent to {email}")
         return True
     except Exception as exc:
-        logger.error(f"Resend failed: {exc}")
+        logger.error("Resend request failed (error_type=%s)", type(exc).__name__)
         return False
 
 def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
@@ -56,7 +73,7 @@ def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
     """
     
     try:
-        resend.Emails.send({
+        _send_resend_email({
             "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM}>",
             "to": email,
             "subject": f"Your AutoML Analysis is Ready (Session: {session_id[:8]})",
@@ -65,5 +82,5 @@ def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
         logger.info(f"Completion email sent to {email}")
         return True
     except Exception as exc:
-        logger.error(f"Completion email failed: {exc}")
+        logger.error("Completion email failed (error_type=%s)", type(exc).__name__)
         return False

@@ -4,24 +4,26 @@ FastAPI dependencies.
 from __future__ import annotations
 
 from typing import Annotated
+from datetime import datetime, timezone
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.session import get_db
-from app.db.models import User
+from app.db.models import RefreshSession, User
 from app.services.auth_service import decode_token
 
 DB = Annotated[DBSession, Depends(get_db)]
 
 # Use HTTPBearer instead of OAuth2PasswordBearer
-security_scheme = HTTPBearer()
+security_scheme = HTTPBearer(auto_error=False)
 
 
 def get_current_user(
+    request: Request,
     db: DB,
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security_scheme)]
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security_scheme)]
 ) -> User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -29,14 +31,17 @@ def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    token = credentials.credentials
+    token = credentials.credentials if credentials is not None else request.cookies.get("automl_access")
+    if not token:
+        raise credentials_exception
+
     payload = decode_token(token)
 
     if not payload or "sub" not in payload:
         raise credentials_exception
 
     # Reject tokens issued for non-access purposes (e.g. email verification).
-    token_type = payload.get("type", "access")
+    token_type = payload.get("type")
     if token_type != "access":
         raise credentials_exception
 
@@ -48,6 +53,26 @@ def get_current_user(
 
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Inactive user")
+    if user.deactivated_at is not None:
+        raise HTTPException(status_code=403, detail="Inactive user")
+
+    sid = payload.get("sid")
+    if not isinstance(sid, str) or not sid:
+        # Legacy access tokens without a server-tracked session are intentionally
+        # rejected: they cannot be revoked and may outlive the P0.3 migration.
+        raise credentials_exception
+    refresh_session = db.get(RefreshSession, sid)
+    if (
+        refresh_session is None
+        or str(refresh_session.user_id) != str(user_id)
+        or refresh_session.revoked_at is not None
+    ):
+        raise credentials_exception
+    expires_at = refresh_session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= datetime.now(timezone.utc):
+        raise credentials_exception
 
     return user
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from pathlib import Path
 
 import joblib
@@ -20,6 +21,107 @@ class InvalidPredictionInput(ValueError):
     """Raised when prediction records do not match the model input schema."""
 
 
+class ModelArtifactUnavailable(RuntimeError):
+    """Raised when the owned model bundle cannot be resolved or loaded."""
+
+
+_NUMERIC_DTYPE = re.compile(
+    r"^(?:u?int(?:8|16|32|64|128)?|float(?:16|32|64|128)?|"
+    r"uint|int|float|double|decimal|number|long|short)$",
+    re.IGNORECASE,
+)
+
+
+def _validate_single_record(model_version, records: list[dict]) -> None:
+    schema = model_version.schema_json
+    if not isinstance(schema, dict) or not schema or not all(
+        isinstance(name, str) and isinstance(dtype, str)
+        for name, dtype in schema.items()
+    ) or len(schema) > 200:
+        raise InvalidPredictionInput("The model input schema is unavailable or unsupported.")
+    if len(records) != 1 or not isinstance(records[0], dict):
+        raise InvalidPredictionInput("Exactly one prediction record is required.")
+
+    record = records[0]
+    expected = set(schema)
+    provided = set(record)
+    if expected - provided:
+        raise InvalidPredictionInput("All model input features are required.")
+    if provided - expected:
+        raise InvalidPredictionInput("Unexpected model input features were provided.")
+
+    for name, dtype in schema.items():
+        kind = dtype.casefold()
+        value = record[name]
+        if value is None:
+            # The fitted preprocessing step may impute explicit missing values.
+            # If an older/custom pipeline cannot, its safe validation error is
+            # returned by the normal inference path.
+            continue
+        if _NUMERIC_DTYPE.fullmatch(kind):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise InvalidPredictionInput("Numeric features must be entered as numbers.")
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite or (isinstance(value, int) and abs(value) > 2**53):
+                raise InvalidPredictionInput("Numeric features must be finite.")
+            if (
+                kind.startswith(("int", "uint", "long", "short"))
+                and not float(value).is_integer()
+            ):
+                raise InvalidPredictionInput("Whole-number features require integer values.")
+        elif kind in {"bool", "boolean"}:
+            if not isinstance(value, bool):
+                raise InvalidPredictionInput("Boolean features must be true or false.")
+        elif (
+            kind in {"object", "category", "string", "str"}
+            or kind.startswith("datetime64[")
+            or kind.startswith("string[")
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise InvalidPredictionInput("Text and date features require a non-empty value.")
+            if len(value) > 4096:
+                raise InvalidPredictionInput("Text features must be 4096 characters or fewer.")
+            if kind.startswith("datetime64["):
+                parsed_date = pd.to_datetime(value, errors="coerce", format="mixed", utc=True)
+                if pd.isna(parsed_date):
+                    raise InvalidPredictionInput("Date features require a valid date or timestamp.")
+        else:
+            raise InvalidPredictionInput("The model input schema contains an unsupported feature type.")
+
+
+def _prediction_confidences(predictions, probabilities, model) -> list[float] | None:
+    """Return confidence for each predicted class only with validated class alignment."""
+    classes = getattr(model, "classes_", None)
+    if classes is None or probabilities is None:
+        return None
+    try:
+        class_values = np.asarray(classes)
+        probability_values = np.asarray(probabilities, dtype=float)
+        prediction_values = np.asarray(predictions)
+        if (
+            probability_values.ndim != 2
+            or probability_values.shape[0] != len(prediction_values)
+            or probability_values.shape[1] != len(class_values)
+            or not np.isfinite(probability_values).all()
+            or (probability_values < 0).any()
+            or (probability_values > 1).any()
+            or not np.allclose(probability_values.sum(axis=1), 1.0, atol=1e-3)
+        ):
+            return None
+        confidence_values: list[float] = []
+        for prediction, row in zip(prediction_values, probability_values, strict=True):
+            matches = np.flatnonzero(class_values == prediction)
+            if len(matches) != 1:
+                return None
+            confidence_values.append(float(row[int(matches[0])]))
+        return confidence_values
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _validated_artifact_path(artifact_uri: str) -> Path:
     """Resolve a model artifact and require it to be a regular file in storage."""
     try:
@@ -34,11 +136,20 @@ def _validated_artifact_path(artifact_uri: str) -> Path:
         raise RuntimeError("Model artifact is unavailable.") from exc
 
 
-def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> PredictResponse:
+def run_inference(
+    db: DBSession,
+    model_version_id: str,
+    records: list[dict],
+    *,
+    strict_schema: bool = False,
+) -> PredictResponse:
     """Load the fitted pipeline and predict on new records."""
     model_version = get_model_version(db, model_version_id)
     if not model_version:
         raise LookupError("Model version not found.")
+
+    if strict_schema:
+        _validate_single_record(model_version, records)
 
     # Resolve and validate the path (including symlinks) before loading.
     try:
@@ -46,7 +157,7 @@ def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> 
         artifact = joblib.load(artifact_path)
     except Exception as exc:
         logger.exception("Failed to load artifact for model version %s", model_version_id)
-        raise RuntimeError("Model artifact could not be loaded.") from exc
+        raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
 
     target_encoder = None
     if isinstance(artifact, dict) and "artifact_format_version" in artifact:
@@ -67,6 +178,12 @@ def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> 
 
     if pipeline is None:
         raise RuntimeError("Model artifact does not contain a fitted pipeline.")
+
+    if strict_schema and (
+        len(set(expected_cols)) != len(expected_cols)
+        or set(expected_cols) != set(model_version.schema_json)
+    ):
+        raise InvalidPredictionInput("The stored model schema does not match its bundle.")
 
     try:
         available_cols = set()
@@ -93,16 +210,25 @@ def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> 
     )
     predictions: list = []
     probabilities: list[list[float]] | None = None
+    confidences: list[float] | None = []
     model = getattr(pipeline, "named_steps", {}).get("model")
     has_probabilities = callable(getattr(model, "predict_proba", None))
     if has_probabilities:
         probabilities = []
+    else:
+        confidences = None
 
     try:
         for start in range(0, len(records), batch_size):
             batch_records = records[start : start + batch_size]
             batch = pd.DataFrame(batch_records).reindex(columns=expected_cols)
             preds, probs = _predict_batch(pipeline, batch, model)
+            if confidences is not None:
+                batch_confidences = _prediction_confidences(preds, probs, model)
+                if batch_confidences is None:
+                    confidences = None
+                else:
+                    confidences.extend(batch_confidences)
             if target_encoder is not None:
                 try:
                     preds = target_encoder.inverse_transform(np.asarray(preds))
@@ -124,7 +250,11 @@ def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> 
         logger.exception("Inference failed for model version %s", model_version_id)
         raise RuntimeError("Inference failed.") from exc
     except ValueError as exc:
-        logger.info("Prediction input rejected for model version %s: %s", model_version_id, exc)
+        logger.info(
+            "Prediction input rejected for model version %s (error_type=%s)",
+            model_version_id,
+            type(exc).__name__,
+        )
         raise InvalidPredictionInput(
             "Prediction records are incompatible with the model input schema."
         ) from exc
@@ -136,11 +266,16 @@ def run_inference(db: DBSession, model_version_id: str, records: list[dict]) -> 
         return PredictResponse(
             predictions=predictions,
             probabilities=probabilities,
+            confidences=confidences if confidences and len(confidences) == len(predictions) else None,
             model_version_id=model_version.id,
             model_name=model_version.model_name,
         )
     except ValueError as exc:
-        logger.info("Prediction input rejected for model version %s: %s", model_version_id, exc)
+        logger.info(
+            "Prediction input rejected for model version %s (error_type=%s)",
+            model_version_id,
+            type(exc).__name__,
+        )
         raise InvalidPredictionInput(
             "Prediction records are incompatible with the model input schema."
         ) from exc

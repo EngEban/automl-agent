@@ -1,19 +1,20 @@
 """Ownership-scoped CRUD for encrypted user provider profiles."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
-from app.db.models import AIProviderProfile, UserAgentProviderAssignment
+from app.db.models import AIProviderProfile, User, UserAgentProviderAssignment
 from app.services.provider_credentials import encrypt_provider_credential
 from app.services.provider_endpoint_security import validate_endpoint_syntax
 from app.services.provider_errors import ProviderManagementError
-from app.services.provider_registry import get_provider, supported_configuration_for
+from app.services.provider_registry import CAPABILITIES, get_provider, supported_configuration_for
 
 
 _SENSITIVE_CONFIG_KEY = re.compile(
@@ -175,6 +176,32 @@ def get_owned_profile(
     return profile
 
 
+def _lock_owner(db: DBSession, user_id: str) -> None:
+    """Serialize profile lifecycle changes with assignment changes for this user."""
+    db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+
+
+def connection_test_fingerprint(profile: AIProviderProfile) -> str:
+    """Fingerprint only fields whose changes invalidate a connection test."""
+    state = {
+        "provider_id": profile.provider_id,
+        "model_identifier": profile.model_identifier,
+        "endpoint_url": profile.endpoint_url,
+        "configuration": profile.configuration_json or {},
+        "credential_ciphertext": profile.credential_ciphertext,
+        "credential_key_version": profile.credential_key_version,
+    }
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _invalidate_connection_test(profile: AIProviderProfile) -> None:
+    profile.connection_status = None
+    profile.connection_error_code = None
+    profile.last_connection_checked_at = None
+    profile.capability_status_json = {name: "unknown" for name in CAPABILITIES}
+
+
 def list_profiles(db: DBSession, user_id: str) -> list[AIProviderProfile]:
     return list(db.scalars(
         select(AIProviderProfile)
@@ -235,6 +262,7 @@ def update_profile(
     profile_id: str,
     updates: dict,
 ) -> AIProviderProfile:
+    _lock_owner(db, user_id)
     profile = get_owned_profile(db, user_id, profile_id)
     values = {
         "display_name": profile.display_name,
@@ -265,20 +293,7 @@ def update_profile(
         for name in ("model_identifier", "endpoint_url", "configuration")
     )
     if technical_configuration_changed:
-        db.execute(delete(UserAgentProviderAssignment).where(
-            UserAgentProviderAssignment.user_id == user_id,
-            UserAgentProviderAssignment.profile_id == profile.id,
-        ))
-        profile.connection_status = None
-        profile.connection_error_code = None
-        profile.last_connection_checked_at = None
-        profile.capability_status_json = {
-            "chat_completion": "unknown",
-            "tool_calling": "unknown",
-            "structured_output": "unknown",
-            "json_schema": "unknown",
-            "streaming": "unknown",
-        }
+        _invalidate_connection_test(profile)
     try:
         db.commit()
         db.refresh(profile)
@@ -293,17 +308,12 @@ def update_profile(
 def replace_credential(
     db: DBSession, *, user_id: str, profile_id: str, credential: str,
 ) -> AIProviderProfile:
+    _lock_owner(db, user_id)
     profile = get_owned_profile(db, user_id, profile_id)
     ciphertext, key_version = encrypt_provider_credential(credential)
     profile.credential_ciphertext = ciphertext
     profile.credential_key_version = key_version
-    db.execute(delete(UserAgentProviderAssignment).where(
-        UserAgentProviderAssignment.user_id == user_id,
-        UserAgentProviderAssignment.profile_id == profile.id,
-    ))
-    profile.connection_status = None
-    profile.connection_error_code = None
-    profile.last_connection_checked_at = None
+    _invalidate_connection_test(profile)
     try:
         db.commit()
         db.refresh(profile)
@@ -320,16 +330,11 @@ def replace_credential(
 def remove_credential(
     db: DBSession, *, user_id: str, profile_id: str,
 ) -> AIProviderProfile:
+    _lock_owner(db, user_id)
     profile = get_owned_profile(db, user_id, profile_id)
     profile.credential_ciphertext = None
     profile.credential_key_version = None
-    db.execute(delete(UserAgentProviderAssignment).where(
-        UserAgentProviderAssignment.user_id == user_id,
-        UserAgentProviderAssignment.profile_id == profile.id,
-    ))
-    profile.connection_status = None
-    profile.connection_error_code = None
-    profile.last_connection_checked_at = None
+    _invalidate_connection_test(profile)
     try:
         db.commit()
         db.refresh(profile)
@@ -344,11 +349,23 @@ def remove_credential(
 
 
 def delete_profile(db: DBSession, *, user_id: str, profile_id: str) -> None:
+    _lock_owner(db, user_id)
     profile = get_owned_profile(db, user_id, profile_id)
-    db.execute(delete(UserAgentProviderAssignment).where(
-        UserAgentProviderAssignment.user_id == user_id,
-        UserAgentProviderAssignment.profile_id == profile.id,
-    ))
+    assigned_role = db.scalar(
+        select(UserAgentProviderAssignment.agent_role)
+        .where(
+            UserAgentProviderAssignment.user_id == user_id,
+            UserAgentProviderAssignment.profile_id == profile.id,
+        )
+        .limit(1)
+    )
+    if assigned_role is not None:
+        db.rollback()
+        raise ProviderManagementError(
+            "provider_profile_assigned",
+            "Clear Agent assignments before removing this provider profile.",
+            409,
+        )
     db.delete(profile)
     try:
         db.commit()
@@ -367,10 +384,26 @@ def record_connection_result(
     error_code: str | None,
     capability_status: dict[str, str],
     checked_at,
+    expected_fingerprint: str,
 ) -> None:
-    profile.connection_status = "connected" if connected else "failed"
-    profile.connection_error_code = error_code
-    profile.last_connection_checked_at = checked_at
-    profile.capability_status_json = capability_status
+    current = db.scalar(
+        select(AIProviderProfile)
+        .where(
+            AIProviderProfile.id == profile.id,
+            AIProviderProfile.user_id == profile.user_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current is None or connection_test_fingerprint(current) != expected_fingerprint:
+        raise ProviderManagementError(
+            "provider_profile_changed_during_test",
+            "The provider profile changed during its connection test. Test it again.",
+            409,
+        )
+    current.connection_status = "connected" if connected else "failed"
+    current.connection_error_code = error_code
+    current.last_connection_checked_at = checked_at
+    current.capability_status_json = capability_status
     db.commit()
-    db.refresh(profile)
+    db.refresh(current)

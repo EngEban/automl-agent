@@ -4,22 +4,27 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.core.run_lifecycle import (
+    NONTERMINAL_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
     InvalidRunTransition,
     transition_run_status,
 )
-from app.db.models import AnalysisRun, RunEvent
+from app.db.models import AnalysisRun, RunEvent, Session as SessionModel
 from app.db.session import SessionLocal
+from app.services.run_lease import inspect_execution_lease
 
 logger = logging.getLogger(__name__)
 
 _EVENT_STATUS = {
+    "run.created": "queued",
+    "run.queued": "queued",
     "run.started": "running",
     "run.awaiting_input": "awaiting_input",
     "run.awaiting_approval": "awaiting_approval",
@@ -35,6 +40,7 @@ _SENSITIVE_KEYS = re.compile(
     re.IGNORECASE,
 )
 _MAX_EVENT_BYTES = 16_384
+RUN_TASK_RECOVERY_MIN_AGE_SECONDS = 30
 
 
 def _clean_value(value: Any, *, depth: int = 0) -> Any:
@@ -68,7 +74,12 @@ def _safe_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _lock_run(db: DBSession, run_id: str) -> AnalysisRun | None:
-    statement = select(AnalysisRun).where(AnalysisRun.id == run_id).with_for_update()
+    statement = (
+        select(AnalysisRun)
+        .where(AnalysisRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     return db.scalars(statement).first()
 
 
@@ -99,6 +110,18 @@ def _same_as_latest(
     return None
 
 
+def _latest_lifecycle_event(db: DBSession, run_id: str) -> RunEvent | None:
+    return db.scalars(
+        select(RunEvent)
+        .where(
+            RunEvent.run_id == run_id,
+            RunEvent.event_type.in_(tuple(_EVENT_STATUS)),
+        )
+        .order_by(RunEvent.sequence.desc())
+        .limit(1)
+    ).first()
+
+
 def _append_locked(
     db: DBSession,
     run: AnalysisRun,
@@ -117,7 +140,20 @@ def _append_locked(
 
     terminal_snapshot = run.status in TERMINAL_RUN_STATUSES
     next_status = _EVENT_STATUS.get(event_type)
+    if next_status is not None:
+        latest_lifecycle = _latest_lifecycle_event(db, run.id)
+        if next_status == run.status and latest_lifecycle is not None:
+            retry_queue_event = event_type == "run.queued" and step == "retry"
+            if (
+                (latest_lifecycle.event_type == event_type and not retry_queue_event)
+                or event_type == "run.created"
+            ):
+                return latest_lifecycle
     if terminal_snapshot:
+        if next_status is None:
+            raise InvalidRunTransition(
+                f"Run is terminal ({run.status}) and cannot accept progress events."
+            )
         if next_status is not None and next_status not in TERMINAL_RUN_STATUSES:
             raise InvalidRunTransition(
                 f"Run is terminal ({run.status}) and cannot be reopened."
@@ -164,6 +200,7 @@ def emit_event(
     progress: int = 0,
     message: str | None = None,
     payload: dict[str, Any] | None = None,
+    run_updates: dict[str, Any] | None = None,
 ) -> RunEvent:
     """Persist an event and its run snapshot update in one short transaction."""
     safe_payload = _safe_payload(payload)
@@ -172,6 +209,10 @@ def emit_event(
         run = _lock_run(db, run_id)
         if run is None:
             raise ValueError("Analysis run not found.")
+        for key, value in (run_updates or {}).items():
+            if key != "task_id":
+                raise ValueError("Unsupported run update for lifecycle event.")
+            setattr(run, key, value)
         event = _append_locked(
             db,
             run,
@@ -189,12 +230,21 @@ def emit_event(
         raise
 
 
-def claim_run(db: DBSession, run_id: str) -> tuple[AnalysisRun | None, bool]:
+def claim_run(
+    db: DBSession,
+    run_id: str,
+    *,
+    execution_attempt_id: str | None = None,
+) -> tuple[AnalysisRun | None, bool]:
     """Atomically claim a queued run so duplicate Celery deliveries do no work."""
     try:
         run = _lock_run(db, run_id)
         if run is None or run.status != "queued":
             return run, False
+        if execution_attempt_id:
+            config = dict(run.config_json or {})
+            config["_execution_attempt_id"] = execution_attempt_id
+            run.config_json = config
         event = _append_locked(
             db,
             run,
@@ -208,6 +258,92 @@ def claim_run(db: DBSession, run_id: str) -> tuple[AnalysisRun | None, bool]:
         db.refresh(run)
         db.refresh(event)
         return run, True
+    except Exception:
+        db.rollback()
+        raise
+
+
+def schedule_run_retry(
+    db: DBSession,
+    run_id: str,
+    task_id: str,
+    expected_attempt_id: str,
+    *,
+    max_retries: int,
+) -> int | None:
+    """Queue one bounded retry only while the named attempt still owns the run."""
+    try:
+        run = _lock_run(db, run_id)
+        if (
+            run is None
+            or run.status != "running"
+            or run.task_id != task_id
+            or not expected_attempt_id
+        ):
+            return None
+        config = dict(run.config_json or {})
+        if config.get("_execution_attempt_id") != expected_attempt_id:
+            return None
+        retry_count = config.get("_execution_retry_count", 0)
+        if type(retry_count) is not int or retry_count < 0 or retry_count >= max_retries:
+            return None
+
+        retry_count += 1
+        config["_execution_retry_count"] = retry_count
+        run.config_json = config
+        _append_locked(
+            db,
+            run,
+            "run.queued",
+            step="retry",
+            progress=int(run.progress_percent or 0),
+            message="A transient data-source timeout is being retried.",
+            payload={"retry_number": retry_count, "retry_limit": max_retries},
+        )
+        _sync_session_status_for_run(db, run)
+        db.commit()
+        db.refresh(run)
+        return retry_count
+    except Exception:
+        db.rollback()
+        raise
+
+
+def schedule_queued_dispatch_retry(
+    db: DBSession,
+    run_id: str,
+    task_id: str,
+    *,
+    max_retries: int,
+) -> int | None:
+    """Record a bounded dispatch retry for a queued run not yet claimed by a worker."""
+    try:
+        run = _lock_run(db, run_id)
+        if run is None or run.status != "queued" or run.task_id != task_id:
+            return None
+        config = dict(run.config_json or {})
+        if config.get("_execution_attempt_id"):
+            return None
+        retry_count = config.get("_dispatch_retry_count", 0)
+        if type(retry_count) is not int or retry_count < 0 or retry_count >= max_retries:
+            return None
+
+        retry_count += 1
+        config["_dispatch_retry_count"] = retry_count
+        run.config_json = config
+        _append_locked(
+            db,
+            run,
+            "run.queued",
+            step="retry",
+            progress=int(run.progress_percent or 0),
+            message="The queued run is being dispatched again.",
+            payload={"dispatch_retry_number": retry_count, "retry_limit": max_retries},
+        )
+        _sync_session_status_for_run(db, run)
+        db.commit()
+        db.refresh(run)
+        return retry_count
     except Exception:
         db.rollback()
         raise
@@ -239,6 +375,18 @@ def request_cancellation(
             message=message,
             payload={"requested": True},
         )
+        if run.status == "cancelled":
+            session = db.scalars(
+                select(SessionModel)
+                .where(
+                    SessionModel.id == run.session_id,
+                    SessionModel.user_id == run.requested_by,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            if session is not None:
+                session.status = "cancelled"
         db.commit()
         db.refresh(run)
         db.refresh(event)
@@ -261,3 +409,274 @@ def is_cancellation_requested(run_id: str | None) -> bool:
         return run is None or run.status in {"cancelling", "cancelled"}
     finally:
         db.close()
+
+
+def _read_celery_task_state(task_id: str) -> tuple[str, Any]:
+    from celery.result import AsyncResult
+
+    from app.worker.worker import celery_app
+
+    result = AsyncResult(task_id, app=celery_app)
+    return result.state, result.result
+
+
+def _is_older_than_recovery_window(
+    run: AnalysisRun,
+    *,
+    now: datetime,
+    minimum_age_seconds: int,
+) -> bool:
+    updated_at = run.updated_at or run.created_at
+    if updated_at is None:
+        return False
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    return now - updated_at >= timedelta(seconds=minimum_age_seconds)
+
+
+def _recovery_status_from_result(result: Any) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    status = result.get("status")
+    return {
+        "success": "succeeded",
+        "succeeded": "succeeded",
+        "completed": "succeeded",
+        "partial_success": "partially_completed",
+        "cancelled": "cancelled",
+        "needs_input": "awaiting_input",
+        "awaiting_input": "awaiting_input",
+        "awaiting_approval": "awaiting_approval",
+        "failed": "failed",
+        "incomplete": "failed",
+    }.get(status)
+
+
+def _sync_session_status_for_run(db: DBSession, run: AnalysisRun) -> None:
+    session = db.scalars(
+        select(SessionModel)
+        .where(
+            SessionModel.id == run.session_id,
+            SessionModel.user_id == run.requested_by,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+    if session is None:
+        return
+    session.status = {
+        "queued": "queued",
+        "succeeded": "completed",
+        "partially_completed": "completed",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "awaiting_input": "waiting",
+        "awaiting_approval": "waiting",
+    }.get(run.status, session.status)
+
+
+def _execution_attempt_id(run: AnalysisRun) -> str | None:
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    attempt_id = config.get("_execution_attempt_id")
+    return attempt_id if isinstance(attempt_id, str) and attempt_id else None
+
+
+def reconcile_run_task_state(
+    db: DBSession,
+    run_id: str,
+    *,
+    task_state: str | None = None,
+    task_result: Any = None,
+    state_reader=None,
+    lease_reader=None,
+    now: datetime | None = None,
+    minimum_age_seconds: int = RUN_TASK_RECOVERY_MIN_AGE_SECONDS,
+) -> AnalysisRun | None:
+    """Recover a stale run only from a definitive persisted Celery outcome.
+
+    PENDING, RECEIVED, and RETRY remain untouched. A STARTED task is only
+    abandoned after its attempt-specific Redis lease expires. A stale queued
+    row with no task ID is definitive evidence that dispatch never began.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    try:
+        candidate = db.scalars(
+            select(AnalysisRun)
+            .where(AnalysisRun.id == run_id)
+            .execution_options(populate_existing=True)
+        ).first()
+        if candidate is None or candidate.status not in NONTERMINAL_RUN_STATUSES:
+            return candidate
+        if not _is_older_than_recovery_window(
+            candidate,
+            now=current_time,
+            minimum_age_seconds=minimum_age_seconds,
+        ):
+            return candidate
+        if candidate.status in {"awaiting_input", "awaiting_approval"}:
+            return candidate
+
+        candidate_task_id = candidate.task_id
+        if candidate.status == "queued" and not candidate_task_id:
+            target_status = "failed"
+            event_type = "run.failed"
+            error_code = "task_dispatch_missing"
+            message = "The run was never dispatched to a worker."
+        else:
+            if not candidate_task_id:
+                return candidate
+            if task_state is None:
+                reader = state_reader or _read_celery_task_state
+                task_state, task_result = reader(candidate_task_id)
+            if task_state in {"PENDING", "RECEIVED", "STARTED", "RETRY"}:
+                if task_state != "STARTED":
+                    return candidate
+
+            if task_state in {"STARTED", "FAILURE", "REVOKED", "SUCCESS"}:
+                attempt_id = _execution_attempt_id(candidate)
+                if attempt_id is None and candidate.status != "queued":
+                    return candidate
+                reader = lease_reader or inspect_execution_lease
+                lease_status = reader(
+                    run_id,
+                    candidate_task_id,
+                    attempt_id,
+                )
+                if lease_status.state == "active":
+                    return candidate
+                if (
+                    candidate.status == "queued"
+                    and attempt_id is None
+                    and task_state == "FAILURE"
+                    and lease_status.state == "missing"
+                ):
+                    # Keep a pre-claim delivery failure queued for the bounded,
+                    # owner-authorized dispatch retry path.
+                    return candidate
+                missing_unstarted_revocation = (
+                    candidate.status == "queued"
+                    and attempt_id is None
+                    and task_state == "REVOKED"
+                    and lease_status.state == "missing"
+                )
+                if lease_status.state not in {"expired", "finished"} and not missing_unstarted_revocation:
+                    # No lease record, a token mismatch, or a Redis failure is
+                    # not evidence that the execution attempt has stopped.
+                    return candidate
+                lease_attempt_id = lease_status.attempt_id
+                if attempt_id and lease_attempt_id != attempt_id:
+                    return candidate
+                attempt_id = attempt_id or lease_attempt_id
+
+            if task_state == "STARTED":
+                target_status = "failed"
+                event_type = "run.failed"
+                error_code = "worker_lease_expired"
+                message = "The worker lease expired before the run recorded a final state."
+            elif task_state == "FAILURE":
+                target_status = "failed"
+                event_type = "run.failed"
+                error_code = "celery_task_failed"
+                message = "The worker reported that this run failed."
+            elif task_state == "REVOKED":
+                target_status = "cancelled"
+                event_type = "run.cancelled"
+                error_code = None
+                message = "The worker confirmed that this run was cancelled."
+            elif task_state == "SUCCESS":
+                target_status = _recovery_status_from_result(task_result)
+                if target_status is None:
+                    target_status = "failed"
+                    if (
+                        isinstance(task_result, dict)
+                        and task_result.get("status") == "already_running"
+                    ):
+                        error_code = "worker_lease_expired"
+                        message = "The worker lease expired before the run recorded a final state."
+                    else:
+                        error_code = "task_result_incomplete"
+                        message = "The worker ended without recording a final run state."
+                else:
+                    error_code = "task_result_incomplete" if target_status == "failed" else None
+                    message = {
+                        "succeeded": "The worker confirmed that this run completed.",
+                        "partially_completed": "The worker confirmed partial completion.",
+                        "cancelled": "The worker confirmed that this run was cancelled.",
+                        "awaiting_input": "The run is waiting for additional user input.",
+                        "awaiting_approval": "The run is waiting for plan approval.",
+                        "failed": "The worker ended without recording a final run state.",
+                    }[target_status]
+                event_type = {
+                    "succeeded": "run.succeeded",
+                    "partially_completed": "run.partially_completed",
+                    "cancelled": "run.cancelled",
+                    "awaiting_input": "run.awaiting_input",
+                    "awaiting_approval": "run.awaiting_approval",
+                    "failed": "run.failed",
+                }[target_status]
+            else:
+                return candidate
+
+        run = _lock_run(db, run_id)
+        if run is None or run.status not in NONTERMINAL_RUN_STATUSES:
+            return run
+        if not _is_older_than_recovery_window(
+            run,
+            now=current_time,
+            minimum_age_seconds=minimum_age_seconds,
+        ):
+            return run
+        if run.status in {"awaiting_input", "awaiting_approval"}:
+            return run
+        if run.task_id != candidate_task_id:
+            return run
+        if candidate_task_id is not None and task_state in {
+            "STARTED", "FAILURE", "REVOKED", "SUCCESS",
+        }:
+            latest_attempt_id = _execution_attempt_id(run)
+            if latest_attempt_id is not None and latest_attempt_id != attempt_id:
+                return run
+            # Recheck while holding the run row lock. A newer attempt that
+            # acquired the lease after the first read must prevent recovery.
+            latest_lease = (lease_reader or inspect_execution_lease)(
+                run_id,
+                candidate_task_id,
+                attempt_id,
+            )
+            if (
+                run.status == "queued"
+                and latest_attempt_id is None
+                and task_state == "FAILURE"
+                and latest_lease.state == "missing"
+            ):
+                return run
+            latest_missing_unstarted_revocation = (
+                run.status == "queued"
+                and latest_attempt_id is None
+                and task_state == "REVOKED"
+                and latest_lease.state == "missing"
+            )
+            if latest_lease.state not in {"expired", "finished"} and not latest_missing_unstarted_revocation:
+                return run
+            if attempt_id and latest_lease.attempt_id != attempt_id:
+                return run
+        if candidate_task_id is None and (run.status != "queued" or run.task_id is not None):
+            return run
+
+        _append_locked(
+            db,
+            run,
+            event_type,
+            step="recovery",
+            progress=100 if target_status in {"succeeded", "partially_completed"} else int(run.progress_percent or 0),
+            message=message,
+            payload={"error_code": error_code} if error_code else {"recovered": True},
+        )
+        _sync_session_status_for_run(db, run)
+        db.commit()
+        db.refresh(run)
+        return run
+    except Exception:
+        db.rollback()
+        logger.warning("Run state recovery deferred (run_id=%s)", run_id)
+        return db.get(AnalysisRun, run_id)

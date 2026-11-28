@@ -81,10 +81,12 @@ def _classify_provider_exception(exc: Exception) -> tuple[str, str]:
         return "unsupported_model", "The provider does not recognize this model identifier."
     if status_code == 429 or "ratelimit" in error_type:
         return "rate_limited", "The provider is rate limiting this connection test."
-    if status_code in (408, 500, 502, 503, 504) or any(
-        marker in error_type for marker in ("timeout", "connect", "network")
+    if status_code in (408, 504) or "timeout" in error_type:
+        return "timeout", "The provider did not respond before the configured timeout."
+    if status_code in (500, 502, 503) or any(
+        marker in error_type for marker in ("connect", "network")
     ):
-        return "network_failure", "The provider could not be reached before the timeout."
+        return "network_failure", "The provider could not be reached."
     if status_code in (400, 422) or "badrequest" in error_type or "invalidrequest" in error_type:
         return "capability_failure", "The provider rejected this capability probe."
     return "provider_error", "The provider could not complete the connection test."
@@ -101,6 +103,10 @@ def _http_status_failure(status_code: int, *, capability_probe: bool) -> _ProbeF
         )
     if status_code == 429:
         return _ProbeFailure("rate_limited", "The provider is rate limiting this connection test.")
+    if status_code in (408, 504):
+        return _ProbeFailure(
+            "timeout", "The provider did not respond before the configured timeout.",
+        )
     if status_code in (301, 302, 303, 307, 308):
         return _ProbeFailure(
             "unsafe_redirect", "The endpoint attempted a redirect, which was not followed.",
@@ -212,7 +218,10 @@ def _compatible_endpoint_payload(profile: AIProviderProfile, probe: str) -> dict
         payload.update({
             "messages": [
                 {"role": "system", "content": "Call the requested harmless probe tool."},
-                {"role": "user", "content": "Call the tool now."},
+                {
+                    "role": "user",
+                    "content": "Call the tool now and set probe to the string 'ok'.",
+                },
             ],
             "tools": [{
                 "type": "function",
@@ -221,7 +230,8 @@ def _compatible_endpoint_payload(profile: AIProviderProfile, probe: str) -> dict
                     "description": "Harmless capability check. Do not perform external actions.",
                     "parameters": {
                         "type": "object",
-                        "properties": {},
+                        "properties": {"probe": {"type": "string"}},
+                        "required": ["probe"],
                         "additionalProperties": False,
                     },
                 },
@@ -296,7 +306,7 @@ async def _post_compatible(
         response = await client.send(request, stream=True, follow_redirects=False)
     except httpx.TimeoutException:
         raise _ProbeFailure(
-            "network_failure", "The endpoint did not respond before the configured timeout.",
+            "timeout", "The endpoint did not respond before the configured timeout.",
         ) from None
     except httpx.RequestError:
         raise _ProbeFailure(
@@ -372,7 +382,13 @@ def _tool_probe_succeeded(response: Any) -> bool:
     for tool_call in tool_calls or []:
         function = _get(tool_call, "function", {})
         if _get(function, "name") == _PROBE_TOOL_NAME:
-            return True
+            arguments = _get(function, "arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    return False
+            return isinstance(arguments, dict) and arguments == {"probe": "ok"}
     return False
 
 
@@ -383,14 +399,23 @@ def _json_probe_succeeded(response: Any) -> bool:
     content = _get(message, "content")
     if content is None:
         parsed = _get(message, "parsed")
-        return isinstance(parsed, dict) and parsed.get("ok") is True
+        return _is_exact_json_probe(parsed)
     if not isinstance(content, str):
         return False
     try:
         parsed = json.loads(content)
     except ValueError:
         return False
-    return isinstance(parsed, dict) and parsed.get("ok") is True
+    return _is_exact_json_probe(parsed)
+
+
+def _is_exact_json_probe(parsed: Any) -> bool:
+    return (
+        isinstance(parsed, dict)
+        and set(parsed) == {"ok"}
+        and type(parsed["ok"]) is bool
+        and parsed["ok"] is True
+    )
 
 
 def _failure_outcome(
@@ -526,12 +551,13 @@ async def _run_capability_probes(
             # A transport failure is not evidence that the capability is
             # unsupported. Avoid another potentially long request to an
             # endpoint that has already timed out or disconnected.
+            timeout_text = " timed out" if exc.category == "timeout" else " could not be completed"
             return ProviderConnectionOutcome(
                 status="connected",
                 category="capability_validation_incomplete",
                 message=(
-                    "Chat completion succeeded, but tool capability validation "
-                    "could not be completed. Remaining probes were skipped."
+                    "Chat completion succeeded, but the tool capability probe"
+                    f"{timeout_text}. Remaining probes were skipped."
                 ),
                 capabilities=capabilities,
                 checked_at=datetime.now(timezone.utc),
@@ -562,12 +588,13 @@ async def _run_capability_probes(
             probe_failures.append(exc.category)
 
     if probe_failures:
+        timed_out = "timeout" in probe_failures
         return ProviderConnectionOutcome(
             status="connected",
             category="capability_validation_incomplete",
             message=(
                 "Chat completion succeeded, but one or more capability probes "
-                "could not be verified."
+                + ("timed out." if timed_out else "could not be verified.")
             ),
             capabilities=capabilities,
             checked_at=datetime.now(timezone.utc),

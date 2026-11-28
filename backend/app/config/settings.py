@@ -3,7 +3,7 @@ Application configuration.
 Values are read from environment variables (or a .env file).
 """
 from pathlib import Path
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # ---------- Celery ----------
     CELERY_BROKER_URL: str = "redis://localhost:6479/0"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6479/0"
+    RUN_WORKER_HEARTBEAT_SECONDS: float = Field(default=10, gt=0, le=120)
+    RUN_WORKER_LEASE_SECONDS: int = Field(default=45, gt=0, le=600)
 
     # ---------- Database ----------
     DATABASE_URL: str = (
@@ -60,6 +62,9 @@ class Settings(BaseSettings):
 
     # ---------- Data limits ----------
     MAX_FILE_SIZE_MB: int = 200
+    UPLOAD_RECONCILIATION_GRACE_SECONDS: int = Field(
+        default=86_400, gt=0, le=2_592_000
+    )
     MAX_ROWS_SAMPLE: int = Field(default=100_000, gt=0)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
     DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
@@ -87,7 +92,12 @@ class Settings(BaseSettings):
     # ---------- Auth (JWT) ----------
     SECRET_KEY: str = "CHANGE_ME"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, gt=0)
+    REFRESH_TOKEN_EXPIRE_MINUTES: int = Field(default=10080, gt=0, le=525600)
+    AUTH_COOKIE_SECURE: bool | None = None
+    AUTH_COOKIE_SAMESITE: str | None = None
+    AUTH_COOKIE_DOMAIN: str | None = None
+    REFRESH_RESPONSE_ENCRYPTION_KEY: str | None = None
 
     # ---------- Google OAuth ----------
     GOOGLE_CLIENT_ID: str = ""
@@ -99,6 +109,38 @@ class Settings(BaseSettings):
     EMAIL_FROM: str = "onboarding@resend.dev"
     EMAIL_FROM_NAME: str = "AutoML Support"
     EMAIL_VERIFY_SUBJECT: str = "Verify your Account"
+
+    @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES")
+    @classmethod
+    def cap_legacy_access_lifetime(cls, value: int) -> int:
+        # Existing deployments may contain the old 10080-minute setting.
+        # Cap it at one day during P0.3 migration; update .env to the 15-minute
+        # default to restore a short-lived access-token policy.
+        return min(value, 1440)
+
+    @field_validator("AUTH_COOKIE_DOMAIN")
+    @classmethod
+    def validate_cookie_domain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        domain = value.strip().lower()
+        if not domain:
+            return None
+        if any(char.isspace() for char in domain):
+            raise ValueError("AUTH_COOKIE_DOMAIN must not contain whitespace.")
+        if "://" in domain or "/" in domain or "?" in domain or "#" in domain:
+            raise ValueError("AUTH_COOKIE_DOMAIN must be a domain name, not a URL.")
+        if "@" in domain:
+            raise ValueError("AUTH_COOKIE_DOMAIN must not contain user information.")
+        return domain
+
+    @model_validator(mode="after")
+    def validate_worker_lease_intervals(self) -> "Settings":
+        if self.RUN_WORKER_LEASE_SECONDS < self.RUN_WORKER_HEARTBEAT_SECONDS * 3:
+            raise ValueError(
+                "RUN_WORKER_LEASE_SECONDS must be at least three heartbeat intervals."
+            )
+        return self
 
     def ensure_dirs(self) -> None:
         for directory in (self.UPLOAD_DIR, self.REPORT_DIR, self.FIGURE_DIR, self.MODEL_DIR):
