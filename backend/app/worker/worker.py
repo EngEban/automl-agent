@@ -22,6 +22,11 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     task_track_started=True,
+    # Status recovery reads the Redis result backend from API requests. Keep a
+    # broker outage from turning that read into an unbounded HTTP wait.
+    redis_socket_timeout=2.0,
+    redis_socket_connect_timeout=2.0,
+    redis_retry_on_timeout=False,
     broker_connection_retry_on_startup=True,
     # Dataset training tasks can run for a long time. A low prefetch value
     # prevents one worker process from reserving many tasks it cannot start.

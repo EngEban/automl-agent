@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+
+from celery.exceptions import Retry
 
 from app.agents.pipeline_agent.agent import run_agent
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
 from app.db.crud import get_run, get_session
 from app.db.session import SessionLocal
 from app.services.provider_runtime import ProviderRuntimeError, resolve_assigned_provider
+from app.services.run_lease import RunExecutionLease
 from app.services.run_service import claim_run, emit_event
 from app.worker.worker import celery_app
 
@@ -44,6 +48,8 @@ def run_agent_task(
     ownership_verified = False
     owner_id: str | None = None
     failure_event_emitted = False
+    execution_claimed = False
+    lease: RunExecutionLease | None = None
 
     try:
         run = get_run(db, run_id)
@@ -66,11 +72,7 @@ def run_agent_task(
         owner_id = str(run.requested_by)
         ownership_verified = True
 
-        run, claimed = claim_run(db, run_id)
-        if run is None:
-            raise AgentExecutionFailed("Analysis run could not be loaded.")
-
-        if not claimed:
+        if run.status != "queued":
             if run.status == "failed":
                 raise AgentExecutionFailed("Analysis run had already failed.")
             if run.status == "succeeded":
@@ -80,6 +82,34 @@ def run_agent_task(
             if run.status == "cancelled":
                 return {"status": "cancelled", "run_id": run_id}
             return {"status": "already_running", "run_id": run_id}
+
+        attempt_id = uuid.uuid4().hex
+        lease = RunExecutionLease(run_id, run.task_id or run.id, attempt_id)
+        if not lease.acquire():
+            return {"status": "already_running", "run_id": run_id}
+
+        run, claimed = claim_run(
+            db,
+            run_id,
+            execution_attempt_id=attempt_id,
+        )
+        if run is None:
+            raise AgentExecutionFailed("Analysis run could not be loaded.")
+
+        if not claimed:
+            lease.close()
+            if run.status == "failed":
+                raise AgentExecutionFailed("Analysis run had already failed.")
+            if run.status == "succeeded":
+                return {"status": "completed", "run_id": run_id}
+            if run.status == "partially_completed":
+                return {"status": "partial_success", "run_id": run_id}
+            if run.status == "cancelled":
+                return {"status": "cancelled", "run_id": run_id}
+            return {"status": "already_running", "run_id": run_id}
+
+        execution_claimed = True
+        lease.start_heartbeat()
 
         session = get_session(db, session_id)
         if session is None or str(session.user_id) != owner_id:
@@ -106,6 +136,8 @@ def run_agent_task(
                 ),
             )
         )
+        if not lease.renew_once():
+            raise AgentExecutionFailed("The run execution lease was lost.")
 
         if not isinstance(result, dict):
             raise AgentExecutionFailed("The Pipeline Agent returned an invalid result.")
@@ -223,6 +255,9 @@ def run_agent_task(
             "tool_results": result.get("tool_results", []),
         }
 
+    except Retry:
+        # Retry is Celery control flow, not an application failure.
+        raise
     except Exception as exc:
         # A failed SQLAlchemy transaction must be rolled back before this
         # handler reads or writes any records again.
@@ -243,7 +278,7 @@ def run_agent_task(
             )
 
         # Never mutate a run/session after a failed ownership check.
-        if ownership_verified:
+        if ownership_verified and execution_claimed and lease is not None and lease.renew_once():
             try:
                 run = get_run(db, run_id)
                 session = get_session(db, session_id)
@@ -302,4 +337,6 @@ def run_agent_task(
 
         raise
     finally:
+        if lease is not None:
+            lease.close()
         db.close()

@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 
 import joblib
-from sqlalchemy import case, update
+from celery.exceptions import Retry
 
 from app.config.settings import settings
 from app.agents.report_agent.service import generate_report_safely
-from app.core.data_loader import describe, load_from_path, load_from_url
+from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
 from app.core.eda import run_eda
 from app.core.model_selector import detect_target_column, is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
@@ -19,17 +20,21 @@ from app.db import crud
 from app.db.models import Artifact
 from app.db.session import SessionLocal
 from app.services.session_service import persist_legacy_analysis_dataset
+from app.services.run_lease import RunExecutionLease
+from app.services.run_service import claim_run, emit_event, schedule_run_retry
 from app.worker.worker import celery_app
 
 logger = logging.getLogger(__name__)
+MAX_DATA_SOURCE_TIMEOUT_RETRIES = 2
 
 
-def _claim_legacy_analysis(task_id: str) -> tuple[str, str, str] | None:
+def _claim_legacy_analysis(
+    task_id: str,
+    execution_attempt_id: str | None = None,
+) -> tuple[str, str, str, RunExecutionLease] | None:
     """Atomically claim a queued legacy run.
 
-    Returns None for a duplicate delivery while the same run is already running.
-    Other non-queued states are rejected so completed/cancelled runs are not
-    accidentally executed again.
+    Returns None for duplicate delivery or any state that is no longer queued.
     """
     if not task_id:
         raise RuntimeError("The analysis task has no ownership record.")
@@ -44,38 +49,34 @@ def _claim_legacy_analysis(task_id: str) -> tuple[str, str, str] | None:
         if session is None or str(session.user_id) != str(run.requested_by):
             raise RuntimeError("The analysis task ownership record is invalid.")
 
-        run_model = type(run)
-        claim_result = db.execute(
-            update(run_model)
-            .where(
-                run_model.id == run.id,
-                run_model.session_id == run.session_id,
-                run_model.requested_by == run.requested_by,
-                run_model.status == "queued",
-            )
-            .values(
-                status="running",
-                current_step="loading",
-                progress_percent=0,
-                message="Analysis started.",
-            )
-            .execution_options(synchronize_session=False)
-        )
+        if run.status != "queued":
+            return None
+        attempt_id = execution_attempt_id or uuid.uuid4().hex
+        lease = RunExecutionLease(run.id, task_id, attempt_id)
+        if not lease.acquire():
+            return None
 
-        if claim_result.rowcount != 1:
-            db.rollback()
-            latest_run = crud.get_run_by_task_id(db, task_id)
-            if latest_run is not None and latest_run.status == "running":
-                # A second worker received the same task. Acknowledge this
-                # duplicate without running the pipeline a second time.
-                return None
-            raise RuntimeError("The analysis task is no longer queued or active.")
+        run, claimed = claim_run(
+            db,
+            run.id,
+            execution_attempt_id=attempt_id,
+        )
+        if run is None:
+            lease.close()
+            raise RuntimeError("The analysis task has no ownership record.")
+        if not claimed:
+            lease.close()
+            return None
+
+        lease.start_heartbeat()
 
         session.status = "running"
         db.commit()
-        return str(session.id), str(session.user_id), str(run.id)
+        return str(session.id), str(session.user_id), str(run.id), lease
     except Exception:
         db.rollback()
+        if "lease" in locals():
+            lease.close()
         raise
     finally:
         db.close()
@@ -88,26 +89,15 @@ def _update_legacy_progress(task_id: str, step: str, progress: int) -> None:
         run = crud.get_run_by_task_id(db, task_id)
         if run is None:
             return
-
-        run_model = type(run)
-        next_progress = case(
-            (run_model.progress_percent.is_(None), progress),
-            (run_model.progress_percent < progress, progress),
-            else_=run_model.progress_percent,
+        emit_event(
+            db,
+            run.id,
+            "step.progress",
+            step=step,
+            progress=progress,
+            message=f"Analysis is {step.replace('_', ' ')}.",
+            payload={"legacy_analysis": True},
         )
-        db.execute(
-            update(run_model)
-            .where(
-                run_model.id == run.id,
-                run_model.status == "running",
-            )
-            .values(
-                current_step=step,
-                progress_percent=next_progress,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        db.commit()
     except Exception:
         db.rollback()
         logger.warning("Could not persist legacy analysis progress")
@@ -119,52 +109,48 @@ def _finish_legacy_analysis(
     task_id: str,
     *,
     status: str,
-    session_status: str,
     target_column: str | None = None,
     task_type: str | None = None,
 ) -> None:
-    """Finish a run only if it is still queued/running.
-
-    The conditional update prevents a late worker from overwriting a run that
-    was cancelled or completed by another process.
-    """
+    """Finish a run through the same locked lifecycle path used by Agent tasks."""
     db = SessionLocal()
     try:
         run = crud.get_run_by_task_id(db, task_id)
         if run is None:
             return
 
-        run_model = type(run)
-        values = {
-            "status": status,
-            "current_step": "finished" if status == "succeeded" else "failed",
-            "message": (
-                "Analysis completed."
-                if status == "succeeded"
-                else "Analysis failed. Check server logs for details."
-            ),
-            "error_code": None if status == "succeeded" else "analysis_failed",
-            "error_message": None if status == "succeeded" else "Analysis task failed.",
-        }
-        if status == "succeeded":
-            values["progress_percent"] = 100
-
-        finish_result = db.execute(
-            update(run_model)
-            .where(
-                run_model.id == run.id,
-                run_model.session_id == run.session_id,
-                run_model.requested_by == run.requested_by,
-                run_model.status.in_(("queued", "running")),
-            )
-            .values(**values)
-            .execution_options(synchronize_session=False)
+        cancelled = status == "cancelled" or (
+            status == "failed" and run.status == "cancelling"
         )
-
-        if finish_result.rowcount != 1:
-            # The run may have been cancelled or finalized elsewhere. Do not
-            # overwrite its session status with a stale worker result.
-            db.rollback()
+        event_type = (
+            "run.succeeded"
+            if status == "succeeded"
+            else "run.cancelled"
+            if cancelled
+            else "run.failed"
+        )
+        message = (
+            "Analysis completed."
+            if status == "succeeded"
+            else "Analysis was cancelled."
+            if cancelled
+            else "Analysis failed. Check server logs for details."
+        )
+        emit_event(
+            db,
+            run.id,
+            event_type,
+            step="finished" if status == "succeeded" else "cancelled" if cancelled else "failed",
+            progress=100 if status == "succeeded" else int(run.progress_percent or 0),
+            message=message,
+            payload=(
+                {}
+                if status == "succeeded" or cancelled
+                else {"error_code": "analysis_failed"}
+            ),
+        )
+        db.refresh(run)
+        if run.status not in {"succeeded", "failed", "cancelled"}:
             return
 
         session = crud.get_session(db, run.session_id)
@@ -176,7 +162,13 @@ def _finish_legacy_analysis(
             logger.warning("Could not update legacy session state: ownership mismatch")
             return
 
-        session.status = session_status
+        session.status = (
+            "completed"
+            if run.status == "succeeded"
+            else "cancelled"
+            if run.status == "cancelled"
+            else "failed"
+        )
         if target_column is not None:
             session.target_column = target_column
         if task_type is not None:
@@ -250,13 +242,15 @@ def analyze_dataset(
     """
     task_id = str(self.request.id or "")
     session_id: str | None = None
+    lease: RunExecutionLease | None = None
 
     try:
-        claim = _claim_legacy_analysis(task_id)
+        attempt_id = uuid.uuid4().hex
+        claim = _claim_legacy_analysis(task_id, attempt_id)
         if claim is None:
             return {"status": "already_running", "task_id": task_id}
 
-        session_id, owner_id, run_id = claim
+        session_id, owner_id, run_id, lease = claim
 
         if source_type not in {"upload", "url"}:
             raise ValueError("source_type must be either 'upload' or 'url'.")
@@ -425,10 +419,11 @@ def analyze_dataset(
         for report_artifact in valid_report_paths:
             _record_legacy_artifact(task_id, "report", report_artifact)
 
+        if not lease.renew_once():
+            raise RuntimeError("The run execution lease was lost.")
         _finish_legacy_analysis(
             task_id,
             status="succeeded",
-            session_status="created",
             target_column=target,
             task_type=task_type,
         )
@@ -447,12 +442,51 @@ def analyze_dataset(
             "loading_metadata": dict(df.attrs.get("loading_metadata", {})),
         }
 
-    except Exception:
-        if session_id is not None:
+    except Retry:
+        # Celery's retry signal is control flow; it must not become run.failed.
+        raise
+    except Exception as exc:
+        retry_number = None
+        if isinstance(exc, DataSourceTimeout) and session_id is not None and lease is not None:
+            try:
+                with SessionLocal() as db:
+                    retry_number = schedule_run_retry(
+                        db,
+                        run_id,
+                        task_id,
+                        lease.attempt_id,
+                        max_retries=MAX_DATA_SOURCE_TIMEOUT_RETRIES,
+                    )
+            except Exception:
+                logger.warning(
+                    "Could not schedule transient data-source retry (run_id=%s)",
+                    run_id,
+                    exc_info=True,
+                )
+
+        if retry_number is not None:
+            # The old token is finished before Celery can start the next
+            # delivery. A failed release leaves the run queued and is not
+            # converted to a terminal failure on uncertain lease data.
+            if lease.close():
+                raise self.retry(
+                    exc=exc,
+                    countdown=1,
+                    max_retries=MAX_DATA_SOURCE_TIMEOUT_RETRIES,
+                )
+            logger.warning(
+                "Transient retry is queued but its old lease could not be released (run_id=%s)",
+                run_id,
+            )
+            raise
+
+        if session_id is not None and lease is not None and lease.renew_once():
             _finish_legacy_analysis(
                 task_id,
                 status="failed",
-                session_status="failed",
             )
         logger.exception("Analysis failed (task_id=%s)", task_id)
         raise
+    finally:
+        if lease is not None:
+            lease.close()
