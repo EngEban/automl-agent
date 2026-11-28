@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">AutoML Agent brand mark</title>
+  <desc id="desc">A violet and cyan folded A with an orbital ring and connected neural nodes.</desc>
+  <defs>
+    <linearGradient id="ribbon" x1="22" y1="22" x2="108" y2="105" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C084FC"/><stop offset=".48" stop-color="#7C3AED"/><stop offset="1" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="12" y1="87" x2="116" y2="43" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A855F7"/><stop offset=".58" stop-color="#8B5CF6"/><stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0" cy="0" r="1" gradientTransform="matrix(11 11 -11 11 89 39)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F5D0FE"/><stop offset=".52" stop-color="#A855F7"/><stop offset="1" stop-color="#6D28D9"/>
+    </radialGradient>
+  </defs>
+  <path d="M25 99 54 31c3-7 12-8 16-1l33 69H83L63 55 44 99H25Z" fill="url(#ribbon)"/>
+  <path d="M13 82c20 27 72 31 101-2 5-6 8-12 10-19-18 19-45 28-71 23-17-3-30-10-40-20" fill="none" stroke="url(#orbit)" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="91" cy="42" r="8" fill="url(#orb)"/>
+  <g fill="none" stroke="#A78BFA" stroke-width="2.8" stroke-linecap="round" opacity=".92">
+    <path d="m78 18 12-7 13 8-2 14-13 5-10-8Z"/>
+    <path d="m78 18 10 12 13-11M88 30l13 3"/>
+  </g>
+  <g fill="#22D3EE"><circle cx="78" cy="18" r="3.6"/><circle cx="90" cy="11" r="3.6"/><circle cx="103" cy="19" r="3.6"/><circle cx="101" cy="33" r="3.6"/><circle cx="88" cy="38" r="3.6"/></g>
+</svg>

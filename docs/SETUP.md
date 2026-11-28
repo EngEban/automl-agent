@@ -68,9 +68,38 @@ Open the frontend at http://localhost:3000, API documentation at http://localhos
 
     foreach ($serviceName in $startedForReview) { Stop-Service -Name $serviceName }
 
-The backend defaults and `.env.example` use port 3000 for the frontend. If an existing root `.env` has a different `FRONTEND_URL`, set that non-secret URL to `http://localhost:3000`; ensure `CORS_ORIGINS` includes `http://localhost:3000` and `http://127.0.0.1:3000`. The frontend API client defaults to `http://localhost:8100` and reads `NEXT_PUBLIC_API_BASE_URL` from `frontend/.env.local` when set.
+The backend defaults and `.env.example` use port 3000 for the frontend. If an existing root `.env` has a different `FRONTEND_URL`, set that non-secret URL to `http://localhost:3000`; ensure `CORS_ORIGINS` includes `http://localhost:3000` and `http://127.0.0.1:3000`. The frontend API client uses `NEXT_PUBLIC_API_BASE_URL` from `frontend/.env.local`, which defaults to `http://localhost:8100` for development and is required in production.
 
 User-managed AI provider credentials require a valid `PROVIDER_CREDENTIAL_ENCRYPTION_KEY` in the root `.env`. The application starts without it, but provider credential create/replace operations fail closed. Generate a new key only when no existing provider credentials depend on another key; retain the key securely and never print it in logs or include it in frontend configuration. Check `REPORT_AGENT_ENABLED` before generating reports: when enabled, report generation may make a live request to the configured Report Agent provider.
+
+## Authentication sessions
+
+The backend issues short-lived access JWTs and longer-lived refresh JWTs for persistent browser sessions. Access and refresh tokens are stored in HttpOnly cookies; the JavaScript-readable CSRF cookie is used only for matching `X-CSRF-Token` headers on refresh and logout. No authentication token is stored in localStorage or sessionStorage.
+
+`ACCESS_TOKEN_EXPIRE_MINUTES` defaults to 15 and `REFRESH_TOKEN_EXPIRE_MINUTES` defaults to 10080 (7 days). Existing access-lifetime values are capped at 1440 minutes during migration compatibility; update `.env` explicitly to 15. Refresh sessions are persisted in `refresh_sessions` and require the migration `e2a7c91d4f65_add_refresh_sessions.py`.
+
+Use `POST /api/auth/refresh` with a valid CSRF cookie/header and `X-Refresh-Idempotency-Key` for renewal. Reusing an old refresh token with a different idempotency key revokes the affected server-side session. Logout revokes that session before cookie clearing succeeds.
+
+The browser persists only an in-memory/non-secret refresh idempotency UUID in `sessionStorage` while a refresh result is uncertain. It reuses that UUID across timeout or lost-response retries and removes it after a definitive success or invalid-session response. The UUID never authenticates a user and is bound on the server to the presented refresh JTI hash and CSRF context.
+
+Refresh-response ciphertext uses authenticated Fernet encryption with an HKDF-SHA256-derived key separated from JWT signing through explicit salt and context. Set `REFRESH_RESPONSE_ENCRYPTION_KEY` in production for stable encrypted-response key derivation. The key is not a JWT secret and should be retained across deployments. Rotating it invalidates the ability to decrypt previously stored refresh idempotency responses; active refresh sessions can be reauthenticated normally. Never log or expose this key.
+
+For development, cookies use `SameSite=Lax` and can use non-Secure HTTP on localhost. For cross-origin production deployments, use HTTPS, configure exact frontend origins in `FRONTEND_URL` and `CORS_ORIGINS`, and use credential-enabled CORS. `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, and `AUTH_COOKIE_DOMAIN` can be set only when the deployment topology requires overrides.
+
+## Google sign-in
+
+Google sign-in is optional. Create an OAuth client of type **Web application** in Google Cloud, then set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend environment only. The client secret and Google tokens remain server-side; do not add them to frontend environment variables.
+
+For local development, the example callback is `http://localhost:8100/api/auth/google/callback`; register that exact URI as an authorized redirect URI. For production, set `GOOGLE_REDIRECT_URI=https://<public-api-host>/api/auth/google/callback` and register the same HTTPS URI in Google Cloud. Set `FRONTEND_URL` to the public frontend origin and `NEXT_PUBLIC_API_BASE_URL` to the public API origin. This repository does not provide production domains or Google credentials.
+
+The backend uses a short-lived signed state cookie, a one-time database state digest, PKCE, an OIDC nonce, and server-side ID-token signature and claim verification. All callbacks use `response_mode=form_post`, so authorization codes are not placed in callback URLs or access logs. For plain-HTTP local development, use the configured `localhost` callback; it requires a Secure, cross-site state cookie. Safari does not apply the Secure-cookie localhost exception, so use an HTTPS local callback when testing there. Apply the current Alembic head through the normal deployment process before enabling Google sign-in; the OAuth state table is required to reject callback replays. Automatic account linking is disabled: if a Google email already belongs to an email/password account, sign in with that account. Deactivated accounts cannot authenticate through Google.
+
+Before deploying P0.3 on an existing database, back up the database and apply the migration through the normal approved deployment process:
+
+    cd backend
+    # .venv/Scripts/python.exe -m alembic upgrade head
+
+Do not run migration commands against the user's existing database unless the user explicitly performs and approves the deployment step. The migration adds a foreign key to `users`, cascade deletion, JTI hashes, rotation/idempotency fields, and indexes.
 
 ## User-managed provider credentials
 
@@ -136,6 +165,31 @@ For a database created by the pre-Alembic application:
        alembic -c backend/alembic.ini upgrade head
 
 The upgrade applies the remaining eight tables and later indexes/columns. Never stamp, drop, or reset an unverified database.
+
+## P0.6 worker lease rollout and retry behavior
+
+Execution-attempt IDs are stored when a P0.6 worker first claims a queued run. A run that was already `STARTED` before this deployment has no attempt ID or matching heartbeat lease. Its age alone cannot prove that the old worker stopped, so automatic recovery leaves that legacy run unchanged.
+
+Before deploying the lease-aware worker:
+
+1. Pause new run submissions using the deployment's normal traffic controls.
+2. Let in-flight runs finish and confirm their terminal run events. Check the Celery queue and worker status, then gracefully drain and stop every old worker process. Do not force-revoke active work as a rollout shortcut.
+3. Record any unresolved legacy `STARTED` runs and their task IDs. Deploy the API and worker code together, confirm that no old worker remains, and start the new workers.
+4. Resume run submissions after the new workers are healthy.
+
+If a legacy `STARTED` run remains unresolved, compare its Celery result, worker logs, run events, session status, and existing artifacts. Do not fail it because it is old. Keep it unchanged and escalate for an operator-reviewed resolution after confirming that no old worker can still act. Use an application-level lifecycle operation or an approved operational runbook; do not edit run rows directly or delete Redis lease keys to force recovery.
+
+New executions register a fresh attempt ID and Redis lease before the database claim. Each later execution attempt gets a new ID; recovery only treats a lease as expired when its heartbeat is valid and older than the configured lease interval. Missing or malformed lease data remains unknown and does not authorize recovery.
+
+The legacy dataset task performs at most two Celery retries for the explicitly classified `DataSourceTimeout` condition. Other failures are not retried automatically. The Agent task does not automatically replay a started request because its tool side effects are not generally idempotent. `POST /api/runs/{run_id}/retry` is limited to a still-queued run with no claimed execution attempt and a missing Redis lease; it redispatches the same `AnalysisRun` and is capped at three dispatch retries. Started or terminal runs cannot be reopened through this entry point.
+
+On the local Windows Proactor event loop, FastAPI `TestClient` can stall while AnyIO starts its asyncio portal: the captured stack remains in `asyncio.windows_events` creating the self-pipe through `socketpair`/`accept`. The API `TestClient` error-envelope checks are deferred to Docker/Linux verification; provider error-detail behavior is covered locally by direct unit tests that do not start the portal.
+
+The following P0.6 checks remain deferred until Docker verification and have not been confirmed successful:
+
+- Real Redis Lua integration tests.
+- Windows-stalled Pipeline cancellation tests.
+- Windows-stalled SSE replay tests.
 
 ## Automated tests and checks
 

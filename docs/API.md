@@ -2,7 +2,7 @@
 
 The FastAPI schema is available at /openapi.json; Swagger UI is at /docs when the backend is running. The application mounts its main router under /api.
 
-Protected endpoints use Authorization: Bearer <access_token>. Registration, verification, login, Google code exchange, and health endpoints are public. Session, chat, run, artifact, prediction, and legacy analysis endpoints are scoped to the authenticated user.
+Protected endpoints use Authorization: Bearer <access_token>. Registration, verification, login, Google OAuth initiation/callback, and health endpoints are public. Session, chat, run, artifact, prediction, and legacy analysis endpoints are scoped to the authenticated user.
 
 ## Root and health
 
@@ -21,7 +21,8 @@ Protected endpoints use Authorization: Bearer <access_token>. Registration, veri
 | POST | /api/auth/register | Email and password; creates an inactive account and attempts to send a verification email. |
 | GET | /api/auth/verify-email?token=... | Verifies the account and redirects to the frontend login URL. |
 | POST | /api/auth/login | Email and password; returns a bearer token and user. The account must be active. |
-| POST | /api/auth/google | Google authorization code and optional redirect URI; returns a bearer token and user. |
+| GET | /api/auth/google/start?next=/workspace | Starts server-side Google OpenID Connect. The return path must be relative to the frontend origin. |
+| GET or POST | /api/auth/google/callback | Google callback. Consumes one-time state, validates PKCE, nonce, and signed ID-token claims; establishes the regular application cookies and redirects to the frontend. |
 | GET | /api/auth/me | Current authenticated user. |
 | POST | /api/auth/push-subscription | Stores the current user's browser push subscription. |
 
