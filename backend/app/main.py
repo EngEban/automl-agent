@@ -4,22 +4,40 @@ FastAPI application entry point.
 from __future__ import annotations
 
 import logging
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.errors import install_error_handlers
 from app.api.router import router
-from app.config.settings import settings
+from app.config.settings import settings, validate_security_settings
+from app.db.session import SessionLocal
+from app.services.session_service import reconcile_abandoned_uploads
 from app.utils.logging import configure_logging
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
 
+def _reconcile_uploads_on_startup() -> dict[str, int]:
+    with SessionLocal() as db:
+        return reconcile_abandoned_uploads(db)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup/shutdown hooks."""
+    validate_security_settings(settings)
+    settings.ensure_dirs()
+    try:
+        result = await asyncio.to_thread(_reconcile_uploads_on_startup)
+        if result["removed"]:
+            logger.info("Removed %d confirmed abandoned upload operation(s)", result["removed"])
+    except Exception as exc:
+        logger.warning("Upload recovery deferred (error_type=%s)", type(exc).__name__)
+
     # DB schema changes are now handled by Alembic migrations.
     logger.info("Application starting up. Ensure Alembic migrations are applied.")
     yield
@@ -32,6 +50,7 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+install_error_handlers(app)
 
 app.add_middleware(
     CORSMiddleware,

@@ -1,7 +1,6 @@
 """Authenticated compatibility routes for the legacy analysis task API."""
 from __future__ import annotations
 
-import codecs
 import logging
 import os
 import re
@@ -16,10 +15,15 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
-from app.core.data_loader import SUPPORTED_EXTENSIONS
+from app.core.upload_validation import (
+    safe_upload_name as _safe_upload_name,
+    validate_upload_content as _validate_upload_content,
+)
 from app.db import crud
 from app.db.models import AnalysisRun, Session as SessionModel
 from app.schemas import AnalyzeURLRequest, TaskResponse, TaskStatus
+from app.services.run_service import emit_event, reconcile_run_task_state
+from app.services.account_service import AccountServiceError, lock_active_user
 from app.tasks.analyze import analyze_dataset
 from app.utils.artifact_paths import resolve_artifact_path
 from app.worker.worker import celery_app
@@ -68,6 +72,10 @@ def _create_task_owner(
     original_filename: str | None = None,
 ) -> AnalysisRun:
     """Create the DB ownership chain before dispatching a legacy task."""
+    try:
+        lock_active_user(db, user_id)
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     session = SessionModel(
         user_id=user_id,
         name=name[:255],
@@ -92,6 +100,22 @@ def _create_task_owner(
     db.add(run)
     db.commit()
     db.refresh(run)
+    emit_event(
+        db,
+        run.id,
+        "run.created",
+        step="created",
+        message="Analysis run created.",
+        payload={"legacy_analysis": True},
+    )
+    emit_event(
+        db,
+        run.id,
+        "run.queued",
+        step="queued",
+        message="Analysis run queued.",
+        payload={"legacy_analysis": True},
+    )
     return run
 
 
@@ -106,37 +130,6 @@ def _remove_task_owner(db: DB, run: AnalysisRun) -> None:
     except Exception:
         db.rollback()
         logger.warning("Could not remove an unqueued legacy analysis record")
-
-
-def _safe_upload_name(raw_name: str | None) -> tuple[str, str]:
-    """Return a display basename and supported suffix, independent of client path."""
-    if not raw_name or _INVALID_FILENAME_CHARS.search(raw_name):
-        raise HTTPException(status_code=400, detail="A valid dataset filename is required")
-    basename = PurePosixPath(raw_name.replace("\\", "/")).name
-    if basename in {"", ".", ".."} or len(basename) > 255:
-        raise HTTPException(status_code=400, detail="Invalid dataset filename")
-    extension = Path(basename).suffix.lower()
-    if extension not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Unsupported dataset file type")
-    return basename, extension
-
-
-def _validate_upload_content(prefix: bytes, extension: str) -> None:
-    """Reject obvious extension/content mismatches using only a small prefix."""
-    if extension == ".xlsx" and not prefix.startswith(b"PK\x03\x04"):
-        raise HTTPException(status_code=400, detail="File contents do not match the dataset type")
-    if extension == ".xls" and not prefix.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
-        raise HTTPException(status_code=400, detail="File contents do not match the dataset type")
-    if extension not in {".xlsx", ".xls"}:
-        if b"\x00" in prefix:
-            raise HTTPException(status_code=400, detail="File contents do not match the dataset type")
-        try:
-            codecs.getincrementaldecoder("utf-8-sig")().decode(prefix, final=False)
-        except UnicodeDecodeError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Dataset text must use UTF-8 encoding",
-            ) from exc
 
 
 def _remove_uploaded_file(path: Path | None) -> None:
@@ -229,6 +222,7 @@ async def analyze_upload(
         )
     except HTTPException:
         _remove_uploaded_file(partial_path)
+        _remove_uploaded_file(destination)
         raise
     except Exception as exc:
         db.rollback()
@@ -285,23 +279,15 @@ async def get_status(task_id: str, db: DB, current_user: CurrentUser) -> TaskSta
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Analysis status is temporarily unavailable",
         ) from exc
-
-    if state == "PENDING":
-        return TaskStatus(task_id=run.task_id, status="queued")
-    if state in ("PROGRESS", "STARTED"):
-        return TaskStatus(
-            task_id=run.task_id,
-            status="running",
-            step=meta.get("step"),
-            progress=meta.get("progress"),
-        )
-    if state == "SUCCESS":
-        if meta.get("status") == "failed":
-            return TaskStatus(
-                task_id=run.task_id,
-                status="failed",
-                error="Analysis task failed. Check server logs for details.",
-            )
+    run = reconcile_run_task_state(
+        db,
+        run.id,
+        task_state=state,
+        task_result=meta,
+    ) or run
+    db.refresh(run)
+    safe_result = None
+    if state == "SUCCESS" and isinstance(meta, dict):
         safe_fields = {
             "analysis_status",
             "report_status",
@@ -311,11 +297,14 @@ async def get_status(task_id: str, db: DB, current_user: CurrentUser) -> TaskSta
             "memory_summary",
         }
         safe_result = {key: meta[key] for key in safe_fields if key in meta}
-        return TaskStatus(task_id=run.task_id, status="done", result=safe_result)
     return TaskStatus(
-        task_id=run.task_id,
-        status="failed",
-        error="Analysis task failed. Check server logs for details.",
+        task_id=run.task_id or task_id,
+        status=run.status,
+        event_sequence=crud.get_latest_event_sequence(db, run.id),
+        step=run.current_step,
+        progress=run.progress_percent,
+        result=safe_result,
+        error=run.error_message if run.status == "failed" else None,
     )
 
 

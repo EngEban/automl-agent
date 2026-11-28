@@ -38,6 +38,9 @@ class User(Base):
     hashed_password: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     google_id: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    deactivated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     push_subscription: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -54,11 +57,73 @@ class User(Base):
         return f"<User email={self.email!r}>"
 
 
+class RefreshSession(Base):
+    __tablename__ = "refresh_sessions"
+
+    id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), primary_key=True, default=_uuid
+    )
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    current_jti_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    refresh_request_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+    refresh_response_ciphertext: Mapped[Optional[str]] = mapped_column(
+        Text, nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reused_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class GoogleOAuthState(Base):
+    """One-time, short-lived state records used to reject OAuth callback replays."""
+
+    __tablename__ = "google_oauth_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_google_oauth_states_expires_at", "expires_at"),
+    )
+
+
 class Session(Base):
     __tablename__ = "sessions"
     __table_args__ = (
         # Required as the target of AnalysisRun's composite ownership FK.
         UniqueConstraint("id", "user_id", name="uq_sessions_id_user_id"),
+        CheckConstraint(
+            "(upload_idempotency_key IS NULL AND upload_request_hash IS NULL) "
+            "OR (upload_idempotency_key IS NOT NULL AND upload_request_hash IS NOT NULL)",
+            name="ck_sessions_upload_idempotency_pair",
+        ),
+        Index("uq_sessions_upload_idempotency_key", "upload_idempotency_key", unique=True),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -76,6 +141,8 @@ class Session(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     dataset_meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    upload_idempotency_key: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    upload_request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

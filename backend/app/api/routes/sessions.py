@@ -4,29 +4,64 @@ Session management endpoints.
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, Response
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
 import pandas as pd
 
 from app.api.deps import DB, CurrentUser
 from app.config.settings import settings
+from app.core.connectors.kaggle import (
+    KaggleAuthenticationError,
+    KaggleConfigurationError,
+    KaggleDownloadError,
+    KaggleSourceTimeout,
+    KaggleSourceUnavailable,
+)
+from app.core.data_loader import DataLoadError, DataSourceTimeout, DataSourceUnavailable
+from app.core.upload_validation import safe_upload_name, validate_upload_content
 from app.db import crud
 from app.schemas.session import (
     SessionCreateURL,
     SessionListItem,
     SessionRead,
     SessionCreateKaggle,
+    SessionRename,
+    SessionDeleteResult,
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
 from app.services import session_service
+from app.services.account_service import AccountServiceError
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _session_creation_error(exc: Exception) -> HTTPException:
+    logger.warning("Session creation failed (error_type=%s)", type(exc).__name__)
+    if isinstance(exc, AccountServiceError):
+        return HTTPException(exc.status_code, exc.detail)
+    if isinstance(exc, DataSourceTimeout):
+        return HTTPException(504, "The remote dataset source timed out. Please try again.")
+    if isinstance(exc, DataSourceUnavailable):
+        return HTTPException(502, "The remote dataset source could not be reached.")
+    if isinstance(exc, KaggleSourceTimeout):
+        return HTTPException(504, "The Kaggle dataset request timed out. Please try again.")
+    if isinstance(exc, KaggleSourceUnavailable):
+        return HTTPException(502, "The Kaggle dataset source could not be reached.")
+    if isinstance(exc, KaggleAuthenticationError):
+        return HTTPException(503, "Kaggle credentials are invalid or unavailable.")
+    if isinstance(exc, KaggleConfigurationError):
+        return HTTPException(503, "Kaggle is not configured for dataset imports.")
+    if isinstance(exc, (DataLoadError, KaggleDownloadError, ValueError)):
+        return HTTPException(422, "The dataset could not be loaded. Check the file or source.")
+    return HTTPException(500, "The session could not be created. Please try again.")
 
 
 @router.post("", response_model=SessionRead, status_code=201)
@@ -38,8 +73,7 @@ def create_from_url(payload: SessionCreateURL, db: DB, current_user: CurrentUser
             target_column=payload.target_column, notes=payload.notes,
         )
     except Exception as exc:
-        logger.warning("Session creation failed (%s)", type(exc).__name__)
-        raise HTTPException(400, "Failed to create session") from exc
+        raise _session_creation_error(exc) from None
     return SessionRead.model_validate(obj)
 
 
@@ -47,16 +81,35 @@ def create_from_url(payload: SessionCreateURL, db: DB, current_user: CurrentUser
 async def create_from_upload(
     db: DB,
     current_user: CurrentUser,
-    name: str = Form(...),
+    name: str = Form(..., min_length=1, max_length=255),
     file: UploadFile = File(...),
-    target_column: Optional[str] = Form(None),
+    target_column: Optional[str] = Form(None, max_length=255),
     notes: Optional[str] = Form(None),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
 ) -> SessionRead:
-    """Create a session from an uploaded file with a hard size limit."""
+    """Create or safely replay a session created from an uploaded file."""
     max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     partial_path: Path | None = None
 
     try:
+        try:
+            canonical_key = str(uuid.UUID(idempotency_key))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Idempotency-Key is invalid") from exc
+        if not name.strip():
+            raise HTTPException(status_code=400, detail="Dataset name is required")
+        normalized_name = name.strip()
+        normalized_target = target_column.strip() or None if target_column else None
+        original_filename, extension = safe_upload_name(file.filename)
+
+        declared_size = getattr(file, "size", None)
+        if declared_size is not None and declared_size > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds {settings.MAX_FILE_SIZE_MB} MB.",
+            )
+
+        settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="wb",
             prefix=".upload-",
@@ -66,6 +119,8 @@ async def create_from_upload(
         ) as partial_file:
             partial_path = Path(partial_file.name)
             total_bytes = 0
+            digest = hashlib.sha256()
+            prefix = bytearray()
             while chunk := await file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
@@ -74,20 +129,59 @@ async def create_from_upload(
                         detail=f"File exceeds {settings.MAX_FILE_SIZE_MB} MB.",
                     )
                 partial_file.write(chunk)
+                digest.update(chunk)
+                if len(prefix) < 8192:
+                    prefix.extend(chunk[: 8192 - len(prefix)])
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="The uploaded dataset is empty")
+        validate_upload_content(bytes(prefix), extension)
+        request_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "content_sha256": digest.hexdigest(),
+                    "name": normalized_name,
+                    "original_filename": original_filename,
+                    "target_column": normalized_target,
+                    "notes": notes,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
 
         obj = session_service.create_session_from_upload(
-            db, user_id=current_user.id, name=name,
-            original_filename=file.filename or "data.csv",
+            db, user_id=current_user.id, name=normalized_name,
+            original_filename=original_filename,
             temporary_path=partial_path,
-            target_column=target_column, notes=notes,
+            target_column=normalized_target, notes=notes,
+            idempotency_key=canonical_key,
+            request_hash=request_fingerprint,
         )
+    except session_service.UploadIdempotencyConflict:
+        raise HTTPException(
+            status_code=409,
+            detail="The upload retry key is already associated with a different request.",
+        ) from None
+    except session_service.UploadOperationInProgress:
+        raise HTTPException(
+            status_code=503,
+            detail="This upload operation is already being processed. Retry with the same key.",
+        ) from None
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(400, f"Failed to create session: {exc}") from exc
+        raise _session_creation_error(exc) from None
     finally:
         if partial_path is not None:
-            partial_path.unlink(missing_ok=True)
+            try:
+                partial_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Could not remove a partial session upload (error_type=%s)",
+                    type(exc).__name__,
+                )
         await file.close()
     return SessionRead.model_validate(obj)
 
@@ -103,13 +197,19 @@ def create_from_kaggle(
             target_column=payload.target_column, notes=payload.notes,
         )
     except Exception as exc:
-        raise HTTPException(400, f"Failed to create session: {exc}") from exc
+        raise _session_creation_error(exc) from None
     return SessionRead.model_validate(obj)
 
 
 @router.get("", response_model=list[SessionListItem])
-def list_sessions(db: DB, current_user: CurrentUser, limit: int = 50, offset: int = 0) -> list[SessionListItem]:
+def list_sessions(
+    db: DB,
+    current_user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> list[SessionListItem]:
     """List sessions for the current user (newest first)."""
+    session_service.reconcile_session_deletion_storage(db)
     items = crud.list_sessions(db, user_id=current_user.id, limit=limit, offset=offset)
     return [SessionListItem.model_validate(x) for x in items]
 
@@ -139,7 +239,7 @@ def analyze_session_features(
     except (TypeError, ValueError, AttributeError) as exc:
         raise HTTPException(status_code=404, detail="Session not found") from exc
 
-    session = crud.get_session(db, canonical_id)
+    session = crud.get_session_for_update(db, canonical_id)
     if session is None or str(session.user_id) != str(current_user.id):
         raise HTTPException(status_code=404, detail="Session not found")
 
@@ -182,25 +282,70 @@ def analyze_session_features(
             max_features=payload.max_features,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=422,
+            detail="Feature analysis request is invalid for this dataset.",
+        ) from exc
     except Exception as exc:
         logger.warning(
             "Feature analysis failed for an owned session (error_type=%s)",
             type(exc).__name__,
         )
         raise HTTPException(
-            status_code=422,
+            status_code=500,
             detail="Feature analysis could not be completed for this dataset.",
         ) from exc
     return FeatureAnalysisRead.model_validate(result)
 
 
-@router.delete("/{session_id}", status_code=204, response_class=Response)
-def delete_session(session_id: str, db: DB, current_user: CurrentUser) -> Response:
-    """Delete a session (owned by the current user)."""
-    obj = crud.get_session(db, session_id)
-    if obj is None or obj.user_id != current_user.id:
-        raise HTTPException(404, "Session not found")
-        
-    crud.delete_session(db, session_id)
-    return Response(status_code=204)
+@router.patch("/{session_id}", response_model=SessionRead)
+def rename_session(
+    session_id: str,
+    payload: SessionRename,
+    db: DB,
+    current_user: CurrentUser,
+) -> SessionRead:
+    """Rename an owned dataset session without changing its ID or data."""
+    try:
+        session = session_service.rename_owned_session(
+            db,
+            session_id=session_id,
+            user_id=current_user.id,
+            name=payload.name,
+        )
+    except session_service.SessionNotFound as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Dataset name is invalid.") from exc
+    except session_service.SessionMutationUnavailable as exc:
+        raise HTTPException(503, "The dataset name could not be updated safely.") from exc
+    return SessionRead.model_validate(session)
+
+
+@router.delete("/{session_id}", response_model=SessionDeleteResult)
+def delete_session(
+    session_id: str,
+    db: DB,
+    current_user: CurrentUser,
+) -> SessionDeleteResult:
+    """Delete only an owned session without history or active dependencies."""
+    try:
+        cleanup_pending = session_service.delete_owned_session(
+            db,
+            session_id=session_id,
+            user_id=current_user.id,
+        )
+    except session_service.SessionNotFound as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except session_service.SessionMutationConflict as exc:
+        message = (
+            "Dataset deletion is blocked while an operation is active."
+            if str(exc) == "active"
+            else "Dataset deletion is blocked because it has history or saved artifacts."
+        )
+        raise HTTPException(409, message) from exc
+    except session_service.SessionStorageUnsafe as exc:
+        raise HTTPException(409, "Dataset storage could not be verified safely.") from exc
+    except session_service.SessionMutationUnavailable as exc:
+        raise HTTPException(503, "Dataset deletion could not be completed safely.") from exc
+    return SessionDeleteResult(deleted=True, cleanup_pending=cleanup_pending)

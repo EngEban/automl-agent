@@ -5,14 +5,14 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import (
     Artifact, Experiment, Message, Operation, Session, User, ModelVersion,
     AnalysisRun, RunEvent, AnalysisPlan, DatasetSource
 )
-from app.core.run_lifecycle import transition_run_status
+from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, transition_run_status
 
 # ==========================================
 # USER
@@ -40,11 +40,14 @@ def update_user(db: DBSession, user_id: str, **updates) -> Optional[User]:
 # ==========================================
 # SESSION
 # ==========================================
-def create_session(db: DBSession, **kwargs) -> Session:
+def create_session(db: DBSession, *, commit: bool = True, **kwargs) -> Session:
     obj = Session(**kwargs)
     db.add(obj)
     try:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(obj)
         return obj
     except Exception:
@@ -187,7 +190,12 @@ def update_run(
     commit: bool = True,
     **updates,
 ) -> Optional[AnalysisRun]:
-    obj = db.get(AnalysisRun, run_id)
+    obj = db.scalars(
+        select(AnalysisRun)
+        .where(AnalysisRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
     if obj is None:
         return None
     new_status = updates.pop("status", None)
@@ -202,9 +210,9 @@ def update_run(
         setattr(obj, key, value)
     if commit:
         db.commit()
+        db.refresh(obj)
     else:
         db.flush()
-    db.refresh(obj)
     return obj
 
 
@@ -230,15 +238,7 @@ def get_active_run_for_session(
         .where(
             AnalysisRun.session_id == session_id,
             AnalysisRun.requested_by == requested_by,
-            or_(
-                AnalysisRun.status.in_((
-                    "running",
-                    "cancelling",
-                    "awaiting_input",
-                    "awaiting_approval",
-                )),
-                and_(AnalysisRun.status == "queued", AnalysisRun.task_id.is_not(None)),
-            ),
+            AnalysisRun.status.in_(ACTIVE_RUN_STATUSES),
         )
         .order_by(AnalysisRun.created_at.desc(), AnalysisRun.id.desc())
         .limit(1)
@@ -315,6 +315,15 @@ def get_event_for_run(db: DBSession, run_id: str, event_id: str) -> Optional[Run
         RunEvent.run_id == run_id,
     )
     return db.scalars(stmt).first()
+
+
+def get_latest_event_sequence(db: DBSession, run_id: str) -> int:
+    return int(
+        db.scalar(
+            select(func.max(RunEvent.sequence)).where(RunEvent.run_id == run_id)
+        )
+        or 0
+    )
 
 
 def list_events_after(

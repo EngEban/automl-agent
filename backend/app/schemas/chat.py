@@ -6,19 +6,62 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.feature_selection import FeatureSelectionConfig
+from app.schemas.preprocessing import PreprocessingConfig
 
 
 class AnalysisOptions(BaseModel):
-    """Training options currently supported by the shared AutoML backend."""
+    """Validated, structured controls for an Advanced Mode analysis."""
 
     model_config = ConfigDict(extra="forbid")
 
     target_column: str | None = Field(default=None, min_length=1)
     task_type: Literal["classification", "regression"] | None = None
     feature_selection: FeatureSelectionConfig | None = None
+    preprocessing: PreprocessingConfig | None = None
+    model_selection: list[Literal[
+        "LogisticRegression",
+        "LinearRegression",
+        "Ridge",
+        "DecisionTree",
+        "RandomForest",
+        "HistGradientBoosting",
+        "GradientBoosting",
+    ]] | None = Field(default=None, min_length=1, max_length=5)
+    cv_folds: int | None = Field(default=None, ge=2, le=5)
+    cv_scoring: Literal[
+        "Accuracy", "F1_Weighted", "F1_Macro", "R2", "RMSE", "MAE"
+    ] | None = None
+    tuning_enabled: bool | None = None
+    tuning_trials: int | None = Field(default=None, ge=1, le=10)
+
+    @model_validator(mode="after")
+    def validate_tuning_controls(self):
+        if self.tuning_trials is not None and self.tuning_enabled is False:
+            raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
+        if self.task_type == "classification":
+            incompatible_models = {"LinearRegression", "Ridge"}
+            incompatible_metrics = {"R2", "RMSE", "MAE"}
+        elif self.task_type == "regression":
+            incompatible_models = {"LogisticRegression"}
+            incompatible_metrics = {"Accuracy", "F1_Weighted", "F1_Macro"}
+        else:
+            incompatible_models = set()
+            incompatible_metrics = set()
+        if self.model_selection:
+            invalid_models = incompatible_models.intersection(self.model_selection)
+            if invalid_models:
+                raise ValueError(
+                    "Model candidate(s) incompatible with "
+                    f"{self.task_type}: {', '.join(sorted(invalid_models))}."
+                )
+        if self.cv_scoring in incompatible_metrics:
+            raise ValueError(
+                f"cv_scoring '{self.cv_scoring}' is not compatible with {self.task_type}."
+            )
+        return self
 
 
 class ChatRequest(BaseModel):

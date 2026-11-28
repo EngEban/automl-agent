@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import uuid
 from fastapi import APIRouter, Header, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
@@ -8,6 +9,7 @@ from app.api.deps import DB, CurrentUser
 from app.db import crud
 from app.schemas.chat import ChatRequest, MessageRead
 from app.services.run_service import emit_event
+from app.services.account_service import AccountServiceError, lock_active_user
 from app.tasks.agent_tasks import run_agent_task
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,10 @@ async def send_message(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=255),
 ):
     """Enqueue the agent run and return 202 immediately."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     session = crud.get_session_for_update(db, session_id)
     if session is None or session.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
@@ -80,13 +86,15 @@ async def send_message(
         )
 
     try:
+        run_id = str(uuid.uuid4())
         run = crud.create_run(
             db,
+            id=run_id,
             session_id=session_id,
             requested_by=current_user.id,
             status="queued",
             idempotency_key=idempotency_key,
-            task_id=None,
+            task_id=run_id,
             config_json={
                 "message": payload.message,
                 "mode": payload.mode,
@@ -132,9 +140,6 @@ async def send_message(
             message="Analysis run queued.",
             payload={"mode": payload.mode},
         )
-        # Persist the deterministic task ID before dispatch so a fast worker
-        # cannot finish before its Celery identifier is recorded.
-        crud.update_run(db, run.id, task_id=run.id)
         run_agent_task.apply_async(
             args=[
                 run.id,
@@ -149,19 +154,10 @@ async def send_message(
         )
     except Exception:
         logger.exception("Analysis task could not be queued (run_id=%s)", run.id)
-        current = crud.get_run(db, run.id)
-        if current is not None and current.status == "queued":
-            emit_event(
-                db,
-                run.id,
-                "run.failed",
-                step="dispatch",
-                progress=0,
-                message="The analysis could not be queued. Retry the request.",
-                payload={"error_code": "task_dispatch_failed"},
-            )
-            crud.update_session(db, session_id, status="failed")
-        raise HTTPException(status_code=503, detail="The analysis could not be queued") from None
+        raise HTTPException(
+            status_code=503,
+            detail="The run remains queued and can be safely dispatched again.",
+        ) from None
 
     return TaskAcceptedResponse(
         run_id=run.id,

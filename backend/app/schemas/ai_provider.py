@@ -34,8 +34,10 @@ class ProviderProfileCreate(BaseModel):
     @field_validator("credential")
     @classmethod
     def validate_optional_credential(cls, value: SecretStr | None):
-        if value is not None and not value.get_secret_value().strip():
-            raise ValueError("credential must not be blank.")
+        if value is not None:
+            secret = value.get_secret_value()
+            if not secret.strip() or len(secret) > 8192:
+                raise ValueError("credential must contain between 1 and 8192 characters.")
         return value
 
 
@@ -45,10 +47,19 @@ class ProviderProfileUpdate(BaseModel):
     endpoint_url: str | None = Field(default=None, max_length=2048)
     configuration: dict | None = None
 
-    @field_validator("display_name", "model_identifier")
+    @field_validator("display_name", "model_identifier", mode="before")
     @classmethod
     def validate_optional_text(cls, value: str | None, info):
-        return None if value is None else _clean_text(value, info.field_name)
+        if value is None:
+            raise ValueError(f"{info.field_name} must not be null.")
+        return _clean_text(value, info.field_name)
+
+    @field_validator("configuration", mode="before")
+    @classmethod
+    def validate_optional_configuration(cls, value):
+        if value is None:
+            raise ValueError("configuration must not be null.")
+        return value
 
 
 class ProviderCredentialReplace(BaseModel):

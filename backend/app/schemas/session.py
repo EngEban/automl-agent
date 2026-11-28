@@ -12,9 +12,9 @@ from pydantic import BaseModel, Field
 class SessionCreateURL(BaseModel):
     """Create a session from a URL."""
     name: str = Field(..., min_length=1, max_length=255)
-    url: str = Field(..., description="Direct URL to CSV/JSON/Excel")
-    target_column: Optional[str] = None
-    notes: Optional[str] = None
+    url: str = Field(..., min_length=1, max_length=2048, description="Direct URL to CSV/JSON/Excel")
+    target_column: Optional[str] = Field(None, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
 
 
 class SessionRead(BaseModel):
@@ -37,6 +37,7 @@ class SessionListItem(BaseModel):
     """Lightweight session view for list endpoints."""
     id: str
     name: str
+    source_type: str
     status: str
     target_column: Optional[str] = None
     task_type: Optional[str] = None
@@ -45,7 +46,16 @@ class SessionListItem(BaseModel):
     model_config = {"from_attributes": True}
 
 class SessionCreateKaggle(BaseModel):
-    name: str
-    kaggle_ref: str = Field(..., description="Kaggle dataset ID (e.g., 'uciml/iris')")
-    target_column: Optional[str] = None
-    notes: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=255)
+    kaggle_ref: str = Field(..., min_length=1, max_length=2048, description="Kaggle dataset ID or dataset URL")
+    target_column: Optional[str] = Field(None, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class SessionRename(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class SessionDeleteResult(BaseModel):
+    deleted: bool
+    cleanup_pending: bool = False

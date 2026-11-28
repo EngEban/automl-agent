@@ -4,24 +4,34 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Any
+from datetime import date
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import CurrentUser, DB
-from app.core.run_lifecycle import InvalidRunTransition, TERMINAL_RUN_STATUSES
+from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, InvalidRunTransition, TERMINAL_RUN_STATUSES
 from app.db import crud
 from app.db.session import SessionLocal
-from app.schemas.run import AnalysisRunRead, RunEventRead
-from app.services.run_service import emit_event, request_cancellation
+from app.schemas.run import AnalysisRunRead, RunEventRead, RunHistoryPageRead
+from app.services.run_lease import LeaseStoreUnavailable, inspect_execution_lease
+from app.services.run_history import list_run_history as query_run_history
+from app.services.run_service import (
+    emit_event,
+    reconcile_run_task_state,
+    request_cancellation,
+    schedule_queued_dispatch_retry,
+)
+from app.tasks.analyze import analyze_dataset
 from app.tasks.agent_tasks import run_agent_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 _EVENT_PAGE_SIZE = 100
 _SSE_POLL_SECONDS = 0.75
+_MAX_QUEUED_DISPATCH_RETRIES = 3
 
 
 class PlanApprovalRequest(BaseModel):
@@ -52,9 +62,118 @@ def _uuid_cursor(value: str | None) -> str | None:
         raise HTTPException(status_code=400, detail="Invalid event cursor") from None
 
 
+@router.get("", response_model=RunHistoryPageRead)
+def get_run_history(
+    db: DB,
+    current_user: CurrentUser,
+    page: int = Query(default=1, ge=1, le=1_000_000),
+    page_size: int = Query(default=25, ge=1, le=100),
+    status: str | None = Query(default=None, max_length=50),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=100),
+    sort_by: Literal["created_at", "updated_at"] = Query(default="created_at"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+) -> RunHistoryPageRead:
+    """List persisted runs for the current owner using bounded SQL pagination."""
+    if status is not None and status not in ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES:
+        raise HTTPException(status_code=422, detail="Run history filters are invalid.")
+    try:
+        result = query_run_history(
+            db,
+            owner_id=str(current_user.id),
+            page=page,
+            page_size=page_size,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Run history filters are invalid.") from None
+    return RunHistoryPageRead.model_validate(result)
+
+
 @router.get("/{run_id}", response_model=AnalysisRunRead)
 def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
-    return AnalysisRunRead.model_validate(_owned_run(run_id, db, current_user))
+    run = _owned_run(run_id, db, current_user)
+    run = reconcile_run_task_state(db, run.id) or run
+    db.refresh(run)
+    response = AnalysisRunRead.model_validate(run)
+    response.event_sequence = crud.get_latest_event_sequence(db, run.id)
+    return response
+
+
+@router.post("/{run_id}/retry")
+def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
+    """Redeliver a queued run only before any worker execution attempt claimed it."""
+    run = _owned_run(run_id, db, current_user)
+    task_id = run.task_id
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    if run.status != "queued" or not task_id or config.get("_execution_attempt_id"):
+        raise HTTPException(
+            status_code=409,
+            detail="Only a queued run with no claimed execution attempt can be retried.",
+        )
+
+    session = crud.get_session(db, run.session_id)
+    if session is None or str(session.user_id) != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    if config.get("legacy_analysis") is True:
+        if session.source_type not in {"upload", "url"} or not session.source_path:
+            raise HTTPException(status_code=409, detail="The queued analysis source is unavailable.")
+        task = analyze_dataset
+        task_args = [session.source_type, session.source_path, session.target_column]
+    else:
+        message = config.get("message")
+        mode = config.get("mode", "simple")
+        options = config.get("analysis_options", {})
+        if not isinstance(message, str) or not message or not isinstance(options, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="The queued run does not contain a complete retry request.",
+            )
+        task = run_agent_task
+        task_args = [run.id, run.session_id, message, mode, options]
+
+    try:
+        lease_status = inspect_execution_lease(run.id, task_id)
+    except LeaseStoreUnavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="The run execution state is temporarily unavailable.",
+        ) from None
+    if lease_status.state != "missing":
+        raise HTTPException(
+            status_code=409,
+            detail="The run may already have an execution attempt; retry was not scheduled.",
+        )
+
+    retry_number = schedule_queued_dispatch_retry(
+        db,
+        run.id,
+        task_id,
+        max_retries=_MAX_QUEUED_DISPATCH_RETRIES,
+    )
+    if retry_number is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The queued run is no longer eligible for dispatch retry.",
+        )
+
+    try:
+        task.apply_async(args=task_args, task_id=task_id)
+    except Exception:
+        logger.exception("Queued run dispatch retry failed (run_id=%s)", run.id)
+        raise HTTPException(
+            status_code=503,
+            detail="The queued run could not be dispatched. It remains queued for a bounded retry.",
+        ) from None
+
+    return {"run_id": run.id, "status": "queued", "dispatch_retry": retry_number}
 
 
 @router.post("/{run_id}/approve")
@@ -78,7 +197,6 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
 
     crud.update_plan(db, plan.id, approval_status="approved", approved_by=current_user.id)
     try:
-        crud.update_run(db, run_id, status="queued", task_id=task_id)
         emit_event(
             db,
             run_id,
@@ -87,6 +205,7 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
             progress=int(run.progress_percent or 0),
             message="Approved plan queued for execution.",
             payload={"plan_id": plan.id},
+            run_updates={"task_id": task_id},
         )
         run_agent_task.apply_async(
             args=[run_id, session_id, "Execute the approved analysis plan.", mode, options],
@@ -95,7 +214,7 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
     except Exception:
         logger.exception("Approved run could not be queued (run_id=%s)", run_id)
         latest = crud.get_run(db, run_id)
-        if latest is not None and latest.status == "queued":
+        if latest is not None and latest.status in {"queued", "awaiting_approval"}:
             emit_event(
                 db,
                 run_id,
@@ -105,6 +224,10 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
                 message="The approved run could not be queued. Retry from the session.",
                 payload={"error_code": "task_dispatch_failed"},
             )
+            session = crud.get_session(db, latest.session_id)
+            if session is not None and str(session.user_id) == str(current_user.id):
+                session.status = "failed"
+                db.commit()
         raise HTTPException(status_code=503, detail="The approved run could not be queued") from None
 
     return {"run_id": run_id, "status": "queued"}
@@ -122,6 +245,7 @@ def cancel_run(run_id: str, db: DB, current_user: CurrentUser):
     return {
         "run_id": run_id,
         "status": run.status,
+        "event_sequence": crud.get_latest_event_sequence(db, run.id),
         "cancellation_requested": requested,
         "message": (
             "Cancellation is waiting for a safe execution checkpoint."
@@ -166,6 +290,8 @@ def _read_stream_batch(run_id: str, cursor: str | None) -> tuple[list[dict[str, 
         run = crud.get_run(db, run_id)
         if run is None:
             return [], "failed"
+        run = reconcile_run_task_state(db, run_id) or run
+        db.refresh(run)
         events = crud.list_events_after(
             db,
             run_id,

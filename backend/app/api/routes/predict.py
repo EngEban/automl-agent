@@ -11,7 +11,7 @@ from app.db.crud import (
     get_session,
     list_model_versions,
 )
-from app.schemas.predict import PredictRequest, PredictResponse
+from app.schemas.predict import PredictRequest, PredictResponse, PredictSingleRequest
 from app.services import inference_service
 
 logger = logging.getLogger(__name__)
@@ -27,14 +27,15 @@ def _owned_session_or_404(db: DB, session_id: str, user_id: str):
     return session
 
 
-@router.post("/{model_version_id}", response_model=PredictResponse)
-def predict(
+def _predict_records(
     model_version_id: str,
-    payload: PredictRequest,
+    records: list[dict],
     db: DB,
     current_user: CurrentUser,
+    *,
+    strict_schema: bool = False,
 ) -> PredictResponse:
-    """Run batch inference only for a model owned by the authenticated user."""
+    """Run inference only for a model owned by the authenticated user."""
     model_version = get_model_version(db, model_version_id)
     if model_version is None:
         raise HTTPException(status_code=404, detail="Model version not found.")
@@ -50,18 +51,23 @@ def predict(
         # does not reveal whether another user's model identifier is valid.
         raise HTTPException(status_code=404, detail="Model version not found.") from exc
     
-    if len(payload.records) > _MAX_PREDICT_RECORDS:
+    if len(records) > _MAX_PREDICT_RECORDS:
         raise HTTPException(
             status_code=413,
             detail=f"Too many records. Maximum {_MAX_PREDICT_RECORDS} per request.",
         )
 
     try:
-        return inference_service.run_inference(
-            db,
-            model_version_id,
-            payload.records,
-        )
+        if strict_schema:
+            return inference_service.run_inference(
+                db,
+                model_version_id,
+                records,
+                strict_schema=True,
+            )
+        return inference_service.run_inference(db, model_version_id, records)
+    except inference_service.ModelArtifactUnavailable as exc:
+        raise HTTPException(status_code=409, detail="The selected model artifact is unavailable.") from exc
     except inference_service.InvalidPredictionInput as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
@@ -72,6 +78,34 @@ def predict(
             status_code=500,
             detail="Prediction failed due to an internal error.",
         ) from exc
+
+
+@router.post("/{model_version_id}", response_model=PredictResponse)
+def predict(
+    model_version_id: str,
+    payload: PredictRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> PredictResponse:
+    """Compatibility batch endpoint; the Model Playground uses the single-record route."""
+    return _predict_records(model_version_id, payload.records, db, current_user)
+
+
+@router.post("/{model_version_id}/single", response_model=PredictResponse)
+def predict_single(
+    model_version_id: str,
+    payload: PredictSingleRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> PredictResponse:
+    """Predict one record after exact schema and value validation."""
+    return _predict_records(
+        model_version_id,
+        [payload.record],
+        db,
+        current_user,
+        strict_schema=True,
+    )
 
 
 @router.get("/models/{session_id}", response_model=list[dict])

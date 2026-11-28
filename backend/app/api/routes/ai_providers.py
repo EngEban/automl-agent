@@ -221,6 +221,7 @@ async def test_provider_connection(
     except ProviderManagementError as exc:
         _raise_http_error(exc)
 
+    expected_fingerprint = provider_profiles.connection_test_fingerprint(profile)
     outcome = await test_provider_profile(profile)
     try:
         provider_profiles.record_connection_result(
@@ -230,7 +231,11 @@ async def test_provider_connection(
             error_code=None if outcome.status == "connected" else outcome.category,
             capability_status=outcome.capabilities,
             checked_at=outcome.checked_at,
+            expected_fingerprint=expected_fingerprint,
         )
+    except ProviderManagementError as exc:
+        db.rollback()
+        _raise_http_error(exc)
     except Exception:
         db.rollback()
         raise HTTPException(

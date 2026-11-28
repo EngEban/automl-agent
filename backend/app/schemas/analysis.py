@@ -19,6 +19,7 @@ class TaskResponse(BaseModel):
 class TaskStatus(BaseModel):
     task_id: str
     status: str
+    event_sequence: int = 0
     step: Optional[str] = None
     progress: Optional[int] = None
     result: Optional[dict] = None
