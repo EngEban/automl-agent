@@ -5,15 +5,18 @@ import { cn } from "@/lib/utils";
 import { Spinner } from "./spinner";
 
 export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "destructive";
+export type ButtonSize = "compact" | "default" | "large";
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
+  size?: ButtonSize;
   loading?: boolean;
   leadingIcon?: ReactNode;
 }
 
 export function Button({
   variant = "primary",
+  size = "default",
   loading = false,
   disabled,
   leadingIcon,
@@ -24,7 +27,7 @@ export function Button({
   return (
     <button
       {...props}
-      className={cn("button", `button-${variant}`, className)}
+      className={cn("button", `button-${variant}`, `button-size-${size}`, className)}
       disabled={disabled || loading}
       aria-busy={loading || undefined}
     >

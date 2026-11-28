@@ -2,19 +2,33 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Database, FileSearch, FolderKanban, Plus, Search } from "lucide-react";
+import type { FormEvent } from "react";
+import { ArrowUpRight, Database, FileSearch, FolderKanban, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { TextInput } from "@/components/ui/form-controls";
+import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
+import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
+import { deleteDatasetSession, renameDatasetSession } from "@/features/datasets/dataset-api";
+import {
+  DatasetActionGate,
+  datasetDeleteFailureMessage,
+  datasetRenameFailureMessage,
+  filterAndSortSessions,
+  type DatasetSortOrder,
+} from "@/features/datasets/dataset-state";
 import { getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type { SessionDetails, SessionListItem } from "@/types/api";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
+import {
+  isDatasetDetailLoading,
+  selectionAfterCancelledDetailRequest,
+} from "@/lib/api/cancellation-state";
 
 const SESSION_PAGE_SIZE = 50;
 
@@ -30,6 +44,7 @@ interface SessionDetailState {
 }
 
 function datasetErrorMessage(error: unknown, detail = false): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
   if (error instanceof ApiError) {
     if (error.status === 404) return detail
@@ -37,7 +52,7 @@ function datasetErrorMessage(error: unknown, detail = false): string {
       : "Your dataset sessions are unavailable.";
     if (error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
   }
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   return detail ? "Dataset details could not be loaded." : "Your dataset sessions could not be loaded.";
 }
 
@@ -196,11 +211,30 @@ function DatasetsPageContent() {
   const requestGeneration = useRef(0);
   const createdSessions = useRef<SessionListItem[]>([]);
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<DatasetSortOrder>("newest");
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [detailState, setDetailState] = useState<SessionDetailState | null>(null);
   const [detailRetry, setDetailRetry] = useState(0);
+  const [renameTarget, setRenameTarget] = useState<SessionListItem | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameError, setRenameError] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<SessionListItem | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const actionGate = useRef(new DatasetActionGate());
+  const actionController = useRef<AbortController | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      actionController.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!accessToken) return;
@@ -226,6 +260,13 @@ function DatasetsPageContent() {
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setListError("");
+          setErrorOffset(null);
+          setInitialLoading(false);
+          setLoadingMore(false);
+          return;
+        }
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           logout();
           return;
@@ -242,27 +283,35 @@ function DatasetsPageContent() {
     if (!accessToken || !selectedSessionId) return;
     const controller = new AbortController();
     const sessionId = selectedSessionId;
+    let active = true;
     getAgentSession(accessToken, sessionId, controller.signal)
       .then((session) => {
-        if (!controller.signal.aborted) setDetailState({ sessionId, session });
+        if (active && !controller.signal.aborted) setDetailState({ sessionId, session });
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (!active || controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setSelectedSessionId((current) =>
+            selectionAfterCancelledDetailRequest(current, sessionId),
+          );
+          return;
+        }
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           logout();
           return;
         }
         setDetailState({ sessionId, error: datasetErrorMessage(error, true) });
       });
-    return () => controller.abort();
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [accessToken, detailRetry, logout, selectedSessionId]);
 
-  const filteredSessions = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    if (!query) return sessions;
-    return sessions.filter((session) => session.name.toLocaleLowerCase().includes(query)
-      || session.id.toLocaleLowerCase().includes(query));
-  }, [search, sessions]);
+  const filteredSessions = useMemo(
+    () => filterAndSortSessions(sessions, search, sort),
+    [search, sessions, sort],
+  );
 
   const requestPage = useCallback((offset: number) => {
     setListError("");
@@ -295,6 +344,81 @@ function DatasetsPageContent() {
     setHasMore(true);
     setSearch("");
     setUploadNotice(`“${created.name}” was added to your dataset sessions.`);
+    requestPage(0);
+  }
+
+  function beginRename(session: SessionListItem) {
+    setRenameTarget(session);
+    setRenameValue(session.name);
+    setRenameError("");
+  }
+
+  async function submitRename(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!renameTarget || !accessToken || !actionGate.current.tryStart()) return;
+    const normalizedName = renameValue.trim();
+    if (!normalizedName || normalizedName.length > 255 || /[\u0000-\u001f\u007f]/.test(normalizedName)) {
+      setRenameError("Enter a name with 1 to 255 printable characters.");
+      actionGate.current.release();
+      return;
+    }
+    const controller = new AbortController();
+    actionController.current = controller;
+    setActionBusy(true);
+    setRenameError("");
+    try {
+      const updated = await renameDatasetSession(accessToken, renameTarget.id, normalizedName, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
+      setSessions((current) => current.map((session) => session.id === updated.id ? { ...session, ...updated } : session));
+      createdSessions.current = createdSessions.current.map((session) => session.id === updated.id ? { ...session, ...updated } : session);
+      setDetailState((current) => current?.sessionId === updated.id ? { sessionId: updated.id, session: updated } : current);
+      setUploadNotice(`“${renameTarget.name}” was renamed to “${updated.name}”.`);
+      setRenameTarget(null);
+    } catch (error) {
+      if (!mounted.current || isApiCancelled(error)) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      setRenameError(datasetRenameFailureMessage(error));
+    } finally {
+      if (actionController.current === controller) actionController.current = null;
+      actionGate.current.release();
+      if (mounted.current) setActionBusy(false);
+    }
+  }
+
+  function beginDelete(session: SessionListItem) {
+    setDeleteTarget(session);
+    setDeleteError("");
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || !accessToken || !actionGate.current.tryStart()) return;
+    const target = deleteTarget;
+    const controller = new AbortController();
+    actionController.current = controller;
+    setActionBusy(true);
+    setDeleteError("");
+    try {
+      const result = await deleteDatasetSession(accessToken, target.id, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
+      setSessions((current) => current.filter((session) => session.id !== target.id));
+      createdSessions.current = createdSessions.current.filter((session) => session.id !== target.id);
+      if (selectedSessionId === target.id) closeSessionDetails();
+      setDeleteTarget(null);
+      setUploadNotice(result.cleanup_pending
+        ? `“${target.name}” was deleted. Storage cleanup remains pending and will be retried on a later library refresh.`
+        : `“${target.name}” was deleted.`);
+      // Refresh from the first server page so an offset-based next-page request
+      // cannot skip a session after the deletion shifts the result set.
+      requestPage(0);
+    } catch (error) {
+      if (!mounted.current || isApiCancelled(error)) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      setDeleteError(datasetDeleteFailureMessage(error));
+    } finally {
+      if (actionController.current === controller) actionController.current = null;
+      actionGate.current.release();
+      if (mounted.current) setActionBusy(false);
+    }
   }
 
   function openSessionDetails(sessionId: string) {
@@ -313,26 +437,26 @@ function DatasetsPageContent() {
 
   const selectedSession = detailState?.sessionId === selectedSessionId ? detailState.session : undefined;
   const detailError = detailState?.sessionId === selectedSessionId ? detailState.error : undefined;
-  const detailLoading = Boolean(selectedSessionId && !selectedSession && !detailError);
+  const detailLoading = isDatasetDetailLoading(selectedSessionId, detailState);
 
   return (
     <>
       <AppShell
         title="Datasets"
         eyebrow="DATA LIBRARY"
-        description="Browse your uploaded datasets and the sessions connected to your workspace."
+        description="Browse, import, and manage dataset sessions connected to your workspace."
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Datasets" }]}
         activeItem="Datasets"
         homeHref="/workspace"
         statusLabel="Private workspace"
         actions={(
-          <Button onClick={() => { setUploadNotice(""); setUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-            Upload dataset
+          <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
+            Import dataset
           </Button>
         )}
       >
         <div className="datasets-page">
-          {uploadNotice && <Alert tone="success" title="Dataset session created">{uploadNotice}</Alert>}
+          {uploadNotice && <Alert tone="success" title="Dataset library updated">{uploadNotice}</Alert>}
           {listError && (
             <div className="datasets-list-error">
               <Alert tone="error" title="Dataset sessions unavailable">{listError}</Alert>
@@ -343,7 +467,7 @@ function DatasetsPageContent() {
           <Card className="datasets-toolbar-card">
             <div className="datasets-toolbar-copy">
               <span className="datasets-toolbar-icon"><FolderKanban size={17} aria-hidden="true" /></span>
-              <div><strong>Your dataset sessions</strong><span>Newest sessions are listed first.</span></div>
+              <div><strong>Your dataset sessions</strong><span>Search and sort the sessions currently loaded from your account.</span></div>
             </div>
             <div className="datasets-search-wrap">
               <Search size={15} aria-hidden="true" />
@@ -353,9 +477,20 @@ function DatasetsPageContent() {
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
                 placeholder="Search by dataset or session name"
-                hint="Search covers loaded sessions. Load more to include older sessions."
+                hint="Search covers loaded names, IDs, and sources. Load more to include older sessions."
               />
             </div>
+            <SelectField
+              label="Sort loaded sessions"
+              value={sort}
+              onChange={(event) => setSort(event.currentTarget.value as DatasetSortOrder)}
+              options={[
+                { label: "Newest first", value: "newest" },
+                { label: "Oldest first", value: "oldest" },
+                { label: "Name A to Z", value: "name_asc" },
+                { label: "Name Z to A", value: "name_desc" },
+              ]}
+            />
           </Card>
 
           <section className="datasets-list-section" aria-labelledby="datasets-list-heading">
@@ -373,6 +508,7 @@ function DatasetsPageContent() {
                     <thead>
                       <tr>
                         <th scope="col">Dataset / session</th>
+                        <th scope="col">Source</th>
                         <th scope="col">Status</th>
                         <th scope="col">Target</th>
                         <th scope="col">Task type</th>
@@ -387,6 +523,7 @@ function DatasetsPageContent() {
                             <span className="datasets-name" title={session.name}>{session.name}</span>
                             <span className="datasets-session-id" title={session.id}>Session · {session.id}</span>
                           </th>
+                          <td>{session.source_type ?? "unknown"}</td>
                           <td><Badge tone={statusTone(session.status)}>{session.status.replaceAll("_", " ")}</Badge></td>
                           <td>{session.target_column || <span className="datasets-muted">—</span>}</td>
                           <td>{session.task_type || <span className="datasets-muted">—</span>}</td>
@@ -395,6 +532,12 @@ function DatasetsPageContent() {
                             <div className="datasets-row-actions">
                               <Button type="button" variant="outline" leadingIcon={<FileSearch size={13} aria-hidden="true" />} onClick={() => openSessionDetails(session.id)}>
                                 Details
+                              </Button>
+                              <Button type="button" variant="ghost" leadingIcon={<Pencil size={13} aria-hidden="true" />} aria-label={`Rename ${session.name}`} disabled={actionBusy} onClick={() => beginRename(session)}>
+                                Rename
+                              </Button>
+                              <Button type="button" variant="ghost" leadingIcon={<Trash2 size={13} aria-hidden="true" />} aria-label={`Delete ${session.name}`} disabled={actionBusy} onClick={() => beginDelete(session)}>
+                                Delete
                               </Button>
                               <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
                                 Open session
@@ -428,7 +571,7 @@ function DatasetsPageContent() {
                 <EmptyState
                   title="No dataset sessions yet"
                   description="Upload a dataset to create a session. It will appear here without starting an analysis."
-                  action={<Button onClick={() => setUploadOpen(true)} leadingIcon={<Plus size={14} aria-hidden="true" />}>Upload dataset</Button>}
+                  action={<Button onClick={() => setImportDialogOpen(true)} leadingIcon={<Plus size={14} aria-hidden="true" />}>Import dataset</Button>}
                   illustration="/images/automl-agent-illustrations/02-datasets.webp"
                 />
               </Card>
@@ -451,9 +594,20 @@ function DatasetsPageContent() {
         </div>
       </AppShell>
 
-      {uploadOpen && accessToken && (
+      {accessToken && (
+        <DatasetImportDialog
+          open={importDialogOpen}
+          token={accessToken}
+          onClose={() => setImportDialogOpen(false)}
+          onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
+          onCreated={handleSessionCreated}
+          onUnauthorized={logout}
+        />
+      )}
+
+      {accessToken && (
         <UploadDatasetDialog
-          open
+          open={uploadOpen}
           token={accessToken}
           onClose={() => setUploadOpen(false)}
           onCreated={handleSessionCreated}
@@ -471,6 +625,45 @@ function DatasetsPageContent() {
         ) : selectedSession && accessToken ? (
           <DatasetDetails session={selectedSession} token={accessToken} onUnauthorized={logout} />
         ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(renameTarget)}
+        onClose={() => { if (!actionBusy) setRenameTarget(null); }}
+        title={`Rename ${renameTarget?.name ?? "dataset"}`}
+      >
+        <form className="dataset-management-form" onSubmit={submitRename}>
+          <TextInput
+            label="Dataset name"
+            value={renameValue}
+            maxLength={255}
+            disabled={actionBusy}
+            onChange={(event) => setRenameValue(event.currentTarget.value)}
+            hint="Renaming changes the session label only; the imported data and session ID stay the same."
+          />
+          {renameError && <Alert tone="error" title="Rename failed">{renameError}</Alert>}
+          <div className="dataset-management-actions">
+            <Button type="button" variant="ghost" disabled={actionBusy} onClick={() => setRenameTarget(null)}>Cancel</Button>
+            <Button type="submit" loading={actionBusy} disabled={actionBusy}>Save name</Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => { if (!actionBusy) setDeleteTarget(null); }}
+        title={`Delete ${deleteTarget?.name ?? "dataset"}?`}
+      >
+        <div className="dataset-management-form">
+          <p>This removes the dataset session and its stored input. Deletion is blocked if the session has runs, models, messages, operations, saved artifacts, or active work.</p>
+          {deleteError && <Alert tone="error" title="Deletion blocked or unavailable">{deleteError}</Alert>}
+          <div className="dataset-management-actions">
+            <Button type="button" variant="ghost" disabled={actionBusy} onClick={() => setDeleteTarget(null)}>Keep dataset</Button>
+            <Button type="button" className="button-danger" loading={actionBusy} disabled={actionBusy} onClick={() => void confirmDelete()}>
+              Delete dataset
+            </Button>
+          </div>
+        </div>
       </Modal>
     </>
   );

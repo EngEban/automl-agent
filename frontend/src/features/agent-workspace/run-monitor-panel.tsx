@@ -7,25 +7,11 @@ import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { Card, StatusIndicator } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
+import { observedRunStages, runStatusPresentation, type RunStatusTone } from "@/features/agent-workspace/run-monitoring";
 import type { AnalysisRunStatus, RunEventRead } from "@/types/api";
 import type { RunStreamState } from "@/features/agent-workspace/use-run-monitor";
 
-type Tone = "success" | "warning" | "error" | "info" | "neutral";
-
-function runLabel(status: string): { label: string; tone: Tone; description: string } {
-  switch (status) {
-    case "queued": return { label: "Queued", tone: "info", description: "The backend accepted this run and queued it for execution." };
-    case "running": return { label: "Running", tone: "info", description: "The Agent is processing this run." };
-    case "cancelling": return { label: "Cancellation requested", tone: "warning", description: "The backend will stop at a safe execution checkpoint." };
-    case "succeeded": return { label: "Completed", tone: "success", description: "The run completed successfully." };
-    case "partially_completed": return { label: "Partial success", tone: "warning", description: "Some requested work completed. Review the Agent response and activity below." };
-    case "failed": return { label: "Failed", tone: "error", description: "The backend reported that this run failed." };
-    case "cancelled": return { label: "Cancelled", tone: "neutral", description: "The backend confirmed that this run was cancelled." };
-    case "awaiting_input": return { label: "Needs input", tone: "warning", description: "The Agent is waiting for additional input." };
-    case "awaiting_approval": return { label: "Awaiting approval", tone: "warning", description: "This run is waiting for plan approval." };
-    default: return { label: status.replaceAll("_", " "), tone: "neutral", description: "The backend returned this run status." };
-  }
-}
+type Tone = RunStatusTone;
 
 function connectionLabel(state: RunStreamState, terminal: boolean): { label: string; tone: Tone } {
   if (terminal || state === "closed") return { label: "Activity complete", tone: "neutral" };
@@ -41,8 +27,24 @@ function connectionLabel(state: RunStreamState, terminal: boolean): { label: str
 }
 
 function eventTitle(eventType: string): string {
-  return eventType
-    .split(/[._]/)
+  const labels: Record<string, string> = {
+    "run.created": "Run created",
+    "run.queued": "Run queued",
+    "run.started": "Analysis started",
+    "run.awaiting_input": "Input needed",
+    "run.awaiting_approval": "Approval needed",
+    "run.cancellation_requested": "Cancellation requested",
+    "run.succeeded": "Run completed",
+    "run.partially_completed": "Run partially completed",
+    "run.failed": "Run failed",
+    "run.cancelled": "Run cancelled",
+  };
+  return labels[eventType] ?? (eventType.endsWith(".completed") ? "Step completed" : eventType.endsWith(".started") ? "Step started" : "Run activity");
+}
+
+function stageLabel(value: string): string {
+  return value
+    .split(/[._-]/)
     .filter(Boolean)
     .map((word) => `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`)
     .join(" ");
@@ -65,14 +67,33 @@ function formatTimestamp(value: string): string {
 
 function safeMetadata(event: RunEventRead): string[] {
   const items: string[] = [];
-  if (event.payload.success === true) items.push("Tool succeeded");
-  else if (event.payload.success === false) items.push("Tool did not succeed");
-  if (typeof event.payload.agent_status === "string") items.push(`Agent status: ${event.payload.agent_status}`);
-  if (typeof event.payload.analysis_status === "string") items.push(`Analysis: ${event.payload.analysis_status}`);
+  if (event.payload.success === true) items.push("Step completed");
+  else if (event.payload.success === false) items.push("Step did not complete");
+  if (typeof event.payload.agent_status === "string") items.push(`Agent status: ${stageLabel(event.payload.agent_status)}`);
+  if (typeof event.payload.analysis_status === "string") items.push(`Analysis: ${stageLabel(event.payload.analysis_status)}`);
   if (event.payload.mode === "simple" || event.payload.mode === "advanced") items.push(`${event.payload.mode} mode`);
   if (event.payload.operation_still_running === true) items.push("Operation continues in the backend");
-  if (typeof event.payload.error_code === "string") items.push(`Error code: ${event.payload.error_code}`);
+  if (typeof event.payload.error_code === "string") items.push("The backend reported an execution error");
   return items;
+}
+
+function RunStageSummary({ run, events }: { run: AnalysisRunStatus | null; events: RunEventRead[] }) {
+  const stages = observedRunStages(run, events);
+  if (stages.length === 0) return null;
+  return (
+    <section className="run-stage-summary" aria-labelledby="run-stage-summary-title">
+      <div className="run-stage-summary-heading"><span className="section-overline">OBSERVED STAGES</span><h3 id="run-stage-summary-title">Execution progress</h3></div>
+      <ol className="run-stage-list">
+        {stages.map((stage) => (
+          <li className={`run-stage run-stage-${stage.state}`} key={stage.key}>
+            <span className="run-stage-marker" aria-hidden="true" />
+            <div className="run-stage-copy"><strong>{stageLabel(stage.key)}</strong><span>{stage.state === "active" ? "In progress" : stage.state === "completed" ? "Completed" : stage.state === "failed" ? "Failed" : stage.state === "cancelled" ? "Cancelled" : "Waiting"}</span></div>
+            {stage.progressPercent !== null && <span className="run-stage-progress">{stage.progressPercent}%</span>}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
 }
 
 function ActivityTimeline({ events }: { events: RunEventRead[] }) {
@@ -108,7 +129,7 @@ function ActivityTimeline({ events }: { events: RunEventRead[] }) {
                 <strong>{eventTitle(event.event_type)}</strong>
                 <span>#{event.sequence}</span>
               </div>
-              {event.step && <span className="run-event-step">Stage · {event.step}</span>}
+              {event.step && <span className="run-event-step">Stage · {stageLabel(event.step)}</span>}
               {event.message && <p>{event.message}</p>}
               {metadata.length > 0 && <div className="run-event-metadata">{metadata.map((item) => <span key={item}>{item}</span>)}</div>}
               <footer>
@@ -153,7 +174,7 @@ export function RunMonitorPanel({
   onCancel: () => void;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
-  const status = run ? runLabel(run.status) : null;
+  const status = run ? runStatusPresentation(run.status) : null;
   const terminal = run ? ["succeeded", "partially_completed", "failed", "cancelled"].includes(run.status) : false;
   const connection = connectionLabel(streamState, terminal);
   const hasCompletedTraining = Boolean(
@@ -210,6 +231,7 @@ export function RunMonitorPanel({
       {cancelNotice && <div className="run-monitor-alert"><Alert tone="info" title="Cancellation response">{cancelNotice}</Alert></div>}
 
       <div className="run-monitor-body">
+        <RunStageSummary run={run} events={events} />
         <div className="run-timeline-heading">
           <div><span className="section-overline">PERSISTED EVENTS</span><h3>Activity timeline</h3></div>
           <span>{events.length} {events.length === 1 ? "event" : "events"}</span>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import {
   cancelAgentRun,
   getAgentRun,
@@ -9,15 +9,20 @@ import {
 } from "@/features/agent-workspace/agent-api";
 import {
   consumeRunEventStream,
-  isRunEvent,
-  isTerminalRunStatus,
   openRunEventStream,
   readStoredRunId,
   removeStoredRunId,
   saveStoredRunId,
   subscribeStoredRunId,
-  statusFromRunEvent,
 } from "@/features/agent-workspace/run-monitoring";
+import {
+  ACTIVE_RUN_STATUSES,
+  applyRunEventToSnapshot,
+  isRunEvent,
+  isTerminalRunStatus,
+  mergeRunEvents,
+  shouldAcceptRunSnapshot,
+} from "@/features/agent-workspace/run-state";
 import { RunEventStreamError } from "@/features/agent-workspace/run-monitoring";
 import type { RunEventRead } from "@/types/api";
 import type { AnalysisRunStatus } from "@/types/api";
@@ -71,9 +76,9 @@ const MAX_HISTORY_PAGES = 50;
 const MAX_RECONNECTS = 5;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 const CANCELLABLE_STATUSES = new Set(["queued", "running", "awaiting_input", "awaiting_approval"]);
-const ACTIVE_STATUSES = new Set(["queued", "running", "cancelling"]);
 
 function safeMonitorError(error: unknown, area: "status" | "history" | "cancel"): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request timed out. Check the connection and try again.";
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403) return "Your sign-in session expired. Sign in again to continue.";
@@ -85,7 +90,7 @@ function safeMonitorError(error: unknown, area: "status" | "history" | "cancel")
     if (error.status === 401 || error.status === 403) return "Your sign-in session expired. Sign in again to continue.";
     if (error.status === 404) return "Run events are no longer available.";
   }
-  if (error instanceof TypeError) return "The service could not be reached. Check your connection.";
+  if (error instanceof ApiNetworkError) return error.message;
   if (area === "history") return "Saved run activity could not be loaded. Live events will try to recover it.";
   if (area === "cancel") return "The cancellation request could not be completed.";
   return "Run status could not be loaded.";
@@ -128,7 +133,7 @@ async function loadEventPages(
 }
 
 function isAbort(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
+  return isApiCancelled(error) || (error instanceof DOMException && error.name === "AbortError");
 }
 
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -205,7 +210,6 @@ export function useRunMonitor({
         : "",
     );
   const eventsRef = useRef<RunEventRead[]>([]);
-  const eventIdsRef = useRef<Set<string>>(new Set());
   const lastEventIdRef = useRef<string | null>(null);
   const lastSequenceRef = useRef(0);
   const runRef = useRef<AnalysisRunStatus | null>(null);
@@ -217,7 +221,6 @@ export function useRunMonitor({
     activeStreamRef.current?.abort();
     runRef.current = null;
     eventsRef.current = [];
-    eventIdsRef.current = new Set();
     lastEventIdRef.current = null;
     lastSequenceRef.current = 0;
     setManualRun({
@@ -243,44 +246,47 @@ export function useRunMonitor({
     const { runId, sessionId: trackedSessionId } = trackedRun;
 
     eventsRef.current = [];
-    eventIdsRef.current = new Set();
     lastEventIdRef.current = null;
     lastSequenceRef.current = 0;
     runRef.current = null;
 
-    const updateRun = (next: AnalysisRunStatus) => {
-      if (stopped) return;
+    const updateRun = (next: AnalysisRunStatus): boolean => {
+      if (stopped || !shouldAcceptRunSnapshot(runRef.current, next, lastSequenceRef.current)) return false;
       runRef.current = next;
+      lastSequenceRef.current = Math.max(lastSequenceRef.current, next.event_sequence);
       updateMonitor({ run: next });
       if (isTerminalRunStatus(next.status)) {
         activeStreamRef.current?.abort();
         updateMonitor({ streamState: "closed" });
       }
+      return true;
     };
 
     const mergeEvents = (incoming: RunEventRead[]) => {
       if (stopped || incoming.length === 0) return;
-      const merged = new Map(eventsRef.current.map((event) => [event.id, event]));
-      for (const event of incoming) {
-        if (!isRunEvent(event, runId)) continue;
-        if (eventIdsRef.current.has(event.id)) continue;
-        eventIdsRef.current.add(event.id);
-        merged.set(event.id, event);
-      }
-      const ordered = [...merged.values()].sort((left, right) => left.sequence - right.sequence);
+      const ordered = mergeRunEvents(eventsRef.current, incoming, runId);
       eventsRef.current = ordered;
       updateMonitor({ events: ordered });
       const latest = ordered.at(-1);
-      if (latest && latest.sequence > lastSequenceRef.current) {
+      if (latest && latest.sequence >= lastSequenceRef.current) {
         lastSequenceRef.current = latest.sequence;
         lastEventIdRef.current = latest.id;
       }
-      const statusEvent = [...ordered].reverse().find((event) => statusFromRunEvent(event.event_type) !== null);
-      const eventStatus = statusEvent ? statusFromRunEvent(statusEvent.event_type) : null;
-      if (eventStatus && runRef.current && statusEvent && statusEvent.sequence >= lastSequenceRef.current) {
-        updateRun({ ...runRef.current, status: eventStatus });
-      } else if (eventStatus && runRef.current && isTerminalRunStatus(eventStatus)) {
-        updateRun({ ...runRef.current, status: eventStatus });
+      let current = runRef.current;
+      if (current) {
+        for (const event of ordered) {
+          if (event.sequence > current.event_sequence) {
+            current = applyRunEventToSnapshot(current, event);
+          }
+        }
+        if (current !== runRef.current) {
+          runRef.current = current;
+          updateMonitor({ run: current });
+          if (isTerminalRunStatus(current.status)) {
+            activeStreamRef.current?.abort();
+            updateMonitor({ streamState: "closed" });
+          }
+        }
       }
     };
 
@@ -295,10 +301,11 @@ export function useRunMonitor({
     const refreshStatusAfterDisconnect = async () => {
       const snapshot = await getAgentRun(token, runId, lifecycle.signal);
       updateRun(snapshot);
-      if (isTerminalRunStatus(snapshot.status)) {
+      const latest = runRef.current ?? snapshot;
+      if (isTerminalRunStatus(latest.status)) {
         await recoverEventsAfter(lastEventIdRef.current);
       }
-      return snapshot;
+      return latest;
     };
 
     const handleEventFrame = async (frame: { id: string; event: string; data: string }) => {
@@ -314,17 +321,13 @@ export function useRunMonitor({
         throw new RunEventStreamError("The run event type did not match its event data.");
       }
 
-      if (lastSequenceRef.current > 0 && parsed.sequence > lastSequenceRef.current + 1) {
+      if (parsed.sequence > lastSequenceRef.current + 1) {
         updateMonitor({ historyWarning: "A gap in live events was detected. Recovering the missing events from saved history." });
         await recoverEventsAfter(lastEventIdRef.current);
         updateRun(await getAgentRun(token, runId, lifecycle.signal));
         if (lifecycle.signal.aborted || streamController?.signal.aborted) return;
       }
       mergeEvents([parsed]);
-      const status = statusFromRunEvent(parsed.event_type);
-      if (status && runRef.current && parsed.sequence >= lastSequenceRef.current) {
-        updateRun({ ...runRef.current, status });
-      }
     };
 
     const runStream = async (allowTerminalCatchup: boolean) => {
@@ -355,7 +358,11 @@ export function useRunMonitor({
           }
           throw new RunEventStreamError("The event stream ended before the run completed.");
         } catch (error) {
-          if (stopped || lifecycle.signal.aborted || isAbort(error)) return;
+          if (stopped || lifecycle.signal.aborted) return;
+          if (isAbort(error)) {
+            updateMonitor({ isLoading: false, streamState: "idle", monitorError: "" });
+            return;
+          }
           if (runRef.current && isTerminalRunStatus(runRef.current.status)) {
             updateMonitor({ streamState: "closed" });
             return;
@@ -443,6 +450,10 @@ export function useRunMonitor({
           }
         } catch (error) {
           if (stopped) return;
+          if (isApiCancelled(error)) {
+            updateMonitor({ isLoading: false, streamState: "idle", historyWarning: "" });
+            return;
+          }
           if (isUnauthorized(error)) {
             onUnauthorized();
             updateMonitor({
@@ -457,12 +468,7 @@ export function useRunMonitor({
         }
         updateMonitor({ isLoading: false });
 
-        const latestStatusEvent = [...eventsRef.current].reverse()
-          .map((event) => statusFromRunEvent(event.event_type))
-          .find((status): status is string => status !== null);
-        const historyStatus = latestStatusEvent;
-        const statusToUse = historyStatus && eventHistoryComplete ? historyStatus : snapshot.status;
-        if (statusToUse !== snapshot.status) updateRun({ ...snapshot, status: statusToUse });
+        const statusToUse = runRef.current?.status ?? snapshot.status;
         const hasCatchup = historyFailed || !eventHistoryComplete;
         if (!hasCatchup && isTerminalRunStatus(statusToUse)) {
           updateMonitor({ streamState: "closed" });
@@ -471,6 +477,10 @@ export function useRunMonitor({
         await runStream(hasCatchup && isTerminalRunStatus(statusToUse));
       } catch (error) {
         if (stopped || lifecycle.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          updateMonitor({ isLoading: false, streamState: "idle", monitorError: "" });
+          return;
+        }
         if (isUnauthorized(error)) onUnauthorized();
         if (error instanceof ApiError && error.status === 404) {
           removeStoredRunId(ownerId ?? "", trackedSessionId);
@@ -503,9 +513,14 @@ export function useRunMonitor({
     try {
       const response = await cancelAgentRun(token, runId);
       const latest = runRef.current;
-      if (latest?.id === response.run_id) {
+      if (
+        latest?.id === response.run_id
+        && response.event_sequence >= Math.max(latest.event_sequence, lastSequenceRef.current)
+      ) {
         const updated = { ...latest, status: response.status };
+        updated.event_sequence = response.event_sequence;
         runRef.current = updated;
+        lastSequenceRef.current = Math.max(lastSequenceRef.current, updated.event_sequence);
         updateMonitor({ run: updated });
         if (isTerminalRunStatus(updated.status)) {
           activeStreamRef.current?.abort();
@@ -514,6 +529,10 @@ export function useRunMonitor({
       }
       updateMonitor({ cancelNotice: response.message });
     } catch (error) {
+      if (isApiCancelled(error)) {
+        updateMonitor({ cancelNotice: "" });
+        return;
+      }
       if (isUnauthorized(error)) onUnauthorized();
       if (error instanceof ApiError && error.status === 409 && token) {
         try {
@@ -541,7 +560,7 @@ export function useRunMonitor({
   const currentRun = isForCurrentSession ? visibleMonitorState.run : null;
   const currentEvents = isForCurrentSession ? visibleMonitorState.events : [];
   const hasTrackedRun = isForCurrentSession && Boolean(trackedRun);
-  const blocksSubmission = Boolean(hasTrackedRun && (!currentRun || ACTIVE_STATUSES.has(currentRun.status)));
+  const blocksSubmission = Boolean(hasTrackedRun && (!currentRun || ACTIVE_RUN_STATUSES.has(currentRun.status)));
   const canCancel = Boolean(currentRun && CANCELLABLE_STATUSES.has(currentRun.status));
 
   return {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
@@ -8,11 +8,13 @@ import type { ReactNode } from "react";
 import {
   Activity, Boxes, ChartNoAxesCombined, ChevronRight, Command,
   FileBarChart, FolderKanban, LayoutDashboard, Menu, PanelLeftClose,
-  Settings2, Sparkles, X,
+  Monitor, Moon, Settings2, Sparkles, Sun, X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { useAuth } from "@/features/auth/auth-provider";
+import type { ThemePreference } from "@/features/theme/theme-preference";
+import { useTheme } from "@/features/theme/theme-provider";
 
 interface NavigationItem {
   label: string;
@@ -29,8 +31,9 @@ const navigationGroups: Array<{ label: string; items: NavigationItem[] }> = [
   ] },
   { label: "Intelligence", items: [
     { label: "Results", icon: ChartNoAxesCombined, href: "/workspace/results" },
-    { label: "Runs", icon: Activity },
-    { label: "Models", icon: Boxes },
+    { label: "Runs", icon: Activity, href: "/workspace/runs" },
+    { label: "Models", icon: Boxes, href: "/workspace/models" },
+    { label: "Playground", icon: ChartNoAxesCombined, href: "/workspace/playground" },
     { label: "Reports", icon: FileBarChart, href: "/workspace/reports" },
   ] },
 ];
@@ -52,9 +55,9 @@ export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: 
   </Link>;
 }
 
-function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string }) {
+function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null> }) {
   return (
-    <aside className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
+    <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
       <div className="sidebar-brand-row">
         <Link className="sidebar-brand" href={homeHref} onClick={onNavigate} aria-label="AutoML Agent home">
           <BrandMark compact={collapsed} />
@@ -79,7 +82,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
       </nav>
       <div className="sidebar-footer">
         <SidebarNavItem
-          item={{ label: "Settings", icon: Settings2, href: "/workspace/settings/ai-providers", active: activeItem === "Settings" }}
+          item={{ label: "Settings", icon: Settings2, href: "/workspace/settings/account", active: activeItem === "Settings" }}
           collapsed={collapsed}
           onNavigate={onNavigate}
         />
@@ -111,16 +114,53 @@ export function Breadcrumbs({ items }: { items: BreadcrumbItem[] }) {
   );
 }
 
+const themeOptions: Array<{ value: ThemePreference; label: string; icon: typeof Sun }> = [
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: Monitor },
+];
+
+function ThemeSelector() {
+  const { preference, setPreference } = useTheme();
+
+  return (
+    <fieldset className="theme-selector">
+      <legend>Appearance</legend>
+      <div className="theme-options" role="radiogroup" aria-label="Theme preference">
+        {themeOptions.map(({ value, label, icon: Icon }) => (
+          <button
+            key={value}
+            className="theme-option"
+            type="button"
+            role="radio"
+            aria-checked={preference === value}
+            onClick={() => setPreference(value)}
+          >
+            <Icon size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 function UserMenu() {
   const router = useRouter();
   const { isAuthenticated, user, logout } = useAuth();
+  const [logoutError, setLogoutError] = useState("");
   const accountLabel = user?.email ?? "Guest";
   const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
 
-  function handleAccountAction() {
+  async function handleAccountAction() {
     if (isAuthenticated) {
-      logout();
-      router.replace("/login");
+      setLogoutError("");
+      const revoked = await logout();
+      if (revoked) {
+        router.replace("/login");
+      } else {
+        setLogoutError("Logout could not be confirmed. Check your connection and try again.");
+      }
       return;
     }
     router.push("/login");
@@ -135,6 +175,8 @@ function UserMenu() {
       </summary>
       <div className="user-menu-panel">
         <p>{isAuthenticated ? accountLabel : "Sign in to access your workspace."}</p>
+        {logoutError && <p role="alert">{logoutError}</p>}
+        <ThemeSelector />
         <button type="button" onClick={handleAccountAction}>{isAuthenticated ? "Sign out" : "Sign in"}</button>
       </div>
     </details>
@@ -145,16 +187,18 @@ export function Header({
   breadcrumbs,
   mobileOpen,
   onToggleMobileNavigation,
+  mobileMenuButtonRef,
   statusLabel = "Preview environment",
 }: {
   breadcrumbs: BreadcrumbItem[];
   mobileOpen: boolean;
   onToggleMobileNavigation: () => void;
+  mobileMenuButtonRef: RefObject<HTMLButtonElement | null>;
   statusLabel?: string;
 }) {
   return (
     <header className="app-header">
-      <button className="icon-button mobile-menu-button" type="button" aria-label={mobileOpen ? "Close navigation" : "Open navigation"} aria-expanded={mobileOpen} onClick={onToggleMobileNavigation}>
+      <button ref={mobileMenuButtonRef} className="icon-button mobile-menu-button" type="button" aria-label={mobileOpen ? "Close navigation" : "Open navigation"} aria-controls="app-sidebar" aria-expanded={mobileOpen} onClick={onToggleMobileNavigation}>
         {mobileOpen ? <X size={19} /> : <Menu size={19} />}
       </button>
       <div className="header-brand-mobile"><BrandMark compact /></div>
@@ -187,22 +231,59 @@ export function AppShell({
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMobileOpen(false);
+    if (!mobileOpen) return;
+
+    document.body.classList.add("mobile-nav-lock");
+    const sidebar = sidebarRef.current;
+    const returnFocusTarget = mobileMenuButtonRef.current;
+    const focusableSelector = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+    const getFocusableElements = () => sidebar ? Array.from(sidebar.querySelectorAll<HTMLElement>(focusableSelector)).filter((element) => element.offsetParent !== null) : [];
+    getFocusableElements()[0]?.focus();
+
+    const trapFocusAndCloseOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileOpen(false);
+        return;
+      }
+      if (event.key !== "Tab" || !sidebar) return;
+
+      const focusableElements = getFocusableElements();
+      if (focusableElements.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = focusableElements[0];
+      const last = focusableElements[focusableElements.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, []);
+
+    document.addEventListener("keydown", trapFocusAndCloseOnEscape);
+    return () => {
+      document.body.classList.remove("mobile-nav-lock");
+      document.removeEventListener("keydown", trapFocusAndCloseOnEscape);
+      returnFocusTarget?.focus();
+    };
+  }, [mobileOpen]);
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>
       <a className="skip-link" href="#main-content">Skip to content</a>
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation" tabIndex={mobileOpen ? 0 : -1} />
-      <WorkspaceSidebar collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
+      <WorkspaceSidebar sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
       <div className="app-main-column">
-        <Header breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} statusLabel={statusLabel} />
+        <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} statusLabel={statusLabel} />
         <main id="main-content" className="app-page-content" tabIndex={-1}>
           <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />
           <div className="app-content-inner">{children}</div>

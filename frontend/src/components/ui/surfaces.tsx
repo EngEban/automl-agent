@@ -2,8 +2,15 @@ import type { HTMLAttributes, ReactNode } from "react";
 import { Info } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export function Card({ className, ...props }: HTMLAttributes<HTMLElement>) {
-  return <section className={cn("card", className)} {...props} />;
+export type CardVariant = "default" | "subtle" | "interactive";
+
+export interface CardProps extends HTMLAttributes<HTMLElement> {
+  variant?: CardVariant;
+  hover?: boolean;
+}
+
+export function Card({ className, variant = "default", hover = false, ...props }: CardProps) {
+  return <section className={cn("card", variant !== "default" && `card-${variant}`, hover && "card-hover", className)} {...props} />;
 }
 
 export function CardHeader({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
@@ -35,17 +42,41 @@ export function MetricCard({ label, value, detail, icon }: MetricCardProps) {
   );
 }
 
-export type BadgeTone = "neutral" | "blue" | "purple" | "green" | "amber" | "red";
+export type BadgeTone = "neutral" | "info" | "success" | "warning" | "error" | "brand" | "blue" | "purple" | "green" | "amber" | "red";
 
-export function Badge({ children, tone = "neutral" }: { children: ReactNode; tone?: BadgeTone }) {
-  return <span className={cn("badge", `badge-${tone}`)}>{children}</span>;
+export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
+  children: ReactNode;
+  tone?: BadgeTone;
+}
+
+const badgeToneClass: Record<BadgeTone, string> = {
+  neutral: "badge-neutral",
+  info: "badge-info",
+  success: "badge-success",
+  warning: "badge-warning",
+  error: "badge-error",
+  brand: "badge-brand",
+  blue: "badge-info",
+  purple: "badge-brand",
+  green: "badge-success",
+  amber: "badge-warning",
+  red: "badge-error",
+};
+
+export function Badge({ children, tone = "neutral", className, ...props }: BadgeProps) {
+  return <span className={cn("badge", badgeToneClass[tone], className)} {...props}>{children}</span>;
 }
 
 export type StatusTone = "success" | "warning" | "error" | "info" | "neutral";
 
-export function StatusIndicator({ label, tone = "neutral" }: { label: string; tone?: StatusTone }) {
+export interface StatusIndicatorProps extends HTMLAttributes<HTMLSpanElement> {
+  label: string;
+  tone?: StatusTone;
+}
+
+export function StatusIndicator({ label, tone = "neutral", className, ...props }: StatusIndicatorProps) {
   return (
-    <span className={cn("status-indicator", `status-${tone}`)}>
+    <span className={cn("status-indicator", `status-${tone}`, className)} {...props}>
       <span className="status-dot" aria-hidden="true" />
       {label}
     </span>

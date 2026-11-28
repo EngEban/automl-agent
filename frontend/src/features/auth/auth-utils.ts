@@ -1,3 +1,5 @@
+import { ApiNetworkError } from "@/lib/api/errors";
+
 export function safeAuthDestination(candidate: string | null | undefined): string {
   if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//") || candidate.includes("\\")) {
     return "/workspace";
@@ -24,6 +26,10 @@ export function authErrorMessage(error: unknown, action: "login" | "register"): 
 
   if (error instanceof Error && error.name === "ApiError" && "status" in error) {
     const status = (error as Error & { status: number }).status;
+    const detail = "detail" in error ? String((error as Error & { detail: unknown }).detail) : "";
+    if (action === "login" && status === 403 && detail === "This account has been deactivated") {
+      return "This account has been deactivated. Contact support if you need help restoring access.";
+    }
     if (action === "login" && status === 401) return "The email or password is incorrect.";
     if (action === "login" && status === 403) return "Please verify your email before signing in.";
     if (action === "register" && status === 400) return "An account with this email already exists.";
@@ -34,8 +40,8 @@ export function authErrorMessage(error: unknown, action: "login" | "register"): 
       : "We could not create your account. Please check your details and try again.";
   }
 
-  if (error instanceof TypeError) {
-    return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) {
+    return error.message;
   }
 
   return action === "login"

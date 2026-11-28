@@ -1,10 +1,28 @@
 import { apiRequest } from "@/lib/api/client";
-import type { DashboardSession, SessionDetails, SessionListItem } from "@/types/api";
+import type { UploadProgress } from "@/lib/api/upload-transport";
+import type { DashboardSession, DashboardSummary, SessionDetails, SessionListItem } from "@/types/api";
 
 const SESSION_PAGE_SIZE = 50;
 
 export function listRecentSessions(token: string): Promise<SessionListItem[]> {
   return apiRequest<SessionListItem[]>(`/sessions?limit=${SESSION_PAGE_SIZE}&offset=0`, { token });
+}
+
+export function getDashboardSummary(token: string): Promise<DashboardSummary> {
+  return apiRequest<DashboardSummary>("/dashboard/summary?activity_limit=10", { token });
+}
+
+export interface DashboardData {
+  sessions: DashboardSession[];
+  summary: DashboardSummary;
+}
+
+export async function loadDashboard(token: string): Promise<DashboardData> {
+  const [sessions, summary] = await Promise.all([
+    listDashboardSessions(token),
+    getDashboardSummary(token),
+  ]);
+  return { sessions, summary };
 }
 
 export async function listDashboardSessions(token: string): Promise<DashboardSession[]> {
@@ -33,7 +51,14 @@ export async function listDashboardSessions(token: string): Promise<DashboardSes
 
 export function uploadDatasetSession(
   token: string,
-  values: { name: string; file: File; targetColumn: string },
+  values: {
+    name: string;
+    file: File;
+    targetColumn: string;
+    idempotencyKey: string;
+    signal?: AbortSignal;
+    onProgress?: (progress: UploadProgress) => void;
+  },
 ): Promise<SessionDetails> {
   const body = new FormData();
   body.set("name", values.name);
@@ -44,5 +69,9 @@ export function uploadDatasetSession(
     method: "POST",
     token,
     body,
+    signal: values.signal,
+    headers: { "Idempotency-Key": values.idempotencyKey },
+    timeoutMs: 120_000,
+    onUploadProgress: values.onProgress,
   });
 }

@@ -1,10 +1,12 @@
 import { apiDownload, apiRequest } from "@/lib/api/client";
+import { listModelRegistry } from "@/features/models/model-registry-api";
 import type { RegisteredModelVersion, SessionArtifact } from "@/types/api";
 
-export type DownloadableArtifactType = "report" | "notebook" | "cleaned_data";
+export type DownloadableArtifactType = "report" | "report_html" | "notebook" | "cleaned_data";
 
 const artifactDownloadPaths: Record<DownloadableArtifactType, string> = {
   report: "report",
+  report_html: "report-html",
   notebook: "notebook",
   cleaned_data: "cleaned-dataset",
 };
@@ -18,6 +20,37 @@ export function listSessionModelVersions(
     `/predict/models/${encodeURIComponent(sessionId)}`,
     { token, signal },
   );
+}
+
+export async function listRunModelVersions(
+  token: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ models: RegisteredModelVersion[]; hasMore: boolean }> {
+  const page = await listModelRegistry(token, {
+    page: 1,
+    pageSize: 100,
+    search: "",
+    taskType: "",
+    sortBy: "created_at",
+    sortOrder: "desc",
+    runId,
+  }, signal);
+  return {
+    models: page.items.map((item) => ({
+      id: item.id,
+      model_name: item.model_name ?? "Unnamed model",
+      version: item.version,
+      metrics: item.metrics,
+      status: item.lifecycle_status,
+      run_id: item.run_id,
+      experiment_id: item.experiment_id,
+      experiment_name: item.experiment_name,
+      task_type: item.task_type,
+      target_column: item.target_column,
+    })),
+    hasMore: page.has_more,
+  };
 }
 
 export function listSessionArtifacts(
@@ -36,6 +69,6 @@ export function downloadSessionArtifact(
 ): Promise<Blob> {
   return apiDownload(
     `/artifacts/${encodeURIComponent(sessionId)}/${artifactDownloadPaths[artifactType]}`,
-    { token, signal },
+    { token, signal, timeoutMs: 60_000 },
   );
 }

@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { ApiError, ApiTimeoutError, apiRequest } from "@/lib/api/client";
+import { ApiError, ApiNetworkError, ApiTimeoutError, apiRequest, isApiCancelled } from "@/lib/api/client";
 import type { SessionDetails } from "@/types/api";
 
 type TaskType = "classification" | "regression";
@@ -112,9 +112,10 @@ function columnNames(session: SessionDetails): string[] {
 }
 
 function errorMessage(error: unknown): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "Feature analysis timed out. Try again with this dataset later.";
   if (error instanceof ApiError && error.status >= 500) return "The service could not analyze this dataset. Try again shortly.";
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   return error instanceof ApiError ? error.message : "Feature analysis could not be completed.";
 }
 
@@ -320,6 +321,10 @@ export function FeatureExplorationPanel({
       );
       setResult(analysis);
     } catch (requestError) {
+      if (isApiCancelled(requestError)) {
+        setError("");
+        return;
+      }
       if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
         onUnauthorized();
         return;

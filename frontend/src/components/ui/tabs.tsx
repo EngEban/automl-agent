@@ -7,23 +7,30 @@ export interface TabItem {
   id: string;
   label: string;
   content: ReactNode;
+  disabled?: boolean;
 }
 
 export function Tabs({ items, label = "Content sections" }: { items: TabItem[]; label?: string }) {
   const instanceId = useId();
-  const [activeId, setActiveId] = useState(items[0]?.id ?? "");
+  const [activeId, setActiveId] = useState(items.find((item) => !item.disabled)?.id ?? items[0]?.id ?? "");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const activeTab = items.find((item) => item.id === activeId) ?? items[0];
+  const activeTab = items.find((item) => item.id === activeId && !item.disabled) ?? items.find((item) => !item.disabled) ?? items[0];
 
   if (items.length === 0) return null;
 
   function moveFocus(event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    const enabledItems = items.filter((item) => !item.disabled);
+    if (enabledItems.length === 0) return;
+    const currentItem = items[currentIndex];
+    const enabledIndex = Math.max(0, enabledItems.findIndex((item) => item.id === currentItem?.id));
     const direction = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-    if (!direction) return;
+    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? enabledItems.length - 1 : direction ? (enabledIndex + direction + enabledItems.length) % enabledItems.length : -1;
+    if (nextIndex < 0) return;
     event.preventDefault();
-    const nextIndex = (currentIndex + direction + items.length) % items.length;
-    setActiveId(items[nextIndex].id);
-    tabRefs.current[nextIndex]?.focus();
+    const nextItem = enabledItems[nextIndex];
+    const nextItemIndex = items.findIndex((item) => item.id === nextItem.id);
+    setActiveId(nextItem.id);
+    tabRefs.current[nextItemIndex]?.focus();
   }
 
   return (
@@ -37,9 +44,11 @@ export function Tabs({ items, label = "Content sections" }: { items: TabItem[]; 
             id={`${instanceId}-tab-${item.id}`}
             type="button"
             role="tab"
-            aria-selected={activeTab?.id === item.id}
+            aria-selected={activeTab?.id === item.id && !item.disabled}
             aria-controls={`${instanceId}-panel`}
-            tabIndex={activeTab?.id === item.id ? 0 : -1}
+            tabIndex={item.disabled ? -1 : activeTab?.id === item.id ? 0 : -1}
+            disabled={item.disabled}
+            aria-disabled={item.disabled || undefined}
             onClick={() => setActiveId(item.id)}
             onKeyDown={(event) => moveFocus(event, index)}
           >

@@ -14,7 +14,8 @@ import { TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
 import { useAuth } from "@/features/auth/auth-provider";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import { ApiError } from "@/lib/api/client";
+import { providerErrorMessage } from "./provider-error-message";
 import {
   assignProvider,
   clearProviderAssignment,
@@ -86,28 +87,18 @@ function capabilityTone(value: CapabilityState | undefined): "green" | "red" | "
   return "amber";
 }
 
-function errorMessage(error: unknown, secret = ""): string {
-  let message = "The request could not be completed. Please try again.";
-  if (error instanceof ApiTimeoutError) {
-    message = "The request timed out. Check the service connection and try again.";
-  } else if (error instanceof ApiError) {
-    if (error.status === 401) message = "Your sign-in has expired. Sign in again to manage AI providers.";
-    else if (error.status === 403) message = "You do not have permission to manage this provider.";
-    else if (error.status === 409 || error.status === 422) message = error.message;
-    else if (error.status >= 500) message = "The provider service is temporarily unavailable. Please try again.";
-    else message = error.message;
-  } else if (error instanceof TypeError) {
-    message = "We could not reach the API. Check your connection and try again.";
-  }
-  return secret ? message.split(secret).join("[redacted]") : message;
+function sameConfiguration(left: Record<string, number | boolean>, right: Record<string, number | boolean>): boolean {
+  const stableEntries = (value: Record<string, number | boolean>) =>
+    Object.entries(value).sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey));
+  return JSON.stringify(stableEntries(left)) === JSON.stringify(stableEntries(right));
 }
 
 function noticeForError(error: unknown): SettingsNotice {
-  const expired = error instanceof ApiError && error.status === 401;
+  const expired = error instanceof Error && "status" in error && error.status === 401;
   return {
     tone: "error",
     title: expired ? "Sign-in required" : "Could not complete the request",
-    message: errorMessage(error),
+    message: providerErrorMessage(error),
     sessionExpired: expired,
   };
 }
@@ -267,6 +258,12 @@ export function AIProviderSettingsPage() {
   async function saveProfile(draft: ProfileDraft, existingProfile: ProviderProfile | null) {
     if (!accessToken) throw new Error("Sign in again to manage AI providers.");
     const { credential, ...profileFields } = draft;
+    const needsRetest = Boolean(existingProfile && (
+      credential
+      || existingProfile.model_identifier !== profileFields.model_identifier
+      || existingProfile.endpoint_url !== profileFields.endpoint_url
+      || !sameConfiguration(existingProfile.configuration, profileFields.configuration)
+    ));
     try {
       if (existingProfile) {
         const updates: ProviderProfileUpdate = {
@@ -295,7 +292,9 @@ export function AIProviderSettingsPage() {
             tone: "success" as const,
             title: existingProfile ? "Provider profile saved" : "Provider added",
             message: existingProfile
-              ? "The saved profile and Agent assignments now match the backend."
+              ? needsRetest
+                ? "The profile was saved. Existing Agent assignments remain linked and will be usable after the profile passes a new connection test."
+                : "The saved profile and Agent assignments now match the backend."
               : "The provider was added. Test its connection before assigning it to an Agent.",
           }
           : assignmentSyncNotice()),
@@ -387,7 +386,7 @@ export function AIProviderSettingsPage() {
         mergeProfile(updated);
         const refreshed = await refreshCanonicalState(accessToken);
         setNotice(refreshed
-          ? { tone: "success", title: "Credential removed", message: "The credential and Agent assignments were refreshed from the backend." }
+          ? { tone: "success", title: "Credential removed", message: "Existing Agent assignments remain linked. Configure a valid credential and pass a new connection test before using this profile." }
           : assignmentSyncNotice());
       } else {
         await clearProviderAssignment(accessToken, action.role);
@@ -425,6 +424,10 @@ export function AIProviderSettingsPage() {
       actions={<Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={16} />} disabled={!data}>Add provider</Button>}
     >
       <div className="provider-settings-page">
+        <nav className="account-settings-nav" aria-label="Settings sections">
+          <Link href="/workspace/settings/account">Account &amp; security</Link>
+          <Link aria-current="page" href="/workspace/settings/ai-providers">AI providers</Link>
+        </nav>
         {notice && <SessionNotice notice={notice} />}
         {loadNotice && <SessionNotice notice={loadNotice} />}
         {loadNotice && (
@@ -464,6 +467,11 @@ export function AIProviderSettingsPage() {
                     const capabilities = Object.keys(provider?.capabilities ?? profile.capability_status);
                     const testResult = testResults[profile.id];
                     const testing = pendingAction === "test:" + profile.id;
+                    const assignedRoles = assignmentStateStale
+                      ? []
+                      : data.assignments
+                        .filter((assignment) => assignment.profile_id === profile.id)
+                        .map((assignment) => ROLE_LABEL[assignment.agent_role]);
                     return (
                       <Card className="provider-profile-card" key={profile.id}>
                         <div className="provider-profile-head">
@@ -511,6 +519,11 @@ export function AIProviderSettingsPage() {
                             <p>{testResult.message}</p>
                             <small>Category: {testResult.category} · Checked {displayDate(testResult.checked_at)}</small>
                           </div>
+                        )}
+                        {assignedRoles.length > 0 && profile.connection_status !== "connected" && (
+                          <p className="provider-unverified-note" role="status">
+                            Still assigned to {assignedRoles.join(" and ")}, but unavailable until this profile passes a new connection test.
+                          </p>
                         )}
                         <div className="provider-profile-actions">
                           <Button variant="outline" onClick={() => { setNotice(null); setEditor(profile); }} leadingIcon={<Pencil size={14} />} disabled={pendingAction !== null}>Edit</Button>
@@ -664,13 +677,25 @@ export function AIProviderSettingsPage() {
       <Modal open={confirmation !== null} onClose={() => { if (pendingAction !== "confirm") setConfirmation(null); }} title={confirmationTitle ?? "Confirm action"}>
         <div className="provider-confirmation">
           <p>
-            {confirmation?.kind === "delete-profile" && "This removes the provider profile from your account. This action cannot be undone."}
-            {confirmation?.kind === "remove-credential" && "The saved credential will be deleted. The provider will need a new successful connection test before it can be assigned."}
+            {confirmation?.kind === "delete-profile" && (assignmentStateStale
+              ? "Refresh Agent assignments before removing this profile."
+              : data?.assignments.some((assignment) => assignment.profile_id === confirmation.profile.id)
+                ? "This profile is assigned to an Agent. Clear each assignment before removing the profile."
+                : "This removes the provider profile from your account. This action cannot be undone.")}
+            {confirmation?.kind === "remove-credential" && "The saved credential will be deleted. Existing Agent assignments remain linked, but the profile must have a valid credential and pass a new connection test before it can run."}
             {confirmation?.kind === "clear-assignment" && "The selected Agent will no longer have a provider assigned."}
           </p>
           <div className="provider-modal-actions">
             <Button variant="outline" onClick={() => setConfirmation(null)} disabled={pendingAction === "confirm"}>Cancel</Button>
-            <Button variant="destructive" onClick={() => void confirmAction()} loading={pendingAction === "confirm"}>Confirm</Button>
+            <Button
+              variant="destructive"
+              onClick={() => void confirmAction()}
+              loading={pendingAction === "confirm"}
+              disabled={confirmation?.kind === "delete-profile" && (
+                assignmentStateStale
+                || Boolean(data?.assignments.some((assignment) => assignment.profile_id === confirmation.profile.id))
+              )}
+            >Confirm</Button>
           </div>
         </div>
       </Modal>
@@ -760,7 +785,7 @@ function ProviderProfileForm({
       setFormNotice({
         tone: "error",
         title: expired ? "Sign-in required" : "Provider could not be saved",
-        message: errorMessage(error, credential),
+        message: providerErrorMessage(error, credential),
         sessionExpired: expired,
       });
     } finally {

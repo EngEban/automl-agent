@@ -1,5 +1,17 @@
-import { API_BASE_URL } from "@/lib/api/client";
-import type { RunEventRead } from "@/types/api";
+import { API_BASE_URL, refreshApiSession } from "@/lib/api/client";
+export {
+  ACTIVE_RUN_STATUSES,
+  TERMINAL_RUN_STATUSES,
+  applyRunEventToSnapshot,
+  isRunEvent,
+  isTerminalRunStatus,
+  mergeRunEvents,
+  observedRunStages,
+  runStatusPresentation,
+  shouldAcceptRunSnapshot,
+  statusFromRunEvent,
+} from "./run-state";
+export type { ObservedRunStage, RunStageState, RunStatusPresentation, RunStatusTone } from "./run-state";
 
 export interface SseFrame {
   id: string;
@@ -15,7 +27,6 @@ export class RunEventStreamError extends Error {
 }
 
 const MAX_SSE_BUFFER_CHARS = 128 * 1024;
-const TERMINAL_STATUSES = new Set(["succeeded", "partially_completed", "failed", "cancelled"]);
 const RUN_STORAGE_EVENT = "automl-agent:run-storage-change";
 
 export function runStorageKey(ownerId: string, sessionId: string): string {
@@ -74,44 +85,6 @@ export function removeStoredRunId(ownerId: string, sessionId: string): void {
   }
 }
 
-export function isRunEvent(value: unknown, runId: string): value is RunEventRead {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const item = value as Record<string, unknown>;
-  return typeof item.id === "string"
-    && item.run_id === runId
-    && typeof item.sequence === "number"
-    && Number.isInteger(item.sequence)
-    && item.sequence > 0
-    && typeof item.event_type === "string"
-    && (typeof item.step === "string" || item.step === null)
-    && typeof item.progress_percent === "number"
-    && typeof item.payload === "object"
-    && item.payload !== null
-    && !Array.isArray(item.payload)
-    && typeof item.created_at === "string"
-    && (typeof item.message === "string" || item.message === null);
-}
-
-export function statusFromRunEvent(eventType: string): string | null {
-  switch (eventType) {
-    case "run.created":
-    case "run.queued": return "queued";
-    case "run.started": return "running";
-    case "run.awaiting_input": return "awaiting_input";
-    case "run.awaiting_approval": return "awaiting_approval";
-    case "run.cancellation_requested": return "cancelling";
-    case "run.succeeded": return "succeeded";
-    case "run.partially_completed": return "partially_completed";
-    case "run.failed": return "failed";
-    case "run.cancelled": return "cancelled";
-    default: return null;
-  }
-}
-
-export function isTerminalRunStatus(status: string): boolean {
-  return TERMINAL_STATUSES.has(status);
-}
-
 export async function openRunEventStream(
   token: string,
   runId: string,
@@ -129,8 +102,45 @@ export async function openRunEventStream(
     headers,
     cache: "no-store",
     signal,
+    credentials: "include",
   });
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const refreshed = await refreshApiSession();
+      if (refreshed.status === "authenticated") {
+        const retry = await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
+          method: "GET",
+          headers: new Headers({
+            Accept: "text/event-stream",
+            Authorization: `Bearer ${refreshed.access_token}`,
+            ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+          }),
+          cache: "no-store",
+          signal,
+          credentials: "include",
+        });
+        if (!retry.ok) {
+          throw new RunEventStreamError(
+            retry.status === 401 || retry.status === 403
+              ? "Authentication is required to read run events."
+              : retry.status === 404
+                ? "Run events are unavailable."
+                : "The run event stream could not be opened.",
+            retry.status,
+          );
+        }
+        if (!retry.body || !retry.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+          throw new RunEventStreamError("The server did not return a run event stream.");
+        }
+        return retry;
+      }
+      if (refreshed.status === "unavailable") {
+        throw new RunEventStreamError(
+          "Session renewal is temporarily unavailable.",
+          undefined,
+        );
+      }
+    }
     throw new RunEventStreamError(
       response.status === 401 || response.status === 403
         ? "Authentication is required to read run events."

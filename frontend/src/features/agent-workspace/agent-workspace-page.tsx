@@ -19,7 +19,7 @@ import {
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
+import { SelectField } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { ProtectedRoute } from "@/features/auth/protected-route";
 import { useAuth } from "@/features/auth/auth-provider";
@@ -32,20 +32,42 @@ import {
   sendAgentMessage,
 } from "@/features/agent-workspace/agent-api";
 import { AgentMessageList } from "@/features/agent-workspace/agent-message-list";
+import { AnalysisStudioSettings } from "@/features/agent-workspace/analysis-studio-settings";
+import {
+  buildAdvancedAnalysisOptions,
+  buildSimpleAnalysisPrompt,
+  modeFromSearchParams,
+  validatePreprocessingDraft,
+  validateFeatureSelectionDraft,
+  validateTrainingControlsDraft,
+  type AnalysisMode,
+  type AnalysisTaskType,
+  type FeatureSelectionDraft,
+  type PreprocessingDraft,
+  type TrainingControlsDraft,
+} from "@/features/agent-workspace/analysis-studio-state";
 import { RunMonitorPanel } from "@/features/agent-workspace/run-monitor-panel";
 import { useRunMonitor } from "@/features/agent-workspace/use-run-monitor";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
-import type {
-  AgentMessageRead,
-  AnalysisOptions,
-  FeatureSelectionConfig,
-  SessionDetails,
-  SessionListItem,
-} from "@/types/api";
+import { GENERATE_REPORT_PROMPT } from "@/features/reports/report-state";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
+import { messageHistoryFailure } from "@/lib/api/cancellation-state";
+import type { AgentMessageRead, ModelSelection, SessionDetails, SessionListItem } from "@/types/api";
 
 type LoadState = "loading" | "ready" | "error";
 const SESSION_PAGE_SIZE = 50;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_PREPROCESSING: PreprocessingDraft = {
+  numericImputation: "automatic",
+  numericFillValue: "0",
+  numericMissingIndicator: false,
+  categoricalImputation: "automatic",
+  categoricalFillValue: "__MISSING__",
+  categoricalMissingIndicator: false,
+  scaling: "automatic",
+  categoricalUnknownHandling: "automatic",
+  rareThreshold: "",
+  maxCategories: "",
+};
 
 const SUGGESTED_PROMPTS = [
   "Analyze my dataset and summarize its main characteristics.",
@@ -60,6 +82,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat" | "run"): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) {
     return area === "chat"
       ? "We could not confirm whether the request was accepted. Check this conversation before trying again."
@@ -74,7 +97,7 @@ function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat"
       : "The request was not accepted. Please try again.";
     if (error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
   }
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   if (area === "messages") return "Conversation history could not be loaded.";
   if (area === "run") return "Run status could not be refreshed.";
   if (area === "chat") return "Your request could not be sent. Please try again.";
@@ -136,22 +159,30 @@ function AgentWorkspacePageContent() {
   const [messages, setMessages] = useState<AgentMessageRead[]>([]);
   const [messagesState, setMessagesState] = useState<LoadState>("ready");
   const [messagesError, setMessagesError] = useState("");
-  const [mode, setMode] = useState<"simple" | "advanced">("simple");
+  const [mode, setMode] = useState<AnalysisMode>(() => typeof window === "undefined" ? "simple" : modeFromSearchParams(window.location.search));
   const [targetColumn, setTargetColumn] = useState("");
-  const [taskType, setTaskType] = useState<"" | "classification" | "regression">("");
+  const [taskType, setTaskType] = useState<AnalysisTaskType>("");
   const [featureSelectionEnabled, setFeatureSelectionEnabled] = useState(false);
-  const [featureSelectionMethod, setFeatureSelectionMethod] = useState<FeatureSelectionConfig["method"]>("mutual_information");
+  const [featureSelectionMethod, setFeatureSelectionMethod] = useState<FeatureSelectionDraft["method"]>("mutual_information");
   const [featureSelectionTopK, setFeatureSelectionTopK] = useState("20");
   const [featureSelectionMinimum, setFeatureSelectionMinimum] = useState("1");
   const [featureSelectionThreshold, setFeatureSelectionThreshold] = useState("0.95");
   const [featureSelectionTrees, setFeatureSelectionTrees] = useState("50");
+  const [modelSelection, setModelSelection] = useState<ModelSelection[]>([]);
+  const [cvFolds, setCvFolds] = useState("");
+  const [cvScoring, setCvScoring] = useState<TrainingControlsDraft["cvScoring"]>("");
+  const [tuningEnabled, setTuningEnabled] = useState(true);
+  const [tuningTrials, setTuningTrials] = useState("10");
+  const [preprocessing, setPreprocessing] = useState<PreprocessingDraft>(DEFAULT_PREPROCESSING);
   const [draft, setDraft] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [requestError, setRequestError] = useState("");
+  const [preprocessingError, setPreprocessingError] = useState("");
   const [requestNotice, setRequestNotice] = useState("");
   const [uploadOpen, setUploadOpen] = useState(false);
   const messageEndRef = useRef<HTMLDivElement>(null);
   const selectedSessionRef = useRef("");
+  const modeRef = useRef<AnalysisMode>(mode);
   const selectionRevision = useRef(0);
   const sendLock = useRef(false);
   const refreshedRunState = useRef("");
@@ -175,6 +206,13 @@ function AgentWorkspacePageContent() {
         setMessagesError("");
       }
     } catch (error) {
+      if (isApiCancelled(error)) {
+        if (selectedSessionRef.current === sessionId) {
+          setMessagesState("ready");
+          setMessagesError("");
+        }
+        return;
+      }
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
       if (selectedSessionRef.current === sessionId) {
         setMessagesState("error");
@@ -196,13 +234,28 @@ function AgentWorkspacePageContent() {
     setRequestNotice("");
     setTargetColumn("");
     setTaskType("");
+    setFeatureSelectionEnabled(false);
+    setFeatureSelectionMethod("mutual_information");
+    setFeatureSelectionTopK("20");
+    setFeatureSelectionMinimum("1");
+    setFeatureSelectionThreshold("0.95");
+    setFeatureSelectionTrees("50");
+    setModelSelection([]);
+    setCvFolds("");
+    setCvScoring("");
+    setTuningEnabled(true);
+    setTuningTrials("10");
+    setPreprocessing({ ...DEFAULT_PREPROCESSING });
+    setPreprocessingError("");
     setSessionLoading(Boolean(id));
     setMessagesState(id ? "loading" : "ready");
     if (id) {
-      const runQuery = runId ? `&run_id=${encodeURIComponent(runId)}` : "";
-      router.replace(`/workspace/agent?session_id=${encodeURIComponent(id)}${runQuery}`, { scroll: false });
+      const query = new URLSearchParams({ session_id: id });
+      if (runId) query.set("run_id", runId);
+      if (modeRef.current === "advanced") query.set("mode", "advanced");
+      router.replace(`/workspace/agent?${query.toString()}`, { scroll: false });
     }
-    else router.replace("/workspace/agent", { scroll: false });
+    else router.replace(modeRef.current === "advanced" ? "/workspace/agent?mode=advanced" : "/workspace/agent", { scroll: false });
     if (!id) return;
     if (!accessToken) {
       setSessionLoading(false);
@@ -214,6 +267,8 @@ function AgentWorkspacePageContent() {
       const details = knownSession ?? await getAgentSession(accessToken, id);
       if (revision !== selectionRevision.current) return;
       setSession(details);
+      setTargetColumn(details.target_column ?? "");
+      setTaskType(details.task_type === "classification" || details.task_type === "regression" ? details.task_type : "");
       setSessions((current) => [details, ...current.filter((item) => item.id !== details.id)]);
       setSessionLoading(false);
       try {
@@ -223,12 +278,24 @@ function AgentWorkspacePageContent() {
         setMessagesState("ready");
       } catch (error) {
         if (revision !== selectionRevision.current) return;
+        if (isApiCancelled(error)) {
+          setMessagesState("ready");
+          setMessagesError("");
+          return;
+        }
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
         setMessagesState("error");
         setMessagesError(safeErrorMessage(error, "messages"));
       }
     } catch (error) {
       if (revision !== selectionRevision.current) return;
+      if (isApiCancelled(error)) {
+        setSessionError("");
+        setMessagesState("ready");
+        setMessagesError("");
+        setSessionLoading(false);
+        return;
+      }
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
       setSessionError(safeErrorMessage(error, "sessions"));
       setMessagesState("error");
@@ -253,6 +320,7 @@ function AgentWorkspacePageContent() {
         const params = new URLSearchParams(window.location.search);
         const requestedId = params.get("session_id");
         const requestedRunId = params.get("run_id");
+        const requestedIntent = params.get("intent");
         let initialId = requestedId || selectedSessionRef.current || (!requestedRunId ? result[0]?.id : "") || "";
         let verifiedRunId: string | undefined;
 
@@ -273,6 +341,10 @@ function AgentWorkspacePageContent() {
               startRun(run.id, run.session_id);
             } catch (error) {
               if (!active || controller.signal.aborted) return;
+              if (isApiCancelled(error)) {
+                setRequestError("");
+                return;
+              }
               if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
                 logout();
                 return;
@@ -281,10 +353,21 @@ function AgentWorkspacePageContent() {
             }
           }
         }
-        if (initialId) void selectSession(initialId, undefined, verifiedRunId);
+        if (initialId) {
+          void selectSession(initialId, undefined, verifiedRunId);
+          if (requestedIntent === "generate_report") {
+            setDraft((current) => current || GENERATE_REPORT_PROMPT);
+            setRequestNotice("A report request is drafted for this dataset session. Review it and press Send to start generation.");
+          }
+        }
       })
       .catch((error: unknown) => {
         if (!active || controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setSessionsState("ready");
+          setSessionsError("");
+          return;
+        }
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           logout();
           return;
@@ -320,6 +403,7 @@ function AgentWorkspacePageContent() {
       setSessionsHasMore(page.length === SESSION_PAGE_SIZE);
     } catch (error) {
       if (controller.signal.aborted) return;
+      if (isApiCancelled(error)) return;
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
         logout();
         return;
@@ -372,73 +456,93 @@ function AgentWorkspacePageContent() {
       .catch((error: unknown) => {
         if (!active || selectedSessionRef.current !== activeSessionId) return;
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
-        setMessagesState("error");
-        setMessagesError(safeErrorMessage(error, "messages"));
+        const failure = messageHistoryFailure(
+          error,
+          isApiCancelled,
+          (requestError) => safeErrorMessage(requestError, "messages"),
+        );
+        setMessagesState(failure.state);
+        setMessagesError(failure.message);
       });
     return () => { active = false; };
   }, [accessToken, logout, completedRunId, completedRunSessionId, completedRunStatus, session?.id]);
 
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const content = draft.trim();
-    if (!content || !session || !accessToken || messagesState !== "ready" || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+  function updateMode(nextMode: AnalysisMode) {
+    modeRef.current = nextMode;
+    setMode(nextMode);
+    const params = new URLSearchParams(window.location.search);
+    if (nextMode === "advanced") params.set("mode", "advanced");
+    else params.delete("mode");
+    const query = params.toString();
+    router.replace(`/workspace/agent${query ? `?${query}` : ""}`, { scroll: false });
+  }
 
-    const selectedOptions: AnalysisOptions = {};
-    if (mode === "advanced") {
-      if (targetColumn) selectedOptions.target_column = targetColumn;
-      if (taskType) selectedOptions.task_type = taskType;
-      if (featureSelectionEnabled) {
-        const minimum = Number(featureSelectionMinimum);
-        const topK = Number(featureSelectionTopK);
-        const threshold = Number(featureSelectionThreshold);
-        const trees = Number(featureSelectionTrees);
-        const hasTopK = featureSelectionMethod !== "variance_filter";
-        const thresholdValid = featureSelectionMethod === "variance_filter"
-          ? Number.isFinite(threshold) && threshold >= 0 && threshold <= 1_000_000_000_000
-          : featureSelectionMethod === "correlation_filter"
-            ? Number.isFinite(threshold) && threshold >= 0 && threshold <= 1
-            : true;
-        if (!Number.isInteger(minimum) || minimum < 1 || minimum > 300
-          || (hasTopK && (!Number.isInteger(topK) || topK < 1 || topK > 300 || minimum > topK))
-          || !thresholdValid
-          || (featureSelectionMethod === "extra_trees" && (!Number.isInteger(trees) || trees < 10 || trees > 200))) {
-          setRequestError("Review the feature-selection values: use whole feature counts from 1 to 300, keep the minimum at or below the maximum, and use a valid method threshold.");
-          return;
-        }
-        selectedOptions.feature_selection = {
-          method: featureSelectionMethod,
-          min_features: minimum,
-          ...(featureSelectionMethod === "variance_filter" || featureSelectionMethod === "correlation_filter"
-            ? { threshold }
-            : {}),
-          ...(featureSelectionMethod !== "variance_filter"
-            ? { top_k: topK }
-            : {}),
-          ...(featureSelectionMethod === "extra_trees"
-            ? { n_estimators: trees }
-            : {}),
-        };
+  async function submitAnalysis(content: string) {
+    const message = content.trim();
+    if (!message || !session || !accessToken || messagesState !== "ready" || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+
+    const featureSelection: FeatureSelectionDraft = {
+      enabled: featureSelectionEnabled,
+      method: featureSelectionMethod,
+      topK: featureSelectionTopK,
+      minimum: featureSelectionMinimum,
+      threshold: featureSelectionThreshold,
+      trees: featureSelectionTrees,
+    };
+    if (modeRef.current === "advanced") {
+      const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
+      if (featureSelectionError) {
+        setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
+        return;
       }
     }
-
+    const trainingControls: TrainingControlsDraft = {
+      modelSelection,
+      cvFolds,
+      cvScoring,
+      tuningEnabled,
+      tuningTrials,
+    };
+    if (modeRef.current === "advanced") {
+      const nextPreprocessingError = validatePreprocessingDraft(preprocessing);
+      if (nextPreprocessingError) {
+        setPreprocessingError(nextPreprocessingError);
+        setRequestError(`Review the preprocessing settings: ${nextPreprocessingError}`);
+        return;
+      }
+    }
+    setPreprocessingError("");
+    if (modeRef.current === "advanced") {
+      const trainingControlsError = validateTrainingControlsDraft(trainingControls);
+      if (trainingControlsError) {
+        setRequestError(`Review the training controls: ${trainingControlsError}`);
+        return;
+      }
+    }
+    const draftState = { targetColumn, taskType, featureSelection, trainingControls, preprocessing };
+    const selectedOptions = buildAdvancedAnalysisOptions(draftState);
     sendLock.current = true;
     setIsSubmitting(true);
     setRequestError("");
     setRequestNotice("");
     try {
       const response = await sendAgentMessage(accessToken, session.id, {
-        message: content,
-        mode,
-        ...(mode === "advanced" && Object.keys(selectedOptions).length > 0
+        message,
+        mode: modeRef.current,
+        ...(modeRef.current === "advanced" && Object.keys(selectedOptions).length > 0
           ? { analysis_options: selectedOptions }
           : {}),
       });
       if (selectedSessionRef.current === session.id) {
-        setMessages((current) => [...current, optimisticUserMessage(content)]);
+        setMessages((current) => [...current, optimisticUserMessage(message)]);
         setDraft("");
       }
       runMonitor.startRun(response.run_id, session.id);
     } catch (error) {
+      if (isApiCancelled(error)) {
+        setRequestError("");
+        return;
+      }
       const existingRunId = conflictRunId(error);
       if (existingRunId) {
         runMonitor.startRun(existingRunId, session.id);
@@ -454,8 +558,12 @@ function AgentWorkspacePageContent() {
     }
   }
 
+  async function handleSend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await submitAnalysis(draft);
+  }
+
   async function handleCreated(created: SessionDetails) {
-    setUploadOpen(false);
     setSessionsState("ready");
     setSessionsError("");
     await selectSession(created.id, created);
@@ -506,16 +614,16 @@ function AgentWorkspacePageContent() {
             <div className="agent-session-actions">
               {sessionsState === "error" && <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={retrySessions}>Retry sessions</Button>}
               {sessionsHasMore && <Button type="button" variant="ghost" loading={sessionsLoadingMore} disabled={sessionsLoadingMore} onClick={() => { void loadMoreSessions(); }}>{sessionsMoreError ? "Retry older sessions" : "Load older sessions"}</Button>}
-              {selectedSessionId && <Link className="button button-outline" href={`/workspace/reports?session_id=${encodeURIComponent(selectedSessionId)}`}>Reports</Link>}
+              {selectedSessionId && <Link className="button button-outline" href={`/workspace/reports?session_id=${encodeURIComponent(selectedSessionId)}${runMonitor.run?.session_id === selectedSessionId ? `&run_id=${encodeURIComponent(runMonitor.run.id)}` : ""}`}>Session Reports</Link>}
               <Button type="button" variant="outline" disabled={isSubmitting} leadingIcon={<Upload size={14} />} onClick={() => setUploadOpen(true)}>Upload dataset</Button>
             </div>
           </div>
 
           <div className="agent-mode-switch" role="group" aria-label="Agent mode">
-            <button type="button" className={mode === "simple" ? "is-active" : ""} aria-pressed={mode === "simple"} onClick={() => setMode("simple")}>
+            <button type="button" className={mode === "simple" ? "is-active" : ""} aria-pressed={mode === "simple"} onClick={() => updateMode("simple")}>
               <Sparkles size={15} aria-hidden="true" /><span>Simple</span><small>Agent guided</small>
             </button>
-            <button type="button" className={mode === "advanced" ? "is-active" : ""} aria-pressed={mode === "advanced"} onClick={() => setMode("advanced")}>
+            <button type="button" className={mode === "advanced" ? "is-active" : ""} aria-pressed={mode === "advanced"} onClick={() => updateMode("advanced")}>
               <FileText size={15} aria-hidden="true" /><span>Advanced</span><small>Set target and task</small>
             </button>
           </div>
@@ -560,121 +668,47 @@ function AgentWorkspacePageContent() {
                 )}
               </Card>
 
-              {mode === "advanced" && (
-                <Card className="agent-advanced-card">
-                  <div className="agent-advanced-heading"><span className="section-overline">ANALYSIS SETTINGS</span><h2>Advanced options</h2><p>Leave a setting on automatic for the Agent to decide.</p></div>
-                  <SelectField
-                    label="Target column"
-                    hint={session ? "Column names come from this session's dataset metadata." : "Select a dataset first."}
-                    value={targetColumn}
-                    disabled={!session || columns.length === 0}
-                    options={[
-                      { label: "Automatic selection", value: "" },
-                      ...columns.map((column) => ({ label: column, value: column })),
-                    ]}
-                    onChange={(event) => setTargetColumn(event.currentTarget.value)}
-                  />
-                  <SelectField
-                    label="Task type"
-                    hint="Choose classification or regression, or let the Agent infer it."
-                    value={taskType}
-                    disabled={!session}
-                    options={[
-                      { label: "Automatic inference", value: "" },
-                      { label: "Classification", value: "classification" },
-                      { label: "Regression", value: "regression" },
-                    ]}
-                    onChange={(event) => setTaskType(event.currentTarget.value as "" | "classification" | "regression")}
-                  />
-                  <div className="agent-feature-selection-settings">
-                    <Toggle
-                      label="Use feature selection"
-                      description="Off by default; the selected method is learned again inside every training fold."
-                      checked={featureSelectionEnabled}
-                      onCheckedChange={setFeatureSelectionEnabled}
-                      disabled={!session || isSubmitting}
-                    />
-                    {featureSelectionEnabled && (
-                      <>
-                        <SelectField
-                          label="Training selector"
-                          hint="Applied to preprocessed numeric and one-hot encoded features."
-                          value={featureSelectionMethod}
-                          disabled={!session || isSubmitting}
-                          options={[
-                            { label: "Mutual information", value: "mutual_information" },
-                            { label: "ANOVA / F-regression", value: "univariate_test" },
-                            { label: "Correlation filter", value: "correlation_filter" },
-                            { label: "Variance filter", value: "variance_filter" },
-                            { label: "Extra Trees importance", value: "extra_trees" },
-                          ]}
-                          onChange={(event) => {
-                            const method = event.currentTarget.value as FeatureSelectionConfig["method"];
-                            setFeatureSelectionMethod(method);
-                            if (method === "variance_filter") setFeatureSelectionThreshold("0");
-                            if (method === "correlation_filter") setFeatureSelectionThreshold("0.95");
-                          }}
-                        />
-                        {(featureSelectionMethod === "mutual_information" || featureSelectionMethod === "univariate_test" || featureSelectionMethod === "extra_trees" || featureSelectionMethod === "correlation_filter") && (
-                          <TextInput
-                            label="Maximum retained features"
-                            type="number"
-                            min={1}
-                            max={300}
-                            step={1}
-                            value={featureSelectionTopK}
-                            disabled={!session || isSubmitting}
-                            onChange={(event) => setFeatureSelectionTopK(event.currentTarget.value)}
-                          />
-                        )}
-                        <TextInput
-                          label="Minimum retained features"
-                          type="number"
-                          min={1}
-                          max={300}
-                          step={1}
-                          value={featureSelectionMinimum}
-                          disabled={!session || isSubmitting}
-                          onChange={(event) => setFeatureSelectionMinimum(event.currentTarget.value)}
-                        />
-                        {(featureSelectionMethod === "variance_filter" || featureSelectionMethod === "correlation_filter") && (
-                          <TextInput
-                            label={featureSelectionMethod === "variance_filter" ? "Variance threshold" : "Absolute correlation threshold"}
-                            type="number"
-                            min={0}
-                            max={featureSelectionMethod === "variance_filter" ? 1000000000000 : 1}
-                            step="any"
-                            value={featureSelectionThreshold}
-                            disabled={!session || isSubmitting}
-                            onChange={(event) => setFeatureSelectionThreshold(event.currentTarget.value)}
-                          />
-                        )}
-                        {featureSelectionMethod === "extra_trees" && (
-                          <TextInput
-                            label="Extra Trees count"
-                            type="number"
-                            min={10}
-                            max={200}
-                            step={1}
-                            value={featureSelectionTrees}
-                            disabled={!session || isSubmitting}
-                            onChange={(event) => setFeatureSelectionTrees(event.currentTarget.value)}
-                          />
-                        )}
-                        <p className="agent-feature-selection-note">
-                          Preview comparisons are exploratory. Training learns a separate selector in each CV fold; folds can retain different features. The final fitted selector uses training rows only and excludes the holdout. Review the current dataset&apos;s preview in <Link href="/workspace/datasets">Datasets</Link>.
-                        </p>
-                        <p className="agent-feature-selection-summary" aria-live="polite">
-                          Run configuration: {featureSelectionMethod.replaceAll("_", " ")}
-                          {featureSelectionMethod !== "variance_filter" ? ` · up to ${featureSelectionTopK || "20"} features` : ` · threshold ${featureSelectionThreshold || "0"}`}
-                          {` · minimum ${featureSelectionMinimum || "1"}`}
-                          {featureSelectionMethod === "extra_trees" ? ` · ${featureSelectionTrees || "50"} trees` : ""}
-                        </p>
-                      </>
-                    )}
-                  </div>
-                </Card>
-              )}
+              <AnalysisStudioSettings
+                mode={mode}
+                session={session}
+                columns={columns}
+                targetColumn={targetColumn}
+                taskType={taskType}
+                featureSelection={{
+                  enabled: featureSelectionEnabled,
+                  method: featureSelectionMethod,
+                  topK: featureSelectionTopK,
+                  minimum: featureSelectionMinimum,
+                  threshold: featureSelectionThreshold,
+                  trees: featureSelectionTrees,
+                }}
+                trainingControls={{ modelSelection, cvFolds, cvScoring, tuningEnabled, tuningTrials }}
+                preprocessing={preprocessing}
+                preprocessingError={preprocessingError}
+                isSubmitting={isSubmitting}
+                onTargetChange={setTargetColumn}
+                onTaskTypeChange={setTaskType}
+                onFeatureSelectionChange={(change) => {
+                  if (change.enabled !== undefined) setFeatureSelectionEnabled(change.enabled);
+                  if (change.method !== undefined) setFeatureSelectionMethod(change.method);
+                  if (change.topK !== undefined) setFeatureSelectionTopK(change.topK);
+                  if (change.minimum !== undefined) setFeatureSelectionMinimum(change.minimum);
+                  if (change.threshold !== undefined) setFeatureSelectionThreshold(change.threshold);
+                  if (change.trees !== undefined) setFeatureSelectionTrees(change.trees);
+                }}
+                onTrainingControlsChange={(change) => {
+                  if (change.modelSelection !== undefined) setModelSelection(change.modelSelection);
+                  if (change.cvFolds !== undefined) setCvFolds(change.cvFolds);
+                  if (change.cvScoring !== undefined) setCvScoring(change.cvScoring);
+                  if (change.tuningEnabled !== undefined) setTuningEnabled(change.tuningEnabled);
+                  if (change.tuningTrials !== undefined) setTuningTrials(change.tuningTrials);
+                }}
+                onPreprocessingChange={(change) => {
+                  setPreprocessing((current) => ({ ...current, ...change }));
+                  setPreprocessingError("");
+                }}
+                onStart={() => { void submitAnalysis(buildSimpleAnalysisPrompt({ targetColumn, taskType })); }}
+              />
 
               <div className="agent-context-note"><CheckCircle2 size={14} aria-hidden="true" /><span>Requests are sent securely through your authenticated workspace.</span></div>
             </aside>
@@ -772,9 +806,9 @@ function AgentWorkspacePageContent() {
         </div>
       </AppShell>
 
-      {uploadOpen && accessToken && (
+      {accessToken && (
         <UploadDatasetDialog
-          open
+          open={uploadOpen}
           token={accessToken}
           onClose={() => setUploadOpen(false)}
           onCreated={(created) => { void handleCreated(created); }}

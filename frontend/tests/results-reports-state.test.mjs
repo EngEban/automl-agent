@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { evaluationMetricBars, metricPresentation, readEvaluation } from "../src/features/results/results-state.ts";
+import {
+  availableReportFormats,
+  GENERATE_REPORT_PROMPT,
+  hasHtmlSignature,
+  hasPdfSignature,
+  reportGenerationState,
+} from "../src/features/reports/report-state.ts";
+
+test("evaluation keeps zero values, rejects malformed metrics, and distinguishes unavailable data", () => {
+  const evaluation = readEvaluation({
+    evaluation: {
+      available: true,
+      method: "stratified_holdout",
+      test_rows: 0,
+      metrics: { Accuracy: 0, F1_Weighted: 0.81234, broken: "0.5", infinite: Infinity, missing: null },
+    },
+    final_test_metrics: { MAE: 99 },
+  });
+
+  assert.equal(evaluation.available, true);
+  assert.equal(evaluation.testRows, 0);
+  assert.deepEqual(evaluation.metrics, { Accuracy: 0, F1_Weighted: 0.81234 });
+  assert.deepEqual(readEvaluation({ evaluation: { available: true, metrics: { RMSE: NaN } } }), {
+    available: false,
+    method: null,
+    testRows: null,
+    metrics: {},
+  });
+});
+
+test("metric presentation respects the stored task type for classification and regression", () => {
+  assert.deepEqual(metricPresentation("classification", "Accuracy", 0), {
+    showClassificationBar: true,
+    guidance: null,
+  });
+  assert.deepEqual(metricPresentation("regression", "Accuracy", 0.9), {
+    showClassificationBar: false,
+    guidance: "Backend-reported metric",
+  });
+  assert.deepEqual(metricPresentation("regression", "RMSE", 0), {
+    showClassificationBar: false,
+    guidance: "Lower is better",
+  });
+  assert.deepEqual(metricPresentation("regression", "R2", -0.25), {
+    showClassificationBar: false,
+    guidance: "Higher is better",
+  });
+  assert.equal(metricPresentation(null, "Accuracy", 0.5).showClassificationBar, false);
+});
+
+test("metric visualization contains exactly the reported values with stable distinct classification colors", () => {
+  const bars = evaluationMetricBars("classification", {
+    Accuracy: 0,
+    Precision: 0.75,
+    Recall: 1,
+    F1_Weighted: 0.5,
+  });
+
+  assert.deepEqual(bars.map((bar) => bar.name), ["Accuracy", "Precision", "Recall", "F1_Weighted"]);
+  assert.deepEqual(bars.map((bar) => bar.fraction), [0, 0.75, 1, 0.5]);
+  assert.equal(new Set(bars.map((bar) => bar.color)).size, 4);
+  assert.deepEqual(evaluationMetricBars("classification", { Accuracy: 0 }).map((bar) => bar.value), [0]);
+  assert.deepEqual(evaluationMetricBars("classification", {}).map((bar) => bar.value), []);
+});
+
+test("regression metric bars show relative magnitude without inventing a direction", () => {
+  const bars = evaluationMetricBars("regression", { MAE: 2, RMSE: -4, R2: 0.25 });
+  assert.deepEqual(bars.map((bar) => bar.fraction), [0.5, 1, 0.0625]);
+});
+
+test("report formats are allowlisted and report progress follows the latest persisted event", async () => {
+  assert.deepEqual(availableReportFormats(["pdf", "exe", "html", "pdf", null]), ["pdf", "html"]);
+  assert.equal(availableReportFormats("pdf").length, 0);
+  assert.equal(reportGenerationState([
+    { event_type: "report.completed", sequence: 8 },
+    { event_type: "report.started", sequence: 5 },
+  ]), "completed");
+  assert.equal(reportGenerationState([{ event_type: "report.failed", sequence: 3 }]), "failed");
+  assert.equal(reportGenerationState([{ event_type: "training.completed", sequence: 3 }]), null);
+  assert.match(GENERATE_REPORT_PROMPT, /report/i);
+  assert.equal(await hasPdfSignature(new Blob(["%PDF-1.7"])), true);
+  assert.equal(await hasPdfSignature(new Blob(["<html>"])), false);
+  assert.equal(await hasHtmlSignature(new Blob(["\uFEFF  <!doctype html><html>"])), true);
+  assert.equal(await hasHtmlSignature(new Blob(["not a report"])), false);
+});

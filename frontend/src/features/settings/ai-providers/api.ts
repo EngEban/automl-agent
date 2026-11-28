@@ -71,6 +71,7 @@ export function testProviderConnection(
   return apiRequest(`${providerPath}/profiles/${encodeURIComponent(profileId)}/test-connection`, {
     token,
     method: "POST",
+    timeoutMs: 75_000,
   });
 }
 

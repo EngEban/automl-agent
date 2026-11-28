@@ -1,5 +1,9 @@
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
+import { availableReportFormats, hasHtmlSignature, hasPdfSignature } from "@/features/reports/report-state";
+import type { ReportFormat } from "@/features/reports/report-state";
 import type { SessionArtifact, SessionDetails, SessionListItem } from "@/types/api";
+
+export type { ReportFormat } from "@/features/reports/report-state";
 
 export interface ReportRecord {
   artifactId: string;
@@ -7,6 +11,7 @@ export interface ReportRecord {
   sessionName: string;
   sessionStatus: string;
   sessionCreatedAt: string;
+  formats: ReportFormat[];
 }
 
 /**
@@ -32,20 +37,26 @@ export async function getLatestSessionReport(
     sessionName: session.name,
     sessionStatus: session.status,
     sessionCreatedAt: session.created_at,
+    formats: availableReportFormats(report.formats),
   };
 }
 
 export function downloadSessionReport(
   token: string,
   sessionId: string,
+  format: ReportFormat,
   signal?: AbortSignal,
 ) {
   return apiDownloadFile(
-    `/artifacts/${encodeURIComponent(sessionId)}/report`,
-    { token, signal },
+    `/artifacts/${encodeURIComponent(sessionId)}/${format === "pdf" ? "report" : "report-html"}`,
+    { token, signal, timeoutMs: 60_000 },
   );
 }
 
 export async function isPdfFile(blob: Blob): Promise<boolean> {
-  return (await blob.slice(0, 5).text()) === "%PDF-";
+  return hasPdfSignature(blob);
+}
+
+export async function isHtmlFile(blob: Blob): Promise<boolean> {
+  return hasHtmlSignature(blob);
 }

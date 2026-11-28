@@ -8,25 +8,28 @@ import { ArrowUpRight, Database, Plus } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import { useAuth } from "@/features/auth/auth-provider";
-import { listDashboardSessions } from "@/features/dashboard/dashboard-api";
+import { loadDashboard, type DashboardData } from "@/features/dashboard/dashboard-api";
+import { dashboardFailureState, dashboardGreeting, isCurrentDashboardRequest } from "@/features/dashboard/dashboard-state";
 import {
   DashboardMetrics,
   DashboardQuickActions,
   RecentActivity,
   RecentAnalyses,
   RecentDatasets,
+  WeeklyActivityHistogram,
 } from "@/features/dashboard/dashboard-sections";
 import type { DashboardLoadState } from "@/features/dashboard/dashboard-sections";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
-import type { DashboardSession } from "@/types/api";
+import type { DashboardSession, DashboardSummary } from "@/types/api";
 
 function dashboardErrorMessage(error: unknown): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
   if (error instanceof ApiError && error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
-  if (error instanceof ApiError && error.status === 422) return "The session list request was rejected. Please try again.";
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiError && error.status === 422) return "The dashboard request was rejected. Please try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   return "Your dataset sessions could not be loaded. Please try again.";
 }
 
@@ -34,65 +37,99 @@ function DashboardPageContent() {
   const router = useRouter();
   const { accessToken, user, logout } = useAuth();
   const [sessions, setSessions] = useState<DashboardSession[]>([]);
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading");
-  const [sessionsReload, setSessionsReload] = useState(0);
+  const [dashboardReload, setDashboardReload] = useState(0);
   const [loadError, setLoadError] = useState("");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
-  const sessionsRequest = useRef<{ token: string; promise: Promise<DashboardSession[]> } | null>(null);
-  const sessionsLoadLock = useRef(false);
-  const sessionsRevision = useRef(0);
+  const [greeting, setGreeting] = useState("Welcome back");
+  const [dashboardNow, setDashboardNow] = useState<Date | null>(null);
+  const dashboardRequest = useRef<{ token: string; promise: Promise<DashboardData> } | null>(null);
+  const dashboardLoadLock = useRef(false);
+  const dashboardRevision = useRef(0);
+  const uploadNavigationSession = useRef<string | null>(null);
+
+  const refreshGreeting = useCallback(() => {
+    const now = new Date();
+    setGreeting(dashboardGreeting(now.getHours()));
+    setDashboardNow(now);
+  }, []);
+
+  useEffect(() => {
+    const initialRefresh = window.requestAnimationFrame(refreshGreeting);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") refreshGreeting();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", refreshGreeting);
+    return () => {
+      window.cancelAnimationFrame(initialRefresh);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", refreshGreeting);
+    };
+  }, [refreshGreeting]);
 
   useEffect(() => {
     if (!accessToken) return;
     let active = true;
-    const requestRevision = sessionsRevision.current;
-    let request = sessionsRequest.current;
+    const requestRevision = dashboardRevision.current;
+    let request = dashboardRequest.current;
     if (!request || request.token !== accessToken) {
-      request = { token: accessToken, promise: listDashboardSessions(accessToken) };
-      sessionsRequest.current = request;
+      request = { token: accessToken, promise: loadDashboard(accessToken) };
+      dashboardRequest.current = request;
     }
-    sessionsLoadLock.current = true;
+    dashboardLoadLock.current = true;
     request.promise
       .then((result) => {
-        if (!active || requestRevision !== sessionsRevision.current) return;
-        setSessions(result);
+        if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;
+        setSessions(result.sessions);
+        setSummary(result.summary);
         setLoadState("ready");
         setLoadError("");
       })
       .catch((error: unknown) => {
-        if (!active || requestRevision !== sessionsRevision.current) return;
-        if (sessionsRequest.current === request) sessionsRequest.current = null;
+        if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;
+        if (dashboardRequest.current === request) dashboardRequest.current = null;
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           logout();
           return;
         }
-        setLoadError(dashboardErrorMessage(error));
-        setLoadState("error");
+        const failure = dashboardFailureState(error, isApiCancelled, dashboardErrorMessage);
+        setLoadError(failure.message);
+        setLoadState(failure.state);
       })
       .finally(() => {
-        if (active && requestRevision === sessionsRevision.current) sessionsLoadLock.current = false;
+        if (isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) dashboardLoadLock.current = false;
       });
     return () => { active = false; };
-  }, [accessToken, logout, sessionsReload]);
+  }, [accessToken, dashboardReload, logout]);
 
-  const retrySessions = useCallback(() => {
-    if (sessionsLoadLock.current) return;
-    sessionsRevision.current += 1;
-    sessionsRequest.current = null;
+  const retryDashboard = useCallback(() => {
+    if (dashboardLoadLock.current) return;
+    dashboardRevision.current += 1;
+    dashboardRequest.current = null;
     setLoadState("loading");
     setLoadError("");
-    setSessionsReload((current) => current + 1);
+    setDashboardReload((current) => current + 1);
   }, []);
 
   const handleSessionCreated = useCallback((created: DashboardSession) => {
-    sessionsRevision.current += 1;
-    sessionsRequest.current = null;
-    sessionsLoadLock.current = false;
+    dashboardRevision.current += 1;
+    dashboardRequest.current = null;
+    dashboardLoadLock.current = false;
     setSessions((current) => [created, ...current.filter((session) => session.id !== created.id)].slice(0, 50));
-    setLoadState("ready");
+    setLoadState("loading");
     setLoadError("");
-    router.push(`/workspace/agent?session_id=${encodeURIComponent(created.id)}`);
+    setDashboardReload((current) => current + 1);
+    uploadNavigationSession.current = created.id;
+  }, []);
+
+  const closeUploadDialog = useCallback(() => {
+    setUploadOpen(false);
+    const sessionId = uploadNavigationSession.current;
+    uploadNavigationSession.current = null;
+    if (sessionId) router.push(`/workspace/agent?session_id=${encodeURIComponent(sessionId)}`);
   }, [router]);
 
   const welcomeDescription = user?.email
@@ -102,7 +139,7 @@ function DashboardPageContent() {
   return (
     <>
       <AppShell
-        title="Welcome back"
+        title={greeting}
         eyebrow="YOUR WORKSPACE"
         description={welcomeDescription}
         breadcrumbs={[{ label: "Workspace" }, { label: "Overview" }]}
@@ -130,20 +167,21 @@ function DashboardPageContent() {
           {loadError && (
             <div className="dashboard-error-row">
               <Alert tone="error" title="Dashboard data unavailable">{loadError}</Alert>
-              <Button variant="outline" onClick={retrySessions}>Try again</Button>
+              <Button variant="outline" onClick={retryDashboard}>Try again</Button>
             </div>
           )}
 
-          <DashboardMetrics sessionCount={sessions.length} state={loadState} />
+          <DashboardMetrics summary={summary} state={loadState} />
           <DashboardQuickActions onUpload={() => { setUploadNotice(""); setUploadOpen(true); }} />
+          <WeeklyActivityHistogram activity={summary?.activity ?? []} referenceDate={dashboardNow} />
 
           <div className="dashboard-two-column">
             <RecentActivity
-              sessions={sessions}
+              activity={summary?.activity ?? []}
               state={loadState}
               onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
             />
-            <RecentAnalyses />
+            <RecentAnalyses runs={summary?.recent_runs ?? []} state={loadState} />
           </div>
 
           <RecentDatasets
@@ -155,11 +193,11 @@ function DashboardPageContent() {
         </div>
       </AppShell>
 
-      {uploadOpen && accessToken && (
+      {accessToken && (
         <UploadDatasetDialog
-          open
+          open={uploadOpen}
           token={accessToken}
-          onClose={() => setUploadOpen(false)}
+          onClose={closeUploadDialog}
           onCreated={handleSessionCreated}
         />
       )}

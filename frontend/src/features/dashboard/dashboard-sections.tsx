@@ -3,24 +3,35 @@ import { Activity, ArrowRight, Boxes, CheckCircle2, Clock3, FolderKanban, Upload
 import { Button } from "@/components/ui/button";
 import { EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Badge, Card, MetricCard } from "@/components/ui/surfaces";
-import type { DashboardSession } from "@/types/api";
+import type { DashboardActivityItem, DashboardRecentRun, DashboardSession, DashboardSummary } from "@/types/api";
+import { dashboardContentState, dashboardMetricValues, dashboardWeeklyActivity, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
-export type DashboardLoadState = "loading" | "ready" | "error";
+export type { DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
-export function DashboardMetrics({ sessionCount, state }: { sessionCount: number; state: DashboardLoadState }) {
-  const sessionValue = state === "loading" ? "—" : state === "error" ? "Unavailable" : String(sessionCount);
+export function DashboardMetrics({ summary, state }: { summary: DashboardSummary | null; state: DashboardLoadState }) {
+  const metrics = dashboardMetricValues(summary, state);
   const sessionDetail = state === "loading"
-    ? "Loading your recent sessions"
-    : state === "error"
-      ? "Session data could not be loaded"
-      : "Most recent sessions shown";
+    ? "Loading your account totals"
+    : state === "error" || !summary
+      ? "Dashboard statistics could not be loaded"
+      : "Total dataset sessions in your account";
+  const runDetail = state === "loading"
+    ? "Loading run history"
+    : state === "error" || !summary
+      ? "Run totals could not be loaded"
+      : `${summary.runs_active} active · ${summary.runs_failed} failed`;
+  const completedDetail = state === "loading"
+    ? "Loading completed runs"
+    : state === "error" || !summary
+      ? "Run totals could not be loaded"
+      : "Succeeded or partially completed";
 
   return (
     <section className="dashboard-metrics" aria-label="Workspace overview">
-      <MetricCard label="Recent dataset sessions" value={sessionValue} detail={sessionDetail} icon={<FolderKanban size={16} aria-hidden="true" />} />
-      <MetricCard label="Analysis runs" value="—" detail="Run history is not available yet" icon={<Activity size={16} aria-hidden="true" />} />
-      <MetricCard label="Completed runs" value="—" detail="Run totals are not available yet" icon={<CheckCircle2 size={16} aria-hidden="true" />} />
-      <MetricCard label="Registered models" value="—" detail="Model totals are not available yet" icon={<Boxes size={16} aria-hidden="true" />} />
+      <MetricCard label="Dataset sessions" value={metrics.datasets} detail={sessionDetail} icon={<FolderKanban size={16} aria-hidden="true" />} />
+      <MetricCard label="Analysis runs" value={metrics.runs} detail={runDetail} icon={<Activity size={16} aria-hidden="true" />} />
+      <MetricCard label="Completed runs" value={metrics.completed} detail={completedDetail} icon={<CheckCircle2 size={16} aria-hidden="true" />} />
+      <MetricCard label="Registered model versions" value={metrics.models} detail={state === "ready" ? "Saved model versions from your runs" : sessionDetail} icon={<Boxes size={16} aria-hidden="true" />} />
     </section>
   );
 }
@@ -52,25 +63,67 @@ export function DashboardQuickActions({ onUpload }: { onUpload: () => void }) {
   );
 }
 
-export function RecentActivity({ sessions, state, onUpload }: {
-  sessions: DashboardSession[];
+export function WeeklyActivityHistogram({
+  activity,
+  referenceDate,
+}: {
+  activity: DashboardActivityItem[];
+  referenceDate: Date | null;
+}) {
+  const buckets = referenceDate
+    ? dashboardWeeklyActivity(activity, referenceDate)
+    : Array.from({ length: 7 }, (_, index) => ({ key: `pending-${index}`, label: "", value: 0 }));
+  const maximum = Math.max(1, ...buckets.map((bucket) => bucket.value));
+
+  return (
+    <Card className="dashboard-panel dashboard-weekly-panel">
+      <div className="dashboard-panel-heading">
+        <div><span className="section-overline">ACTIVITY RHYTHM</span><h2>Weekly activity</h2></div>
+        <span className="dashboard-count-note">Last 7 days</span>
+      </div>
+      <div className="dashboard-weekly-chart" role="img" aria-label="Activity events for the last seven days">
+        {buckets.map((bucket) => {
+          const height = bucket.value === 0 ? 0 : Math.max(8, Math.round((bucket.value / maximum) * 100));
+          return (
+            <div className="dashboard-weekly-day" key={bucket.key}>
+              <div className="dashboard-weekly-plot">
+                <span className="dashboard-weekly-value">{referenceDate ? bucket.value : "—"}</span>
+                <span className="dashboard-weekly-track" aria-hidden="true">
+                  <span className="dashboard-weekly-bar" style={{ height: `${height}%` }} />
+                </span>
+              </div>
+              <span className="dashboard-weekly-label">{bucket.label || "—"}</span>
+            </div>
+          );
+        })}
+      </div>
+      <p className="dashboard-weekly-note">Counts reflect the recent activity events returned for this workspace.</p>
+    </Card>
+  );
+}
+
+export function RecentActivity({ activity, state, onUpload }: {
+  activity: DashboardActivityItem[];
   state: DashboardLoadState;
   onUpload: () => void;
 }) {
+  const contentState = dashboardContentState(state, activity.length > 0);
   return (
     <Card className="dashboard-panel">
       <div className="dashboard-panel-heading"><div><span className="section-overline">LATEST EVENTS</span><h2>Recent activity</h2></div></div>
-      {state === "loading" ? <ActivitySkeleton /> : state === "error" ? (
+      {contentState === "loading" ? <ActivitySkeleton /> : contentState === "error" ? (
         <EmptyState title="Activity is unavailable" description="Use the dashboard retry action to check your recent sessions again." />
-      ) : sessions.length === 0 ? (
+      ) : contentState === "empty" ? (
         <EmptyState title="No activity yet" description="Create a dataset session to see activity here." action={<Button onClick={onUpload}>Upload a dataset</Button>} />
       ) : (
         <ol className="dashboard-activity-list">
-          {sessions.slice(0, 5).map((session) => (
-            <li key={session.id}>
-              <span className="dashboard-activity-marker"><Clock3 size={14} aria-hidden="true" /></span>
-              <div className="dashboard-activity-copy"><strong>Dataset session created</strong><span>{session.name} · {sessionStatus(session.status).label}</span></div>
-              <time dateTime={session.created_at}>{formatTimestamp(session.created_at)}</time>
+          {activity.slice(0, 10).map((item) => (
+            <li key={`${item.kind}-${item.id}`}>
+              <span className="dashboard-activity-marker">
+                {item.kind === "run" ? <Activity size={14} aria-hidden="true" /> : item.kind === "model" ? <Boxes size={14} aria-hidden="true" /> : <Clock3 size={14} aria-hidden="true" />}
+              </span>
+              <div className="dashboard-activity-copy"><strong>{item.title}</strong><span>{item.detail}</span></div>
+              <time dateTime={item.created_at}>{formatTimestamp(item.created_at)}</time>
             </li>
           ))}
         </ol>
@@ -79,15 +132,29 @@ export function RecentActivity({ sessions, state, onUpload }: {
   );
 }
 
-export function RecentAnalyses() {
+export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; state: DashboardLoadState }) {
+  const contentState = dashboardContentState(state, runs.length > 0);
   return (
     <Card className="dashboard-panel">
       <div className="dashboard-panel-heading"><div><span className="section-overline">RUN HISTORY</span><h2>Recent analyses</h2></div></div>
-      <EmptyState
-        title="Run history is not available yet"
-        description="Your analysis history will appear here when run history becomes available."
-        illustration="/assets/illustrations/workflow.svg"
-      />
+      {contentState === "loading" ? <ActivitySkeleton /> : contentState === "error" ? (
+        <EmptyState title="Run history is unavailable" description="Use the dashboard retry action to check your recent runs again." />
+      ) : contentState === "empty" ? (
+        <EmptyState title="No analyses yet" description="Start an analysis from a dataset session to see it here." illustration="/assets/illustrations/workflow.svg" />
+      ) : (
+        <ol className="dashboard-activity-list">
+          {runs.slice(0, 5).map((run) => {
+            const status = runStatus(run.status);
+            return (
+              <li key={run.id}>
+                <span className="dashboard-activity-marker"><Activity size={14} aria-hidden="true" /></span>
+                <div className="dashboard-activity-copy"><strong>{run.session_name}</strong><span><Badge tone={status.tone}>{status.label}</Badge></span></div>
+                <time dateTime={run.updated_at}>{formatTimestamp(run.updated_at)}</time>
+              </li>
+            );
+          })}
+        </ol>
+      )}
     </Card>
   );
 }
@@ -97,16 +164,17 @@ export function RecentDatasets({ sessions, state, onUpload }: {
   state: DashboardLoadState;
   onUpload: () => void;
 }) {
+  const contentState = dashboardContentState(state, sessions.length > 0);
   return (
     <section id="recent-datasets" className="dashboard-datasets" aria-labelledby="recent-datasets-title">
       <div className="dashboard-section-heading">
         <div><span className="section-overline">YOUR DATA</span><h2 id="recent-datasets-title">Recent dataset sessions</h2></div>
-        {state === "ready" && sessions.length > 0 && <span className="dashboard-count-note">Showing {Math.min(sessions.length, 5)} latest sessions</span>}
+        {contentState === "ready" && sessions.length > 0 && <span className="dashboard-count-note">Showing {Math.min(sessions.length, 5)} latest sessions</span>}
       </div>
       <Card className="dashboard-table-card">
-        {state === "loading" ? <DatasetSkeleton /> : state === "error" ? (
+        {contentState === "loading" ? <DatasetSkeleton /> : contentState === "error" ? (
           <EmptyState title="Datasets are unavailable" description="Use the dashboard retry action to check your sessions again." />
-        ) : sessions.length === 0 ? (
+        ) : contentState === "empty" ? (
           <EmptyState title="No datasets yet" description="Upload a CSV, TSV, JSON, or Excel file to create your first dataset session." action={<Button onClick={onUpload}>Upload a dataset</Button>} />
         ) : (
           <div className="dashboard-table-scroll">
@@ -168,6 +236,21 @@ function sessionStatus(raw: string): { label: string; tone: "neutral" | "blue" |
     return { label: value[0].toUpperCase() + value.slice(1), tone: "blue" };
   }
   return { label: "Status unknown", tone: "neutral" };
+}
+
+function runStatus(raw: string): { label: string; tone: "neutral" | "blue" | "green" | "amber" | "red" } {
+  const labels: Record<string, { label: string; tone: "neutral" | "blue" | "green" | "amber" | "red" }> = {
+    queued: { label: "Queued", tone: "blue" },
+    running: { label: "Running", tone: "blue" },
+    cancelling: { label: "Cancelling", tone: "amber" },
+    awaiting_input: { label: "Awaiting input", tone: "amber" },
+    awaiting_approval: { label: "Awaiting approval", tone: "amber" },
+    succeeded: { label: "Succeeded", tone: "green" },
+    partially_completed: { label: "Partially completed", tone: "amber" },
+    failed: { label: "Failed", tone: "red" },
+    cancelled: { label: "Cancelled", tone: "neutral" },
+  };
+  return labels[raw.toLowerCase()] ?? { label: "Status unknown", tone: "neutral" };
 }
 
 function formatTimestamp(value: string): string {

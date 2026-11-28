@@ -12,13 +12,18 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
 import { useAuth } from "@/features/auth/auth-provider";
 import { getAgentRun, getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
+import { isTerminalRunStatus, shouldAcceptRunSnapshot } from "@/features/agent-workspace/run-state";
 import {
   downloadSessionArtifact,
+  listRunModelVersions,
   listSessionArtifacts,
   listSessionModelVersions,
 } from "@/features/results/results-api";
 import type { DownloadableArtifactType } from "@/features/results/results-api";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import { evaluationMetricBars, metricPresentation, readEvaluation } from "@/features/results/results-state";
+import { availableReportFormats } from "@/features/reports/report-state";
+import { modelVersionDetailHref } from "@/features/models/model-registry-state";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type {
   AnalysisRunStatus,
   RegisteredModelVersion,
@@ -31,7 +36,6 @@ const SESSION_PAGE_SIZE = 50;
 const RESULT_IMAGE = "/images/automl-agent-illustrations/04-results-analytics.webp";
 const EMPTY_MODELS: RegisteredModelVersion[] = [];
 const EMPTY_METRICS: Record<string, unknown> = {};
-const TERMINAL_STATUSES = new Set(["succeeded", "partially_completed", "failed", "cancelled"]);
 const RESULT_READY_STATUSES = new Set(["succeeded", "partially_completed"]);
 const METRIC_DIRECTIONS: Record<string, "higher" | "lower"> = {
   Accuracy: "higher",
@@ -50,6 +54,7 @@ interface ResultData {
   run: AnalysisRunStatus | null;
   runError: string;
   models: RegisteredModelVersion[];
+  modelsTruncated?: boolean;
   modelsError: string;
   artifacts: SessionArtifact[];
   artifactsError: string;
@@ -61,13 +66,6 @@ interface ComparisonRow {
   originalIndex: number;
 }
 
-interface EvaluationData {
-  available: boolean;
-  method: string | null;
-  testRows: number | null;
-  metrics: Record<string, number>;
-}
-
 const DOWNLOADABLE_ARTIFACTS: Record<string, {
   label: string;
   fileName: string;
@@ -75,6 +73,7 @@ const DOWNLOADABLE_ARTIFACTS: Record<string, {
   icon: typeof FileBarChart;
 }> = {
   report: { label: "PDF analysis report", fileName: "analysis-report.pdf", downloadType: "report", icon: FileBarChart },
+  report_html: { label: "HTML analysis report", fileName: "analysis-report.html", downloadType: "report_html", icon: FileBarChart },
   notebook: { label: "Jupyter notebook", fileName: "analysis_pipeline.ipynb", downloadType: "notebook", icon: FileCode2 },
   cleaned_data: { label: "Cleaned dataset", fileName: "cleaned_data.csv", downloadType: "cleaned_data", icon: FileSpreadsheet },
 };
@@ -83,9 +82,10 @@ function selectionKey(sessionId: string | null, runId: string | null, generation
   return JSON.stringify([sessionId ?? "", runId ?? "", generation]);
 }
 
-function agentWorkspaceHref(sessionId: string, runId?: string | null): string {
+function agentWorkspaceHref(sessionId: string, runId?: string | null, intent?: "generate_report"): string {
   const query = new URLSearchParams({ session_id: sessionId });
   if (runId) query.set("run_id", runId);
+  if (intent) query.set("intent", intent);
   return `/workspace/agent?${query.toString()}`;
 }
 
@@ -114,22 +114,8 @@ function readComparisonRows(metrics: Record<string, unknown>): ComparisonRow[] {
   });
 }
 
-function readEvaluation(metrics: Record<string, unknown>): EvaluationData {
-  const evaluation = recordOf(metrics.evaluation);
-  const values = finiteNumbers(evaluation.metrics);
-  const fallback = finiteNumbers(metrics.final_test_metrics);
-  const resultMetrics = Object.keys(values).length > 0 ? values : fallback;
-  return {
-    available: evaluation.available === true && Object.keys(resultMetrics).length > 0,
-    method: typeof evaluation.method === "string" ? evaluation.method : null,
-    testRows: typeof evaluation.test_rows === "number" && Number.isSafeInteger(evaluation.test_rows) && evaluation.test_rows >= 0
-      ? evaluation.test_rows
-      : null,
-    metrics: resultMetrics,
-  };
-}
-
 function safeErrorMessage(error: unknown, resource: "session" | "run" | "models" | "artifacts"): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
   if (error instanceof ApiError) {
     if (error.status === 404) return resource === "run"
@@ -141,7 +127,7 @@ function safeErrorMessage(error: unknown, resource: "session" | "run" | "models"
           : "Registered model results are unavailable for this session.";
     if (error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
   }
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   return resource === "run"
     ? "The selected run could not be verified."
     : resource === "session"
@@ -230,7 +216,7 @@ function RunStatusCard({ run, sessionId, runError }: {
   const tone = run.status === "failed" ? "error" : isReady ? (run.status === "partially_completed" ? "warning" : "success") : "info";
   const message = run.message || (isReady
     ? "The backend marked this run as complete."
-    : TERMINAL_STATUSES.has(run.status)
+      : isTerminalRunStatus(run.status)
       ? "This run did not complete with final results."
       : "Final results are not available until this run reaches a terminal state.");
 
@@ -276,6 +262,9 @@ function ModelDetails({ model, session }: { model: RegisteredModelVersion; sessi
         <div><dt>Registry status</dt><dd><Badge tone={statusTone(model.status)}>{model.status}</Badge></dd></div>
         {session.task_type && <div><dt>Task type</dt><dd>{session.task_type}</dd></div>}
         {session.target_column && <div><dt>Target column</dt><dd>{session.target_column}</dd></div>}
+        {model.experiment_name && <div><dt>Experiment</dt><dd>{model.experiment_name}</dd></div>}
+        {model.experiment_id && <div><dt>Experiment ID</dt><dd><code>{model.experiment_id}</code></dd></div>}
+        {model.run_id && <div><dt>Associated run</dt><dd><code>{model.run_id}</code></dd></div>}
         {selectionMetric && <div><dt>Selection metric</dt><dd>{metricLabel(selectionMetric)}</dd></div>}
         {score !== null && selectionMetric && <div><dt>Cross-validation score</dt><dd>{metricValueLabel(selectionMetric, score)}</dd></div>}
         {evaluation.available && evaluation.testRows !== null && <div><dt>Holdout rows</dt><dd>{evaluation.testRows.toLocaleString()}</dd></div>}
@@ -287,12 +276,13 @@ function ModelDetails({ model, session }: { model: RegisteredModelVersion; sessi
           <ul>{Object.entries(evaluation.metrics).map(([name, value]) => <li key={name}><span>{metricLabel(name)}</span><strong>{metricValueLabel(name, value)}</strong></li>)}</ul>
         </div>
       )}
-      <p className="results-detail-note">The model registry response does not include hyperparameters, model file paths, or a run identifier.</p>
+      <p className="results-detail-note">Registry details include the stored training configuration and hyperparameters when available. Artifact paths are never exposed.</p>
+      <Link className="button button-outline" href={modelVersionDetailHref(model.id)}>Open full registry details <ArrowUpRight size={14} aria-hidden="true" /></Link>
     </div>
   );
 }
 
-function EvaluationSection({ taskType, evaluation }: { taskType: string | null; evaluation: EvaluationData }) {
+function EvaluationSection({ taskType, evaluation }: { taskType: string | null; evaluation: ReturnType<typeof readEvaluation> }) {
   if (!evaluation.available) {
     return (
       <Card className="results-section-card">
@@ -304,6 +294,7 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
 
   const classification = taskType === "classification";
   const regression = taskType === "regression";
+  const metricBars = evaluationMetricBars(taskType, evaluation.metrics);
   return (
     <Card className="results-section-card">
       <div className="results-section-heading">
@@ -315,19 +306,30 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
       </div>
       <ul className="results-metric-grid">
         {Object.entries(evaluation.metrics).map(([name, value]) => {
-          const showClassificationBar = classification
-            && ["Accuracy", "F1_Weighted", "F1_Macro"].includes(name)
-            && value >= 0 && value <= 1;
+          const presentation = metricPresentation(taskType, name, value);
           return (
             <li className="results-metric-card" key={name}>
               <span>{metricLabel(name)}</span>
               <strong>{metricValueLabel(name, value)}</strong>
-              {showClassificationBar && <progress max={1} value={value} aria-label={`${metricLabel(name)} ${metricValueLabel(name, value)}`} />}
-              {regression && <small>{["MAE", "MSE", "RMSE"].includes(name) ? "Lower is better" : name === "R2" ? "Higher is better" : "Backend-reported metric"}</small>}
+              {presentation.guidance && <small>{presentation.guidance}</small>}
             </li>
           );
         })}
       </ul>
+      <ul className="results-metric-chart" aria-label="Evaluation metric visualization">
+        {metricBars.map((metric) => (
+          <li className={`results-metric-chart-item results-metric-chart-${metric.color}`} key={metric.name}>
+            <div className="results-metric-chart-track" aria-hidden="true">
+              <span className="results-metric-chart-bar" style={{ height: `${metric.fraction * 100}%` }} />
+            </div>
+            <div className="results-metric-chart-label">
+              <span>{metricLabel(metric.name)}</span>
+              <strong>{metricValueLabel(metric.name, metric.value)}</strong>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {metricBars.length > 0 && !classification && <p className="results-evaluation-note results-chart-note">Bar length shows relative magnitude only; metric direction is shown on each metric card.</p>}
       {classification && <p className="results-evaluation-note">The backend returns aggregate classification metrics here. Confusion-matrix values and per-class reports are not included in this API response.</p>}
       {regression && <p className="results-evaluation-note">The backend returns aggregate regression metrics here. Actual-versus-predicted samples and residual values are not included in this API response.</p>}
       {!classification && !regression && <p className="results-evaluation-note">Task-specific charts are hidden because the session does not identify a classification or regression task.</p>}
@@ -465,6 +467,12 @@ export function ResultsPage({
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setSessionsError("");
+          setSessionsLoading(false);
+          setSessionsLoadingMore(false);
+          return;
+        }
         if (isAuthorizationError(error)) {
           logout();
           return;
@@ -501,6 +509,20 @@ export function ResultsPage({
           }
         } catch (error) {
           if (controller.signal.aborted) return;
+          if (isApiCancelled(error)) {
+            if (active) setResultData({
+              key: selectionKey(requestedSessionId, requestedRunId, reloadGeneration),
+              session: null,
+              sessionError: "",
+              run: null,
+              runError: "",
+              models: [],
+              modelsError: "",
+              artifacts: [],
+              artifactsError: "",
+            });
+            return;
+          }
           if (isAuthorizationError(error)) {
             logout();
             return;
@@ -531,6 +553,20 @@ export function ResultsPage({
         session = await getAgentSession(token, sessionId, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          if (active) setResultData({
+            key: selectionKey(sessionId, requestedRunId, reloadGeneration),
+            session: null,
+            sessionError: "",
+            run,
+            runError: "",
+            models: [],
+            modelsError: "",
+            artifacts: [],
+            artifactsError: "",
+          });
+          return;
+        }
         if (isAuthorizationError(error)) {
           logout();
           return;
@@ -551,7 +587,9 @@ export function ResultsPage({
       }
 
       const [modelsResult, artifactsResult] = await Promise.allSettled([
-        listSessionModelVersions(token, sessionId, controller.signal),
+        requestedRunId
+          ? listRunModelVersions(token, requestedRunId, controller.signal)
+          : listSessionModelVersions(token, sessionId, controller.signal),
         listSessionArtifacts(token, sessionId, controller.signal),
       ]);
       if (!active || controller.signal.aborted) return;
@@ -564,7 +602,9 @@ export function ResultsPage({
         return;
       }
 
-      const models = modelsResult.status === "fulfilled" && Array.isArray(modelsResult.value) ? modelsResult.value : [];
+      const modelResponse = modelsResult.status === "fulfilled" ? modelsResult.value : [];
+      const models = Array.isArray(modelResponse) ? modelResponse : modelResponse.models;
+      const modelsTruncated = !Array.isArray(modelResponse) && modelResponse.hasMore;
       const artifacts = artifactsResult.status === "fulfilled" && Array.isArray(artifactsResult.value) ? artifactsResult.value : [];
       const finalKey = selectionKey(sessionId, requestedRunId, reloadGeneration);
       setResultData({
@@ -574,6 +614,7 @@ export function ResultsPage({
         run,
         runError,
         models,
+        modelsTruncated,
         modelsError: modelsResult.status === "rejected" ? safeErrorMessage(modelsResult.reason, "models") : "",
         artifacts,
         artifactsError: artifactsResult.status === "rejected" ? safeErrorMessage(artifactsResult.reason, "artifacts") : "",
@@ -592,6 +633,54 @@ export function ResultsPage({
   }, [accessToken, currentRequestKey, logout, reloadGeneration, replaceResultsUrl, resultData?.key, selectedRunId, selectedSessionId, selectionErrorMessage]);
 
   const visibleData = resultData?.key === currentRequestKey ? resultData : null;
+  const monitoredRunId = visibleData?.run?.id;
+  const monitoredRunStatus = visibleData?.run?.status;
+  const monitoredResultKey = visibleData?.key;
+  useEffect(() => {
+    if (
+      !accessToken
+      || !monitoredRunId
+      || !monitoredRunStatus
+      || !monitoredResultKey
+      || isTerminalRunStatus(monitoredRunStatus)
+    ) return;
+
+    const controller = new AbortController();
+    let active = true;
+    let requestInFlight = false;
+    const refreshRun = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const latest = await getAgentRun(accessToken, monitoredRunId, controller.signal);
+        if (!active) return;
+        setResultData((current) => {
+          if (!current || current.key !== monitoredResultKey || !current.run) return current;
+          if (!shouldAcceptRunSnapshot(current.run, latest, current.run.event_sequence)) return current;
+          return { ...current, run: latest, runError: "" };
+        });
+      } catch (error) {
+        if (!active || isApiCancelled(error)) return;
+        if (isAuthorizationError(error)) {
+          logout();
+          return;
+        }
+        setResultData((current) => current?.key === monitoredResultKey
+          ? { ...current, runError: safeErrorMessage(error, "run") }
+          : current);
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    void refreshRun();
+    const timer = setInterval(() => { void refreshRun(); }, 2500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      controller.abort();
+    };
+  }, [accessToken, logout, monitoredResultKey, monitoredRunId, monitoredRunStatus]);
   const selectedSession = visibleData?.session ?? null;
   const models = visibleData?.models ?? EMPTY_MODELS;
   const selectedModel = models.find((model) => model.id === activeModelId) ?? models[0] ?? null;
@@ -667,11 +756,12 @@ export function ResultsPage({
     setReloadGeneration((current) => current + 1);
   }
 
-  async function handleDownload(artifact: SessionArtifact) {
+  async function handleDownload(artifact: SessionArtifact, downloadType: DownloadableArtifactType) {
     if (!accessToken || !selectedSession) return;
-    const config = DOWNLOADABLE_ARTIFACTS[artifact.artifact_type];
+    const config = DOWNLOADABLE_ARTIFACTS[downloadType];
     if (!config) return;
-    setDownloadingArtifact(artifact.id);
+    const downloadKey = `${artifact.id}:${downloadType}`;
+    setDownloadingArtifact(downloadKey);
     setDownloadError("");
     setDownloadNotice("");
     try {
@@ -686,6 +776,10 @@ export function ResultsPage({
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
       setDownloadNotice(`${config.label} download started.`);
     } catch (error) {
+      if (isApiCancelled(error)) {
+        setDownloadError("");
+        return;
+      }
       if (isAuthorizationError(error)) {
         logout();
         return;
@@ -702,10 +796,13 @@ export function ResultsPage({
     ? [selectedSession, ...sessions]
     : sessions;
   const artifactsForDisplay = artifacts;
-  const runIsPending = Boolean(visibleData?.run && !TERMINAL_STATUSES.has(visibleData.run.status));
+  const runIsPending = Boolean(visibleData?.run && !isTerminalRunStatus(visibleData.run.status));
   const runDidNotSucceed = Boolean(visibleData?.run && ["failed", "cancelled"].includes(visibleData.run.status));
   const reportsHref = visibleData?.session
     ? `/workspace/reports?session_id=${encodeURIComponent(visibleData.session.id)}${visibleData.run?.id ? `&run_id=${encodeURIComponent(visibleData.run.id)}` : ""}`
+    : undefined;
+  const reportRequestHref = visibleData?.session
+    ? agentWorkspaceHref(visibleData.session.id, selectedRunId, "generate_report")
     : undefined;
 
   return (
@@ -717,10 +814,15 @@ export function ResultsPage({
       activeItem="Results"
       homeHref="/workspace"
       statusLabel="Private workspace"
-      actions={reportsHref ? (
-        <Link className="button button-outline" href={reportsHref}>
-          View reports <ArrowUpRight size={14} aria-hidden="true" />
-        </Link>
+      actions={reportsHref && reportRequestHref ? (
+        <>
+          <Link className="button button-outline" href={reportsHref}>
+            View session reports <ArrowUpRight size={14} aria-hidden="true" />
+          </Link>
+          <Link className="button button-ghost" href={reportRequestHref}>
+            Ask Pipeline Agent for a session report <ArrowUpRight size={14} aria-hidden="true" />
+          </Link>
+        </>
       ) : undefined}
     >
       <div className="results-page">
@@ -770,8 +872,8 @@ export function ResultsPage({
           <>
             {visibleData.run && <RunStatusCard run={visibleData.run} sessionId={visibleData.session.id} runError={visibleData.runError} />}
             {selectedRunId && visibleData.run && !visibleData.runError && (
-              <Alert tone="info" title="Session-scoped model registry">
-                The model registry endpoint returns versions for the session and does not include their run IDs. These records are not presented as belonging to the selected run.
+              <Alert tone="info" title="Run-specific model registry">
+                Model versions below are filtered by this exact run. Report artifacts remain session-scoped because the artifact API does not associate them with run IDs.
               </Alert>
             )}
 
@@ -832,7 +934,9 @@ export function ResultsPage({
                     <EmptyState
                       illustration={RESULT_IMAGE}
                       title="No registered model results"
-                      description="This session has no model versions in the registry yet. Start or continue an analysis in the AI Workspace."
+                      description={selectedRunId
+                        ? "No model versions are registered for this run. Other runs in this dataset session are not included."
+                        : "This session has no model versions in the registry yet. Start or continue an analysis in the AI Workspace."}
                       action={<Link className="button button-outline" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>}
                     />
                   </Card>
@@ -903,8 +1007,11 @@ export function ResultsPage({
                     <EvaluationSection taskType={visibleData.session.task_type} evaluation={selectedEvaluation} />
 
                     <Card className="results-section-card">
-                      <div className="results-section-heading"><div><span className="section-overline">MODEL REGISTRY</span><h2>Registered versions</h2></div><span className="results-section-caption">{visibleData.models.length.toLocaleString()} returned by the session endpoint</span></div>
-                      <p className="results-ranking-note">The backend returns versions newest-first but does not provide run IDs or pagination for this list.</p>
+                      <div className="results-section-heading"><div><span className="section-overline">MODEL REGISTRY</span><h2>{selectedRunId ? "Versions for this run" : "Session model versions"}</h2></div><span className="results-section-caption">{visibleData.models.length.toLocaleString()} {selectedRunId ? "matched to the selected run" : "returned by the session endpoint"} · <Link href={selectedRunId ? `/workspace/models?run_id=${encodeURIComponent(selectedRunId)}` : "/workspace/models"}>Open registry</Link></span></div>
+                      <p className="results-ranking-note">{selectedRunId
+                        ? "This list uses the registry's run relationship. Experiment metadata and full model configuration are available from each registry detail page."
+                        : "The session endpoint does not return run IDs, so these versions are shown only as session-level records."}</p>
+                      {visibleData.modelsTruncated && <Alert tone="warning" title="More versions are available">The registry returned its first 100 versions for this run. <Link href={`/workspace/models?run_id=${encodeURIComponent(selectedRunId ?? "")}`}>Open the full run-filtered registry</Link>.</Alert>}
                       {modelStatuses.length > 1 && (
                         <div className="results-registry-toolbar">
                           <SelectField
@@ -954,12 +1061,27 @@ export function ResultsPage({
                     <p className="results-unavailable-copy">No downloadable report, notebook, or cleaned-data artifact is registered for this session.</p>
                   ) : (
                     <ul className="results-artifact-list">{artifactsForDisplay.map((artifact) => {
-                      const config = DOWNLOADABLE_ARTIFACTS[artifact.artifact_type];
+                      const formats = artifact.artifact_type === "report" ? availableReportFormats(artifact.formats) : [];
+                      const artifactDownloads = artifact.artifact_type === "report"
+                        ? formats.map((format) => DOWNLOADABLE_ARTIFACTS[format === "pdf" ? "report" : "report_html"])
+                        : [DOWNLOADABLE_ARTIFACTS[artifact.artifact_type]].filter(Boolean);
+                      const config = artifactDownloads[0];
                       const Icon = config?.icon ?? FileBarChart;
                       return <li key={artifact.id}>
                         <span className="results-artifact-icon"><Icon size={16} aria-hidden="true" /></span>
-                        <div><strong>{config?.label ?? artifact.artifact_type}</strong><small>{config?.fileName ?? "No download route is available for this artifact type."}</small></div>
-                        {config && <Button type="button" variant="outline" loading={downloadingArtifact === artifact.id} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleDownload(artifact); }}>Download</Button>}
+                        <div>
+                          <strong>{artifact.artifact_type === "report" ? "Session analysis report" : config?.label ?? artifact.artifact_type}</strong>
+                          <small>{artifact.artifact_type === "report" && artifactDownloads.length === 0
+                            ? "The report record exists, but no downloadable PDF or HTML file is available."
+                            : artifact.artifact_type === "report"
+                              ? "Available for this dataset session; the API does not associate reports with a specific run."
+                              : config?.fileName ?? "No download route is available for this artifact type."}</small>
+                        </div>
+                        {artifactDownloads.map((downloadConfig) => downloadConfig && (
+                          <Button key={downloadConfig.downloadType} type="button" variant="outline" loading={downloadingArtifact === `${artifact.id}:${downloadConfig.downloadType}`} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleDownload(artifact, downloadConfig.downloadType); }}>
+                            Download {downloadConfig.downloadType === "report_html" ? "HTML" : downloadConfig.downloadType === "report" ? "PDF" : "file"}
+                          </Button>
+                        ))}
                       </li>;
                     })}</ul>
                   )}

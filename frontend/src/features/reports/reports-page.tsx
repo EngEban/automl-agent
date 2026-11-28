@@ -17,14 +17,18 @@ import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
 import { useAuth } from "@/features/auth/auth-provider";
-import { getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
+import { getAgentRun, getAgentRunEventPage, getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
+import { isTerminalRunStatus } from "@/features/agent-workspace/run-state";
 import {
   downloadSessionReport,
   getLatestSessionReport,
+  isHtmlFile,
   isPdfFile,
 } from "@/features/reports/reports-api";
-import type { ReportRecord } from "@/features/reports/reports-api";
-import { ApiError, ApiTimeoutError } from "@/lib/api/client";
+import type { ReportRecord, ReportFormat } from "@/features/reports/reports-api";
+import { reportGenerationState } from "@/features/reports/report-state";
+import type { ReportGenerationState } from "@/features/reports/report-state";
+import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 
 const SESSION_PAGE_SIZE = 20;
 const ARTIFACT_CONCURRENCY = 4;
@@ -47,6 +51,7 @@ function isAuthorizationError(error: unknown): boolean {
 }
 
 function safeLoadError(error: unknown, directSession: boolean): string {
+  if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
   if (error instanceof ApiError) {
     if (error.status === 404) return directSession
@@ -54,20 +59,21 @@ function safeLoadError(error: unknown, directSession: boolean): string {
       : "Some report records could not be loaded. Refresh to try again.";
     if (error.status >= 500) return "The report service is temporarily unavailable. Please try again shortly.";
   }
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
+  if (error instanceof ApiNetworkError) return error.message;
   return "Reports could not be loaded. Please try again.";
 }
 
-function safeDownloadError(error: unknown): string {
-  if (error instanceof ApiTimeoutError) return "The PDF request took too long. Please try again.";
+function safeDownloadError(error: unknown, format: ReportFormat): string {
+  if (isApiCancelled(error)) return "";
+  if (error instanceof ApiTimeoutError) return `The ${format.toUpperCase()} request took too long. Please try again.`;
   if (error instanceof ApiError) {
     if (error.status === 401) return "Your sign-in has expired. Sign in again to access this report.";
     if (error.status === 403) return "You do not have permission to access this report.";
     if (error.status === 404) return "The report file is no longer available. Ask the Pipeline Agent to generate it again.";
     if (error.status >= 500) return "The report service is temporarily unavailable. Please try again shortly.";
   }
-  if (error instanceof TypeError) return "We could not reach the service. Check your connection and try again.";
-  return "The report could not be retrieved as a PDF.";
+  if (error instanceof ApiNetworkError) return error.message;
+  return `The report could not be retrieved as a ${format.toUpperCase()} file.`;
 }
 
 function dateLabel(value: string): string {
@@ -98,6 +104,7 @@ async function inspectSessionPage(
     if (signal.aborted) return { reports, failures, authorizationError: null };
     for (const result of results) {
       if (result.error) {
+        if (isApiCancelled(result.error)) continue;
         if (isAuthorizationError(result.error)) {
           return { reports, failures, authorizationError: result.error };
         }
@@ -118,25 +125,26 @@ function mergeReportPages(current: ReportRecord[], incoming: ReportRecord[]): Re
 }
 
 function ReportDetails({ report }: { report: ReportRecord }) {
+  const formats = report.formats.map((format) => format.toUpperCase()).join(", ") || "Unavailable";
   return (
     <div className="reports-detail-content">
       <div className="reports-detail-heading">
         <span className="reports-file-icon"><FileText size={18} aria-hidden="true" /></span>
-        <div><span className="section-overline">REGISTERED ARTIFACT</span><h3>PDF analysis report</h3></div>
-        <Badge tone="blue">Registered</Badge>
+        <div><span className="section-overline">SESSION ARTIFACT</span><h3>Analysis report</h3></div>
+        <Badge tone={report.formats.length > 0 ? "blue" : "amber"}>{report.formats.length > 0 ? "Available" : "File unavailable"}</Badge>
       </div>
       <dl className="reports-detail-list">
         <div><dt>Dataset / session</dt><dd>{report.sessionName}</dd></div>
         <div><dt>Session ID</dt><dd><code>{report.sessionId}</code></dd></div>
         <div><dt>Artifact ID</dt><dd><code>{report.artifactId}</code></dd></div>
-        <div><dt>Format</dt><dd>PDF</dd></div>
+        <div><dt>Available formats</dt><dd>{formats}</dd></div>
         <div><dt>Report type</dt><dd>Not returned by the artifact API</dd></div>
         <div><dt>Report creation time</dt><dd>Not returned by the artifact API</dd></div>
         <div><dt>Associated run</dt><dd>Not returned by the artifact API</dd></div>
         <div><dt>Dataset session created</dt><dd>{dateLabel(report.sessionCreatedAt)}</dd></div>
         <div><dt>Dataset session status</dt><dd>{report.sessionStatus.replaceAll("_", " ")}</dd></div>
       </dl>
-      <p className="reports-detail-note">The backend download route serves the latest PDF registered for this session. The artifact API does not expose report-specific metadata, file size, or a run identifier.</p>
+      <p className="reports-detail-note">The backend serves the latest report registered for this session. The artifact API does not expose report-specific metadata, file size, or a run identifier.</p>
     </div>
   );
 }
@@ -155,12 +163,17 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   const [search, setSearch] = useState("");
   const [sessionFilter, setSessionFilter] = useState(initialSessionId ?? "");
   const [selectedReport, setSelectedReport] = useState<ReportRecord | null>(null);
-  const [previewFile, setPreviewFile] = useState<{ artifactId: string; url: string; blob: Blob; filename: string | null } | null>(null);
+  const [previewFile, setPreviewFile] = useState<{ artifactId: string; format: ReportFormat; url: string; blob: Blob; filename: string | null } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [downloadingId, setDownloadingId] = useState("");
   const [downloadError, setDownloadError] = useState("");
   const [downloadNotice, setDownloadNotice] = useState("");
+  const [reportProgress, setReportProgress] = useState<{ state: ReportGenerationState; message: string }>(
+    contextRunId
+      ? { state: "checking", message: "Checking persisted report-generation events…" }
+      : { state: "not_requested", message: "No report-generation run was selected." },
+  );
   const previewUrlRef = useRef<string | null>(null);
   const previewControllerRef = useRef<AbortController | null>(null);
   const downloadControllerRef = useRef<AbortController | null>(null);
@@ -228,6 +241,11 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
         setPageStatus("ready");
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setPageError("");
+          setPageStatus("ready");
+          return;
+        }
         if (isAuthorizationError(error)) {
           logout();
           setPageError(error instanceof ApiError && error.status === 401
@@ -245,6 +263,73 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
     void loadReports();
     return () => controller.abort();
   }, [accessToken, logout, pageRequest]);
+
+  useEffect(() => {
+    if (!accessToken || !contextRunId) return;
+    const token = accessToken;
+    const runId = contextRunId;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    let cursor: string | undefined;
+    let events: Array<{ event_type: string; sequence: number }> = [];
+    let latestState: ReturnType<typeof reportGenerationState> = null;
+
+    async function pollReportProgress() {
+      try {
+        const run = await getAgentRun(token, runId, controller.signal);
+        if (controller.signal.aborted) return;
+        const expectedSessionId = pageRequest.sessionId ?? initialSessionId ?? sessionFilter;
+        if (expectedSessionId && run.session_id !== expectedSessionId) {
+          setReportProgress({ state: "unavailable", message: "The selected run does not belong to this dataset session." });
+          return;
+        }
+
+        let hasMore = true;
+        let pagesRead = 0;
+        while (hasMore && pagesRead < 5) {
+          const page = await getAgentRunEventPage(token, runId, cursor, controller.signal);
+          if (controller.signal.aborted) return;
+          events = [...events, ...page.items.map(({ event_type, sequence }) => ({ event_type, sequence }))];
+          cursor = page.items.at(-1)?.id ?? cursor;
+          hasMore = page.has_more;
+          pagesRead += 1;
+          if (page.items.length === 0) break;
+        }
+        latestState = reportGenerationState(events) ?? latestState;
+        if (latestState) {
+          const messages = {
+            running: "Report generation is in progress for this dataset session.",
+            completed: "The report was generated and registered for this dataset session. Refresh reports to load its file.",
+            failed: "Report generation or artifact registration failed. The analysis results remain available.",
+          };
+          setReportProgress({ state: latestState, message: messages[latestState] });
+        } else if (run.current_step === "report" && !isTerminalRunStatus(run.status)) {
+          setReportProgress({ state: "running", message: "Report generation is in progress for this dataset session." });
+        } else if (isTerminalRunStatus(run.status) && !hasMore) {
+          setReportProgress({ state: "not_requested", message: "This run did not record a report-generation request." });
+        } else {
+          setReportProgress({ state: "checking", message: "Waiting for a report-generation event on this run." });
+        }
+
+        if (!isTerminalRunStatus(run.status) || hasMore) {
+          timer = window.setTimeout(() => { void pollReportProgress(); }, 3000);
+        }
+      } catch (error) {
+        if (controller.signal.aborted || isApiCancelled(error)) return;
+        if (isAuthorizationError(error)) logout();
+        setReportProgress({
+          state: "unavailable",
+          message: "Report-generation progress could not be loaded. Open the AI Workspace to inspect the run.",
+        });
+      }
+    }
+
+    void pollReportProgress();
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [accessToken, contextRunId, initialSessionId, logout, pageRequest.sessionId, sessionFilter]);
 
   const visibleReports = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -326,33 +411,38 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
     setPreviewError("");
   }
 
-  async function previewReport(report: ReportRecord) {
-    if (!accessToken || previewLoading || previewControllerRef.current) return;
+  async function previewReport(report: ReportRecord, format: ReportFormat) {
+    if (!accessToken || !report.formats.includes(format) || previewLoading || previewControllerRef.current) return;
     openDetails(report);
     setPreviewLoading(true);
     setPreviewError("");
     const controller = new AbortController();
     previewControllerRef.current = controller;
     try {
-      const file = await downloadSessionReport(accessToken, report.sessionId, controller.signal);
+      const file = await downloadSessionReport(accessToken, report.sessionId, format, controller.signal);
       if (controller.signal.aborted) return;
-      if (!(await isPdfFile(file.blob))) throw new Error("invalid_pdf");
+      const validFile = format === "pdf" ? await isPdfFile(file.blob) : await isHtmlFile(file.blob);
+      if (!validFile) throw new Error("invalid_report_file");
       if (controller.signal.aborted) return;
-      const pdfBlob = new Blob([file.blob], { type: "application/pdf" });
-      const url = URL.createObjectURL(pdfBlob);
+      const reportBlob = new Blob([file.blob], { type: format === "pdf" ? "application/pdf" : "text/html" });
+      const url = URL.createObjectURL(reportBlob);
       previewUrlRef.current = url;
-      setPreviewFile({ artifactId: report.artifactId, url, blob: pdfBlob, filename: file.filename });
+      setPreviewFile({ artifactId: report.artifactId, format, url, blob: reportBlob, filename: file.filename });
     } catch (error) {
       if (controller.signal.aborted) return;
+      if (isApiCancelled(error)) {
+        setPreviewError("");
+        return;
+      }
       if (isAuthorizationError(error)) {
         logout();
         setPreviewError(error instanceof ApiError && error.status === 401
           ? "Your sign-in has expired. Sign in again to preview this report."
           : "You do not have permission to preview this report.");
-      } else if (error instanceof Error && error.message === "invalid_pdf") {
-        setPreviewError("The report endpoint did not return a valid PDF file.");
+      } else if (error instanceof Error && error.message === "invalid_report_file") {
+        setPreviewError(`The report endpoint did not return a valid ${format.toUpperCase()} file.`);
       } else {
-        setPreviewError(safeDownloadError(error));
+        setPreviewError(safeDownloadError(error, format));
       }
     } finally {
       if (!controller.signal.aborted) setPreviewLoading(false);
@@ -360,25 +450,27 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
     }
   }
 
-  async function downloadReport(report: ReportRecord) {
+  async function downloadReport(report: ReportRecord, format: ReportFormat) {
     if (!accessToken || downloadingId || downloadControllerRef.current) return;
-    setDownloadingId(report.artifactId);
+    if (!report.formats.includes(format)) return;
+    setDownloadingId(`${report.artifactId}:${format}`);
     setDownloadError("");
     setDownloadNotice("");
     const controller = new AbortController();
     downloadControllerRef.current = controller;
     try {
-      const file = previewFile?.artifactId === report.artifactId
+      const file = previewFile?.artifactId === report.artifactId && previewFile.format === format
         ? { blob: previewFile.blob, filename: previewFile.filename }
-        : await downloadSessionReport(accessToken, report.sessionId, controller.signal);
+        : await downloadSessionReport(accessToken, report.sessionId, format, controller.signal);
       if (controller.signal.aborted) return;
-      if (!(await isPdfFile(file.blob))) throw new Error("invalid_pdf");
+      const validFile = format === "pdf" ? await isPdfFile(file.blob) : await isHtmlFile(file.blob);
+      if (!validFile) throw new Error("invalid_report_file");
       if (controller.signal.aborted) return;
-      const pdfBlob = new Blob([file.blob], { type: "application/pdf" });
-      const url = URL.createObjectURL(pdfBlob);
+      const reportBlob = new Blob([file.blob], { type: format === "pdf" ? "application/pdf" : "text/html" });
+      const url = URL.createObjectURL(reportBlob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = file.filename || `report_${report.sessionId}.pdf`;
+      anchor.download = file.filename || `report_${report.sessionId}.${format}`;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
@@ -387,18 +479,22 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
         downloadResourcesRef.current = downloadResourcesRef.current.filter((item) => item.url !== url);
       }, 1000);
       downloadResourcesRef.current.push({ url, timer });
-      setDownloadNotice(`The PDF download for “${report.sessionName}” has started.`);
+      setDownloadNotice(`The ${format.toUpperCase()} download for “${report.sessionName}” has started.`);
     } catch (error) {
       if (controller.signal.aborted) return;
+      if (isApiCancelled(error)) {
+        setDownloadError("");
+        return;
+      }
       if (isAuthorizationError(error)) {
         logout();
         setDownloadError(error instanceof ApiError && error.status === 401
           ? "Your sign-in has expired. Sign in again to download this report."
           : "You do not have permission to download this report.");
-      } else if (error instanceof Error && error.message === "invalid_pdf") {
-        setDownloadError("The report endpoint did not return a valid PDF file.");
+      } else if (error instanceof Error && error.message === "invalid_report_file") {
+        setDownloadError(`The report endpoint did not return a valid ${format.toUpperCase()} file.`);
       } else {
-        setDownloadError(safeDownloadError(error));
+        setDownloadError(safeDownloadError(error, format));
       }
     } finally {
       if (!controller.signal.aborted) setDownloadingId("");
@@ -409,6 +505,9 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   const workspaceHref = sessionFilter
     ? `/workspace/agent?session_id=${encodeURIComponent(sessionFilter)}`
     : "/workspace/agent";
+  const generateReportHref = sessionFilter
+    ? `${workspaceHref}&intent=generate_report`
+    : workspaceHref;
   const canShowEmptyState = pageStatus === "ready" && reports.length === 0;
 
   return (
@@ -416,7 +515,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
       <AppShell
         title="Reports Center"
         eyebrow="ANALYSIS LIBRARY"
-        description="Browse and securely retrieve the PDF reports registered for your dataset sessions."
+        description="Browse and securely retrieve the PDF and HTML reports registered for your dataset sessions."
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Reports" }]}
         activeItem="Reports"
         homeHref="/workspace"
@@ -430,11 +529,26 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
             <div>
               <span className="section-overline">REPORT WORKFLOW</span>
               <h2>Reports follow a completed analysis</h2>
-              <p>The backend has no standalone report-generation endpoint. Ask the Pipeline Agent to generate a report after training; registered PDFs appear here when available.</p>
+              <p>Ask the Pipeline Agent to generate a report from completed analysis results. Reports and their files belong to a dataset session; the artifact API does not associate them with an individual run.</p>
               {contextRunId && <small className="reports-run-context">Opened from run <code>{contextRunId}</code>. The artifact API does not associate reports with run IDs.</small>}
             </div>
-            <Link className="button button-ghost" href={workspaceHref}>Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>
+            <Link className="button button-ghost" href={generateReportHref}>
+              {sessionFilter ? "Ask Pipeline Agent for a report" : "Choose a session in AI Workspace"} <ArrowUpRight size={14} aria-hidden="true" />
+            </Link>
           </Card>
+
+          {contextRunId && (
+            <Alert
+              tone={reportProgress.state === "failed" || reportProgress.state === "unavailable" ? "warning" : reportProgress.state === "completed" ? "success" : "info"}
+              title={reportProgress.state === "running" ? "Report generation in progress"
+                : reportProgress.state === "completed" ? "Report generation complete"
+                  : reportProgress.state === "failed" ? "Report generation failed"
+                    : reportProgress.state === "not_requested" ? "No report request recorded"
+                      : "Report generation status"}
+            >
+              {reportProgress.message}
+            </Alert>
+          )}
 
           {pageError && (
             <div className="reports-error-row">
@@ -447,12 +561,12 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
               Report availability may be incomplete for {artifactFailureCount.toLocaleString()} session artifact request{artifactFailureCount === 1 ? "" : "s"}. Refresh to restart the paginated scan.
             </Alert>
           )}
-          {downloadError && <Alert tone="error" title="PDF unavailable">{downloadError}</Alert>}
+          {downloadError && <Alert tone="error" title="Report file unavailable">{downloadError}</Alert>}
           {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
 
           <Card className="reports-toolbar-card">
             <div className="reports-toolbar-heading">
-              <div><span className="section-overline">YOUR REPORTS</span><h2>Registered PDF reports</h2></div>
+              <div><span className="section-overline">YOUR SESSION REPORTS</span><h2>Registered reports</h2></div>
               {pageStatus === "ready" && <span className="reports-count">{visibleReports.length.toLocaleString()} shown · {reports.length.toLocaleString()} loaded</span>}
             </div>
             <div className="reports-filters">
@@ -484,20 +598,24 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
               <Card><Skeleton /><Skeleton /><Skeleton /></Card>
             </div>
           ) : visibleReports.length > 0 ? (
-            <section className="reports-list" aria-label="Report files">
+            <section className="reports-list" aria-label="Session report files">
               {visibleReports.map((report) => (
                 <Card className="reports-report-card" key={report.artifactId}>
                   <span className="reports-file-icon"><FileText size={19} aria-hidden="true" /></span>
                   <div className="reports-record-copy">
-                    <div className="reports-record-title"><h3>PDF analysis report</h3><Badge tone="blue">Registered</Badge></div>
+                    <div className="reports-record-title"><h3>Session analysis report</h3><Badge tone={report.formats.length > 0 ? "blue" : "amber"}>{report.formats.length > 0 ? "Available" : "File unavailable"}</Badge></div>
                     <p>{report.sessionName}</p>
-                    <small>Dataset session · {dateLabel(report.sessionCreatedAt)}</small>
+                    <small>Dataset session · {dateLabel(report.sessionCreatedAt)} · {report.formats.length > 0 ? report.formats.map((format) => format.toUpperCase()).join(" and ") : "No downloadable format"}</small>
                     <code title={report.artifactId}>Artifact · {report.artifactId}</code>
+                    <small>Session-level report; no individual run association is available.</small>
                   </div>
                   <div className="reports-record-actions">
-                    <Button type="button" variant="ghost" leadingIcon={<Eye size={14} aria-hidden="true" />} onClick={() => { void previewReport(report); }} disabled={previewLoading || Boolean(downloadingId)}>Preview</Button>
+                    {report.formats.map((format) => <span className="reports-format-actions" key={format}>
+                      <Button type="button" variant="ghost" leadingIcon={<Eye size={14} aria-hidden="true" />} onClick={() => { void previewReport(report, format); }} disabled={previewLoading || Boolean(downloadingId)}>Preview {format.toUpperCase()}</Button>
+                      <Button type="button" variant="primary" loading={downloadingId === `${report.artifactId}:${format}`} disabled={Boolean(downloadingId) || previewLoading} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(report, format); }}>Download {format.toUpperCase()}</Button>
+                    </span>)}
                     <Button type="button" variant="outline" leadingIcon={<FileText size={14} aria-hidden="true" />} onClick={() => openDetails(report)} disabled={previewLoading}>Details</Button>
-                    <Button type="button" variant="primary" loading={downloadingId === report.artifactId} disabled={Boolean(downloadingId) || previewLoading} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(report); }}>Download PDF</Button>
+                    <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(report.sessionId)}&intent=generate_report`}>Ask Agent to update <ArrowUpRight size={14} aria-hidden="true" /></Link>
                   </div>
                 </Card>
               ))}
@@ -509,13 +627,13 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
                 title={reports.length === 0 ? "No report artifacts found" : "No reports match these filters"}
                 description={reports.length === 0
                   ? pageRequest.sessionId
-                    ? "This session has no registered PDF report yet. You can continue the analysis in the AI Workspace."
+                    ? "This dataset session has no registered report yet. Ask the Pipeline Agent to generate one after analysis results are available."
                     : hasMore
                       ? "No registered report was found in the sessions scanned so far. Load older sessions to continue searching."
-                      : "No PDF report artifacts are registered for the sessions returned by the backend."
+                      : "No report artifacts are registered for the sessions returned by the backend."
                   : "Try another search or choose a different loaded dataset session."}
                 action={reports.length === 0
-                  ? <Link className="button button-outline" href={workspaceHref}>Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>
+                  ? <Link className="button button-outline" href={generateReportHref}>{pageRequest.sessionId ? "Ask Pipeline Agent for a report" : "Open AI Workspace"} <ArrowUpRight size={14} aria-hidden="true" /></Link>
                   : <Button type="button" variant="outline" onClick={clearFilters}>Clear filters</Button>}
               />
             </Card>
@@ -538,13 +656,20 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
           <div className="reports-modal-content">
             <ReportDetails report={selectedReport} />
             <div className="reports-modal-actions">
-              {!previewFile && <Button type="button" variant="primary" loading={previewLoading} leadingIcon={<Eye size={14} aria-hidden="true" />} onClick={() => { void previewReport(selectedReport); }}>Preview PDF</Button>}
-              <Button type="button" variant="outline" loading={downloadingId === selectedReport.artifactId} disabled={Boolean(downloadingId) || previewLoading} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(selectedReport); }}>Download PDF</Button>
+              {selectedReport.formats.map((format) => <span className="reports-format-actions" key={format}>
+                {!(previewFile?.artifactId === selectedReport.artifactId && previewFile.format === format) && <Button type="button" variant="primary" loading={previewLoading} disabled={Boolean(downloadingId)} leadingIcon={<Eye size={14} aria-hidden="true" />} onClick={() => { void previewReport(selectedReport, format); }}>Preview {format.toUpperCase()}</Button>}
+                <Button type="button" variant="outline" loading={downloadingId === `${selectedReport.artifactId}:${format}`} disabled={Boolean(downloadingId) || previewLoading} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(selectedReport, format); }}>Download {format.toUpperCase()}</Button>
+              </span>)}
               <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(selectedReport.sessionId)}`}>Open session <ArrowUpRight size={14} aria-hidden="true" /></Link>
             </div>
             {previewError && <Alert tone="error" title="Preview unavailable">{previewError}</Alert>}
             {previewLoading && <div className="reports-preview-loading" role="status"><Skeleton /><Skeleton /></div>}
-            {previewFile && <iframe className="reports-pdf-frame" src={previewFile.url} title={`PDF report for ${selectedReport.sessionName}`} />}
+            {previewFile && <iframe
+              className="reports-pdf-frame"
+              src={previewFile.url}
+              title={`${previewFile.format.toUpperCase()} report for ${selectedReport.sessionName}`}
+              {...(previewFile.format === "html" ? { sandbox: "" } : {})}
+            />}
           </div>
         )}
       </Modal>

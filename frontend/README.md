@@ -13,7 +13,7 @@ After dependencies are installed, start the development server from this directo
 
 Open http://localhost:3000 to use the app. Open http://localhost:3000/design-preview to inspect the design system; that route returns not found outside development.
 
-Copy .env.example to .env.local only when you want to configure the API client. NEXT_PUBLIC_API_BASE_URL is the backend origin (default http://localhost:8100); the API client adds the existing /api prefix. It is not a secret. The client accepts a bearer token per request because the backend returns Authorization bearer tokens and does not set an authentication cookie. It does not persist tokens.
+Copy .env.example to .env.local to configure the API client. NEXT_PUBLIC_API_BASE_URL is the single frontend backend-origin variable (the development default is http://localhost:8100); the API client adds the existing /api prefix. It is not a secret and is required in production. The client accepts a bearer token per request because the backend returns Authorization bearer tokens and does not set an authentication cookie. It does not persist tokens.
 
 For the current API contracts, use docs/API.md and the Pydantic schemas under backend/app/schemas. Cross-origin browser requests also require the backend CORS_ORIGINS setting to allow http://localhost:3000.
 

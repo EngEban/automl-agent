@@ -1,0 +1,153 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { ArrowLeft, ExternalLink, RefreshCw, WandSparkles } from "lucide-react";
+import { AppShell } from "@/components/layout/app-shell";
+import { Alert, Skeleton } from "@/components/ui/feedback";
+import { Button } from "@/components/ui/button";
+import { Badge, Card } from "@/components/ui/surfaces";
+import { useAuth } from "@/features/auth/auth-provider";
+import { getModelRegistryDetail } from "@/features/models/model-registry-api";
+import { hasRecordedMetadata, isCurrentModelRegistryRequest, modelArtifactLabel, modelRegistryFailureMessage, modelResultsHref } from "@/features/models/model-registry-state";
+import { ApiError, isApiCancelled } from "@/lib/api/client";
+import type { ModelRegistryDetail } from "@/types/api";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface DetailResult {
+  key: string;
+  state: "ready" | "error" | "cancelled";
+  model?: ModelRegistryDetail;
+  error?: string;
+}
+
+function displayValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null || value === undefined) return "Not recorded";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "Metadata unavailable";
+  }
+}
+
+function MetadataTable({ title, values }: { title: string; values: Record<string, unknown> }) {
+  const entries = Object.entries(values);
+  return (
+    <Card className="model-detail-card">
+      <h2>{title}</h2>
+      {!hasRecordedMetadata(values) ? <p className="model-detail-unavailable">No metadata was recorded for this version.</p> : (
+        <dl className="model-detail-metadata">
+          {entries.map(([key, value]) => <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{displayValue(value)}</dd></div>)}
+        </dl>
+      )}
+    </Card>
+  );
+}
+
+export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: string }) {
+  const { accessToken, user, logout } = useAuth();
+  const [reloadGeneration, setReloadGeneration] = useState(0);
+  const [result, setResult] = useState<DetailResult | null>(null);
+  const requestGeneration = useRef(0);
+  const validId = UUID_PATTERN.test(modelVersionId);
+  const requestKey = `${user?.id ?? ""}:${modelVersionId}:${reloadGeneration}`;
+  const currentResult = result?.key === requestKey ? result : null;
+
+  useEffect(() => {
+    if (!accessToken || !validId) return;
+    const requestId = ++requestGeneration.current;
+    let active = true;
+    const controller = new AbortController();
+    getModelRegistryDetail(accessToken, modelVersionId, controller.signal)
+      .then((model) => {
+        if (!isCurrentModelRegistryRequest(active, requestId, requestGeneration.current)) return;
+        setResult({ key: requestKey, state: "ready", model });
+      })
+      .catch((error: unknown) => {
+        if (!isCurrentModelRegistryRequest(active, requestId, requestGeneration.current)) return;
+        if (isApiCancelled(error)) {
+          setResult({ key: requestKey, state: "cancelled" });
+          return;
+        }
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          void logout();
+          return;
+        }
+        setResult({ key: requestKey, state: "error", error: modelRegistryFailureMessage(error, { detail: true }) });
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [accessToken, logout, modelVersionId, requestKey, validId]);
+
+  const model = currentResult?.state === "ready" ? currentResult.model : undefined;
+  const error = !validId
+    ? "The model version link contains an invalid identifier."
+    : currentResult?.state === "error"
+      ? currentResult.error ?? "Model version details could not be loaded."
+      : "";
+
+  return (
+    <AppShell
+      title="Model Version Details"
+      eyebrow="MODEL REGISTRY"
+      description="Inspect the metadata recorded for this model version. Model bundles are not loaded to render this page."
+      breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Models", href: "/workspace/models" }, { label: "Version details" }]}
+      activeItem="Models"
+      homeHref="/workspace"
+      statusLabel="Private workspace"
+      actions={<div className="model-detail-actions"><Link className="button button-outline" href={`/workspace/playground?model_id=${encodeURIComponent(modelVersionId)}`}><WandSparkles size={14} aria-hidden="true" />Open in Playground</Link><Link className="button button-outline" href="/workspace/models"><ArrowLeft size={14} aria-hidden="true" />Back to models</Link></div>}
+    >
+      {error && (
+        <div className="model-registry-error-row">
+          <Alert tone="error" title="Model version unavailable">{error}</Alert>
+          {validId && <Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={() => setReloadGeneration((value) => value + 1)}>Try again</Button>}
+        </div>
+      )}
+      {currentResult?.state === "cancelled" && (
+        <div className="model-registry-error-row">
+          <Alert tone="info" title="Model detail request cancelled">The request was stopped before this version loaded.</Alert>
+          <Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={() => setReloadGeneration((value) => value + 1)}>Retry</Button>
+        </div>
+      )}
+      {!model && !error && currentResult?.state !== "cancelled" && <div className="model-registry-skeleton" role="status" aria-label="Loading model version"><Skeleton /><Skeleton /><Skeleton /></div>}
+      {model && (
+        <div className="model-version-detail">
+          <Card className="model-detail-summary">
+            <div className="model-detail-title-row">
+              <div>
+                <span className="section-overline">{model.experiment_name ?? "Training experiment"}</span>
+                <h2>{model.model_name ?? "Model name unavailable"} <span>v{model.version}</span></h2>
+                <p>{model.dataset_name ?? "Dataset name unavailable"} · {model.task_type ?? "Task type unavailable"}</p>
+              </div>
+              <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
+            </div>
+            <dl className="model-detail-metadata">
+              <div><dt>Model version ID</dt><dd><code>{model.id}</code></dd></div>
+              <div><dt>Lifecycle status</dt><dd>{model.lifecycle_status}</dd></div>
+              <div><dt>Experiment ID</dt><dd><code>{model.experiment_id}</code></dd></div>
+              <div><dt>Associated run</dt><dd><Link href={modelResultsHref(model)}>{model.run_id}<ExternalLink size={13} aria-hidden="true" /></Link></dd></div>
+              <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
+              <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
+              <div><dt>Bundle format</dt><dd>{model.bundle_format_version === null ? "Not recorded in registry metadata" : `Version ${model.bundle_format_version}`}</dd></div>
+            </dl>
+            {!model.artifact_available && <p className="model-detail-unavailable">The registered model artifact is missing or unavailable. Prediction and download behavior are unchanged.</p>}
+          </Card>
+          <MetadataTable title="Evaluation metrics" values={model.metrics} />
+          <MetadataTable title="Training configuration" values={model.training_configuration} />
+          <MetadataTable title="Hyperparameters" values={model.hyperparameters} />
+          <Card className="model-detail-card">
+            <h2>Input features</h2>
+            {Object.keys(model.feature_schema).length === 0
+              ? <p className="model-detail-unavailable">Feature metadata was not recorded for this version.</p>
+              : <div className="model-registry-table-scroll"><table className="model-registry-table"><thead><tr><th scope="col">Feature</th><th scope="col">Recorded type</th></tr></thead><tbody>{Object.entries(model.feature_schema).map(([name, type]) => <tr key={name}><th scope="row">{name}</th><td>{type}</td></tr>)}</tbody></table></div>}
+          </Card>
+        </div>
+      )}
+    </AppShell>
+  );
+}

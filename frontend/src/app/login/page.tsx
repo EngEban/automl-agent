@@ -16,6 +16,8 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
           destination={safeAuthDestination(firstAuthSearchParam(params.next))}
           registered={firstAuthSearchParam(params.registered) === "1"}
           verified={firstAuthSearchParam(params.verified) === "true"}
+          googleResult={firstAuthSearchParam(params.google)}
+          googleErrorCode={firstAuthSearchParam(params.google_error)}
         />
       </AuthLayout>
     </main>
