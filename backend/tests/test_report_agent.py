@@ -501,7 +501,6 @@ def test_pdf_renderer_success_and_unavailable_runtime(tmp_path, monkeypatch):
 
 def test_report_model_uses_invocation_provider_and_suppresses_secret_errors(monkeypatch, caplog):
     runtime = _report_provider(provider_id="openai", model_identifier="gpt-report-a")
-    monkeypatch.setattr(settings, "REPORT_LLM_API_KEY", "developer-owned-key-must-not-be-used")
     captured = {}
 
     def fail(selected_provider, **kwargs):
@@ -525,7 +524,6 @@ def test_report_model_uses_invocation_provider_and_suppresses_secret_errors(monk
     assert captured["response_format"]["type"] == "json_schema"
     assert runtime.model == "openai/gpt-report-a"
     assert runtime.credential not in caplog.text
-    assert "developer-owned-key-must-not-be-used" not in caplog.text
     assert runtime.credential not in str(error.value)
     assert error.value.error_code == "report_provider_authentication_failed"
 

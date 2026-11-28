@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import socket
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -304,39 +306,201 @@ def test_non_csv_formats_keep_full_reader_behavior_and_report_sample_scope(
     assert report_data["loading_metadata"]["sampling_applied"] is True
 
 
-def test_url_csv_download_spools_to_disk_then_uses_chunked_loader(
-    monkeypatch,
-):
+def test_url_csv_download_spools_to_disk_then_uses_chunked_loader(monkeypatch):
     content = b"id,label\n1,a\n2,b\n3,a\n4,b\n"
-    monkeypatch.setattr(data_loader, "_validate_remote_url", lambda _url: None)
+    monkeypatch.setattr(
+        data_loader, "_validate_remote_url", lambda _url: "93.184.216.34"
+    )
     monkeypatch.setattr(settings, "MAX_ROWS_SAMPLE", 3)
     monkeypatch.setattr(settings, "CSV_CHUNK_SIZE", 2)
+    observed_timeouts = []
 
     class FakeResponse:
         status_code = 200
         headers = {"Content-Length": str(len(content))}
+        is_redirect = False
 
         @staticmethod
         def raise_for_status():
             return None
 
         @staticmethod
-        def iter_content(chunk_size):
+        def iter_bytes(chunk_size):
             assert chunk_size == data_loader.DOWNLOAD_CHUNK_SIZE
             yield content[:12]
             yield content[12:]
 
-        @staticmethod
-        def close():
+    class FakeClient:
+        def __init__(self, *, timeout, **_kwargs):
+            observed_timeouts.append(timeout)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
             return None
 
-    monkeypatch.setattr(data_loader.requests, "get", lambda *_args, **_kwargs: FakeResponse())
+        @contextmanager
+        def stream(self, *_args, **_kwargs):
+            yield FakeResponse()
+
+    monkeypatch.setattr(data_loader.httpx, "Client", FakeClient)
 
     frame = data_loader.load_from_url("https://example.test/synthetic.csv")
 
     assert len(frame) == 3
     assert frame.attrs["loading_metadata"]["original_row_count"] == 4
     assert frame.attrs["loading_metadata"]["chunk_size"] == 2
+    assert observed_timeouts[0].connect == 5.0
+    assert observed_timeouts[0].read == 60.0
+    assert observed_timeouts[0].write == 10.0
+    assert observed_timeouts[0].pool == 5.0
+
+
+@pytest.mark.parametrize(
+    "failure, expected_error",
+    [
+        ("timeout", data_loader.DataSourceTimeout),
+        ("upstream", data_loader.DataSourceUnavailable),
+        ("network", data_loader.DataSourceUnavailable),
+    ],
+)
+def test_url_download_errors_are_classified_without_echoing_network_details(
+    monkeypatch, failure, expected_error,
+):
+    monkeypatch.setattr(
+        data_loader, "_validate_remote_url", lambda _url: "93.184.216.34"
+    )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        @contextmanager
+        def stream(self, *_args, **_kwargs):
+            if failure == "timeout":
+                raise data_loader.httpx.ReadTimeout("token=private-value")
+            if failure == "network":
+                raise data_loader.httpx.ConnectError("token=private-value")
+            request = data_loader.httpx.Request(
+                "GET", "https://example.test/private?token=private-value"
+            )
+            response = data_loader.httpx.Response(503, request=request)
+            raise data_loader.httpx.HTTPStatusError(
+                "token=private-value", request=request, response=response
+            )
+            yield None
+
+    monkeypatch.setattr(data_loader.httpx, "Client", FakeClient)
+
+    with pytest.raises(expected_error) as captured:
+        data_loader.load_from_url(
+            "https://example.test/data.csv?token=private-value"
+        )
+
+    assert "private-value" not in str(captured.value)
+
+
+@pytest.mark.parametrize(
+    "failure, expected_error",
+    [
+        (data_loader.dns.exception.DNSException("private hostname"), data_loader.DataSourceUnavailable),
+        (data_loader.dns.exception.Timeout("private hostname"), data_loader.DataSourceTimeout),
+    ],
+)
+def test_url_dns_failures_are_classified_without_echoing_hostnames(
+    monkeypatch, failure, expected_error,
+):
+    class FakeResolver:
+        def __init__(self, **_kwargs):
+            pass
+
+        def resolve(self, *_args, **_kwargs):
+            assert _kwargs["lifetime"] <= data_loader.DNS_RESOLUTION_TIMEOUT_SECONDS
+            raise failure
+
+    monkeypatch.setattr(data_loader.dns.resolver, "Resolver", FakeResolver)
+
+    with pytest.raises(expected_error) as captured:
+        data_loader._validate_remote_url(
+            "https://private.example.test/data.csv?token=private-value"
+        )
+
+    assert "private" not in str(captured.value)
+    assert "private-value" not in str(captured.value)
+
+
+def test_url_dns_lookups_share_one_deadline(monkeypatch):
+    current_time = [10.0]
+    observed_lifetimes = []
+
+    class FakeRecord:
+        address = "93.184.216.34"
+
+    class FakeResolver:
+        def __init__(self, **_kwargs):
+            pass
+
+        def resolve(self, _hostname, record_type, **kwargs):
+            observed_lifetimes.append((record_type, kwargs["lifetime"]))
+            if record_type == "A":
+                current_time[0] += 1.5
+                return [FakeRecord()]
+            raise data_loader.dns.exception.Timeout("private hostname")
+
+    monkeypatch.setattr(data_loader.time, "monotonic", lambda: current_time[0])
+    monkeypatch.setattr(data_loader.dns.resolver, "Resolver", FakeResolver)
+
+    with pytest.raises(data_loader.DataSourceTimeout):
+        data_loader._validate_remote_url("https://private.example.test/data.csv")
+
+    assert observed_lifetimes[0] == ("A", data_loader.DNS_RESOLUTION_TIMEOUT_SECONDS)
+    assert observed_lifetimes[1] == ("AAAA", pytest.approx(0.5))
+
+
+def test_url_dns_resolution_uses_absolute_name_and_disables_search_suffixes(monkeypatch):
+    class FakeRecord:
+        address = "93.184.216.34"
+
+    class FakeResolver:
+        def __init__(self, **_kwargs):
+            self.calls = []
+
+        def resolve(self, hostname, record_type, **kwargs):
+            self.calls.append((hostname, record_type, kwargs))
+            return [FakeRecord()] if record_type == "A" else []
+
+    resolver = FakeResolver()
+    monkeypatch.setattr(data_loader.dns.resolver, "Resolver", lambda **_kwargs: resolver)
+
+    result = data_loader._validate_remote_url("https://example.test/data.csv")
+
+    assert result == "93.184.216.34"
+    assert [call[0] for call in resolver.calls] == ["example.test.", "example.test."]
+    assert all(call[2]["search"] is False for call in resolver.calls)
+    assert all(call[2]["lifetime"] <= data_loader.DNS_RESOLUTION_TIMEOUT_SECONDS for call in resolver.calls)
+
+
+@pytest.mark.parametrize("suffix", [".exe", ".zip", ".parquet"])
+def test_url_import_rejects_unsupported_file_types_without_echoing_credentials(suffix):
+    secret_url = f"https://user:private-secret@example.test/data{suffix}?token=private-token"
+
+    with pytest.raises(DataLoadError) as captured:
+        data_loader.load_from_url(secret_url)
+
+    assert "private-secret" not in str(captured.value)
+    assert "private-token" not in str(captured.value)
+
+
+def test_url_import_allows_supported_file_types_and_extensionless_endpoints():
+    for path in ("/data.csv", "/data.tsv", "/data.json", "/data.jsonl", "/data.xls", "/data.xlsx", "/download"):
+        data_loader._validate_remote_file_type(f"https://example.test{path}?token=private")
 
 
 def test_upload_service_reads_temporary_csv_path_without_materializing_file_bytes(

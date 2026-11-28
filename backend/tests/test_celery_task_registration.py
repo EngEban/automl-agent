@@ -9,6 +9,9 @@ from app.worker.worker import celery_app
 def test_production_tasks_register_with_the_production_worker() -> None:
     worker_module = importlib.import_module("app.worker.worker")
     assert worker_module.celery_app is celery_app
+    assert celery_app.conf.redis_socket_timeout == 2.0
+    assert celery_app.conf.redis_socket_connect_timeout == 2.0
+    assert celery_app.conf.redis_retry_on_timeout is False
     assert "app.tasks.analyze" in celery_app.conf.include
     assert "app.tasks.agent_tasks" in celery_app.conf.include
 

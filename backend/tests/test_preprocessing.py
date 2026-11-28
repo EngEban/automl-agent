@@ -14,6 +14,7 @@ from app.core.preprocessing import (
     prepare_xy,
     prepare_xy_for_training,
     prepare_xy_with_target_encoder,
+    validate_preprocessing_compatibility,
 )
 
 
@@ -272,6 +273,88 @@ def test_numeric_only_preprocessing_stays_dense_and_reports_output_format():
     )
     assert output_operation["format"] == "dense"
     assert preprocessor.get_feature_names_out().tolist() == ["num__left", "num__right"]
+
+
+@pytest.mark.parametrize("strategy", ["median", "mean", "most_frequent", "constant"])
+def test_numeric_imputation_strategies_reach_the_fitted_pipeline(strategy):
+    frame = pd.DataFrame({"number": [1.0, np.nan, 5.0], "category": ["a", "b", "a"]})
+    config = {
+        "numeric_imputation": strategy,
+        **({"numeric_fill_value": 7.0} if strategy == "constant" else {}),
+    }
+    preprocessor, _ = build_preprocessor(frame, config)
+    preprocessor.fit(frame)
+
+    imputer = preprocessor.named_transformers_["num"].named_steps["imputer"]
+    assert imputer.strategy == strategy
+    if strategy == "constant":
+        assert imputer.statistics_[0] == pytest.approx(7.0)
+
+
+@pytest.mark.parametrize("strategy", ["most_frequent", "constant"])
+def test_categorical_imputation_and_encoder_options_reach_the_fitted_pipeline(strategy):
+    frame = pd.DataFrame({"number": [1.0, 2.0, 3.0], "category": ["a", None, "b"]})
+    config = {
+        "categorical_imputation": strategy,
+        **({"categorical_fill_value": "__MISSING__"} if strategy == "constant" else {}),
+        "categorical_missing_indicator": True,
+        "categorical_unknown_handling": "ignore",
+        "rare_threshold": 0.2,
+        "max_categories": 4,
+        "scaling": "none",
+    }
+    preprocessor, _ = build_preprocessor(frame, config)
+    preprocessor.fit(frame)
+
+    categorical = preprocessor.named_transformers_["cat"]
+    imputer = categorical.named_steps["imputer"]
+    encoder = categorical.named_steps["encoder"]
+    assert imputer.strategy == strategy
+    assert imputer.add_indicator is True
+    assert encoder.handle_unknown == "ignore"
+    assert encoder.min_frequency == pytest.approx(0.2)
+    assert encoder.max_categories == 4
+    assert preprocessor.operations_[0]["method"] == "None (configured or model is scale-insensitive)"
+
+    transformed = preprocessor.transform(pd.DataFrame({"number": [9.0], "category": ["unseen"]}))
+    assert sparse.issparse(transformed)
+    assert transformed.shape[1] == preprocessor.transform(frame).shape[1]
+
+
+def test_custom_preprocessing_stays_training_only_and_unknown_categories_remain_safe():
+    train = pd.DataFrame({
+        "number": [1.0, np.nan, 3.0, 5.0],
+        "category": ["train-a", "train-a", "train-b", "train-b"],
+    })
+    heldout = pd.DataFrame({"number": [999.0], "category": ["heldout-only"]})
+    preprocessor, _ = build_preprocessor(
+        pd.concat([train, heldout], ignore_index=True),
+        {
+            "numeric_imputation": "mean",
+            "numeric_missing_indicator": True,
+            "categorical_unknown_handling": "ignore",
+        },
+    )
+    preprocessor.fit(train)
+
+    numeric = preprocessor.named_transformers_["num"].named_steps["imputer"]
+    encoder = preprocessor.named_transformers_["cat"].named_steps["encoder"]
+    assert numeric.statistics_[0] == pytest.approx(3.0)
+    assert "heldout-only" not in set(encoder.categories_[0])
+    transformed = preprocessor.transform(heldout)
+    assert np.isfinite(transformed.data if sparse.issparse(transformed) else transformed).all()
+
+
+def test_no_scaling_rejects_scale_sensitive_selected_models():
+    with pytest.raises(ValueError, match="incompatible"):
+        validate_preprocessing_compatibility(
+            {"scaling": "none"},
+            [("LogisticRegression", LogisticRegression()), ("DecisionTree", DecisionTreeClassifier())],
+        )
+    assert validate_preprocessing_compatibility(
+        {"scaling": "none"},
+        [("DecisionTree", DecisionTreeClassifier())],
+    ) == {"scaling": "none"}
 
 
 def test_cv_fits_preprocessing_independently_inside_each_fold(monkeypatch):

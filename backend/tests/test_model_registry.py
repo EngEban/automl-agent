@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import configure_mappers, sessionmaker
+from sqlalchemy.pool import StaticPool
 from sklearn.preprocessing import LabelEncoder
 
+from app.api.routes import model_registry as model_registry_routes
 from app.agents.pipeline_agent import executor
+from app.db.base import Base
+from app.db.models import AnalysisRun, Experiment, ModelVersion, Session as DatasetSession, User
+from app.services import model_registry as model_registry_service
 
 
 def _training_result() -> dict:
@@ -175,6 +184,7 @@ def test_feature_selection_configuration_and_results_are_persisted(monkeypatch, 
         {
             "task_type": "classification",
             "feature_selection": {"method": "mutual_information", "top_k": 1},
+            "preprocessing": {"numeric_imputation": "mean", "scaling": "none"},
         },
         db,
         run_id=run.id,
@@ -183,11 +193,15 @@ def test_feature_selection_configuration_and_results_are_persisted(monkeypatch, 
     assert captured_training["feature_selection_config"] == {
         "method": "mutual_information", "top_k": 1, "min_features": 1,
     }
+    assert captured_training["preprocessing_config"] == {
+        "numeric_imputation": "mean", "scaling": "none",
+    }
     assert result["feature_selection"]["selected_feature_names"] == ["num__feature"]
     assert model_version_call["metrics_json"]["feature_selection"] == result["feature_selection"]
     bundle = next(value for value, path in db.saved_artifacts if str(path).endswith("best_model.pkl"))
     assert bundle["artifact_format_version"] == 1
     assert bundle["feature_selection"] == result["feature_selection"]
+    assert bundle["preprocessing_config"] == captured_training["preprocessing_config"]
     saved_results = json.loads((tmp_path / "training_results.json").read_text(encoding="utf-8"))
     assert saved_results["feature_selection"]["method"] == "mutual_information"
 
@@ -280,3 +294,339 @@ def test_execute_tool_passes_run_context_without_changing_tool_arguments(monkeyp
         "db": db,
         "run_id": "run-actual",
     }
+
+
+@pytest.fixture
+def model_registry_store():
+    configure_mappers()
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_sqlite_foreign_keys(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as db:
+        owner = User(email="registry-owner@example.test", hashed_password="test")
+        other = User(email="registry-other@example.test", hashed_password="test")
+        db.add_all([owner, other])
+        db.flush()
+        owner_session = DatasetSession(
+            user_id=owner.id,
+            name="Owner training data",
+            source_type="upload",
+            source_path="private-owner-source.csv",
+        )
+        other_session = DatasetSession(
+            user_id=other.id,
+            name="Other private data",
+            source_type="upload",
+            source_path="private-other-source.csv",
+        )
+        db.add_all([owner_session, other_session])
+        db.commit()
+        store = SimpleNamespace(
+            engine=engine,
+            factory=factory,
+            owner_id=owner.id,
+            other_id=other.id,
+            session_id=owner_session.id,
+            other_session_id=other_session.id,
+        )
+    try:
+        yield store
+    finally:
+        engine.dispose()
+
+
+def _add_registry_version(
+    db,
+    *,
+    session_id: str,
+    owner_id: str,
+    version: int = 1,
+    model_name: str = "RandomForest",
+    experiment_name: str = "Training experiment",
+    artifact_uri: str = "missing-model.pkl",
+    config: object | None = None,
+    schema: object | None = None,
+    metrics: object | None = None,
+    parameters: object | None = None,
+):
+    run = AnalysisRun(
+        session_id=session_id,
+        requested_by=owner_id,
+        status="succeeded",
+        config_json={},
+        created_at=datetime(2026, 3, 1, tzinfo=timezone.utc),
+    )
+    db.add(run)
+    db.flush()
+    experiment = Experiment(
+        run_id=run.id,
+        session_id=session_id,
+        name=experiment_name,
+        config_json=config if config is not None else {"task_type": "classification", "target": "label"},
+    )
+    db.add(experiment)
+    db.flush()
+    model = ModelVersion(
+        experiment_id=experiment.id,
+        version=version,
+        model_name=model_name,
+        artifact_uri=artifact_uri,
+        schema_json=schema if schema is not None else {"feature": "float64"},
+        metrics_json=metrics if metrics is not None else {"best_score": 0.9, "metric": "F1_Weighted"},
+        parameters_json=parameters if parameters is not None else {"n_estimators": 20},
+        created_at=datetime(2026, 3, version, tzinfo=timezone.utc),
+    )
+    db.add(model)
+    db.flush()
+    return model, experiment, run
+
+
+def test_model_registry_listing_is_owner_scoped_ordered_filtered_and_paginated(model_registry_store):
+    with model_registry_store.factory() as db:
+        experiment_run = AnalysisRun(
+            session_id=model_registry_store.session_id,
+            requested_by=model_registry_store.owner_id,
+            status="succeeded",
+            config_json={},
+        )
+        db.add(experiment_run)
+        db.flush()
+        experiment = Experiment(
+            run_id=experiment_run.id,
+            session_id=model_registry_store.session_id,
+            name="Classification experiment",
+            config_json={"task_type": "classification", "target": "label"},
+        )
+        db.add(experiment)
+        db.flush()
+        for version in (1, 2):
+            db.add(ModelVersion(
+                experiment_id=experiment.id,
+                version=version,
+                model_name="RandomForest",
+                artifact_uri="missing.pkl",
+                schema_json={"feature": "float64"},
+                metrics_json={"best_score": 0.8 + version / 100, "metric": "F1_Weighted"},
+                parameters_json={},
+                created_at=datetime(2026, 3, version, tzinfo=timezone.utc),
+            ))
+        _add_registry_version(
+            db,
+            session_id=model_registry_store.other_session_id,
+            owner_id=model_registry_store.other_id,
+            model_name="PrivateEstimator",
+        )
+        db.commit()
+
+        first = model_registry_service.list_model_registry(
+            db,
+            model_registry_store.owner_id,
+            page=1,
+            page_size=1,
+            search="Random",
+            task_type="classification",
+            sort_by="version",
+            sort_order="desc",
+        )
+        second = model_registry_service.list_model_registry(
+            db,
+            model_registry_store.owner_id,
+            page=2,
+            page_size=1,
+            search="Random",
+            task_type="classification",
+            sort_by="version",
+            sort_order="desc",
+        )
+
+    assert first.total == 2
+    assert first.total_pages == 2
+    assert first.has_more is True
+    assert first.items[0].version == 2
+    assert second.items[0].version == 1
+    assert first.items[0].experiment_id == second.items[0].experiment_id
+    assert first.items[0].dataset_name == "Owner training data"
+    assert first.items[0].task_type == "classification"
+    assert first.items[0].artifact_available is False
+    assert "PrivateEstimator" not in {item.model_name for item in first.items + second.items}
+
+
+def test_model_registry_can_filter_to_the_exact_owned_run(model_registry_store):
+    with model_registry_store.factory() as db:
+        _first, _first_experiment, selected_run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+            model_name="SelectedRunModel",
+        )
+        _second, _second_experiment, _other_run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+            model_name="DifferentRunModel",
+        )
+        _private, _private_experiment, private_run = _add_registry_version(
+            db,
+            session_id=model_registry_store.other_session_id,
+            owner_id=model_registry_store.other_id,
+            model_name="PrivateRunModel",
+        )
+        db.commit()
+
+        result = model_registry_service.list_model_registry(
+            db,
+            model_registry_store.owner_id,
+            run_id=str(selected_run.id),
+            page=1,
+            page_size=100,
+        )
+        inaccessible = model_registry_service.list_model_registry(
+            db,
+            model_registry_store.owner_id,
+            run_id=str(private_run.id),
+            page=1,
+            page_size=100,
+        )
+
+    assert result.total == 1
+    assert [item.model_name for item in result.items] == ["SelectedRunModel"]
+    assert result.items[0].run_id == str(selected_run.id)
+    assert inaccessible.total == 0
+    assert inaccessible.items == []
+
+
+def test_authenticated_registry_route_returns_the_typed_owner_page(model_registry_store):
+    with model_registry_store.factory() as db:
+        _model, _experiment, run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+            model_name="RouteEstimator",
+        )
+        db.commit()
+        response = model_registry_routes.list_registered_models(
+            db,
+            SimpleNamespace(id=model_registry_store.owner_id),
+            page=1,
+            page_size=10,
+            run_id=run.id,
+            search="Route",
+            task_type="classification",
+            sort_by="created_at",
+            sort_order="desc",
+        )
+    assert response.total == 1
+    assert response.items[0].model_name == "RouteEstimator"
+    assert response.items[0].run_id == str(run.id)
+    assert response.items[0].artifact_available is False
+
+
+def test_model_registry_details_sanitize_metadata_and_report_contained_artifact_availability(
+    model_registry_store, monkeypatch, tmp_path
+):
+    storage_root = tmp_path / "storage"
+    model_dir = storage_root / "sessions" / model_registry_store.session_id
+    model_dir.mkdir(parents=True)
+    artifact = model_dir / "model.pkl"
+    artifact.write_bytes(b"existing synthetic model artifact")
+    monkeypatch.setattr(model_registry_service.settings, "STORAGE_DIR", storage_root)
+
+    with model_registry_store.factory() as db:
+        model, _experiment, _run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+            artifact_uri=str(artifact),
+            config={
+                "task_type": "classification",
+                "target": "label",
+                "api_key": "must-not-be-returned",
+                "feature_selection": {"method": "mutual_information", "top_k": 3, "password": "hidden"},
+            },
+            schema={"feature": "float64", "internal_path": "C:\\private\\data.csv"},
+            metrics={
+                "best_score": 0.93,
+                "metric": "F1_Weighted",
+                "loading_metadata": {"source_path": "C:\\private\\data.csv"},
+                "evaluation": {"metrics": {"F1_Weighted": 0.9}},
+            },
+            parameters={"n_estimators": 40, "credential": "not-public"},
+        )
+        db.commit()
+        detail = model_registry_service.get_model_registry_detail(
+            db, model_registry_store.owner_id, model.id
+        )
+
+    assert detail is not None
+    assert detail.artifact_available is True
+    assert detail.feature_schema == {"feature": "float64"}
+    assert detail.metrics["best_score"] == 0.93
+    assert "loading_metadata" not in detail.metrics
+    assert detail.training_configuration["task_type"] == "classification"
+    assert "api_key" not in detail.training_configuration
+    assert detail.training_configuration["feature_selection"] == {
+        "method": "mutual_information", "top_k": 3,
+    }
+    assert detail.hyperparameters == {"n_estimators": 40}
+    assert detail.bundle_format_version is None
+    assert not hasattr(detail, "artifact_uri")
+    assert "private" not in repr(detail).lower()
+
+
+def test_model_registry_detail_hides_other_owners_and_deleted_parent_records(model_registry_store):
+    with model_registry_store.factory() as db:
+        model, experiment, _run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+        )
+        db.commit()
+
+        with pytest.raises(HTTPException) as exc_info:
+            model_registry_routes.get_registered_model(
+                model.id, db, SimpleNamespace(id=model_registry_store.other_id)
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Model version not found."
+
+        db.delete(experiment)
+        db.commit()
+        missing = model_registry_service.get_model_registry_detail(
+            db, model_registry_store.owner_id, model.id
+        )
+    assert missing is None
+
+
+def test_model_registry_handles_malformed_stored_metadata_without_crashing(model_registry_store):
+    with model_registry_store.factory() as db:
+        model, _experiment, _run = _add_registry_version(
+            db,
+            session_id=model_registry_store.session_id,
+            owner_id=model_registry_store.owner_id,
+            config=["malformed"],
+            schema=["malformed"],
+            metrics=["malformed"],
+            parameters=["malformed"],
+        )
+        db.commit()
+        detail = model_registry_service.get_model_registry_detail(
+            db, model_registry_store.owner_id, model.id
+        )
+    assert detail is not None
+    assert detail.task_type is None
+    assert detail.target_column is None
+    assert detail.feature_schema == {}
+    assert detail.metrics == {}
+    assert detail.training_configuration == {}
+    assert detail.hyperparameters == {}

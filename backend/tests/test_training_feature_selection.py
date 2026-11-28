@@ -14,6 +14,7 @@ from app.agents.pipeline_agent import agent as pipeline_agent
 from app.agents.pipeline_agent import executor
 from app.agents.pipeline_agent.planning import RequestPlan
 from app.core import feature_selection, trainer
+from app.core.model_selector import get_candidate_models
 from app.core.preprocessing import IntelligentPreprocessor, build_preprocessor
 from app.schemas.chat import AnalysisOptions, ChatRequest
 from app.services import inference_service
@@ -108,6 +109,136 @@ def test_analysis_options_validate_and_persist_selection_configuration():
     )
 
 
+def test_advanced_training_controls_are_strict_and_task_compatible():
+    request = ChatRequest(
+        mode="advanced",
+        message="Train with selected controls",
+        analysis_options={
+            "task_type": "classification",
+            "model_selection": ["RandomForest", "DecisionTree"],
+            "cv_folds": 4,
+            "cv_scoring": "F1_Macro",
+            "tuning_enabled": True,
+            "tuning_trials": 6,
+        },
+    )
+    assert request.analysis_options.model_dump(exclude_none=True) == {
+        "task_type": "classification",
+        "model_selection": ["RandomForest", "DecisionTree"],
+        "cv_folds": 4,
+        "cv_scoring": "F1_Macro",
+        "tuning_enabled": True,
+        "tuning_trials": 6,
+    }
+
+    with pytest.raises(ValueError):
+        AnalysisOptions.model_validate({"model_selection": ["UnknownModel"]})
+    with pytest.raises(ValueError, match="cannot be set"):
+        AnalysisOptions.model_validate({"tuning_enabled": False, "tuning_trials": 2})
+    with pytest.raises(ValueError, match="incompatible"):
+        get_candidate_models("classification", requested_models=["LinearRegression"])
+    selected = get_candidate_models(
+        "classification", requested_models=["RandomForest", "DecisionTree"]
+    )
+    assert [name for name, _ in selected] == ["RandomForest", "DecisionTree"]
+
+    preprocessing = {
+        "numeric_imputation": "constant",
+        "numeric_fill_value": 0.0,
+        "categorical_imputation": "constant",
+        "categorical_fill_value": "__MISSING__",
+        "numeric_missing_indicator": True,
+        "categorical_unknown_handling": "ignore",
+        "scaling": "standard",
+        "rare_threshold": 0.1,
+        "max_categories": 20,
+    }
+    advanced = ChatRequest(
+        mode="advanced",
+        message="Train with preprocessing",
+        analysis_options={"preprocessing": preprocessing},
+    )
+    assert advanced.analysis_options.preprocessing.model_dump(exclude_none=True) == preprocessing
+    with pytest.raises(ValueError, match="required"):
+        AnalysisOptions.model_validate({"preprocessing": {"numeric_imputation": "constant"}})
+    with pytest.raises(ValueError, match="only when"):
+        AnalysisOptions.model_validate({"preprocessing": {"numeric_fill_value": 1.0}})
+    with pytest.raises(ValueError):
+        AnalysisOptions.model_validate({"preprocessing": {"unknown_option": True}})
+
+
+def test_cv_controls_and_metric_direction_are_applied_without_changing_holdout_boundary():
+    X, y = _dataset(rows=60)
+    splitter = trainer._cv_configuration(y, "classification", requested_folds=3)
+    assert splitter.n_splits == 3
+    assert trainer._validated_cv_scoring("classification", "F1_Macro") == "F1_Macro"
+    assert trainer._selection_score({"RMSE": 2.0}, "RMSE") == -2.0
+    with pytest.raises(ValueError, match="not compatible"):
+        trainer._validated_cv_scoring("classification", "RMSE")
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(
+            trainer,
+            "get_candidate_models",
+            lambda *_args, **_kwargs: [("DecisionTree", DecisionTreeClassifier(random_state=7))],
+        )
+        _quiet_training(monkeypatch)
+        result = trainer.train_and_evaluate(
+            X,
+            y,
+            build_preprocessor(X)[0],
+            "classification",
+            model_selection=["DecisionTree"],
+            cv_folds=3,
+            cv_scoring="F1_Macro",
+            tuning_enabled=False,
+        )
+    finally:
+        monkeypatch.undo()
+    assert result["training_controls"] == {
+        "model_selection": ["DecisionTree"],
+        "cv_folds": 3,
+        "cv_scoring": "F1_Macro",
+        "tuning_enabled": False,
+        "tuning_trials": None,
+    }
+    assert result["evaluation"]["method"] == "stratified_holdout"
+    assert result["evaluation"]["test_rows"] < len(X)
+
+
+def test_trainer_keeps_user_preprocessing_configuration_in_the_fitted_bundle(monkeypatch):
+    X, y = _dataset(rows=60)
+    config = {
+        "numeric_imputation": "mean",
+        "categorical_imputation": "constant",
+        "categorical_fill_value": "__MISSING__",
+        "scaling": "none",
+        "categorical_unknown_handling": "ignore",
+    }
+    monkeypatch.setattr(
+        trainer,
+        "get_candidate_models",
+        lambda *_args, **_kwargs: [("DecisionTree", DecisionTreeClassifier(random_state=7))],
+    )
+    _quiet_training(monkeypatch)
+
+    result = trainer.train_and_evaluate(
+        X,
+        y,
+        build_preprocessor(X, config)[0],
+        "classification",
+        preprocessing_config=config,
+        tuning_enabled=False,
+    )
+
+    fitted_preprocessor = result["best_model"].named_steps["prep"]
+    assert result["preprocessing_config"] == config
+    assert fitted_preprocessor.scaling == "none"
+    assert fitted_preprocessor.named_transformers_["num"].named_steps["imputer"].strategy == "mean"
+    assert fitted_preprocessor.named_transformers_["cat"].named_steps["encoder"].handle_unknown == "ignore"
+
+
 def test_approved_analysis_plan_persists_feature_selection(monkeypatch):
     captured = {}
     run = SimpleNamespace(id="run-1", session_id="session-1", progress_percent=10)
@@ -125,6 +256,14 @@ def test_approved_analysis_plan_persists_feature_selection(monkeypatch):
             "target_column": "target",
             "task_type": "classification",
             "feature_selection": {"method": "variance_filter"},
+            "model_selection": ["DecisionTree"],
+            "cv_folds": 3,
+            "cv_scoring": "F1_Macro",
+            "tuning_enabled": False,
+            "preprocessing": {
+                "numeric_imputation": "mean",
+                "scaling": "none",
+            },
         },
         object(),
         run_id="run-1",
@@ -134,6 +273,12 @@ def test_approved_analysis_plan_persists_feature_selection(monkeypatch):
         "method": "variance_filter", "threshold": 0.0, "min_features": 1,
     }
     assert result["feature_selection"] == captured["plan_json"]["feature_selection"]
+    assert captured["plan_json"]["model_selection"] == ["DecisionTree"]
+    assert result["training_controls"]["cv_folds"] == 3
+    assert captured["plan_json"]["preprocessing"] == {
+        "numeric_imputation": "mean", "scaling": "none",
+    }
+    assert result["preprocessing"] == captured["plan_json"]["preprocessing"]
 
 
 def test_approved_plan_passes_feature_selection_to_rerun_training(monkeypatch):
@@ -148,6 +293,11 @@ def test_approved_plan_passes_feature_selection_to_rerun_training(monkeypatch):
             "feature_selection": {
                 "method": "univariate_test", "top_k": 2, "min_features": 1,
             },
+            "model_selection": ["DecisionTree"],
+            "cv_folds": 3,
+            "cv_scoring": "F1_Macro",
+            "tuning_enabled": False,
+            "preprocessing": {"numeric_imputation": "mean", "scaling": "none"},
         },
     )
     session = SimpleNamespace(id="session-1", target_column="target", user_id="user-1")
@@ -176,6 +326,11 @@ def test_approved_plan_passes_feature_selection_to_rerun_training(monkeypatch):
 
     assert result["status"] == "success"
     assert captured["feature_selection"] == plan.plan_json["feature_selection"]
+    assert captured["model_selection"] == ["DecisionTree"]
+    assert captured["cv_folds"] == 3
+    assert captured["cv_scoring"] == "F1_Macro"
+    assert captured["tuning_enabled"] is False
+    assert captured["preprocessing"] == plan.plan_json["preprocessing"]
 
 
 @pytest.mark.parametrize("method", tuple(SELECTOR_CONFIGS))

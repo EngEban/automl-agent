@@ -157,10 +157,11 @@ def test_all_legacy_routes_declare_authenticated_user_dependency() -> None:
 
 def test_missing_bearer_credentials_are_rejected() -> None:
     from starlette.requests import Request
+    from app.api.deps import get_current_user
 
     request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
     with pytest.raises(HTTPException) as error:
-        _run_immediate(security_scheme(request))
+        get_current_user(request, None, None)
     assert error.value.status_code in {401, 403}
 
 
@@ -369,14 +370,16 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
     security_store, storage_roots
 ) -> None:
     report = storage_roots.reports / "private-report.pdf"
+    html_report = storage_roots.reports / "private-report.html"
     report.write_bytes(b"synthetic report")
+    html_report.write_text("<!doctype html><html><body>synthetic</body></html>", encoding="utf-8")
     with security_store.factory() as db:
         db.add(
             Artifact(
                 session_id=security_store.owner_session_id,
                 artifact_type="report",
                 file_path=str(report),
-                meta={},
+                meta={"pdf_available": True, "html_path": str(html_report)},
             )
         )
         db.commit()
@@ -387,12 +390,21 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
         )
         assert len(listing) == 1
         assert "file_path" not in listing[0].model_dump()
+        assert listing[0].formats == ["pdf", "html"]
         response = artifact_routes.download_report(
             security_store.owner_session_id,
             db,
             _user(security_store.owner_id),
         )
         assert Path(response.path) == report.resolve()
+        html_response = artifact_routes.download_report_html(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        assert Path(html_response.path) == html_report.resolve()
+        assert html_response.media_type == "text/html; charset=utf-8"
+        assert html_response.filename.endswith(".html")
         with pytest.raises(HTTPException) as error:
             artifact_routes.download_report(
                 security_store.owner_session_id,
@@ -400,6 +412,85 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
                 _user(security_store.other_id),
             )
         assert error.value.status_code == 404
+        with pytest.raises(HTTPException) as html_error:
+            artifact_routes.download_report_html(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.other_id),
+            )
+        assert html_error.value.status_code == 404
+
+
+def test_html_only_report_is_available_without_being_mislabeled_as_pdf(
+    security_store, storage_roots
+) -> None:
+    html_report = storage_roots.reports / "html-only.html"
+    html_report.write_text("<!doctype html><html><body>report</body></html>", encoding="utf-8")
+    with security_store.factory() as db:
+        db.add(
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(html_report),
+                meta={"format": "html", "pdf_available": False},
+            )
+        )
+        db.commit()
+
+        listing = artifact_routes.list_artifacts(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        assert listing[0].formats == ["html"]
+        with pytest.raises(HTTPException) as unavailable_pdf:
+            artifact_routes.download_report(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+            )
+        assert unavailable_pdf.value.status_code == 404
+        response = artifact_routes.download_report_html(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        assert Path(response.path) == html_report.resolve()
+
+
+def test_report_html_path_outside_storage_is_not_listed_or_downloaded(
+    security_store, storage_roots
+) -> None:
+    pdf_report = storage_roots.reports / "valid.pdf"
+    outside_html = storage_roots.storage.parent / "outside-report.html"
+    pdf_report.write_bytes(b"%PDF-1.7")
+    outside_html.write_text("<!doctype html><html></html>", encoding="utf-8")
+    with security_store.factory() as db:
+        db.add(
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(pdf_report),
+                meta={"pdf_available": True, "html_path": str(outside_html)},
+            )
+        )
+        db.commit()
+
+        listing = artifact_routes.list_artifacts(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        assert listing[0].formats == ["pdf"]
+        assert str(outside_html) not in repr(listing)
+        with pytest.raises(HTTPException) as error:
+            artifact_routes.download_report_html(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+            )
+        assert error.value.status_code == 404
+        assert str(outside_html) not in str(error.value.detail)
 
 
 def test_session_response_does_not_expose_source_path(security_store, tmp_path) -> None:

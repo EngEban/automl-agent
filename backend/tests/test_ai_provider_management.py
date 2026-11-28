@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -50,7 +51,7 @@ _TOOL_CALL = {
                 "type": "function",
                 "function": {
                     "name": "provider_capability_probe",
-                    "arguments": "{}",
+                    "arguments": "{\"probe\":\"ok\"}",
                 },
             }],
         },
@@ -398,6 +399,14 @@ def test_profile_validation_rejects_missing_model_secret_options_and_bad_values(
     assert db.scalar(select(func.count()).select_from(AIProviderProfile)) == 0
 
 
+def test_profile_patch_rejects_explicit_null_and_create_credential_is_bounded():
+    for field in ("display_name", "model_identifier", "configuration"):
+        with pytest.raises(ValueError):
+            ProviderProfileUpdate.model_validate({field: None})
+    with pytest.raises(ValueError):
+        _payload(credential="x" * 8193)
+
+
 @pytest.mark.parametrize(
     ("provider_id", "endpoint_url", "expected_code"),
     [
@@ -509,12 +518,43 @@ def test_mocked_cloud_connection_checks_chat_tool_and_json_schema(
     assert saved.capability_status_json == result.capabilities
 
 
+def test_connection_test_cannot_overwrite_a_profile_changed_while_awaiting(
+    provider_context, monkeypatch,
+):
+    db, user = provider_context["db"], provider_context["users"][0]
+    profile = _create_profile(provider_context, credential=SECRET)
+
+    async def change_profile_during_test(saved_profile):
+        saved_profile.model_identifier = "new-model-during-test"
+        db.commit()
+        return provider_validation.ProviderConnectionOutcome(
+            status="connected",
+            category="connected",
+            message="Provider connection test completed.",
+            capabilities={name: "supported" for name in CAPABILITIES},
+            checked_at=datetime.now(timezone.utc),
+        )
+
+    monkeypatch.setattr(provider_routes, "test_provider_profile", change_profile_during_test)
+    error = _assert_http_error(
+        lambda: _run_immediate(provider_routes.test_provider_connection(profile.id, db, user)),
+        409,
+        "provider_profile_changed_during_test",
+    )
+    assert "new-model-during-test" not in str(error.detail)
+    saved = db.get(AIProviderProfile, profile.id)
+    assert saved.model_identifier == "new-model-during-test"
+    assert saved.connection_status is None
+    assert set(saved.capability_status_json.values()) == {"unknown"}
+
+
 @pytest.mark.parametrize(
     ("status_code", "expected_category"),
     [
         (401, "authentication_failed"),
         (404, "unsupported_model"),
         (503, "network_failure"),
+        (408, "timeout"),
     ],
 )
 def test_provider_errors_are_classified_without_echoing_exception_text(
@@ -540,6 +580,85 @@ def test_provider_errors_are_classified_without_echoing_exception_text(
     assert outcome.category == expected_category
     assert SECRET not in outcome.message
     assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (_TOOL_CALL, True),
+        ({"choices": [{"message": {"tool_calls": [{
+            "function": {"name": "provider_capability_probe", "arguments": "{}"},
+        }]}}]}, False),
+        ({"choices": [{"message": {"tool_calls": [{
+            "function": {
+                "name": "provider_capability_probe",
+                "arguments": "{\"probe\":\"ok\",\"extra\":true}",
+            },
+        }]}}]}, False),
+        ({"choices": [{"message": {"tool_calls": [{
+            "function": {
+                "name": "provider_capability_probe",
+                "arguments": "not-json",
+            },
+        }]}}]}, False),
+    ],
+)
+def test_tool_capability_probe_requires_exact_arguments(response, expected):
+    assert provider_validation._tool_probe_succeeded(response) is expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ('{"ok":true}', True),
+        ('{"ok":true,"extra":"secret"}', False),
+        ('{"ok":1}', False),
+        ('{"ok":false}', False),
+        ('not-json', False),
+    ],
+)
+def test_json_schema_probe_requires_exact_boolean_object(content, expected):
+    response = {"choices": [{"message": {"content": content}}]}
+    assert provider_validation._json_probe_succeeded(response) is expected
+
+
+def test_provider_timeout_exception_is_classified_separately():
+    category, message = provider_validation._classify_provider_exception(
+        httpx.ReadTimeout("secret timeout text")
+    )
+    assert category == "timeout"
+    assert "secret timeout text" not in message
+
+
+def test_compatible_endpoint_timeout_is_not_reported_as_network_failure(provider_context):
+    profile_read = _create_profile(
+        provider_context,
+        provider_id="ollama",
+        model_identifier="local-model",
+        endpoint_url="http://127.0.0.1:11434/v1",
+    )
+    profile = provider_context["db"].get(AIProviderProfile, profile_read.id)
+    endpoint = PinnedEndpoint(
+        base_url="http://127.0.0.1:11434/v1",
+        host_header="127.0.0.1:11434",
+        sni_hostname=None,
+        scheme="http",
+        pinned_ip="127.0.0.1",
+    )
+
+    class TimeoutClient:
+        def build_request(self, *_args, **_kwargs):
+            return object()
+
+        async def send(self, *_args, **_kwargs):
+            raise httpx.ReadTimeout("credential=must-not-leak")
+
+    with pytest.raises(provider_validation._ProbeFailure) as captured:
+        _run_immediate(provider_validation._post_compatible(
+            TimeoutClient(), endpoint, None, "chat", profile,
+        ))
+    assert captured.value.category == "timeout"
+    assert "must-not-leak" not in captured.value.message
 
 
 def test_capability_rejection_is_distinguished_from_connection_failure(
@@ -608,7 +727,7 @@ def test_assignment_switching_roles_clearing_and_constraints(
     assert provider_routes.get_provider_assignment("report_agent", db, user).profile_id == first.id
 
 
-def test_cross_user_assignment_is_rejected_and_delete_clears_assignment(
+def test_cross_user_assignment_is_rejected_and_assigned_profile_cannot_be_deleted(
     provider_context, monkeypatch,
 ):
     _enable_mock_cloud_probes(monkeypatch)
@@ -637,6 +756,13 @@ def test_cross_user_assignment_is_rejected_and_delete_clears_assignment(
         db,
         user_one,
     )
+    _assert_http_error(
+        lambda: provider_routes.delete_provider_profile(profile.id, db, user_one),
+        409,
+        "provider_profile_assigned",
+    )
+    assert len(provider_routes.get_provider_assignments(db, user_one)) == 1
+    provider_routes.clear_provider_assignment("pipeline_agent", db, user_one)
     provider_routes.delete_provider_profile(profile.id, db, user_one)
     assert provider_routes.get_provider_assignments(db, user_one) == []
 
@@ -677,8 +803,8 @@ def test_model_changes_and_credential_rotation_invalidate_assignment(
     )
     assert changed.connection_status is None
     assert set(changed.capability_status.values()) == {"unknown"}
-    assert provider_routes.get_provider_assignment("pipeline_agent", db, user) is None
-    assert provider_routes.get_provider_assignment("report_agent", db, user) is None
+    assert provider_routes.get_provider_assignment("pipeline_agent", db, user).profile_id == profile.id
+    assert provider_routes.get_provider_assignment("report_agent", db, user).profile_id == profile.id
 
     outcome = _run_immediate(provider_routes.test_provider_connection(
         profile.id, db, user,
@@ -697,8 +823,8 @@ def test_model_changes_and_credential_rotation_invalidate_assignment(
         user,
     )
     assert db.get(AIProviderProfile, profile.id).connection_status is None
-    assert provider_routes.get_provider_assignment("pipeline_agent", db, user) is None
-    assert provider_routes.get_provider_assignment("report_agent", db, user) is None
+    assert provider_routes.get_provider_assignment("pipeline_agent", db, user).profile_id == profile.id
+    assert provider_routes.get_provider_assignment("report_agent", db, user).profile_id == profile.id
 
     outcome = _run_immediate(provider_routes.test_provider_connection(
         profile.id, db, user,
@@ -713,11 +839,12 @@ def test_model_changes_and_credential_rotation_invalidate_assignment(
     removed = provider_routes.remove_provider_credential(profile.id, db, user)
     assert removed.credential_configured is False
     assert removed.connection_status is None
-    assert provider_routes.get_provider_assignment("pipeline_agent", db, user) is None
-    assert provider_routes.get_provider_assignment("report_agent", db, user) is None
+    assert set(removed.capability_status.values()) == {"unknown"}
+    assert provider_routes.get_provider_assignment("pipeline_agent", db, user).profile_id == profile.id
+    assert provider_routes.get_provider_assignment("report_agent", db, user).profile_id == profile.id
 
 
-def test_endpoint_and_configuration_changes_clear_both_agent_assignments(provider_context):
+def test_endpoint_and_configuration_changes_preserve_but_invalidate_assignments(provider_context):
     db, user = provider_context["db"], provider_context["users"][0]
     profile = _create_profile(
         provider_context,
@@ -748,7 +875,7 @@ def test_endpoint_and_configuration_changes_clear_both_agent_assignments(provide
     )
     assert endpoint_changed.connection_status is None
     assert set(endpoint_changed.capability_status.values()) == {"unknown"}
-    assert provider_routes.get_provider_assignments(db, user) == []
+    assert {item.profile_id for item in provider_routes.get_provider_assignments(db, user)} == {profile.id}
 
     profile_row = db.get(AIProviderProfile, profile.id)
     profile_row.connection_status = "connected"
@@ -771,7 +898,7 @@ def test_endpoint_and_configuration_changes_clear_both_agent_assignments(provide
     )
     assert configuration_changed.connection_status is None
     assert set(configuration_changed.capability_status.values()) == {"unknown"}
-    assert provider_routes.get_provider_assignments(db, user) == []
+    assert {item.profile_id for item in provider_routes.get_provider_assignments(db, user)} == {profile.id}
 
 
 def test_unsupported_capability_blocks_assignment_unknown_is_returned(

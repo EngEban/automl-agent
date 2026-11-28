@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import inspect
 import logging
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -16,6 +17,7 @@ from app.config.settings import settings
 from app.db.base import Base
 from app.db.models import AnalysisRun, Session, User
 from app.services import provider_runtime
+from app.services import run_lease
 from app.services.provider_assignments import assign_profile
 from app.services.provider_errors import ProviderManagementError
 from app.services.provider_profiles import create_profile
@@ -276,25 +278,104 @@ def test_task_payload_and_report_graph_state_have_no_credential_fields():
 def test_celery_execution_resolves_provider_from_the_database_owner(provider_store, monkeypatch):
     from app.tasks import agent_tasks
 
-    db, user, session, run = (
+    db, user, session = (
         provider_store["db"], provider_store["users"][0],
-        provider_store["sessions"][0], provider_store["runs"][0],
+        provider_store["sessions"][0],
     )
+    task_id = str(uuid.uuid4())
+    idempotency_key = f"provider-resolution-{uuid.uuid4()}"
+    run = AnalysisRun(
+        session_id=session.id,
+        requested_by=user.id,
+        status="queued",
+        task_id=task_id,
+        idempotency_key=idempotency_key,
+        config_json={
+            "message": "Inspect this session.",
+            "mode": "simple",
+            "analysis_options": {},
+        },
+    )
+    session.status = "queued"
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    from app.services.run_service import emit_event
+
+    emit_event(
+        db,
+        run.id,
+        "run.created",
+        step="created",
+        message="Analysis run created.",
+        payload={},
+    )
+    emit_event(
+        db,
+        run.id,
+        "run.queued",
+        step="queued",
+        message="Analysis run queued.",
+        payload={},
+    )
+
+    # Isolate only the Redis transport. The real RunExecutionLease, task-ID,
+    # attempt-ID, claim, terminal-event, and provider-resolution paths execute.
+    class IsolatedLeaseRedis:
+        def __init__(self):
+            self.records = {}
+            self.operations = []
+
+        def eval(self, script, key_count, key, *args):
+            assert key_count == 1
+            operation = next(
+                marker for marker in (
+                    "run-lease-register-v1",
+                    "run-lease-renew-v1",
+                    "run-lease-finish-v1",
+                )
+                if marker in script
+            )
+            record = self.records.get(key)
+            attempt_id, lease_task_id = args[:2]
+            self.operations.append((operation, key, attempt_id, lease_task_id))
+            if operation == "run-lease-register-v1":
+                if record is not None:
+                    return 0
+                self.records[key] = {
+                    "attempt_id": attempt_id,
+                    "task_id": lease_task_id,
+                    "state": "active",
+                }
+                return 1
+            if not record or (
+                record["attempt_id"], record["task_id"], record["state"]
+            ) != (attempt_id, lease_task_id, "active"):
+                return 0
+            if operation == "run-lease-renew-v1":
+                return 1
+            record["state"] = "finished"
+            return 1
+
+    isolated_redis = IsolatedLeaseRedis()
+    monkeypatch.setattr(run_lease, "_redis_client", lambda _client=None: isolated_redis)
     profile = _profile(
-        db, user, provider_id="openai", model="assigned-model", credential=SECRET_A,
+        db,
+        user,
+        provider_id="openai",
+        model="assigned-model",
+        credential=SECRET_A,
+        configuration={"temperature": 0.25, "max_tokens": 333},
     )
     _assign(db, user, profile, "pipeline_agent")
     captured = {}
 
     async def fake_run_agent(*_args, **kwargs):
         captured.update(kwargs)
+        captured["celery_task_id"] = agent_tasks.run_agent_task.request.id
         return {"status": "completed", "content": "done"}
 
     monkeypatch.setattr(agent_tasks, "SessionLocal", lambda: db)
-    monkeypatch.setattr(agent_tasks, "get_run", lambda *_args: run)
-    monkeypatch.setattr(agent_tasks, "get_session", lambda *_args: session)
-    monkeypatch.setattr(agent_tasks, "claim_run", lambda *_args: (run, True))
-    monkeypatch.setattr(agent_tasks, "emit_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(agent_tasks, "run_agent", fake_run_agent)
     monkeypatch.setattr(
         agent_tasks.asyncio,
@@ -302,15 +383,34 @@ def test_celery_execution_resolves_provider_from_the_database_owner(provider_sto
         lambda coroutine: _run_immediate(coroutine),
     )
 
-    result = agent_tasks.run_agent_task.run(
-        str(run.id), str(session.id), "Inspect this session.", "simple", None,
-    )
+    agent_tasks.run_agent_task.push_request(id=task_id, retries=0)
+    try:
+        result = agent_tasks.run_agent_task.run(
+            str(run.id), str(session.id), "Inspect this session.", "simple", None,
+        )
+    finally:
+        agent_tasks.run_agent_task.pop_request()
 
     assert result["status"] == "completed"
     assert captured["user_id"] == str(user.id)
     assert captured["provider"].provider_id == "openai"
     assert captured["provider"].model == "openai/assigned-model"
+    assert dict(captured["provider"].configuration) == {
+        "temperature": 0.25,
+        "max_tokens": 333,
+    }
     assert captured["provider"].credential == SECRET_A
+    assert captured["celery_task_id"] == task_id
+    persisted_run = db.get(AnalysisRun, run.id)
+    assert persisted_run.status == "succeeded"
+    attempt_id = persisted_run.config_json["_execution_attempt_id"]
+    assert attempt_id
+    assert isolated_redis.operations == [
+        ("run-lease-register-v1", f"automl:run-execution-lease:{run.id}", attempt_id, task_id),
+        ("run-lease-renew-v1", f"automl:run-execution-lease:{run.id}", attempt_id, task_id),
+        ("run-lease-finish-v1", f"automl:run-execution-lease:{run.id}", attempt_id, task_id),
+    ]
+    assert isolated_redis.records[f"automl:run-execution-lease:{run.id}"]["state"] == "finished"
 
 
 def test_pipeline_tool_call_uses_selected_models_credentials_and_parameters(
