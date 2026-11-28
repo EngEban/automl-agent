@@ -1,0 +1,354 @@
+"""Consistent, safe error responses for the HTTP API."""
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+from uuid import UUID
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+logger = logging.getLogger(__name__)
+
+_ERRORS_BY_STATUS: dict[int, tuple[str, str]] = {
+    400: ("bad_request", "The request could not be processed."),
+    401: ("authentication_required", "Sign in and try again."),
+    403: ("permission_denied", "You do not have permission to complete this request."),
+    404: ("not_found", "The requested item could not be found."),
+    409: ("conflict", "The request conflicts with the current state."),
+    413: ("payload_too_large", "The uploaded content exceeds the allowed size."),
+    422: ("validation_error", "Some request details are invalid."),
+    429: ("rate_limited", "Too many requests. Please wait and try again."),
+    502: ("upstream_error", "An external service could not complete the request."),
+    503: ("service_unavailable", "The service is temporarily unavailable."),
+    504: ("upstream_timeout", "An external service did not respond in time."),
+}
+_SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SAFE_PROVIDER_ERROR_CODES = frozenset({
+    "assignment_conflict",
+    "connection_test_required",
+    "credential_required",
+    "endpoint_dns_failed",
+    "endpoint_dns_timeout",
+    "endpoint_not_allowed",
+    "endpoint_query_not_allowed",
+    "endpoint_required",
+    "https_required",
+    "incompatible_capabilities",
+    "invalid_agent_role",
+    "invalid_configuration",
+    "invalid_display_name",
+    "invalid_endpoint",
+    "local_endpoint_host_not_allowed",
+    "invalid_model_identifier",
+    "invalid_profile_update",
+    "private_destination",
+    "provider_credential_remove_failed",
+    "provider_credential_update_failed",
+    "provider_profile_conflict",
+    "provider_profile_assigned",
+    "provider_profile_changed_during_test",
+    "provider_profile_delete_failed",
+    "provider_profile_not_found",
+    "sensitive_configuration_rejected",
+    "unsupported_configuration_option",
+    "unsupported_endpoint_scheme",
+    "unsupported_provider",
+    "unsafe_endpoint",
+    "user_not_found",
+})
+_SAFE_PROVIDER_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
+    "assignment_conflict": (409, frozenset({
+        "The provider assignment changed concurrently. Retry the operation.",
+    })),
+    "connection_test_required": (409, frozenset({
+        "Test this provider profile's connection before assigning it.",
+    })),
+    "credential_required": (409, frozenset({
+        "Configure a provider credential before assigning this profile.",
+    })),
+    "endpoint_dns_failed": (422, frozenset({
+        "The endpoint hostname has no usable IP address.",
+        "The endpoint hostname could not be resolved.",
+    })),
+    "endpoint_dns_timeout": (422, frozenset({
+        "Endpoint DNS resolution exceeded its timeout.",
+    })),
+    "endpoint_not_allowed": (422, frozenset({
+        "This provider uses its managed endpoint; custom URLs are not accepted.",
+    })),
+    "endpoint_query_not_allowed": (422, frozenset({
+        "Endpoint URLs must not contain query parameters or fragments.",
+    })),
+    "endpoint_required": (422, frozenset({
+        "This provider requires an endpoint URL.",
+    })),
+    "https_required": (422, frozenset({
+        "Remote custom endpoints must use HTTPS.",
+        "Remote Ollama endpoints must use HTTPS.",
+    })),
+    "incompatible_capabilities": (409, frozenset({
+        "The tested model does not support the capabilities required by this Agent role.",
+    })),
+    "invalid_agent_role": (422, frozenset({
+        "Agent role must be pipeline_agent or report_agent.",
+    })),
+    "invalid_configuration": (422, frozenset({
+        "Provider configuration must be a JSON object.",
+        "Provider configuration contains too many options.",
+        "Provider configuration contains an invalid option.",
+        "Provider configuration must contain JSON values.",
+        "Provider configuration is too large.",
+        "temperature must be a number between 0 and 2.",
+        "top_p must be a number greater than 0 and at most 1.",
+        "max_tokens must be an integer between 1 and 131072.",
+        "ngrok_skip_browser_warning must be a boolean.",
+        "frequency_penalty must be a number between -2 and 2.",
+        "presence_penalty must be a number between -2 and 2.",
+    })),
+    "invalid_display_name": (422, frozenset({
+        "Display name must be non-empty printable text.",
+    })),
+    "invalid_endpoint": (422, frozenset({
+        "The endpoint URL is invalid.",
+        "Endpoint URLs must not contain user or password information.",
+        "The endpoint port is invalid.",
+    })),
+    "invalid_model_identifier": (422, frozenset({
+        "Model identifier must be non-empty printable text.",
+    })),
+    "invalid_profile_update": (422, frozenset({
+        "The provider profile update contains unsupported fields.",
+    })),
+    "local_endpoint_host_not_allowed": (422, frozenset({
+        "Local provider endpoints must use localhost or a loopback IP address.",
+    })),
+    "private_destination": (422, frozenset({
+        "The endpoint resolves to a private, reserved, or metadata destination.",
+        "Local provider endpoints must use a loopback address.",
+        "Private, reserved, and metadata destinations are not allowed.",
+    })),
+    "provider_credential_remove_failed": (409, frozenset({
+        "The provider credential could not be removed.",
+    })),
+    "provider_credential_update_failed": (409, frozenset({
+        "The provider credential could not be updated.",
+    })),
+    "provider_profile_assigned": (409, frozenset({
+        "Clear Agent assignments before removing this provider profile.",
+    })),
+    "provider_profile_changed_during_test": (409, frozenset({
+        "The provider profile changed during its connection test. Test it again.",
+    })),
+    "provider_profile_conflict": (409, frozenset({
+        "The provider profile could not be saved.",
+        "The provider profile could not be updated.",
+    })),
+    "provider_profile_delete_failed": (409, frozenset({
+        "The provider profile could not be deleted.",
+    })),
+    "provider_profile_not_found": (404, frozenset({
+        "Provider profile not found.",
+    })),
+    "sensitive_configuration_rejected": (422, frozenset({
+        "Credentials must be supplied through the encrypted credential field.",
+    })),
+    "unsupported_configuration_option": (422, frozenset({
+        "Provider configuration contains an unsupported option.",
+    })),
+    "unsupported_endpoint_scheme": (422, frozenset({
+        "Endpoint URLs must use HTTP or HTTPS.",
+    })),
+    "unsupported_provider": (422, frozenset({
+        "Select a provider from the supported catalog.",
+        "The provider profile uses an unsupported provider.",
+    })),
+    "unsafe_endpoint": (422, frozenset({
+        "The endpoint resolves to a reserved internal destination.",
+        "Cloud metadata destinations are not allowed.",
+    })),
+    "user_not_found": (404, frozenset({
+        "Authenticated user was not found.",
+    })),
+}
+_SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
+    400: frozenset({
+        "A valid dataset filename is required",
+        "Dataset text must use UTF-8 encoding",
+        "Email already registered",
+        "File contents do not match the dataset type",
+        "Idempotency-Key cannot be blank",
+        "Invalid dataset filename",
+        "Invalid event cursor",
+        "Invalid or expired verification token",
+        "Invalid upload destination",
+        "The uploaded dataset could not be accepted",
+        "The uploaded dataset is empty",
+        "Unsupported dataset file type",
+    }),
+    401: frozenset({
+        "Could not validate credentials",
+        "Google authentication rejected",
+        "Invalid credentials",
+        "No valid access session",
+    }),
+    403: frozenset({
+        "Inactive user",
+        "Invalid CSRF token",
+        "Invalid request origin",
+        "Please verify your email first",
+        "Request origin is required",
+    }),
+    404: frozenset({
+        "Analysis task not found",
+        "Authenticated user was not found.",
+        "Model version not found.",
+        "Original uploaded dataset is not available for this session",
+        "Plan not found for this run",
+        "Provider profile not found.",
+        "Run not found",
+        "Session not found",
+        "Session not found.",
+        "User not found",
+    }),
+    409: frozenset({
+        "Duplicate run request",
+        "Plan is not pending approval",
+        "Run is not waiting for approval",
+        "The saved dataset is unavailable for feature analysis.",
+    }),
+    422: frozenset({
+        "Feature analysis request is invalid for this dataset.",
+        "Prediction records are invalid.",
+    }),
+}
+_VALIDATION_MESSAGES = {
+    "bool_parsing": "Enter true or false.",
+    "extra_forbidden": "An unsupported field was included.",
+    "float_parsing": "Enter a number.",
+    "int_parsing": "Enter a whole number.",
+    "missing": "A required field is missing.",
+    "string_too_long": "The value is too long.",
+    "string_too_short": "The value is too short.",
+    "string_type": "Enter text.",
+    "uuid_parsing": "Enter a valid identifier.",
+    "value_error": "The value is invalid.",
+}
+
+
+def _error_for_status(status_code: int) -> tuple[str, str]:
+    if status_code in _ERRORS_BY_STATUS:
+        return _ERRORS_BY_STATUS[status_code]
+    if status_code >= 500:
+        return "internal_error", "The request could not be completed. Please try again."
+    return "http_error", "The request could not be processed."
+
+
+def _safe_http_detail(status_code: int, detail: Any) -> Any:
+    """Preserve only explicitly recognized legacy details."""
+    code, message = _error_for_status(status_code)
+    if status_code >= 500:
+        if isinstance(detail, dict):
+            detail_code = detail.get("code")
+            if isinstance(detail_code, str) and _SAFE_CODE.fullmatch(detail_code):
+                return {"code": detail_code, "message": message}
+        return message
+
+    if isinstance(detail, str) and detail in _SAFE_LEGACY_DETAILS.get(status_code, ()):
+        return detail
+
+    if isinstance(detail, dict):
+        detail_code = detail.get("code")
+        detail_message = detail.get("message")
+        if (
+            isinstance(detail_code, str)
+            and detail_code in _SAFE_PROVIDER_ERROR_CODES
+            and isinstance(detail_message, str)
+            and detail_code in _SAFE_PROVIDER_DETAILS
+            and _SAFE_PROVIDER_DETAILS[detail_code][0] == status_code
+            and detail_message in _SAFE_PROVIDER_DETAILS[detail_code][1]
+        ):
+            return {"code": detail_code, "message": detail_message}
+
+        if (
+            status_code == 409
+            and detail_message == "An analysis is already active for this session."
+        ):
+            run_id = detail.get("run_id")
+            try:
+                canonical_run_id = str(UUID(str(run_id)))
+            except (ValueError, TypeError, AttributeError):
+                canonical_run_id = ""
+            expected_status_url = f"/api/runs/{canonical_run_id}"
+            if canonical_run_id and detail.get("status_url") == expected_status_url:
+                return {
+                    "message": detail_message,
+                    "run_id": canonical_run_id,
+                    "status_url": expected_status_url,
+                }
+
+    return message
+
+
+def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    safe_errors: list[dict[str, Any]] = []
+    for error in errors:
+        location = error.get("loc", ())
+        safe_location = [
+            part
+            for part in location
+            if part in {"body", "query", "path", "header", "cookie"}
+        ]
+        error_type = error.get("type")
+        safe_errors.append({
+            "loc": safe_location,
+            "msg": _VALIDATION_MESSAGES.get(error_type, "Invalid value."),
+            "type": error_type if error_type in _VALIDATION_MESSAGES else "value_error",
+        })
+    return safe_errors
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    """Register API error handlers without exposing exception text or inputs."""
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(
+        request: Request, exc: StarletteHTTPException,
+    ) -> JSONResponse:
+        code, message = _error_for_status(exc.status_code)
+        detail = _safe_http_detail(exc.status_code, exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": detail, "error": {"code": code, "message": message}},
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        request: Request, exc: RequestValidationError,
+    ) -> JSONResponse:
+        detail = _validation_detail(exc.errors())
+        code, message = _error_for_status(422)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": detail, "error": {"code": code, "message": message}},
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", "unknown")
+        logger.error(
+            "Unhandled API error (method=%s route=%s error_type=%s)",
+            request.method,
+            route_path,
+            type(exc).__name__,
+        )
+        code, message = _error_for_status(500)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": message, "error": {"code": code, "message": message}},
+        )
