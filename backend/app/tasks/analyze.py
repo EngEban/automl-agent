@@ -14,7 +14,6 @@ from app.core.data_loader import DataSourceTimeout, describe, load_from_path, lo
 from app.core.eda import run_eda
 from app.core.model_selector import detect_target_column, is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
-from app.core.preprocessing import build_preprocessor, prepare_xy_for_training
 from app.core.trainer import train_and_evaluate
 from app.db import crud
 from app.db.models import Artifact
@@ -22,6 +21,7 @@ from app.db.session import SessionLocal
 from app.services.session_service import persist_legacy_analysis_dataset
 from app.services.run_lease import RunExecutionLease
 from app.services.run_service import claim_run, emit_event, schedule_run_retry
+from app.workflows.tabular_workflow import TabularWorkflow
 from app.worker.worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -287,8 +287,12 @@ def analyze_dataset(
             meta={"step": "preprocessing", "progress": 40},
         )
         _update_legacy_progress(task_id, "preprocessing", 40)
-        X, y, target_ops = prepare_xy_for_training(df, target)
-        preprocessor, prep_ops = build_preprocessor(X)
+        prepared = TabularWorkflow().prepare_training_data(df, target)
+        X = prepared.X
+        y = prepared.y
+        target_ops = prepared.target_operations
+        preprocessor = prepared.preprocessor
+        prep_ops = prepared.preprocessing_operations
 
         self.update_state(
             state="PROGRESS",

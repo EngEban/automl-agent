@@ -39,6 +39,7 @@ from app.db.session import SessionLocal
 from app.services.notification_service import send_completion_email
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.provider_runtime import ProviderRuntimeError
+from app.workflows.tabular_workflow import TabularWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -282,24 +283,32 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     target = args.get("target_column")
     if not target:
         raise ValueError("target_column is required for preprocessing.")
-    preprocessing_config = prep_mod.normalize_preprocessing_config(
-        args.get("preprocessing")
-    )
-    X, y, target_ops = prep_mod.prepare_xy_for_training(df, target)
-    
+
     # Export rows with nonlearning cleanup only. Missing-value statistics are
     # fitted later inside each training/CV pipeline, never on this full dataset.
-    cleaned_features = X.copy()
-    for column in cleaned_features.columns:
-        values = cleaned_features[column]
-        if pd.api.types.is_numeric_dtype(values.dtype):
-            cleaned_features[column] = values.replace([np.inf, -np.inf], np.nan)
-    cleaned_data = cleaned_features.reset_index(drop=True)
-    cleaned_data[target] = y.reset_index(drop=True).to_numpy()
     cleaned_path = _session_dir(session_id) / "cleaned_data.csv"
-    cleaned_data.to_csv(cleaned_path, index=False, encoding="utf-8-sig")
 
-    preprocessor, prep_ops = prep_mod.build_preprocessor(X, preprocessing_config)
+    def write_cleaned_data(X: pd.DataFrame, y: pd.Series) -> None:
+        cleaned_features = X.copy()
+        for column in cleaned_features.columns:
+            values = cleaned_features[column]
+            if pd.api.types.is_numeric_dtype(values.dtype):
+                cleaned_features[column] = values.replace([np.inf, -np.inf], np.nan)
+        cleaned_data = cleaned_features.reset_index(drop=True)
+        cleaned_data[target] = y.reset_index(drop=True).to_numpy()
+        cleaned_data.to_csv(cleaned_path, index=False, encoding="utf-8-sig")
+
+    prepared = TabularWorkflow().prepare_training_data(
+        df,
+        target,
+        args.get("preprocessing"),
+        before_preprocessor_build=write_cleaned_data,
+    )
+    y = prepared.y
+    target_ops = prepared.target_operations
+    preprocessing_config = prepared.preprocessing_config
+    preprocessor = prepared.preprocessor
+    prep_ops = prepared.preprocessing_operations
     session_dir = _session_dir(session_id)
     y.to_frame(name="__target__").to_pickle(session_dir / "target.pkl")
     # Keep only the schema blueprint here. The model trainer creates fresh
@@ -375,8 +384,13 @@ def _tool_train_models(
     if target != session.target_column:
         _tool_set_target_column(session_id, {"column": target}, db)
 
-    X, y, _ = prep_mod.prepare_xy_for_training(df, target)
-    preprocessor, _ = prep_mod.build_preprocessor(X, preprocessing_config)
+    prepared = TabularWorkflow().prepare_training_data(
+        df, target, preprocessing_config
+    )
+    X = prepared.X
+    y = prepared.y
+    preprocessor = prepared.preprocessor
+    preprocessing_config = prepared.preprocessing_config
     state = _load_state(session_id)
     task_type = args.get("task_type", "auto") if isinstance(args, dict) else "auto"
     if task_type is None:
