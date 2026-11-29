@@ -23,7 +23,6 @@ from app.core.data_profiler import profile_dataset
 from app.core.memory import estimate_dataframe_memory
 from app.core.model_selector import (
     auto_detect_target,
-    detect_target_column,
     is_categorical_target_schema,
     validate_target_column,
 )
@@ -366,7 +365,7 @@ def _tool_train_models(
     df = _load_raw(db, session_id)
     target = args.get("target_column") or session.target_column
     if not target:
-        target_result = detect_target_column(df)
+        target_result = TabularWorkflow().detect_target_column(df)
         target = target_result.get("selected")
         if not target:
             return {
@@ -1140,7 +1139,7 @@ def _tool_rerun_pipeline(
     target = session.target_column
     if not target:
         df = _load_raw(db, session_id)
-        target_info = detect_target_column(df)
+        target_info = TabularWorkflow().detect_target_column(df)
         target = target_info["selected"]
         if not target:
             suggestions = [

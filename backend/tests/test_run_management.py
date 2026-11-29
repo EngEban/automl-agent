@@ -1377,6 +1377,7 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
     )
     events = []
     captured_report = {}
+    target_detection_calls = []
     eda_result = {"summary": {}, "figures": {"target": "target-chart"}}
     model_dir = tmp_path / "models"
 
@@ -1414,6 +1415,10 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
         captured_report["eda_call"] = (received_frame, target, task_type)
         return eda_result
 
+    def fake_detect_target(_workflow, received_frame, explicit_target=None):
+        target_detection_calls.append((received_frame, explicit_target))
+        return {"status": "selected", "selected": explicit_target}
+
     def fake_report(**kwargs):
         captured_report.update(kwargs)
         return {"status": "failed", "pdf_path": None, "html_path": None}
@@ -1426,16 +1431,16 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
     monkeypatch.setattr(analyze, "SessionLocal", FakeDB)
     monkeypatch.setattr(analyze, "load_from_path", lambda _source: frame)
     monkeypatch.setattr(analyze, "persist_legacy_analysis_dataset", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        analyze,
-        "detect_target_column",
-        lambda *_args, **_kwargs: {"status": "selected", "selected": "target"},
-    )
     monkeypatch.setattr(analyze.crud, "get_session", lambda *_args: session)
     monkeypatch.setattr(analyze, "_update_legacy_progress", lambda *_args: None)
     monkeypatch.setattr(analyze, "_finish_legacy_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(analyze, "_record_legacy_artifact", lambda *_args: None)
     monkeypatch.setattr(analyze, "train_and_evaluate", fake_train)
+    monkeypatch.setattr(
+        TabularWorkflow,
+        "detect_target_column",
+        fake_detect_target,
+    )
     monkeypatch.setattr(TabularWorkflow, "run_eda", fake_run_eda)
     monkeypatch.setattr(analyze, "generate_report_safely", fake_report)
     monkeypatch.setattr(analyze.settings, "MODEL_DIR", model_dir)
@@ -1448,6 +1453,9 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
         analyze.analyze_dataset.pop_request()
 
     assert events == ["training", "eda"]
+    assert len(target_detection_calls) == 1
+    assert target_detection_calls[0][0] is frame
+    assert target_detection_calls[0][1] == "target"
     assert captured_report["eda_call"] == (frame, "target", "classification")
     assert captured_report["eda"] is eda_result
     assert eda_result["figures"]["model_comparison"] == "model-comparison-chart"

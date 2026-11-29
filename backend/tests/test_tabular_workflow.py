@@ -7,6 +7,7 @@ from sklearn.exceptions import NotFittedError
 from sklearn.utils.validation import check_is_fitted
 
 from app.core import eda as eda_core
+from app.core import model_selector as model_selector_core
 from app.core.preprocessing import normalize_preprocessing_config
 from app.schemas.preprocessing import PreprocessingConfig
 from app.workflows.tabular_workflow import TabularWorkflow
@@ -196,4 +197,33 @@ def test_run_eda_forwards_inputs_and_returns_core_result_unchanged(monkeypatch):
 
     assert calls == [(frame, "target", None)]
     assert calls[0][0] is frame
+    assert result is core_result
+
+
+@pytest.mark.parametrize("explicit_target", [None, "target"])
+def test_detect_target_column_forwards_inputs_and_returns_core_result_unchanged(
+    monkeypatch, explicit_target
+):
+    frame = pd.DataFrame({"feature": [1.0, 2.0], "target": [0, 1]})
+    core_result = {"status": "selected", "selected": "target"}
+    calls = []
+
+    def fake_detect_target_column(received_frame, *, explicit_target=None):
+        calls.append((received_frame, explicit_target))
+        return core_result
+
+    monkeypatch.setattr(
+        model_selector_core,
+        "detect_target_column",
+        fake_detect_target_column,
+    )
+
+    result = TabularWorkflow().detect_target_column(
+        frame,
+        explicit_target=explicit_target,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0] is frame
+    assert calls[0][1] == explicit_target
     assert result is core_result

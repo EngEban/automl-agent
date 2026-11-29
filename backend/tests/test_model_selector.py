@@ -184,17 +184,72 @@ def test_agent_rerun_surfaces_ambiguous_target_candidates(monkeypatch):
     frame = pd.DataFrame(
         {"label": [0, 1, 0, 1], "outcome": [1, 0, 1, 0]}
     )
+    detected = []
+
+    def detect_through_workflow(_workflow, received_frame, explicit_target=None):
+        detected.append((received_frame, explicit_target))
+        return detect_target_column(received_frame, explicit_target)
+
     monkeypatch.setattr(executor, "get_session", lambda *_args: session)
     monkeypatch.setattr(executor, "get_latest_run_for_session", lambda *_args: None)
     monkeypatch.setattr(executor, "_load_raw", lambda *_args: frame)
+    monkeypatch.setattr(
+        executor.TabularWorkflow,
+        "detect_target_column",
+        detect_through_workflow,
+    )
 
     result = executor.execute_tool(
         "session-1", "rerun_pipeline", {}, object()
     )
 
+    assert len(detected) == 1
+    assert detected[0][0] is frame
+    assert detected[0][1] is None
     assert result["ok"] is False
     assert "similarly plausible" in result["error"]
     assert "label, outcome" in result["error"]
+
+
+def test_agent_training_uses_workflow_target_detection(monkeypatch, tmp_path):
+    from app.agents.pipeline_agent import executor
+
+    session = type("Session", (), {"id": "session-1", "target_column": None})()
+    frame = pd.DataFrame({"feature": [1, 2], "label": [0, 1]})
+    detection = {
+        "status": "not_found",
+        "selected": None,
+        "message": "Choose a target.",
+        "candidates": [{"column": "label"}],
+    }
+    detected = []
+
+    def detect_through_workflow(_workflow, received_frame, explicit_target=None):
+        detected.append((received_frame, explicit_target))
+        return detection
+
+    monkeypatch.setattr(executor, "get_session", lambda *_args: session)
+    monkeypatch.setattr(executor, "_require_training_run", lambda *_args: object())
+    monkeypatch.setattr(executor, "_check_run_cancellation", lambda *_args: None)
+    monkeypatch.setattr(executor, "_load_raw", lambda *_args: frame)
+    monkeypatch.setattr(executor, "_session_dir", lambda *_args: tmp_path)
+    monkeypatch.setattr(
+        executor.TabularWorkflow,
+        "detect_target_column",
+        detect_through_workflow,
+    )
+
+    result = executor._tool_train_models("session-1", {}, object())
+
+    assert len(detected) == 1
+    assert detected[0][0] is frame
+    assert detected[0][1] is None
+    assert result == {
+        "status": "needs_input",
+        "error": "Choose a target.",
+        "error_type": "TargetSelectionRequired",
+        "target_candidates": ["label"],
+    }
 
 
 def test_agent_training_surfaces_ambiguous_numeric_task_type(monkeypatch):

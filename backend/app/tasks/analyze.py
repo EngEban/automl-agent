@@ -11,7 +11,7 @@ from celery.exceptions import Retry
 from app.config.settings import settings
 from app.agents.report_agent.service import generate_report_safely
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
-from app.core.model_selector import detect_target_column, is_categorical_target_schema
+from app.core.model_selector import is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
 from app.core.trainer import train_and_evaluate
 from app.db import crud
@@ -268,7 +268,10 @@ def analyze_dataset(
             meta={"step": "detecting_target", "progress": 12},
         )
         _update_legacy_progress(task_id, "detecting_target", 12)
-        target_result = detect_target_column(df, explicit_target=target_column)
+        target_result = TabularWorkflow().detect_target_column(
+            df,
+            explicit_target=target_column,
+        )
         if target_result["status"] != "selected":
             raise ValueError(target_result["message"])
         target = target_result["selected"]

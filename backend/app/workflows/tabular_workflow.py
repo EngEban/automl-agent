@@ -7,6 +7,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from app.core import eda as eda_core
+from app.core import model_selector as model_selector_core
 from app.core import preprocessing as preprocessing_core
 from app.core.preprocessing import IntelligentPreprocessor
 from app.schemas.preprocessing import PreprocessingConfig
@@ -26,6 +27,16 @@ class PreparedTrainingData:
 
 class TabularWorkflow:
     """Coordinate existing tabular preparation operations without persistence."""
+
+    def detect_target_column(
+        self,
+        df: pd.DataFrame,
+        explicit_target: str | None = None,
+    ) -> dict[str, Any]:
+        return model_selector_core.detect_target_column(
+            df,
+            explicit_target=explicit_target,
+        )
 
     def run_eda(
         self,

@@ -340,6 +340,74 @@ def test_eda_tool_uses_workflow_and_preserves_output_and_side_effects(
     }]
 
 
+def test_dataset_inspection_preserves_auto_detect_target_suggestions(
+    monkeypatch, tmp_path
+):
+    from app.core.model_selector import auto_detect_target
+
+    frame = pd.DataFrame({"feature": [1.0, 2.0], "target": [0, 1]})
+    session = SimpleNamespace(
+        target_column=None,
+        task_type=None,
+        dataset_meta={},
+    )
+    profile = SimpleNamespace(
+        memory_usage_bytes=64,
+        quality_score=95,
+        warnings=[],
+        numeric_count=2,
+        categorical_count=0,
+        boolean_count=0,
+        date_count=0,
+        missing_count=0,
+        missing_percentage=0.0,
+        duplicate_row_count=0,
+        target_info={},
+        columns=[],
+        model_dump_json=lambda **_kwargs: "{}",
+    )
+    expected_suggestions = auto_detect_target(frame)
+    calls = []
+
+    def tracked_auto_detect_target(received_frame):
+        calls.append(received_frame)
+        return auto_detect_target(received_frame)
+
+    monkeypatch.setattr(executor, "_load_raw", lambda *_args: frame)
+    monkeypatch.setattr(executor, "describe", lambda *_args: {
+        "n_rows": 2,
+        "columns": ["feature", "target"],
+        "dtypes": {"feature": "float64", "target": "int64"},
+        "missing_total": 0,
+        "duplicate_rows": 0,
+    })
+    monkeypatch.setattr(executor, "get_session", lambda *_args: session)
+    monkeypatch.setattr(executor, "profile_dataset", lambda *_args, **_kwargs: profile)
+    monkeypatch.setattr(executor, "_session_dir", lambda *_args: tmp_path)
+    monkeypatch.setattr(
+        executor,
+        "auto_detect_target",
+        tracked_auto_detect_target,
+    )
+    monkeypatch.setattr(
+        executor.TabularWorkflow,
+        "detect_target_column",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Dataset inspection must retain auto_detect_target."
+        ),
+    )
+
+    result = executor._tool_inspect_dataset("session-1", {}, object())
+
+    assert len(calls) == 1
+    assert calls[0] is frame
+    assert result["target_suggestions"] == expected_suggestions
+    assert set(result["target_suggestions"]) == set(expected_suggestions)
+    assert result["target_suggestions"]["status"] == "selected"
+    assert result["target_suggestions"]["selected"] == "target"
+    assert (tmp_path / "dataset_profile.json").read_text(encoding="utf-8") == "{}"
+
+
 def test_model_must_inspect_before_training_and_can_recover_once(monkeypatch):
     result, _persisted, captured = _run_turn(
         monkeypatch,
