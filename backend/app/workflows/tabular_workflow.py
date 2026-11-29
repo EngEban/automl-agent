@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
+from app.core import eda as eda_core
 from app.core import preprocessing as preprocessing_core
 from app.core.preprocessing import IntelligentPreprocessor
 from app.schemas.preprocessing import PreprocessingConfig
@@ -25,6 +26,14 @@ class PreparedTrainingData:
 
 class TabularWorkflow:
     """Coordinate existing tabular preparation operations without persistence."""
+
+    def run_eda(
+        self,
+        df: pd.DataFrame,
+        target: str | None = None,
+        task_type: str | None = None,
+    ) -> dict[str, Any]:
+        return eda_core.run_eda(df, target=target, task_type=task_type)
 
     def prepare_training_data(
         self,

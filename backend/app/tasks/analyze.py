@@ -11,7 +11,6 @@ from celery.exceptions import Retry
 from app.config.settings import settings
 from app.agents.report_agent.service import generate_report_safely
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
-from app.core.eda import run_eda
 from app.core.model_selector import detect_target_column, is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
 from app.core.trainer import train_and_evaluate
@@ -344,7 +343,7 @@ def analyze_dataset(
         # Task 07 has resolved the task type from the training partition.
         self.update_state(state="PROGRESS", meta={"step": "eda", "progress": 75})
         _update_legacy_progress(task_id, "eda", 75)
-        eda = run_eda(df, target, task_type=task_type)
+        eda = TabularWorkflow().run_eda(df, target, task_type=task_type)
         eda["figures"]["model_comparison"] = training["comparison_chart"]
 
         self.update_state(

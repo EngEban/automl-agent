@@ -7,6 +7,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -271,6 +272,72 @@ def test_multiple_tool_calls_execute_sequentially_and_keep_protocol_order(monkey
     assert [item["tool_results"]["tool_call_id"] for item in tool_messages] == ["inspect-1", "eda-1"]
     assistant_calls = next(item for item in persisted if item.get("tool_calls"))
     assert [item["id"] for item in assistant_calls["tool_calls"]["calls"]] == ["inspect-1", "eda-1"]
+
+
+def test_eda_tool_uses_workflow_and_preserves_output_and_side_effects(
+    monkeypatch, tmp_path
+):
+    frame = pd.DataFrame({"feature": [1.0, 2.0], "target": [0, 1]})
+    session = SimpleNamespace(target_column="stored-target", task_type=None)
+    core_result = {
+        "summary": {
+            "shape": [2, 2],
+            "readiness": {"needs_cleaning": False},
+            "important_findings": ["No material issues found."],
+            "profile": {"target_info": {"column": "requested-target"}},
+        },
+        "figures": {"target": "chart-data"},
+    }
+    calls = []
+    operations = []
+    session_updates = []
+
+    def run_eda(_workflow, received_frame, target=None, task_type=None):
+        calls.append((received_frame, target, task_type))
+        return core_result
+
+    monkeypatch.setattr(executor, "_load_raw", lambda *_args: frame)
+    monkeypatch.setattr(executor, "get_session", lambda *_args: session)
+    monkeypatch.setattr(executor, "_session_dir", lambda *_args: tmp_path)
+    monkeypatch.setattr(
+        executor,
+        "update_session",
+        lambda *_args, **kwargs: session_updates.append(kwargs),
+    )
+    monkeypatch.setattr(
+        executor,
+        "create_operation",
+        lambda *_args, **kwargs: operations.append(kwargs),
+    )
+    monkeypatch.setattr(executor.TabularWorkflow, "run_eda", run_eda)
+
+    result = executor._tool_run_eda(
+        "session-1",
+        {"target_column": "requested-target"},
+        object(),
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0] is frame
+    assert calls[0][1:] == ("requested-target", None)
+    assert result == {
+        "shape": [2, 2],
+        "readiness": {"needs_cleaning": False},
+        "important_findings": ["No material issues found."],
+        "target_profile": {"column": "requested-target"},
+        "task_type": None,
+        "n_figures": 1,
+    }
+    summary_path = tmp_path / "eda_summary.json"
+    figures_path = tmp_path / "eda_figures.json"
+    assert json.loads(summary_path.read_text(encoding="utf-8")) == core_result["summary"]
+    assert json.loads(figures_path.read_text(encoding="utf-8")) == core_result["figures"]
+    assert session_updates == [{"status": "eda_done"}]
+    assert operations == [{
+        "session_id": "session-1",
+        "op_type": "eda",
+        "details": {"target": "requested-target"},
+    }]
 
 
 def test_model_must_inspect_before_training_and_can_recover_once(monkeypatch):

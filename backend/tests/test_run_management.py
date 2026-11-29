@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 from sqlalchemy import event
 from fastapi import HTTPException
@@ -1353,6 +1354,105 @@ def test_legacy_celery_progress_and_finish_share_the_run_lifecycle(run_store, mo
         assert session.status == "completed"
     claim[3].close()
     assert claim[3].closed is True
+
+
+def test_legacy_eda_runs_after_training_with_resolved_task_type(
+    monkeypatch, tmp_path
+):
+    from app.tasks import analyze
+    from app.workflows.tabular_workflow import TabularWorkflow
+
+    owner_id = "legacy-owner"
+    session_id = "legacy-session"
+    run_id = "legacy-run"
+    task_id = str(uuid.uuid4())
+    frame = pd.DataFrame({
+        "feature": [1.0, 2.0, 3.0, 4.0],
+        "target": ["a", "b", "a", "b"],
+    })
+    session = SimpleNamespace(
+        user_id=owner_id,
+        target_column=None,
+        task_type=None,
+    )
+    events = []
+    captured_report = {}
+    eda_result = {"summary": {}, "figures": {"target": "target-chart"}}
+    model_dir = tmp_path / "models"
+
+    class FakeDB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def commit(self):
+            pass
+
+    class FakeLease:
+        def renew_once(self):
+            return True
+
+        def close(self):
+            pass
+
+    def fake_train(*_args, **_kwargs):
+        events.append("training")
+        return {
+            "task_type": "classification",
+            "best_model": "trained-pipeline",
+            "best_model_name": "DecisionTree",
+            "comparison_chart": "model-comparison-chart",
+            "target_encoder": None,
+            "preprocessing_operations": [],
+            "memory_summary": {},
+        }
+
+    def fake_run_eda(_workflow, received_frame, target=None, task_type=None):
+        events.append("eda")
+        captured_report["eda_call"] = (received_frame, target, task_type)
+        return eda_result
+
+    def fake_report(**kwargs):
+        captured_report.update(kwargs)
+        return {"status": "failed", "pdf_path": None, "html_path": None}
+
+    monkeypatch.setattr(
+        analyze,
+        "_claim_legacy_analysis",
+        lambda *_args: (session_id, owner_id, run_id, FakeLease()),
+    )
+    monkeypatch.setattr(analyze, "SessionLocal", FakeDB)
+    monkeypatch.setattr(analyze, "load_from_path", lambda _source: frame)
+    monkeypatch.setattr(analyze, "persist_legacy_analysis_dataset", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        analyze,
+        "detect_target_column",
+        lambda *_args, **_kwargs: {"status": "selected", "selected": "target"},
+    )
+    monkeypatch.setattr(analyze.crud, "get_session", lambda *_args: session)
+    monkeypatch.setattr(analyze, "_update_legacy_progress", lambda *_args: None)
+    monkeypatch.setattr(analyze, "_finish_legacy_analysis", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(analyze, "_record_legacy_artifact", lambda *_args: None)
+    monkeypatch.setattr(analyze, "train_and_evaluate", fake_train)
+    monkeypatch.setattr(TabularWorkflow, "run_eda", fake_run_eda)
+    monkeypatch.setattr(analyze, "generate_report_safely", fake_report)
+    monkeypatch.setattr(analyze.settings, "MODEL_DIR", model_dir)
+    monkeypatch.setattr(analyze.analyze_dataset, "update_state", Mock())
+
+    analyze.analyze_dataset.push_request(id=task_id)
+    try:
+        result = analyze.analyze_dataset.run("upload", "dataset.csv", "target")
+    finally:
+        analyze.analyze_dataset.pop_request()
+
+    assert events == ["training", "eda"]
+    assert captured_report["eda_call"] == (frame, "target", "classification")
+    assert captured_report["eda"] is eda_result
+    assert eda_result["figures"]["model_comparison"] == "model-comparison-chart"
+    assert result["task_type"] == "classification"
+    assert result["target_column"] == "target"
 
 
 def test_run_status_api_returns_current_state_and_event_sequence(run_store, run_routes):

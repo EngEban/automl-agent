@@ -6,6 +6,7 @@ import pytest
 from sklearn.exceptions import NotFittedError
 from sklearn.utils.validation import check_is_fitted
 
+from app.core import eda as eda_core
 from app.core.preprocessing import normalize_preprocessing_config
 from app.schemas.preprocessing import PreprocessingConfig
 from app.workflows.tabular_workflow import TabularWorkflow
@@ -174,3 +175,25 @@ def test_adapter_hook_runs_after_target_preparation_before_blueprint(monkeypatch
 
     assert [entry[0] for entry in observed] == ["adapter", "build"]
     assert observed[0][1]["feature"].isna().tolist() == [False, True, False]
+
+
+def test_run_eda_forwards_inputs_and_returns_core_result_unchanged(monkeypatch):
+    frame = pd.DataFrame({"feature": [1.0, 2.0], "target": [0, 1]})
+    core_result = {"summary": {"target": "target"}, "figures": {"target": "chart"}}
+    calls = []
+
+    def fake_run_eda(received_frame, *, target=None, task_type=None):
+        calls.append((received_frame, target, task_type))
+        return core_result
+
+    monkeypatch.setattr(eda_core, "run_eda", fake_run_eda)
+
+    result = TabularWorkflow().run_eda(
+        frame,
+        target="target",
+        task_type=None,
+    )
+
+    assert calls == [(frame, "target", None)]
+    assert calls[0][0] is frame
+    assert result is core_result

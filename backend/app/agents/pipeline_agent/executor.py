@@ -15,7 +15,6 @@ import pandas as pd
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
-from app.core import eda as eda_mod
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.code_generator import generate_notebook
@@ -262,7 +261,7 @@ def _tool_run_eda(session_id: str, args: dict, db: DBSession) -> dict:
     session = get_session(db, session_id)
     target = args.get("target_column") or (session.target_column if session else None)
     task_type = session.task_type if session else None
-    result = eda_mod.run_eda(df, target, task_type=task_type)
+    result = TabularWorkflow().run_eda(df, target, task_type=task_type)
     session_dir = _session_dir(session_id)
     (session_dir / "eda_summary.json").write_text(json.dumps(result["summary"], ensure_ascii=False, indent=2), encoding="utf-8")
     (session_dir / "eda_figures.json").write_text(json.dumps(result["figures"], ensure_ascii=False), encoding="utf-8")
