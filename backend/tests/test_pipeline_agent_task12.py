@@ -28,6 +28,8 @@ from app.agents.pipeline_agent.tools import (
 )
 from app.config.settings import settings
 from app.schemas.chat import ChatRequest
+from app.services import provider_runtime
+from app.services.provider_runtime import RuntimeProvider
 
 
 def _response(*, content: str = "", tool_calls=None):
@@ -448,7 +450,9 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     from app.api.routes import chat as chat_route
 
     db = SimpleNamespace(commit=Mock())
+    account_lock = Mock()
     run = SimpleNamespace(id="run-1", task_id=None)
+    monkeypatch.setattr(chat_route, "lock_active_user", account_lock)
     monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
     monkeypatch.setattr(
         chat_route.crud,
@@ -476,6 +480,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
         )
     )
 
+    account_lock.assert_called_once_with(db, "user-1")
     queued.assert_called_once_with(
         args=[
             "run-1",
@@ -491,6 +496,8 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
 
 def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkeypatch):
     from app.api.routes import chat as chat_route
+    account_lock = Mock()
+    monkeypatch.setattr(chat_route, "lock_active_user", account_lock)
     monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
 
     db = SimpleNamespace()
@@ -515,6 +522,7 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
         )
     )
     assert response.run_id == "existing-run"
+    account_lock.assert_called_once_with(db, "user-1")
     create_run.assert_not_called()
     dispatch.assert_not_called()
 
@@ -536,6 +544,7 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
             )
         )
     assert error.value.status_code == 409
+    assert account_lock.call_count == 2
     create_run.assert_not_called()
     dispatch.assert_not_called()
 
@@ -641,16 +650,44 @@ def test_local_ollama_tool_calling_capability_check_does_not_download():
     assert not llm_module.supports_native_tool_calling("ollama", "unknown-model:latest")
 
 
-def test_unsupported_ollama_model_fails_before_provider_call(monkeypatch):
-    monkeypatch.setattr(settings, "LLM_API_KEY", "developer-key-must-not-be-used")
-
-    async def missing_provider():
-        return await llm_module.chat(
-            messages=[{"role": "user", "content": "Inspect"}], tools=[{}], provider=None,
-        )
-
+def test_missing_pipeline_provider_fails_before_provider_call(monkeypatch):
+    complete = Mock()
+    monkeypatch.setattr(llm_module, "complete_async", complete)
     with pytest.raises(llm_module.AgentConfigurationError, match="AI Provider Settings"):
-        missing_provider().send(None)
+        asyncio.run(
+            llm_module.chat(
+                messages=[{"role": "user", "content": "Inspect"}],
+                tools=[{}],
+                provider=None,
+            )
+        )
+    complete.assert_not_called()
+
+
+def test_unsupported_ollama_tool_calling_capability_fails_before_provider_call(monkeypatch):
+    provider = RuntimeProvider(
+        user_id="owner-1",
+        agent_role="pipeline_agent",
+        provider_id="ollama",
+        model_identifier="unknown:latest",
+        model="unknown:latest",
+        endpoint_url="http://127.0.0.1:11434",
+        configuration={},
+        capabilities={"tool_calling": "unsupported"},
+        unknown_required_capabilities=(),
+    )
+    provider_call = Mock()
+    monkeypatch.setattr(provider_runtime, "_direct_completion_async", provider_call)
+
+    with pytest.raises(RuntimeError, match="capability required"):
+        asyncio.run(
+            llm_module.chat(
+                messages=[{"role": "user", "content": "Inspect"}],
+                tools=[{}],
+                provider=provider,
+            )
+        )
+    provider_call.assert_not_called()
 
 
 def test_history_drops_incomplete_tool_exchanges_and_keeps_order(monkeypatch):

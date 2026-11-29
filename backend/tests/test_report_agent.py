@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -297,8 +298,9 @@ def test_report_facts_and_html_include_only_recorded_feature_selection(tmp_path,
 
 def test_invalid_essential_facts_stop_before_model_invocation(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", True)
-    monkeypatch.setattr(settings, "REPORT_LLM_API_KEY", "")
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    provider_call = Mock(side_effect=AssertionError("Invalid facts must not call a provider."))
+    monkeypatch.setattr(report_model, "_invoke_provider", provider_call)
     args = _analysis_inputs()
     args["training"]["results"] = []
 
@@ -309,6 +311,7 @@ def test_invalid_essential_facts_stop_before_model_invocation(tmp_path, monkeypa
     assert result["status"] == "failed"
     assert result["error_code"] == "invalid_analysis_facts"
     assert "cross-validation" in result["message"].lower()
+    provider_call.assert_not_called()
 
 
 def test_outline_requires_report_type_sections_and_valid_fact_references():
@@ -356,9 +359,6 @@ def test_missing_preprocessing_metadata_is_not_invented():
 def test_graph_runs_outline_write_validation_html_and_pdf_with_mocked_model(tmp_path, monkeypatch):
     calls = _mock_model(monkeypatch)
     monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", True)
-    monkeypatch.setattr(settings, "REPORT_LLM_API_KEY", "unit-test-token")
-    monkeypatch.setattr(settings, "REPORT_LLM_PROVIDER", "groq")
-    monkeypatch.setattr(settings, "REPORT_LLM_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
     from app.agents.report_agent import graph
 
@@ -389,7 +389,6 @@ def test_graph_runs_outline_write_validation_html_and_pdf_with_mocked_model(tmp_
 def test_graph_revises_at_most_twice_then_returns_controlled_failure(tmp_path, monkeypatch):
     calls = _mock_model(monkeypatch, invalid_documents=MAX_REPORT_REVISIONS + 1)
     monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", True)
-    monkeypatch.setattr(settings, "REPORT_LLM_API_KEY", "unit-test-token")
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
     from app.agents.report_agent import graph
 
@@ -608,18 +607,12 @@ def test_incomplete_or_invalid_structured_responses_fail_safely(
     assert caught.value.error_code == expected_code
 
 
-def test_missing_report_key_is_lazy_and_application_import_still_succeeds(tmp_path, monkeypatch):
+def test_missing_report_assignment_is_lazy_and_application_import_still_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", True)
-    monkeypatch.setattr(settings, "REPORT_LLM_PROVIDER", "groq")
-    monkeypatch.setattr(settings, "REPORT_LLM_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setattr(settings, "REPORT_LLM_API_KEY", "")
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
     env = os.environ.copy()
     env.update({
         "REPORT_AGENT_ENABLED": "true",
-        "REPORT_LLM_PROVIDER": "groq",
-        "REPORT_LLM_MODEL": "openai/gpt-oss-20b",
-        "REPORT_LLM_API_KEY": "",
         "KAGGLE_CONFIG_DIR": str(tmp_path / "empty-kaggle-config"),
         "LITELLM_LOCAL_MODEL_COST_MAP": "True",
     })
@@ -629,7 +622,6 @@ def test_missing_report_key_is_lazy_and_application_import_still_succeeds(tmp_pa
         [
             sys.executable,
             "-c",
-            "from app.config.settings import settings; assert not settings.REPORT_LLM_API_KEY; "
             "from app.main import app; assert app.title == 'AutoML Agent API'",
         ],
         cwd=Path(__file__).resolve().parents[1],
@@ -640,6 +632,8 @@ def test_missing_report_key_is_lazy_and_application_import_still_succeeds(tmp_pa
         check=False,
     )
     assert imported.returncode == 0, imported.stderr
+    provider_call = Mock(side_effect=AssertionError("Missing assignment must not call a provider."))
+    monkeypatch.setattr(report_model, "_invoke_provider", provider_call)
     monkeypatch.setattr(
         report_service,
         "_resolve_report_provider",
@@ -657,7 +651,7 @@ def test_missing_report_key_is_lazy_and_application_import_still_succeeds(tmp_pa
     assert result["status"] == "failed"
     assert result["error_code"] == "report_provider_assignment_required"
     assert "AI Provider Settings" in result["message"]
-    assert "REPORT_LLM_API_KEY" not in result["message"]
+    provider_call.assert_not_called()
 
 def test_selected_provider_receives_strict_schema_and_pydantic_validates_response(monkeypatch):
     response = SimpleNamespace(

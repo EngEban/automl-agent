@@ -216,9 +216,9 @@ def validate_document(
     normalized_body = re.sub(r"[^a-z0-9]+", "", body.lower())
     if not facts.preprocessing_operations:
         if "preprocess" in normalized_body or any(
-            re.sub(r"[^a-z0-9]+", "", term) in normalized_body
+            pattern.search(body)
             for terms in _PREPROCESSING_TERMS.values()
-            for term in terms
+            for pattern in terms
         ):
             errors.append("The report claims preprocessing that is absent from recorded operation metadata.")
     else:
