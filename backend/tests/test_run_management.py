@@ -1356,6 +1356,259 @@ def test_legacy_celery_progress_and_finish_share_the_run_lifecycle(run_store, mo
     assert claim[3].closed is True
 
 
+def _legacy_task_context(run_store, monkeypatch, tmp_path):
+    from app.tasks import analyze
+
+    task_id = str(uuid.uuid4())
+    run_id = _new_run(run_store)
+    with run_store.factory() as db:
+        crud.update_run(db, run_id, task_id=task_id)
+
+    frame = pd.DataFrame({
+        "feature": [1.0, 2.0, 3.0, 4.0],
+        "target": ["a", "b", "a", "b"],
+    })
+    model_dir = tmp_path / "models"
+    report_dir = tmp_path / "reports"
+    model_dir.mkdir()
+    report_dir.mkdir()
+    monkeypatch.setattr(analyze, "SessionLocal", run_store.factory)
+    monkeypatch.setattr(run_service, "SessionLocal", run_store.factory)
+    monkeypatch.setattr(analyze, "RunExecutionLease", _FakeRunLease)
+    monkeypatch.setattr(analyze, "load_from_path", lambda _source: frame)
+    monkeypatch.setattr(analyze, "persist_legacy_analysis_dataset", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(analyze.settings, "MODEL_DIR", model_dir)
+    monkeypatch.setattr(analyze.settings, "REPORT_DIR", report_dir)
+    monkeypatch.setattr(analyze.analyze_dataset, "update_state", Mock())
+    return analyze, task_id, run_id, frame, model_dir, report_dir
+
+
+def _request_legacy_cancellation(run_store, run_id):
+    with run_store.factory() as db:
+        run, requested = run_service.request_cancellation(db, run_id)
+        assert requested is True
+        assert run.status == "cancelling"
+
+
+def _run_legacy_task(analyze, task_id):
+    analyze.analyze_dataset.push_request(id=task_id)
+    try:
+        return analyze.analyze_dataset.run("upload", "dataset.csv", "target")
+    finally:
+        analyze.analyze_dataset.pop_request()
+
+
+def _fake_legacy_training():
+    return {
+        "task_type": "classification",
+        "best_model": "trained-pipeline",
+        "best_model_name": "DecisionTree",
+        "comparison_chart": "model-comparison-chart",
+        "target_encoder": None,
+        "preprocessing_operations": [],
+        "memory_summary": {},
+    }
+
+
+def test_legacy_cancellation_during_training_stops_pipeline_and_finishes_cancelled(
+    run_store, monkeypatch, tmp_path
+):
+    from app.workflows.tabular_workflow import TabularWorkflow
+    from app.core.trainer import TrainingCancelled
+
+    analyze, task_id, run_id, _frame, model_dir, _report_dir = _legacy_task_context(
+        run_store, monkeypatch, tmp_path
+    )
+    eda = Mock()
+    report = Mock()
+    artifact_registration = Mock()
+    monkeypatch.setattr(TabularWorkflow, "run_eda", eda)
+    monkeypatch.setattr(analyze, "generate_report_safely", report)
+    monkeypatch.setattr(analyze, "_record_legacy_artifact", artifact_registration)
+    captured = {}
+
+    def cancel_during_training(*_args, cancel_check=None, **_kwargs):
+        captured["callback"] = cancel_check
+        _request_legacy_cancellation(run_store, run_id)
+        assert cancel_check()
+        raise TrainingCancelled("cancelled during training")
+
+    monkeypatch.setattr(analyze, "train_and_evaluate", cancel_during_training)
+
+    result = _run_legacy_task(analyze, task_id)
+
+    assert result["status"] == "cancelled"
+    assert callable(captured["callback"])
+    eda.assert_not_called()
+    report.assert_not_called()
+    artifact_registration.assert_not_called()
+    assert list(model_dir.iterdir()) == []
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        events = crud.list_events_for_run(db, run_id)
+        assert run.status == "cancelled"
+        assert "run.succeeded" not in [item.event_type for item in events]
+        assert events[-1].event_type == "run.cancelled"
+
+
+def test_legacy_cancellation_after_training_prevents_model_and_report_persistence(
+    run_store, monkeypatch, tmp_path
+):
+    from app.workflows.tabular_workflow import TabularWorkflow
+
+    analyze, task_id, run_id, _frame, model_dir, _report_dir = _legacy_task_context(
+        run_store, monkeypatch, tmp_path
+    )
+    eda = Mock()
+    report = Mock()
+    artifact_registration = Mock()
+    monkeypatch.setattr(TabularWorkflow, "run_eda", eda)
+    monkeypatch.setattr(analyze, "generate_report_safely", report)
+    monkeypatch.setattr(analyze, "_record_legacy_artifact", artifact_registration)
+
+    training_result = _fake_legacy_training()
+    captured = {}
+
+    def fake_train(*_args, cancel_check=None, **_kwargs):
+        assert callable(cancel_check)
+        captured["training_result"] = training_result
+        return training_result
+
+    cancellation_checks = 0
+
+    def cancel_after_training(_run_id):
+        nonlocal cancellation_checks
+        cancellation_checks += 1
+        if cancellation_checks == 2:
+            _request_legacy_cancellation(run_store, run_id)
+            return True
+        return False
+
+    monkeypatch.setattr(analyze, "train_and_evaluate", fake_train)
+    monkeypatch.setattr(analyze, "is_cancellation_requested", cancel_after_training)
+
+    result = _run_legacy_task(analyze, task_id)
+
+    assert result["status"] == "cancelled"
+    assert cancellation_checks == 2
+    assert captured["training_result"] is training_result
+    eda.assert_not_called()
+    report.assert_not_called()
+    artifact_registration.assert_not_called()
+    assert list(model_dir.iterdir()) == []
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        events = crud.list_events_for_run(db, run_id)
+        assert run.status == "cancelled"
+        assert "run.succeeded" not in [item.event_type for item in events]
+        assert events[-1].event_type == "run.cancelled"
+
+
+def test_legacy_normal_completion_still_registers_model_and_succeeds(
+    run_store, monkeypatch, tmp_path
+):
+    from app.workflows.tabular_workflow import TabularWorkflow
+
+    analyze, task_id, run_id, _frame, model_dir, _report_dir = _legacy_task_context(
+        run_store, monkeypatch, tmp_path
+    )
+    eda = Mock(return_value={
+        "summary": {},
+        "figures": {"model_comparison": "eda-chart"},
+    })
+    report = Mock(return_value={"status": "failed", "pdf_path": None, "html_path": None})
+    monkeypatch.setattr(TabularWorkflow, "run_eda", eda)
+    monkeypatch.setattr(analyze, "generate_report_safely", report)
+    monkeypatch.setattr(analyze, "train_and_evaluate", lambda *_args, **_kwargs: _fake_legacy_training())
+
+    result = _run_legacy_task(analyze, task_id)
+
+    assert result["status"] == "success"
+    eda.assert_called_once()
+    report.assert_called_once()
+    model_path = model_dir / f"{task_id}.pkl"
+    assert model_path.is_file()
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        artifacts = crud.list_artifacts(db, run_store.session_id)
+        events = crud.list_events_for_run(db, run_id)
+        assert run.status == "succeeded"
+        assert any(item.artifact_type == "model" and item.file_path == str(model_path) for item in artifacts)
+        assert events[-1].event_type == "run.succeeded"
+
+
+def test_legacy_cancellation_before_report_removes_registered_model_artifact(
+    run_store, monkeypatch, tmp_path
+):
+    from app.workflows.tabular_workflow import TabularWorkflow
+
+    analyze, task_id, run_id, _frame, model_dir, _report_dir = _legacy_task_context(
+        run_store, monkeypatch, tmp_path
+    )
+    eda = Mock(return_value={
+        "summary": {},
+        "figures": {"model_comparison": "eda-chart"},
+    })
+    report = Mock()
+    monkeypatch.setattr(TabularWorkflow, "run_eda", eda)
+    monkeypatch.setattr(analyze, "generate_report_safely", report)
+    monkeypatch.setattr(
+        analyze,
+        "train_and_evaluate",
+        lambda *_args, **_kwargs: _fake_legacy_training(),
+    )
+
+    checks = 0
+
+    def cancel_before_report(_run_id):
+        nonlocal checks
+        checks += 1
+        if checks == 6:
+            _request_legacy_cancellation(run_store, run_id)
+            return True
+        return False
+
+    monkeypatch.setattr(analyze, "is_cancellation_requested", cancel_before_report)
+
+    result = _run_legacy_task(analyze, task_id)
+
+    assert result["status"] == "cancelled"
+    eda.assert_called_once()
+    report.assert_not_called()
+    assert list(model_dir.iterdir()) == []
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        artifacts = crud.list_artifacts(db, run_store.session_id)
+        events = crud.list_events_for_run(db, run_id)
+        assert run.status == "cancelled"
+        assert not any(item.artifact_type == "model" for item in artifacts)
+        assert "run.succeeded" not in [item.event_type for item in events]
+        assert events[-1].event_type == "run.cancelled"
+
+
+def test_legacy_finish_cannot_succeed_after_cancellation_is_accepted(
+    run_store, monkeypatch
+):
+    from app.tasks import analyze
+
+    monkeypatch.setattr(analyze, "SessionLocal", run_store.factory)
+    task_id = str(uuid.uuid4())
+    run_id = _new_run(run_store, status="running")
+    with run_store.factory() as db:
+        crud.update_run(db, run_id, task_id=task_id)
+        run_service.request_cancellation(db, run_id)
+
+    final_status = analyze._finish_legacy_analysis(task_id, status="succeeded")
+
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        events = crud.list_events_for_run(db, run_id)
+        assert final_status == "cancelled"
+        assert run.status == "cancelled"
+        assert "run.succeeded" not in [item.event_type for item in events]
+        assert events[-1].event_type == "run.cancelled"
+
+
 def test_legacy_eda_runs_after_training_with_resolved_task_type(
     monkeypatch, tmp_path
 ):
@@ -1433,6 +1686,7 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
     monkeypatch.setattr(analyze, "persist_legacy_analysis_dataset", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(analyze.crud, "get_session", lambda *_args: session)
     monkeypatch.setattr(analyze, "_update_legacy_progress", lambda *_args: None)
+    monkeypatch.setattr(analyze, "is_cancellation_requested", lambda *_args: False)
     monkeypatch.setattr(analyze, "_finish_legacy_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(analyze, "_record_legacy_artifact", lambda *_args: None)
     monkeypatch.setattr(analyze, "train_and_evaluate", fake_train)

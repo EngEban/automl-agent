@@ -7,24 +7,35 @@ from pathlib import Path
 
 import joblib
 from celery.exceptions import Retry
+from sqlalchemy import select
 
 from app.config.settings import settings
 from app.agents.report_agent.service import generate_report_safely
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
 from app.core.model_selector import is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
-from app.core.trainer import train_and_evaluate
+from app.core.trainer import TrainingCancelled, train_and_evaluate
 from app.db import crud
-from app.db.models import Artifact
+from app.db.models import AnalysisRun, Artifact
 from app.db.session import SessionLocal
 from app.services.session_service import persist_legacy_analysis_dataset
 from app.services.run_lease import RunExecutionLease
-from app.services.run_service import claim_run, emit_event, schedule_run_retry
+from app.services.run_service import (
+    claim_run,
+    emit_event,
+    is_cancellation_requested,
+    schedule_run_retry,
+)
 from app.workflows.tabular_workflow import TabularWorkflow
 from app.worker.worker import celery_app
 
 logger = logging.getLogger(__name__)
 MAX_DATA_SOURCE_TIMEOUT_RETRIES = 2
+
+
+def _check_legacy_cancellation(run_id: str) -> None:
+    if is_cancellation_requested(run_id):
+        raise TrainingCancelled("Analysis stopped at a safe cancellation checkpoint.")
 
 
 def _claim_legacy_analysis(
@@ -110,14 +121,23 @@ def _finish_legacy_analysis(
     status: str,
     target_column: str | None = None,
     task_type: str | None = None,
-) -> None:
+) -> str | None:
     """Finish a run through the same locked lifecycle path used by Agent tasks."""
     db = SessionLocal()
     try:
-        run = crud.get_run_by_task_id(db, task_id)
+        run = db.scalars(
+            select(AnalysisRun)
+            .where(AnalysisRun.task_id == task_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
         if run is None:
-            return
+            return None
+        if run.status in {"succeeded", "partially_completed", "failed", "cancelled"}:
+            return run.status
 
+        if run.status == "cancelling":
+            status = "cancelled"
         cancelled = status == "cancelled" or (
             status == "failed" and run.status == "cancelling"
         )
@@ -150,7 +170,7 @@ def _finish_legacy_analysis(
         )
         db.refresh(run)
         if run.status not in {"succeeded", "failed", "cancelled"}:
-            return
+            return run.status
 
         session = crud.get_session(db, run.session_id)
         if (
@@ -159,7 +179,7 @@ def _finish_legacy_analysis(
         ):
             db.rollback()
             logger.warning("Could not update legacy session state: ownership mismatch")
-            return
+            return run.status
 
         session.status = (
             "completed"
@@ -173,11 +193,78 @@ def _finish_legacy_analysis(
         if task_type is not None:
             session.task_type = task_type
         db.commit()
+        return run.status
     except Exception:
         db.rollback()
         logger.warning("Could not persist legacy analysis completion state")
+        raise
     finally:
         db.close()
+
+
+def _cleanup_cancelled_outputs(
+    task_id: str,
+    *,
+    model_path: Path | None,
+    report_result: dict | None,
+) -> None:
+    """Remove generated files and registrations when cancellation wins."""
+    paths: list[tuple[str, Path]] = []
+    if model_path is not None:
+        paths.append(("model", model_path))
+    if isinstance(report_result, dict):
+        for key in ("pdf_path", "html_path", "metadata_path"):
+            value = report_result.get(key)
+            if isinstance(value, str) and value:
+                paths.append(("report", Path(value)))
+
+    contained: list[tuple[str, Path]] = []
+    for artifact_type, path in paths:
+        root = settings.MODEL_DIR if artifact_type == "model" else settings.REPORT_DIR
+        try:
+            resolved_root = Path(root).resolve()
+            resolved_path = path.resolve()
+            resolved_path.relative_to(resolved_root)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            logger.warning(
+                "Could not clean cancelled legacy %s output outside its storage directory",
+                artifact_type,
+            )
+            continue
+        contained.append((artifact_type, resolved_path))
+
+    if not contained:
+        return
+
+    db = SessionLocal()
+    try:
+        run = crud.get_run_by_task_id(db, task_id)
+        if run is not None:
+            session = crud.get_session(db, run.session_id)
+            if session is not None and str(session.user_id) == str(run.requested_by):
+                for artifact in crud.list_artifacts(db, session.id):
+                    for artifact_type, path in contained:
+                        if artifact.artifact_type != artifact_type:
+                            continue
+                        try:
+                            if Path(artifact.file_path).resolve() == path:
+                                db.delete(artifact)
+                        except (OSError, RuntimeError, TypeError, ValueError):
+                            continue
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not remove cancelled legacy artifact registrations")
+        raise
+    finally:
+        db.close()
+
+    for _artifact_type, path in contained:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove cancelled legacy artifact file")
+            raise
 
 
 def _record_legacy_artifact(task_id: str, artifact_type: str, file_path: Path) -> None:
@@ -242,6 +329,8 @@ def analyze_dataset(
     task_id = str(self.request.id or "")
     session_id: str | None = None
     lease: RunExecutionLease | None = None
+    model_path: Path | None = None
+    report_result: dict | None = None
 
     try:
         attempt_id = uuid.uuid4().hex
@@ -305,6 +394,7 @@ def analyze_dataset(
 
         self.update_state(state="PROGRESS", meta={"step": "training", "progress": 55})
         _update_legacy_progress(task_id, "training", 55)
+        _check_legacy_cancellation(run_id)
         training = train_and_evaluate(
             X,
             y,
@@ -312,7 +402,9 @@ def analyze_dataset(
             "auto",
             target_is_categorical=target_is_categorical,
             target_name=target,
+            cancel_check=lambda: is_cancellation_requested(run_id),
         )
+        _check_legacy_cancellation(run_id)
         task_type = training["task_type"]
 
         with SessionLocal() as db:
@@ -344,11 +436,13 @@ def analyze_dataset(
 
         # Full-dataset EDA is descriptive only and runs after evaluation, once
         # Task 07 has resolved the task type from the training partition.
+        _check_legacy_cancellation(run_id)
         self.update_state(state="PROGRESS", meta={"step": "eda", "progress": 75})
         _update_legacy_progress(task_id, "eda", 75)
         eda = TabularWorkflow().run_eda(df, target, task_type=task_type)
         eda["figures"]["model_comparison"] = training["comparison_chart"]
 
+        _check_legacy_cancellation(run_id)
         self.update_state(
             state="PROGRESS",
             meta={"step": "saving_model", "progress": 85},
@@ -373,8 +467,10 @@ def analyze_dataset(
             if temporary_model_path.exists():
                 temporary_model_path.unlink()
 
+        _check_legacy_cancellation(run_id)
         _record_legacy_artifact(task_id, "model", model_path)
 
+        _check_legacy_cancellation(run_id)
         self.update_state(
             state="PROGRESS",
             meta={"step": "generating_report", "progress": 92},
@@ -393,6 +489,7 @@ def analyze_dataset(
             task_type=task_type,
             target_column=target,
         )
+        _check_legacy_cancellation(run_id)
 
         # Check and register each report format independently. A valid HTML
         # report should not be ignored just because the PDF was not generated.
@@ -427,12 +524,19 @@ def analyze_dataset(
 
         if not lease.renew_once():
             raise RuntimeError("The run execution lease was lost.")
-        _finish_legacy_analysis(
+        final_status = _finish_legacy_analysis(
             task_id,
             status="succeeded",
             target_column=target,
             task_type=task_type,
         )
+        if final_status == "cancelled":
+            _cleanup_cancelled_outputs(
+                task_id,
+                model_path=model_path,
+                report_result=report_result,
+            )
+            return {"status": "cancelled", "task_id": task_id}
 
         return {
             "status": "success",
@@ -451,6 +555,18 @@ def analyze_dataset(
     except Retry:
         # Celery's retry signal is control flow; it must not become run.failed.
         raise
+    except TrainingCancelled:
+        if lease is None or not lease.renew_once():
+            raise RuntimeError("The run execution lease was lost during cancellation.")
+        final_status = _finish_legacy_analysis(task_id, status="cancelled")
+        _cleanup_cancelled_outputs(
+            task_id,
+            model_path=model_path,
+            report_result=report_result,
+        )
+        if final_status != "cancelled":
+            raise RuntimeError("The legacy analysis could not be finalized as cancelled.")
+        return {"status": "cancelled", "task_id": task_id}
     except Exception as exc:
         retry_number = None
         if isinstance(exc, DataSourceTimeout) and session_id is not None and lease is not None:
@@ -487,10 +603,16 @@ def analyze_dataset(
             raise
 
         if session_id is not None and lease is not None and lease.renew_once():
-            _finish_legacy_analysis(
+            final_status = _finish_legacy_analysis(
                 task_id,
                 status="failed",
             )
+            if final_status == "cancelled":
+                _cleanup_cancelled_outputs(
+                    task_id,
+                    model_path=model_path,
+                    report_result=report_result,
+                )
         logger.exception("Analysis failed (task_id=%s)", task_id)
         raise
     finally:

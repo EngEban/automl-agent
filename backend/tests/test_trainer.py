@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 import json
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -78,6 +79,25 @@ def _quiet_training(monkeypatch):
         return SimpleNamespace(importances_mean=np.zeros(X.shape[1]))
 
     monkeypatch.setattr(trainer, "permutation_importance", fake_importance)
+
+
+def test_training_cancellation_callback_stops_at_safe_checkpoint(monkeypatch):
+    X, y = _dataset(rows=20)
+    cancellation_check = Mock(return_value=True)
+    candidate_selection = Mock()
+    monkeypatch.setattr(trainer, "get_candidate_models", candidate_selection)
+
+    with pytest.raises(trainer.TrainingCancelled):
+        trainer.train_and_evaluate(
+            X,
+            y,
+            _RecordingPreprocessor(),
+            "classification",
+            cancel_check=cancellation_check,
+        )
+
+    cancellation_check.assert_called_once_with()
+    candidate_selection.assert_not_called()
 
 
 def test_holdout_precedes_selection_and_training_boundaries_are_enforced(monkeypatch):
