@@ -18,6 +18,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export interface SessionArtifactSummary {
+  id: string;
+  artifact_type: string;
+  run_id?: string | null;
+}
+
+export function latestArtifactsForRun<T extends SessionArtifactSummary>(
+  artifacts: T[],
+  runId: string | null,
+): T[] {
+  const byType = new Map<string, T>();
+  for (const artifact of artifacts) {
+    if (
+      runId
+      && artifact.artifact_type === "notebook"
+      && artifact.run_id !== runId
+    ) {
+      continue;
+    }
+    byType.set(artifact.artifact_type, artifact);
+  }
+  return [...byType.values()];
+}
+
 function finiteNumbers(value: unknown): Record<string, number> {
   if (!isRecord(value)) return {};
   return Object.fromEntries(

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { evaluationMetricBars, metricPresentation, readEvaluation } from "../src/features/results/results-state.ts";
+import {
+  evaluationMetricBars,
+  latestArtifactsForRun,
+  metricPresentation,
+  readEvaluation,
+} from "../src/features/results/results-state.ts";
 import {
   availableReportFormats,
   GENERATE_REPORT_PROMPT,
@@ -70,6 +75,27 @@ test("metric visualization contains exactly the reported values with stable dist
 test("regression metric bars show relative magnitude without inventing a direction", () => {
   const bars = evaluationMetricBars("regression", { MAE: 2, RMSE: -4, R2: 0.25 });
   assert.deepEqual(bars.map((bar) => bar.fraction), [0.5, 1, 0.0625]);
+});
+
+test("notebook artifacts remain available for the selected run", () => {
+  const artifacts = [
+    { id: "notebook-old", artifact_type: "notebook", run_id: "run-old" },
+    { id: "report", artifact_type: "report" },
+    { id: "notebook-new", artifact_type: "notebook", run_id: "run-new" },
+  ];
+
+  assert.deepEqual(
+    latestArtifactsForRun(artifacts, "run-old"),
+    [artifacts[0], artifacts[1]],
+  );
+  assert.deepEqual(
+    latestArtifactsForRun(artifacts, null),
+    [artifacts[2], artifacts[1]],
+  );
+  assert.deepEqual(
+    latestArtifactsForRun([artifacts[1]], "run-old"),
+    [artifacts[1]],
+  );
 });
 
 test("report formats are allowlisted and report progress follows the latest persisted event", async () => {

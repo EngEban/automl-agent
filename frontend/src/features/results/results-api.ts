@@ -1,4 +1,4 @@
-import { apiDownload, apiRequest } from "@/lib/api/client";
+import { apiDownloadFile, apiRequest } from "@/lib/api/client";
 import { listModelRegistry } from "@/features/models/model-registry-api";
 import type { RegisteredModelVersion, SessionArtifact } from "@/types/api";
 
@@ -66,9 +66,13 @@ export function downloadSessionArtifact(
   sessionId: string,
   artifactType: DownloadableArtifactType,
   signal?: AbortSignal,
-): Promise<Blob> {
-  return apiDownload(
-    `/artifacts/${encodeURIComponent(sessionId)}/${artifactDownloadPaths[artifactType]}`,
+  runId?: string,
+){
+  const query = artifactType === "notebook" && runId
+    ? `?run_id=${encodeURIComponent(runId)}`
+    : "";
+  return apiDownloadFile(
+    `/artifacts/${encodeURIComponent(sessionId)}/${artifactDownloadPaths[artifactType]}${query}`,
     { token, signal, timeoutMs: 60_000 },
   );
 }

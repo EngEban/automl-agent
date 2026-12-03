@@ -1,5 +1,6 @@
 import { ProtectedRoute } from "@/features/auth/protected-route";
-import { ResultsPage } from "@/features/results/results-page";
+import { ResultsReportsPage } from "@/features/results/results-reports-page";
+import { resultsReportsSection } from "@/features/results/results-reports-routing";
 
 type SearchParams = Record<string, string | string[] | undefined>;
 
@@ -21,14 +22,17 @@ export default async function WorkspaceResultsRoute({
   const params = await searchParams;
   const session = validatedQueryValue(params.session_id);
   const run = validatedQueryValue(params.run_id);
+  const section = resultsReportsSection(params.view);
   const invalidSelection = session.invalid || run.invalid;
 
   return (
     <ProtectedRoute>
-      <ResultsPage
-        initialSessionId={invalidSelection ? null : session.id}
-        initialRunId={invalidSelection ? null : run.id}
-        selectionError={invalidSelection ? "The session or run link contains an invalid identifier. Select a session to continue." : ""}
+      <ResultsReportsPage
+        initialSection={section}
+        initialSessionId={invalidSelection && section === "results" ? null : session.id}
+        initialRunId={invalidSelection && section === "results" ? null : run.id}
+        resultsSelectionError={invalidSelection ? "The session or run link contains an invalid identifier. Select a session to continue." : ""}
+        reportsSelectionError={invalidSelection ? "The session or run link contains an invalid identifier. Showing reports across your sessions instead." : ""}
       />
     </ProtectedRoute>
   );
