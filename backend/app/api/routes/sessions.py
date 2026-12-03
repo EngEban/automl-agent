@@ -3,9 +3,9 @@ Session management endpoints.
 """
 from __future__ import annotations
 
-import logging
 import hashlib
 import json
+import logging
 import tempfile
 import uuid
 from pathlib import Path
@@ -23,7 +23,24 @@ from app.core.connectors.kaggle import (
     KaggleSourceTimeout,
     KaggleSourceUnavailable,
 )
-from app.core.data_loader import DataLoadError, DataSourceTimeout, DataSourceUnavailable
+from app.core.data_loader import (
+    DataLoadError,
+    DataSourceChanged,
+    DataSourceTimeout,
+    DataSourceUnavailable,
+)
+from app.core.uci_import import (
+    UCIClientUnavailable,
+    UCIDatasetNotFound,
+    UCIDatasetUnsupported,
+    UCIImportConnectionError,
+    UCIImportFailure,
+    UCIImportTimeout,
+    UCIImportTooLarge,
+    UCIInvalidReference,
+    UCIPreviewInvalidTarget,
+    UCIPreviewNotFound,
+)
 from app.core.upload_validation import safe_upload_name, validate_upload_content
 from app.db import crud
 from app.schemas.session import (
@@ -31,12 +48,21 @@ from app.schemas.session import (
     SessionListItem,
     SessionRead,
     SessionCreateKaggle,
+    SessionURLPreviewRead,
+    SessionURLPreviewRequest,
+    UCIImportCreateRequest,
+    UCIImportPreviewRead,
+    UCIImportPreviewRequest,
     SessionRename,
     SessionDeleteResult,
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
 from app.services import session_service
 from app.services.account_service import AccountServiceError
+from app.services.uci_import_service import (
+    URLPreviewNotFound,
+    preview_uci_dataset,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -47,10 +73,19 @@ def _session_creation_error(exc: Exception) -> HTTPException:
     logger.warning("Session creation failed (error_type=%s)", type(exc).__name__)
     if isinstance(exc, AccountServiceError):
         return HTTPException(exc.status_code, exc.detail)
+    if isinstance(exc, DataSourceChanged):
+        return HTTPException(
+            409,
+            "The remote dataset changed after preview. Preview it again before importing.",
+        )
     if isinstance(exc, DataSourceTimeout):
         return HTTPException(504, "The remote dataset source timed out. Please try again.")
     if isinstance(exc, DataSourceUnavailable):
         return HTTPException(502, "The remote dataset source could not be reached.")
+    if isinstance(exc, (URLPreviewNotFound, UCIPreviewNotFound)):
+        return HTTPException(409, "The URL dataset preview expired or is no longer valid. Preview it again.")
+    if isinstance(exc, UCIImportTooLarge):
+        return HTTPException(413, "The dataset preview exceeds the configured import size limit.")
     if isinstance(exc, KaggleSourceTimeout):
         return HTTPException(504, "The Kaggle dataset request timed out. Please try again.")
     if isinstance(exc, KaggleSourceUnavailable):
@@ -64,6 +99,27 @@ def _session_creation_error(exc: Exception) -> HTTPException:
     return HTTPException(500, "The session could not be created. Please try again.")
 
 
+def _uci_import_error(exc: Exception) -> HTTPException:
+    logger.warning("UCI import failed (error_type=%s)", type(exc).__name__)
+    if isinstance(exc, UCIInvalidReference):
+        return HTTPException(422, "Enter a valid UCI dataset ID, name, or official dataset URL.")
+    if isinstance(exc, UCIDatasetNotFound):
+        return HTTPException(404, "No UCI dataset matched the supplied ID or name.")
+    if isinstance(exc, UCIImportTimeout):
+        return HTTPException(504, "The UCI Repository request timed out. Please try again.")
+    if isinstance(exc, UCIClientUnavailable):
+        return HTTPException(503, "The UCI Repository importer is not available on this server.")
+    if isinstance(exc, UCIImportConnectionError):
+        return HTTPException(502, "The UCI Repository could not be reached.")
+    if isinstance(exc, UCIImportTooLarge):
+        return HTTPException(413, "The UCI dataset exceeds the configured import size limit.")
+    if isinstance(exc, (UCIPreviewNotFound, UCIPreviewInvalidTarget)):
+        return HTTPException(409, "The UCI preview expired or is no longer valid. Preview the dataset again.")
+    if isinstance(exc, UCIImportFailure):
+        return HTTPException(422, "The UCI dataset could not be processed safely.")
+    return HTTPException(500, "The UCI import could not be completed.")
+
+
 @router.post("", response_model=SessionRead, status_code=201)
 def create_from_url(payload: SessionCreateURL, db: DB, current_user: CurrentUser) -> SessionRead:
     """Create a session from a direct URL."""
@@ -71,9 +127,117 @@ def create_from_url(payload: SessionCreateURL, db: DB, current_user: CurrentUser
         obj = session_service.create_session_from_url(
             db, user_id=current_user.id, name=payload.name, url=payload.url,
             target_column=payload.target_column, notes=payload.notes,
+            delimiter=payload.delimiter,
+            has_header=payload.has_header,
+            archive_member=payload.archive_member,
+            expected_sha256=payload.expected_sha256,
+            preview_id=payload.preview_id,
         )
     except Exception as exc:
         raise _session_creation_error(exc) from None
+    return SessionRead.model_validate(obj)
+
+
+@router.post("/url-preview", response_model=SessionURLPreviewRead)
+def preview_from_url(payload: SessionURLPreviewRequest, current_user: CurrentUser) -> SessionURLPreviewRead:
+    """Preview a bounded sample without creating a session."""
+    try:
+        frame, archive_members, source_sha256, preview_id = session_service.preview_session_from_url(
+            user_id=current_user.id,
+            url=payload.url,
+            delimiter=payload.delimiter,
+            has_header=payload.has_header,
+            archive_member=payload.archive_member,
+        )
+    except Exception as exc:
+        raise _session_creation_error(exc) from None
+
+    if frame is None:
+        return SessionURLPreviewRead(
+            archive_members=archive_members,
+            requires_archive_member=True,
+            source_sha256=source_sha256,
+            preview_id=None,
+        )
+    metadata = frame.attrs.get("loading_metadata", {})
+    row_count = metadata.get("original_row_count", len(frame))
+    sample_rows = json.loads(frame.head(5).to_json(orient="records", date_format="iso"))
+    return SessionURLPreviewRead(
+        archive_members=archive_members,
+        requires_archive_member=False,
+        row_count=int(row_count),
+        columns=[str(column) for column in frame.columns],
+        sample_rows=sample_rows,
+        source_sha256=source_sha256,
+        preview_id=preview_id,
+    )
+
+
+@router.post("/uci-preview", response_model=UCIImportPreviewRead)
+def preview_uci(
+    payload: UCIImportPreviewRequest,
+    current_user: CurrentUser,
+) -> UCIImportPreviewRead:
+    try:
+        preview_id, result = preview_uci_dataset(
+            user_id=current_user.id,
+            reference=payload.reference,
+        )
+    except UCIDatasetUnsupported:
+        return UCIImportPreviewRead(
+            import_supported=False,
+            fallback_required=True,
+            message=(
+                "The UCI Repository record is not available through its official "
+                "Python importer. Use the existing URL / ZIP importer for a direct "
+                "file URL or a ZIP archive."
+            ),
+        )
+    except Exception as exc:
+        raise _uci_import_error(exc) from None
+
+    frame = result.frame
+    missing_per_column = {
+        str(column): int(count)
+        for column, count in frame.isna().sum().items()
+        if int(count) > 0
+    }
+    return UCIImportPreviewRead(
+        preview_id=preview_id,
+        uci_id=result.uci_id,
+        name=result.name,
+        description=result.description,
+        row_count=int(frame.shape[0]),
+        column_count=int(frame.shape[1]),
+        columns=result.columns,
+        target_columns=result.target_columns,
+        suggested_target=result.target_columns[0] if result.target_columns else None,
+        id_columns=result.id_columns,
+        missing_total=int(frame.isna().sum().sum()),
+        missing_per_column=missing_per_column,
+        sample_rows=json.loads(frame.head(5).to_json(orient="records", date_format="iso")),
+        metadata=result.metadata,
+        variables=result.variables,
+    )
+
+
+@router.post("/uci-import", response_model=SessionRead, status_code=201)
+def create_from_uci(
+    payload: UCIImportCreateRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> SessionRead:
+    try:
+        obj = session_service.create_session_from_uci(
+            db,
+            user_id=current_user.id,
+            name=payload.name,
+            preview_id=payload.preview_id,
+            target_column=payload.target_column,
+            notes=payload.notes,
+        )
+    except Exception as exc:
+        raise _uci_import_error(exc) from None
     return SessionRead.model_validate(obj)
 
 
@@ -212,6 +376,13 @@ def list_sessions(
     session_service.reconcile_session_deletion_storage(db)
     items = crud.list_sessions(db, user_id=current_user.id, limit=limit, offset=offset)
     return [SessionListItem.model_validate(x) for x in items]
+
+
+@router.get("/recommendations", response_model=list[SessionListItem])
+def recommend_sessions(db: DB, current_user: CurrentUser) -> list[SessionListItem]:
+    """Return up to five owned sessions ranked by run frequency and recency."""
+    items = crud.list_recommended_sessions(db, user_id=current_user.id, limit=5)
+    return [SessionListItem.model_validate(item) for item in items]
 
 
 @router.get("/{session_id}", response_model=SessionRead)

@@ -21,6 +21,7 @@ langgraph==0.2.76
 
 # Data / ML
 pandas==2.2.2
+ucimlrepo==0.0.7
 numpy==1.26.4
 scikit-learn==1.5.1
 scipy==1.14.0

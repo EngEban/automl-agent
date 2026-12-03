@@ -18,6 +18,7 @@ from app.api.routes import (
     predict,
     runs,
     sessions,
+    visualizations,
 )
 
 router = APIRouter()
@@ -38,6 +39,7 @@ router.include_router(analysis.router, prefix="/analysis", tags=["analysis"])
 router.include_router(runs.router, prefix="/runs", tags=["runs"])
 router.include_router(model_registry.router, prefix="/models", tags=["model-registry"])
 router.include_router(predict.router, prefix="/predict", tags=["predict"])
+router.include_router(visualizations.router, prefix="/visualizations", tags=["visualizations"])
 router.include_router(
     ai_providers.router,
     prefix="/settings/ai-providers",

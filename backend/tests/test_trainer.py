@@ -526,6 +526,7 @@ def test_generated_notebook_splits_before_target_encoding_and_compiles(monkeypat
         task_type="classification",
         best_model_name="DecisionTree",
     )
+    assert notebook_path.name == "sample_notebook.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     code_cells = [
         "".join(cell["source"])

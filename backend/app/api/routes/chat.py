@@ -103,6 +103,7 @@ async def send_message(
                     if payload.analysis_options
                     else {}
                 ),
+                "report_mode": payload.report_mode or "standard",
             },
         )
     except IntegrityError:

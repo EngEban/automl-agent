@@ -5,13 +5,17 @@ Supports local files (CSV, JSON, Excel) and direct URLs.
 from __future__ import annotations
 
 import io
+import hashlib
+import hmac
 import ipaddress
 import logging
 import random
 import tempfile
 import time
+import stat
+import zipfile
 from numbers import Integral
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -26,7 +30,9 @@ from app.config.settings import settings
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".xls"}
+URL_SUPPORTED_EXTENSIONS = SUPPORTED_EXTENSIONS | {".zip"}
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+MAX_ZIP_ENTRIES = 1000
 MAX_REDIRECTS = 5
 DNS_RESOLUTION_TIMEOUT_SECONDS = 2.0
 BLOCKED_HOSTNAMES = {
@@ -48,11 +54,15 @@ class DataSourceUnavailable(DataLoadError):
     """Raised when an external dataset source cannot complete a request."""
 
 
+class DataSourceChanged(DataLoadError):
+    """Raised when a source changes between preview and confirmed import."""
+
+
 def _detect_format(source: str) -> str:
     """Detect file format from extension or URL path."""
     path = urlparse(source).path if source.startswith(("http://", "https://")) else source
     ext = Path(path).suffix.lower()
-    if ext in SUPPORTED_EXTENSIONS:
+    if ext in URL_SUPPORTED_EXTENSIONS:
         return ext
     lower = source.lower()
     if "csv" in lower:
@@ -79,7 +89,9 @@ def _sampling_seed() -> int:
     return int(seed)
 
 
-def _read_csv_chunked(source, sep: str = ",") -> pd.DataFrame:
+def _read_csv_chunked(
+    source, sep: str = ",", header: int | None = 0
+) -> pd.DataFrame:
     """Parse CSV chunks and retain a deterministic uniform reservoir sample."""
     sample_limit = _positive_integer_setting(
         "MAX_ROWS_SAMPLE", settings.MAX_ROWS_SAMPLE
@@ -98,7 +110,7 @@ def _read_csv_chunked(source, sep: str = ",") -> pd.DataFrame:
     source_non_null: np.ndarray | None = None
     source_rows = 0
     try:
-        with pd.read_csv(source, sep=sep, chunksize=chunk_size) as reader:
+        with pd.read_csv(source, sep=sep, chunksize=chunk_size, header=header) as reader:
             for chunk in reader:
                 if columns is None:
                     columns = list(chunk.columns)
@@ -137,6 +149,8 @@ def _read_csv_chunked(source, sep: str = ",") -> pd.DataFrame:
         sampled = pd.DataFrame.from_records(
             sample_records, columns=columns
         )
+        if header is None:
+            sampled.columns = [f"column_{position + 1}" for position in range(len(columns))]
         reservoir.clear()
         del sample_records
         numeric_kinds = {"i", "u", "f"}
@@ -188,12 +202,19 @@ def _read_csv_chunked(source, sep: str = ",") -> pd.DataFrame:
         raise DataLoadError(f"Failed to read CSV data: {exc}") from exc
 
 
-def _read_source(source, fmt: str) -> pd.DataFrame:
+def _read_source(
+    source,
+    fmt: str,
+    *,
+    delimiter: str = "auto",
+    has_header: bool = True,
+) -> pd.DataFrame:
     """Read one supported source, chunking CSV/TSV and preserving other readers."""
-    if fmt == ".csv":
-        return _read_csv_chunked(source)
-    if fmt == ".tsv":
-        return _read_csv_chunked(source, sep="\t")
+    if fmt in {".csv", ".tsv"}:
+        sep = delimiter
+        if sep == "auto":
+            sep = "\t" if fmt == ".tsv" else ","
+        return _read_csv_chunked(source, sep=sep, header=0 if has_header else None)
     try:
         if fmt in (".xlsx", ".xls"):
             return pd.read_excel(source)
@@ -286,140 +307,294 @@ def load_from_bytes(content: bytes, filename: str) -> pd.DataFrame:
     return _post_process(df, source=f"upload:{filename}")
 
 
-def load_from_url(url: str) -> pd.DataFrame:
+def _download_url_to_temp(url: str, content) -> str:
+    """Download a URL into an already size-bounded temporary file."""
+    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    current_url = url
+    downloaded_bytes = 0
+    for redirect_number in range(MAX_REDIRECTS + 1):
+        _validate_remote_file_type(current_url)
+        pinned_ip = _validate_remote_url(current_url)
+        parsed = urlparse(current_url)
+        hostname = parsed.hostname
+        scheme = parsed.scheme.lower()
+
+        default_port = 443 if scheme == "https" else 80
+        try:
+            port = parsed.port or default_port
+        except ValueError as exc:
+            raise DataLoadError("URL contains an invalid port.") from exc
+
+        pinned_netloc = pinned_ip
+        if port != default_port:
+            pinned_netloc += f":{port}"
+        pinned_url = urlunparse((
+            parsed.scheme,
+            pinned_netloc,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            parsed.fragment,
+        ))
+
+        host_header = hostname if ":" not in hostname else f"[{hostname}]"
+        if port != default_port:
+            host_header += f":{port}"
+        extensions: dict[str, str] = {}
+        if scheme == "https":
+            extensions["sni_hostname"] = hostname
+
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(
+                    60.0,
+                    connect=5.0,
+                    read=60.0,
+                    write=10.0,
+                    pool=5.0,
+                ),
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+            ) as client:
+                with client.stream(
+                    "GET",
+                    pinned_url,
+                    headers={"Host": host_header},
+                    extensions=extensions,
+                ) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = (
+                            response.headers.get("Location")
+                            or response.headers.get("location")
+                        )
+                        if not location:
+                            raise DataLoadError(
+                                "URL redirect did not provide a destination."
+                            )
+                        if redirect_number >= MAX_REDIRECTS:
+                            raise DataLoadError("Too many URL redirects.")
+                        current_url = urljoin(current_url, location)
+                        continue
+
+                    response.raise_for_status()
+                    content_length = (
+                        response.headers.get("Content-Length")
+                        or response.headers.get("content-length")
+                    )
+                    if content_length:
+                        try:
+                            if int(content_length) > max_bytes:
+                                raise DataLoadError(
+                                    f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                )
+                        except ValueError:
+                            logger.warning(
+                                "Ignoring invalid Content-Length header from a remote dataset source"
+                            )
+
+                    for chunk in response.iter_bytes(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                        if not chunk:
+                            continue
+                        downloaded_bytes += len(chunk)
+                        if downloaded_bytes > max_bytes:
+                            raise DataLoadError(
+                                f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                            )
+                        content.write(chunk)
+                    return current_url
+        except DataLoadError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise DataSourceTimeout(
+                "The remote dataset source timed out."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429 or exc.response.status_code >= 500:
+                raise DataSourceUnavailable(
+                    "The remote dataset source returned an error."
+                ) from exc
+            raise DataLoadError(
+                "The remote dataset source rejected the request."
+            ) from exc
+        except httpx.RequestError as exc:
+            raise DataSourceUnavailable(
+                "The remote dataset source could not be reached."
+            ) from exc
+    raise DataLoadError("Too many URL redirects.")
+
+
+def _zip_dataset_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    entries = archive.infolist()
+    if len(entries) > MAX_ZIP_ENTRIES:
+        raise DataLoadError("ZIP archive contains too many entries.")
+    members: list[zipfile.ZipInfo] = []
+    seen_names: set[str] = set()
+    for info in entries:
+        name = info.filename.replace("\\", "/")
+        path_name = name[:-1] if info.is_dir() and name.endswith("/") else name
+        path = PurePosixPath(path_name)
+        mode = info.external_attr >> 16
+        if (
+            not name
+            or len(name) > 1024
+            or "\x00" in name
+            or name.startswith("/")
+            or path.is_absolute()
+            or any(part in {"", ".", ".."} for part in path_name.split("/"))
+            or (path.parts and ":" in path.parts[0])
+            or stat.S_ISLNK(mode)
+        ):
+            raise DataLoadError("ZIP archive contains an unsafe entry.")
+        if info.is_dir():
+            continue
+        if name in seen_names:
+            raise DataLoadError("ZIP archive contains duplicate file names.")
+        seen_names.add(name)
+        suffix = Path(name).suffix.lower()
+        if suffix in SUPPORTED_EXTENSIONS:
+            if info.flag_bits & 0x1:
+                raise DataLoadError("Encrypted ZIP entries are not supported.")
+            if info.compress_type not in {
+                zipfile.ZIP_STORED,
+                zipfile.ZIP_DEFLATED,
+                zipfile.ZIP_BZIP2,
+                zipfile.ZIP_LZMA,
+            }:
+                raise DataLoadError("ZIP archive uses an unsupported compression method.")
+            members.append(info)
+    if len(members) > 100:
+        raise DataLoadError("ZIP archive contains too many supported data files.")
+    return members
+
+
+def _load_url_frame(
+    url: str,
+    *,
+    delimiter: str,
+    has_header: bool,
+    archive_member: str | None,
+    expected_sha256: str | None = None,
+) -> tuple[pd.DataFrame | None, list[str], str]:
+    if delimiter not in {"auto", ",", "\t", ";", "|"}:
+        raise DataLoadError("Unsupported dataset delimiter.")
+    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    with tempfile.TemporaryFile(mode="w+b") as content:
+        final_url = _download_url_to_temp(url, content)
+        digest = hashlib.sha256()
+        content.seek(0)
+        while chunk := content.read(DOWNLOAD_CHUNK_SIZE):
+            digest.update(chunk)
+        content_sha256 = digest.hexdigest()
+        content.seek(0)
+        if expected_sha256 and not hmac.compare_digest(expected_sha256, content_sha256):
+            raise DataSourceChanged(
+                "The remote dataset changed after preview. Preview it again before importing."
+            )
+        fmt = _detect_format(final_url)
+        if fmt != ".zip":
+            return _post_process(
+                _read_source(
+                    content,
+                    fmt,
+                    delimiter=delimiter,
+                    has_header=has_header,
+                ),
+                source=url,
+            ), [], content_sha256
+
+        try:
+            with zipfile.ZipFile(content) as archive:
+                members = _zip_dataset_members(archive)
+                member_names = [info.filename.replace("\\", "/") for info in members]
+                if not members:
+                    raise DataLoadError(
+                        "ZIP archive contains no supported dataset files."
+                    )
+                if archive_member is None and len(members) > 1:
+                    return None, member_names, content_sha256
+                chosen_index = 0 if archive_member is None else next(
+                    (
+                        index for index, name in enumerate(member_names)
+                        if name == archive_member
+                    ),
+                    -1,
+                )
+                if chosen_index < 0:
+                    raise DataLoadError(
+                        "Selected file is not a supported member of the ZIP archive."
+                    )
+                selected = members[chosen_index]
+                if selected.flag_bits & 0x1:
+                    raise DataLoadError("Encrypted ZIP entries are not supported.")
+                if selected.file_size > max_bytes:
+                    raise DataLoadError(
+                        f"Uncompressed dataset exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                    )
+                with archive.open(selected) as zipped_source:
+                    with tempfile.TemporaryFile(mode="w+b") as extracted:
+                        extracted_bytes = 0
+                        while chunk := zipped_source.read(DOWNLOAD_CHUNK_SIZE):
+                            extracted_bytes += len(chunk)
+                            if extracted_bytes > max_bytes:
+                                raise DataLoadError(
+                                    f"Uncompressed dataset exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                )
+                            extracted.write(chunk)
+                        extracted.seek(0)
+                        frame = _read_source(
+                            extracted,
+                            Path(member_names[chosen_index]).suffix.lower(),
+                            delimiter=delimiter,
+                            has_header=has_header,
+                        )
+        except zipfile.BadZipFile as exc:
+            raise DataLoadError("The remote ZIP archive is invalid.") from exc
+    return _post_process(frame, source=url), [], content_sha256
+
+
+def preview_from_url(
+    url: str,
+    *,
+    delimiter: str = "auto",
+    has_header: bool = True,
+    archive_member: str | None = None,
+) -> tuple[pd.DataFrame | None, list[str], str]:
+    """Load a safe preview or return supported ZIP members for selection."""
+    return _load_url_frame(
+        url,
+        delimiter=delimiter,
+        has_header=has_header,
+        archive_member=archive_member,
+    )
+
+
+def load_from_url(
+    url: str,
+    *,
+    delimiter: str = "auto",
+    has_header: bool = True,
+    archive_member: str | None = None,
+    expected_sha256: str | None = None,
+) -> pd.DataFrame:
     """Load a DataFrame from a URL after SSRF and size checks.
 
     DNS is resolved once, validated, and then pinned: the actual request
     targets the validated IP while preserving the original Host header and
     TLS SNI. This prevents DNS rebinding between validation and connection.
     """
-    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
-    current_url = url
-
-    with tempfile.TemporaryFile(mode="w+b") as content:
-        downloaded_bytes = 0
-        for redirect_number in range(MAX_REDIRECTS + 1):
-            _validate_remote_file_type(current_url)
-            pinned_ip = _validate_remote_url(current_url)
-            parsed = urlparse(current_url)
-            hostname = parsed.hostname
-            scheme = parsed.scheme.lower()
-
-            default_port = 443 if scheme == "https" else 80
-            try:
-                port = parsed.port or default_port
-            except ValueError as exc:
-                raise DataLoadError("URL contains an invalid port.") from exc
-
-            # Rebuild the URL with the pinned IP in the netloc.
-            pinned_netloc = pinned_ip
-            if port != default_port:
-                pinned_netloc += f":{port}"
-            pinned_url = urlunparse((
-                parsed.scheme,
-                pinned_netloc,
-                parsed.path,
-                parsed.params,
-                parsed.query,
-                parsed.fragment,
-            ))
-
-            # Preserve the original Host header and (for HTTPS) SNI.
-            host_header = hostname if ":" not in hostname else f"[{hostname}]"
-            if port != default_port:
-                host_header += f":{port}"
-            extensions: dict[str, str] = {}
-            if scheme == "https":
-                extensions["sni_hostname"] = hostname
-
-            try:
-                with httpx.Client(
-                    timeout=httpx.Timeout(
-                        60.0,
-                        connect=5.0,
-                        read=60.0,
-                        write=10.0,
-                        pool=5.0,
-                    ),
-                    follow_redirects=False,
-                    trust_env=False,
-                    limits=httpx.Limits(
-                        max_connections=1, max_keepalive_connections=0,
-                    ),
-                ) as client:
-                    with client.stream(
-                        "GET",
-                        pinned_url,
-                        headers={"Host": host_header},
-                        extensions=extensions,
-                    ) as response:
-                        # Redirects are handled manually so every hop is
-                        # validated and pinned independently.
-                        if response.status_code in {301, 302, 303, 307, 308}:
-                            location = (
-                                response.headers.get("Location")
-                                or response.headers.get("location")
-                            )
-                            if not location:
-                                raise DataLoadError(
-                                    "URL redirect did not provide a destination."
-                                )
-                            if redirect_number >= MAX_REDIRECTS:
-                                raise DataLoadError("Too many URL redirects.")
-                            current_url = urljoin(current_url, location)
-                            continue
-
-                        response.raise_for_status()
-                        content_length = (
-                            response.headers.get("Content-Length")
-                            or response.headers.get("content-length")
-                        )
-                        if content_length:
-                            try:
-                                if int(content_length) > max_bytes:
-                                    raise DataLoadError(
-                                        f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
-                                    )
-                            except ValueError:
-                                logger.warning(
-                                    "Ignoring invalid Content-Length header from a remote dataset source"
-                                )
-
-                        for chunk in response.iter_bytes(
-                            chunk_size=DOWNLOAD_CHUNK_SIZE
-                        ):
-                            if not chunk:
-                                continue
-                            downloaded_bytes += len(chunk)
-                            if downloaded_bytes > max_bytes:
-                                raise DataLoadError(
-                                    f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
-                                )
-                            content.write(chunk)
-                        break
-            except DataLoadError:
-                raise
-            except httpx.TimeoutException as exc:
-                raise DataSourceTimeout(
-                    "The remote dataset source timed out."
-                ) from exc
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == 429 or exc.response.status_code >= 500:
-                    raise DataSourceUnavailable(
-                        "The remote dataset source returned an error."
-                    ) from exc
-                raise DataLoadError(
-                    "The remote dataset source rejected the request."
-                ) from exc
-            except httpx.RequestError as exc:
-                raise DataSourceUnavailable(
-                    "The remote dataset source could not be reached."
-                ) from exc
-
-        fmt = _detect_format(current_url)
-        content.seek(0)
-        df = _read_source(content, fmt)
-    return _post_process(df, source=url)
+    frame, members, _content_sha256 = _load_url_frame(
+        url,
+        delimiter=delimiter,
+        has_header=has_header,
+        archive_member=archive_member,
+        expected_sha256=expected_sha256,
+    )
+    if frame is None:
+        raise DataLoadError(
+            f"ZIP archive contains multiple supported files: {', '.join(members)}"
+        )
+    return frame
 
 
 def _validate_remote_url(url: str) -> str:
@@ -501,7 +676,7 @@ def _validate_remote_url(url: str) -> str:
 
 def _validate_remote_file_type(url: str) -> None:
     suffix = Path(urlparse(url).path).suffix.lower()
-    if suffix and suffix not in SUPPORTED_EXTENSIONS:
+    if suffix and suffix not in URL_SUPPORTED_EXTENSIONS:
         raise DataLoadError("The remote dataset file type is not supported.")
 
 

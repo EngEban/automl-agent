@@ -3,17 +3,25 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
+from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.db import crud
+from app.schemas.reports import (
+    ReportGenerationRequest,
+    ReportGenerationResponse,
+    ReportMode,
+)
 from app.utils.artifact_paths import resolve_artifact_path
+from app.utils.filenames import dataset_artifact_filename
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -54,6 +62,7 @@ def _latest_artifact_path(
     db: DB,
     artifact_type: str,
     artifact_label: str,
+    run_id: str | None = None,
 ) -> Path:
     """Find and validate the newest artifact of a given type."""
     rows = [
@@ -61,6 +70,12 @@ def _latest_artifact_path(
         for artifact in crud.list_artifacts(db, session_id)
         if artifact.artifact_type == artifact_type
     ]
+    if run_id is not None:
+        rows = [
+            artifact
+            for artifact in rows
+            if isinstance(artifact.meta, dict) and artifact.meta.get("run_id") == run_id
+        ]
     if not rows:
         raise HTTPException(
             status_code=404,
@@ -126,6 +141,13 @@ class ArtifactOut(BaseModel):
     session_id: str
     artifact_type: str
     formats: list[Literal["pdf", "html"]] = []
+    created_at: datetime | None = None
+    report_mode: ReportMode | None = None
+    report_type: str | None = None
+    generator: str | None = None
+    generation_status: str | None = None
+    run_id: str | None = None
+    download_filenames: dict[str, str] = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 
@@ -136,25 +158,170 @@ def list_artifacts(
     db: DB,
     current_user: CurrentUser,
 ) -> list[ArtifactOut]:
-    _owned_session(session_id, db, current_user)
+    session = _owned_session(session_id, db, current_user)
     rows = crud.list_artifacts(db, session_id)
-    return [
-        ArtifactOut(
+    result = []
+    for artifact in rows:
+        meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+        if artifact.artifact_type == "notebook":
+            try:
+                _stored_file_path(artifact.file_path, "Notebook")
+            except HTTPException:
+                continue
+        formats = (
+            [
+                report_format
+                for report_format in ("pdf", "html")
+                if _report_format_path(artifact, report_format) is not None
+            ]
+            if artifact.artifact_type == "report"
+            else []
+        )
+        if artifact.artifact_type == "report":
+            download_filenames = {
+                report_format: dataset_artifact_filename(
+                    session.name,
+                    "report",
+                    report_format,
+                )
+                for report_format in formats
+            }
+        elif artifact.artifact_type == "notebook":
+            download_filenames = {
+                "notebook": dataset_artifact_filename(session.name, "notebook")
+            }
+        else:
+            download_filenames = {}
+        result.append(ArtifactOut(
             id=artifact.id,
             session_id=artifact.session_id,
             artifact_type=artifact.artifact_type,
-            formats=(
-                [
-                    report_format
-                    for report_format in ("pdf", "html")
-                    if _report_format_path(artifact, report_format) is not None
-                ]
-                if artifact.artifact_type == "report"
-                else []
+            created_at=artifact.created_at,
+            report_mode=(
+                meta.get("report_mode")
+                if meta.get("report_mode") in {"standard", "ai"}
+                else None
             ),
+            report_type=meta.get("report_type") if isinstance(meta.get("report_type"), str) else None,
+            generator=meta.get("generator") if isinstance(meta.get("generator"), str) else None,
+            generation_status=(
+                meta.get("generation_status")
+                if isinstance(meta.get("generation_status"), str)
+                else None
+            ),
+            run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else None,
+            formats=formats,
+            download_filenames=download_filenames,
+        ))
+    return result
+
+
+@router.post(
+    "/{session_id}/report",
+    response_model=ReportGenerationResponse,
+    responses={502: {"model": ReportGenerationResponse}},
+)
+def create_report(
+    session_id: str,
+    payload: ReportGenerationRequest,
+    db: DB,
+    current_user: CurrentUser,
+    response: Response,
+) -> ReportGenerationResponse:
+    """Create a report from an owned session's saved pipeline results."""
+    session = _owned_session(session_id, db, current_user)
+    report_run_id = payload.run_id
+    if payload.run_id:
+        run = crud.get_run(db, payload.run_id)
+        if (
+            run is None
+            or str(run.session_id) != session_id
+            or str(run.requested_by) != str(session.user_id)
+        ):
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+        if run.status not in {"succeeded", "partially_completed"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Analysis is not complete yet. Wait for the run to finish before generating a report.",
+            )
+    else:
+        latest_run = crud.get_latest_run_for_session(db, session_id)
+        if latest_run is not None and latest_run.status in ACTIVE_RUN_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail="Analysis is still running. Wait for it to finish before generating a report.",
+            )
+        if latest_run is not None and latest_run.status in {"succeeded", "partially_completed"}:
+            report_run_id = str(latest_run.id)
+        elif payload.report_mode == "ai":
+            raise HTTPException(
+                status_code=409,
+                detail="AI-Enhanced Reports require completed model training results.",
+            )
+
+    from app.agents.pipeline_agent.executor import (
+        ReportPrerequisiteError,
+        _tool_generate_report,
+    )
+
+    try:
+        result = _tool_generate_report(
+            session_id,
+            {"report_mode": payload.report_mode},
+            db,
+            run_id=report_run_id,
+            user_id=str(current_user.id),
+            allow_eda_only=report_run_id is None,
         )
-        for artifact in rows
-    ]
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Session or analysis run not found") from None
+    except ReportPrerequisiteError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    status_value = result.get("status")
+    if status_value not in {"success", "html_only", "failed"}:
+        raise RuntimeError("Report generation returned an invalid status.")
+    if payload.report_mode == "standard" and status_value == "failed":
+        response.status_code = 502
+    formats = []
+    if result.get("artifact_registered"):
+        if result.get("pdf_path"):
+            formats.append("pdf")
+        if result.get("html_path"):
+            formats.append("html")
+
+    response_run_id = report_run_id
+    analysis_id = result.get("analysis_id")
+    if response_run_id is None and isinstance(analysis_id, str) and analysis_id != session_id:
+        response_run_id = analysis_id
+
+    download_filenames = {
+        report_format: dataset_artifact_filename(
+            session.name,
+            "report",
+            report_format,
+        )
+        for report_format in formats
+    }
+    notebook_path = result.get("notebook_path")
+    if isinstance(notebook_path, str) and Path(notebook_path).is_file():
+        download_filenames["notebook"] = dataset_artifact_filename(
+            session.name,
+            "notebook",
+        )
+
+    return ReportGenerationResponse(
+        report_id=session_id,
+        run_id=response_run_id,
+        artifact_id=result.get("artifact_id"),
+        report_mode=payload.report_mode,
+        status=status_value,
+        formats=formats,
+        download_filenames=download_filenames,
+        generated_at=result.get("generated_at"),
+        error_code=result.get("error_code"),
+        message=result.get("message"),
+    )
 
 
 @router.get("/{session_id}/report")
@@ -164,12 +331,12 @@ def download_report(
     current_user: CurrentUser,
 ) -> FileResponse:
     """Download the PDF report of a session."""
-    _owned_session(session_id, db, current_user)
+    session = _owned_session(session_id, db, current_user)
     path = _latest_report_path(session_id, db, "pdf")
     return FileResponse(
         path,
         media_type="application/pdf",
-        filename=f"report_{session_id}.pdf",
+        filename=dataset_artifact_filename(session.name, "report"),
     )
 
 
@@ -180,12 +347,12 @@ def download_report_html(
     current_user: CurrentUser,
 ) -> FileResponse:
     """Download the registered HTML report for an owned session."""
-    _owned_session(session_id, db, current_user)
+    session = _owned_session(session_id, db, current_user)
     path = _latest_report_path(session_id, db, "html")
     return FileResponse(
         path,
         media_type="text/html; charset=utf-8",
-        filename=f"report_{session_id}.html",
+        filename=dataset_artifact_filename(session.name, "report", "html"),
     )
 
 
@@ -194,19 +361,29 @@ def download_notebook(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    run_id: str | None = None,
 ) -> FileResponse:
     """Download the generated Jupyter notebook of a session."""
-    _owned_session(session_id, db, current_user)
+    session = _owned_session(session_id, db, current_user)
+    if run_id is not None:
+        run = crud.get_run(db, run_id)
+        if (
+            run is None
+            or str(run.session_id) != session_id
+            or str(run.requested_by) != str(session.user_id)
+        ):
+            raise HTTPException(status_code=404, detail="Notebook not found")
     path = _latest_artifact_path(
         session_id,
         db,
         artifact_type="notebook",
         artifact_label="Notebook",
+        run_id=run_id,
     )
     return FileResponse(
         path,
         media_type="application/x-ipynb+json",
-        filename="analysis_pipeline.ipynb",
+        filename=dataset_artifact_filename(session.name, "notebook"),
     )
 
 

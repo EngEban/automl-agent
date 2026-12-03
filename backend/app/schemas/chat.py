@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.schemas.feature_selection import FeatureSelectionConfig
 from app.schemas.preprocessing import PreprocessingConfig
+from app.schemas.reports import ReportMode
 
 
 class AnalysisOptions(BaseModel):
@@ -72,6 +73,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=20_000)
     mode: Literal["simple", "advanced"] = "simple"
     analysis_options: AnalysisOptions | None = None
+    report_mode: ReportMode | None = None
 
     @field_validator("message")
     @classmethod

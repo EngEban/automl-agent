@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import socket
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -487,7 +488,7 @@ def test_url_dns_resolution_uses_absolute_name_and_disables_search_suffixes(monk
     assert all(call[2]["lifetime"] <= data_loader.DNS_RESOLUTION_TIMEOUT_SECONDS for call in resolver.calls)
 
 
-@pytest.mark.parametrize("suffix", [".exe", ".zip", ".parquet"])
+@pytest.mark.parametrize("suffix", [".exe", ".parquet"])
 def test_url_import_rejects_unsupported_file_types_without_echoing_credentials(suffix):
     secret_url = f"https://user:private-secret@example.test/data{suffix}?token=private-token"
 
@@ -499,8 +500,104 @@ def test_url_import_rejects_unsupported_file_types_without_echoing_credentials(s
 
 
 def test_url_import_allows_supported_file_types_and_extensionless_endpoints():
-    for path in ("/data.csv", "/data.tsv", "/data.json", "/data.jsonl", "/data.xls", "/data.xlsx", "/download"):
+    for path in ("/data.csv", "/data.tsv", "/data.json", "/data.jsonl", "/data.xls", "/data.xlsx", "/data.zip", "/download"):
         data_loader._validate_remote_file_type(f"https://example.test{path}?token=private")
+
+
+def _zip_payload(entries: dict[str, bytes]) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, mode="w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return output.getvalue()
+
+
+def _use_downloaded_payload(monkeypatch, payload: bytes):
+    def write_payload(_url, destination):
+        destination.write(payload)
+        return "https://example.test/data.zip"
+
+    monkeypatch.setattr(data_loader, "_download_url_to_temp", write_payload)
+
+
+def test_url_zip_preview_lists_candidates_then_parses_selected_csv(monkeypatch):
+    payload = _zip_payload({
+        "folder/": b"",
+        "folder/records.csv": b"first;second\n1;alpha\n2;beta\n",
+        "notes.txt": b"not a dataset",
+        "extra.json": b'{"value":[1,2]}',
+    })
+    _use_downloaded_payload(monkeypatch, payload)
+
+    frame, members, source_sha256 = data_loader.preview_from_url(
+        "https://example.test/data.zip"
+    )
+
+    assert frame is None
+    assert members == ["folder/records.csv", "extra.json"]
+    assert source_sha256 == data_loader.hashlib.sha256(payload).hexdigest()
+
+    frame, members, _source_sha256 = data_loader.preview_from_url(
+        "https://example.test/data.zip",
+        archive_member="folder/records.csv",
+        delimiter=";",
+        has_header=False,
+    )
+
+    assert members == []
+    assert frame is not None
+    assert frame.columns.tolist() == ["column_1", "column_2"]
+    assert frame.to_dict(orient="records") == [
+        {"column_1": "first", "column_2": "second"},
+        {"column_1": "1", "column_2": "alpha"},
+        {"column_1": "2", "column_2": "beta"},
+    ]
+
+
+def test_url_import_requires_the_source_to_match_its_preview_checksum(monkeypatch):
+    content = [b"first,second\n1,alpha\n"]
+    expected_sha256 = data_loader.hashlib.sha256(content[0]).hexdigest()
+
+    def write_payload(_url, destination):
+        destination.write(content[0])
+        return "https://example.test/data.csv"
+
+    monkeypatch.setattr(data_loader, "_download_url_to_temp", write_payload)
+
+    frame, members, source_sha256 = data_loader.preview_from_url(
+        "https://example.test/data.csv"
+    )
+    assert frame is not None
+    assert members == []
+    assert source_sha256 == expected_sha256
+    assert len(data_loader.load_from_url(
+        "https://example.test/data.csv",
+        expected_sha256=source_sha256,
+    )) == 1
+
+    content[0] = b"first,second\n2,beta\n"
+    with pytest.raises(data_loader.DataSourceChanged):
+        data_loader.load_from_url(
+            "https://example.test/data.csv",
+            expected_sha256=source_sha256,
+        )
+
+
+def test_url_zip_rejects_traversal_and_oversized_uncompressed_entries(monkeypatch):
+    _use_downloaded_payload(
+        monkeypatch,
+        _zip_payload({"../outside.csv": b"id,value\n1,2\n"}),
+    )
+    with pytest.raises(DataLoadError, match="unsafe entry"):
+        data_loader.preview_from_url("https://example.test/data.zip")
+
+    monkeypatch.setattr(settings, "MAX_FILE_SIZE_MB", 1)
+    _use_downloaded_payload(
+        monkeypatch,
+        _zip_payload({"large.csv": b"x\n" + b"a" * (1024 * 1024)}),
+    )
+    with pytest.raises(DataLoadError, match="Uncompressed dataset exceeds"):
+        data_loader.preview_from_url("https://example.test/data.zip")
 
 
 def test_upload_service_reads_temporary_csv_path_without_materializing_file_bytes(

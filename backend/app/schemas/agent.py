@@ -4,8 +4,22 @@ Pydantic schemas for agent introspection.
 from __future__ import annotations
 
 from typing import Any
+from typing import Literal
 
 from pydantic import BaseModel
+
+
+class ReportAgentAvailability(BaseModel):
+    enabled: bool
+    available: bool
+    provider_assigned: bool
+    provider_connected: bool
+    reason: Literal[
+        "disabled",
+        "provider_not_assigned",
+        "connection_test_required",
+        "available",
+    ]
 
 
 class AgentConfig(BaseModel):

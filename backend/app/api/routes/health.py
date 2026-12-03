@@ -7,7 +7,7 @@ from fastapi import APIRouter
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
-from app.schemas.agent import AgentConfig
+from app.schemas.agent import AgentConfig, ReportAgentAvailability
 
 router = APIRouter()
 
@@ -49,6 +49,42 @@ def agent_config(db: DB, current_user: CurrentUser) -> AgentConfig:
         has_api_key=has_key,
         max_tool_calls=settings.AGENT_MAX_TOOL_CALLS,
         model_family_supports_tool_calling=True,
+    )
+
+
+@router.get("/report-agent/status", response_model=ReportAgentAvailability)
+def report_agent_status(db: DB, current_user: CurrentUser) -> ReportAgentAvailability:
+    if not settings.REPORT_AGENT_ENABLED:
+        return ReportAgentAvailability(
+            enabled=False,
+            available=False,
+            provider_assigned=False,
+            provider_connected=False,
+            reason="disabled",
+        )
+
+    from app.services.provider_assignments import get_assignment
+
+    assignment = get_assignment(
+        db, user_id=str(current_user.id), agent_role="report_agent",
+    )
+    if assignment is None:
+        return ReportAgentAvailability(
+            enabled=True,
+            available=False,
+            provider_assigned=False,
+            provider_connected=False,
+            reason="provider_not_assigned",
+        )
+
+    _, profile, _ = assignment
+    connected = profile.connection_status == "connected"
+    return ReportAgentAvailability(
+        enabled=True,
+        available=connected,
+        provider_assigned=True,
+        provider_connected=connected,
+        reason="available" if connected else "connection_test_required",
     )
 
 

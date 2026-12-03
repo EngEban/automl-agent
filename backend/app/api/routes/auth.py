@@ -495,6 +495,10 @@ def restore_session(request: Request, response: Response, db: DB):
 
 @router.post("/refresh", response_model=Token)
 def refresh_session(request: Request, response: Response, db: DB):
+    refresh_token = request.cookies.get(REFRESH_COOKIE)
+    if not refresh_token:
+        return _clearing_error(401, "No valid refresh session")
+
     _validate_csrf(request)
     idempotency_key = request.headers.get("X-Refresh-Idempotency-Key")
     if not idempotency_key:
@@ -503,9 +507,6 @@ def refresh_session(request: Request, response: Response, db: DB):
         normalized_key = str(uuid.UUID(idempotency_key))
     except (ValueError, AttributeError, TypeError):
         return _clearing_error(400, "Refresh idempotency key is invalid")
-    refresh_token = request.cookies.get(REFRESH_COOKIE)
-    if not refresh_token:
-        return _clearing_error(401, "No valid refresh session")
 
     payload = auth_service.decode_token(refresh_token)
     if not payload or payload.get("type") != "refresh":

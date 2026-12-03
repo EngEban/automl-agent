@@ -5,10 +5,13 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from app.schemas.reports import ReportMode
+
 
 class AnalyzeURLRequest(BaseModel):
     url: str = Field(..., description="Direct URL to CSV/JSON/Excel")
     target_column: Optional[str] = None
+    report_mode: ReportMode = "standard"
 
 
 class TaskResponse(BaseModel):

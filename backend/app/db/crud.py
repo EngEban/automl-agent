@@ -76,6 +76,36 @@ def list_sessions(db: DBSession, user_id: str, limit: int = 50, offset: int = 0)
     )
     return list(db.scalars(stmt))
 
+
+def list_recommended_sessions(
+    db: DBSession, user_id: str, limit: int = 5
+) -> list[Session]:
+    run_activity = (
+        select(
+            AnalysisRun.session_id.label("session_id"),
+            func.count(AnalysisRun.id).label("run_count"),
+            func.max(AnalysisRun.updated_at).label("last_run_at"),
+        )
+        .where(AnalysisRun.requested_by == user_id)
+        .group_by(AnalysisRun.session_id)
+        .subquery()
+    )
+    stmt = (
+        select(Session)
+        .outerjoin(run_activity, run_activity.c.session_id == Session.id)
+        .where(Session.user_id == user_id)
+        .order_by(
+            func.coalesce(run_activity.c.run_count, 0).desc(),
+            run_activity.c.last_run_at.desc().nullslast(),
+            Session.updated_at.desc(),
+            Session.created_at.desc(),
+            Session.id.asc(),
+        )
+        .limit(min(max(limit, 1), 5))
+    )
+    return list(db.scalars(stmt))
+
+
 def update_session(db: DBSession, session_id: str, **updates) -> Optional[Session]:
     try:
         obj = db.get(Session, session_id)

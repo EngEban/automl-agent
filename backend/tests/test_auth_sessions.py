@@ -154,6 +154,19 @@ def test_invalid_refresh_token_is_rejected(auth_client) -> None:
     assert "max-age=0" in set_cookie.lower()
 
 
+def test_refresh_without_cookie_clears_auth_cookies(auth_client) -> None:
+    client, _db, _user = auth_client
+
+    response = client.post("/api/auth/refresh")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "No valid refresh session"
+    set_cookie = "\n".join(response.headers.get_list("set-cookie")).lower()
+    for cookie_name in ("automl_access", "automl_refresh", "automl_csrf"):
+        assert cookie_name in set_cookie
+    assert "max-age=0" in set_cookie
+
+
 def test_revoked_refresh_token_is_rejected_for_inactive_user(auth_client) -> None:
     client, db, user = auth_client
     login(auth_client)

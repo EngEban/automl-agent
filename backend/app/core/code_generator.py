@@ -7,6 +7,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 from app.config.settings import settings
+from app.utils.filenames import dataset_artifact_filename
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,8 @@ def generate_notebook(
     best_model_name: str,
     tuning_params: dict | None = None,
     feature_selection: dict | None = None,
+    dataset_name: str | None = None,
+    output_dir: Path | None = None,
 ) -> Path:
     """Generate a portable .ipynb file and return its path."""
     expected_filename = _portable_filename(dataset_filename)
@@ -349,7 +352,14 @@ y_pred = pipeline.predict(X_test)
         "nbformat_minor": 5,
     }
 
-    output_path = settings.STORAGE_DIR / "sessions" / session_id / "analysis_pipeline.ipynb"
+    session_dir = (settings.STORAGE_DIR / "sessions" / session_id).resolve()
+    destination_dir = Path(output_dir).resolve() if output_dir is not None else session_dir
+    try:
+        destination_dir.relative_to(session_dir)
+    except ValueError as exc:
+        raise ValueError("Notebook output directory must remain inside its session storage.") from exc
+    notebook_name = dataset_name or Path(dataset_filename).stem
+    output_path = destination_dir / dataset_artifact_filename(notebook_name, "notebook")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     
     with output_path.open("w", encoding="utf-8") as notebook_file:

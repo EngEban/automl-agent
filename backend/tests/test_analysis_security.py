@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import os
 import uuid
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -22,6 +23,7 @@ from app.config.settings import settings
 from app.db.base import Base
 from app.db.models import AnalysisRun, Artifact, Session as UserSession, User
 from app.api.deps import get_current_user, security_scheme
+from app.schemas.reports import ReportGenerationRequest
 from app.schemas.session import SessionRead
 
 
@@ -94,6 +96,150 @@ def _add_run(
 
 def _user(user_id: str):
     return SimpleNamespace(id=user_id)
+
+
+def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, security_store):
+    from app.agents.pipeline_agent import executor
+
+    with security_store.factory() as db:
+        run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={"report_mode": "standard"},
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        run_id = str(run.id)
+
+        calls = []
+        fail_standard = False
+
+        def generate_report(session_id, args, _db, *, run_id, user_id, allow_eda_only):
+            calls.append((session_id, args["report_mode"], run_id, user_id, allow_eda_only))
+            if args["report_mode"] == "standard" and fail_standard:
+                return {
+                    "status": "failed",
+                    "error_code": "standard_report_failed",
+                    "message": "The standard report could not be generated.",
+                }
+            if args["report_mode"] == "ai":
+                return {
+                    "status": "failed",
+                    "error_code": "report_provider_unavailable",
+                    "message": "The assigned Report Agent provider is unavailable.",
+                }
+            return {
+                "status": "success",
+                "artifact_registered": True,
+                "artifact_id": "standard-artifact",
+                "pdf_path": "/reports/standard.pdf",
+                "html_path": None,
+                "generated_at": "2025-01-01T00:00:00+00:00",
+            }
+
+        monkeypatch.setattr(executor, "_tool_generate_report", generate_report)
+        ai_http_response = Response()
+        ai_result = artifact_routes.create_report(
+            security_store.owner_session_id,
+            ReportGenerationRequest(report_mode="ai", run_id=run_id),
+            db,
+            _user(security_store.owner_id),
+            ai_http_response,
+        )
+        assert ai_result.status == "failed"
+        assert ai_result.report_mode == "ai"
+        assert ai_result.error_code == "report_provider_unavailable"
+        assert ai_http_response.status_code == 200
+        assert len(calls) == 1
+
+        standard_http_response = Response()
+        standard_result = artifact_routes.create_report(
+            security_store.owner_session_id,
+            ReportGenerationRequest(report_mode="standard", run_id=run_id),
+            db,
+            _user(security_store.owner_id),
+            standard_http_response,
+        )
+        assert standard_result.status == "success"
+        assert standard_result.report_mode == "standard"
+        assert standard_result.run_id == run_id
+        assert standard_result.download_filenames["pdf"] == "owner_data_report.pdf"
+        assert run_id not in standard_result.download_filenames["pdf"]
+        assert standard_http_response.status_code == 200
+        assert calls == [
+            (security_store.owner_session_id, "ai", run_id, security_store.owner_id, False),
+            (security_store.owner_session_id, "standard", run_id, security_store.owner_id, False),
+        ]
+
+        with pytest.raises(HTTPException) as other_owner:
+            artifact_routes.create_report(
+                security_store.owner_session_id,
+                ReportGenerationRequest(report_mode="standard", run_id=run_id),
+                db,
+                _user(security_store.other_id),
+                Response(),
+            )
+        assert other_owner.value.status_code == 404
+        assert len(calls) == 2
+
+        active_run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="running",
+            config_json={},
+        )
+        db.add(active_run)
+        db.commit()
+        db.refresh(active_run)
+        with pytest.raises(HTTPException) as incomplete_run:
+            artifact_routes.create_report(
+                security_store.owner_session_id,
+                ReportGenerationRequest(report_mode="standard", run_id=str(active_run.id)),
+                db,
+                _user(security_store.owner_id),
+                Response(),
+            )
+        assert incomplete_run.value.status_code == 409
+        assert len(calls) == 2
+
+        monkeypatch.setattr(
+            executor,
+            "_tool_generate_report",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                executor.ReportPrerequisiteError("Saved training results are unavailable.")
+            ),
+        )
+        with pytest.raises(HTTPException) as missing_results:
+            artifact_routes.create_report(
+                security_store.owner_session_id,
+                ReportGenerationRequest(report_mode="standard", run_id=run_id),
+                db,
+                _user(security_store.owner_id),
+                Response(),
+            )
+        assert missing_results.value.status_code == 409
+        assert missing_results.value.detail == "Saved training results are unavailable."
+
+        fail_standard = True
+        monkeypatch.setattr(executor, "_tool_generate_report", generate_report)
+        failed_standard_http_response = Response()
+        failed_standard = artifact_routes.create_report(
+            security_store.owner_session_id,
+            ReportGenerationRequest(report_mode="standard", run_id=run_id),
+            db,
+            _user(security_store.owner_id),
+            failed_standard_http_response,
+        )
+        assert failed_standard.status == "failed"
+        assert failed_standard.error_code == "standard_report_failed"
+        assert failed_standard_http_response.status_code == 502
+
+    with pytest.raises(ValueError):
+        ReportGenerationRequest(report_mode="unsupported")
 
 
 def _run_immediate(coroutine):
@@ -300,7 +446,12 @@ def test_legacy_report_and_model_downloads_are_owner_scoped(
         )
         assert Path(response.path) == artifact_path.resolve()
         assert response.media_type == expected_mime
-        assert response.filename == f"{artifact_type}_{owned_task}{expected_suffix}"
+        expected_filename = (
+            f"owner_data_report{expected_suffix}"
+            if artifact_type == "report"
+            else f"{artifact_type}_{owned_task}{expected_suffix}"
+        )
+        assert response.filename == expected_filename
         with pytest.raises(HTTPException) as error:
             _run_immediate(handler(foreign_task, db, _user(security_store.owner_id)))
         assert error.value.status_code == 404
@@ -379,9 +530,25 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
                 session_id=security_store.owner_session_id,
                 artifact_type="report",
                 file_path=str(report),
-                meta={"pdf_available": True, "html_path": str(html_report)},
+                meta={
+                    "pdf_available": True,
+                    "html_path": str(html_report),
+                    "report_mode": "ai",
+                    "report_type": "model_comparison",
+                    "generator": "report_agent",
+                    "generation_status": "success",
+                    "run_id": "owned-run",
+                },
             )
         )
+        run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add(run)
         db.commit()
         listing = artifact_routes.list_artifacts(
             security_store.owner_session_id,
@@ -391,12 +558,34 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
         assert len(listing) == 1
         assert "file_path" not in listing[0].model_dump()
         assert listing[0].formats == ["pdf", "html"]
+        assert listing[0].report_mode == "ai"
+        assert listing[0].report_type == "model_comparison"
+        assert listing[0].generator == "report_agent"
+        assert listing[0].generation_status == "success"
+        assert listing[0].run_id == "owned-run"
+        assert listing[0].created_at is not None
+        assert listing[0].download_filenames == {
+            "pdf": "owner_data_report.pdf",
+            "html": "owner_data_report.html",
+        }
         response = artifact_routes.download_report(
             security_store.owner_session_id,
             db,
             _user(security_store.owner_id),
         )
         assert Path(response.path) == report.resolve()
+        assert response.filename == "owner_data_report.pdf"
+        assert response.headers["content-disposition"] == 'attachment; filename="owner_data_report.pdf"'
+        assert security_store.owner_session_id not in response.filename
+        legacy_response = _run_immediate(
+            analysis_routes.download_report(
+                run.task_id,
+                db,
+                _user(security_store.owner_id),
+            )
+        )
+        assert legacy_response.filename == "owner_data_report.pdf"
+        assert run.task_id not in legacy_response.filename
         html_response = artifact_routes.download_report_html(
             security_store.owner_session_id,
             db,
@@ -404,7 +593,7 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
         )
         assert Path(html_response.path) == html_report.resolve()
         assert html_response.media_type == "text/html; charset=utf-8"
-        assert html_response.filename.endswith(".html")
+        assert html_response.filename == "owner_data_report.html"
         with pytest.raises(HTTPException) as error:
             artifact_routes.download_report(
                 security_store.owner_session_id,
@@ -419,6 +608,107 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
                 _user(security_store.other_id),
             )
         assert html_error.value.status_code == 404
+
+
+def test_notebook_download_is_run_scoped_owner_checked_and_file_backed(
+    security_store, storage_roots
+) -> None:
+    with security_store.factory() as db:
+        runs = []
+        for _ in range(3):
+            run = AnalysisRun(
+                session_id=security_store.owner_session_id,
+                requested_by=security_store.owner_id,
+                task_id=str(uuid.uuid4()),
+                status="succeeded",
+                config_json={},
+            )
+            db.add(run)
+            db.flush()
+            runs.append(run)
+        foreign_run = AnalysisRun(
+            session_id=security_store.other_session_id,
+            requested_by=security_store.other_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add(foreign_run)
+        db.flush()
+
+        paths = []
+        for index, run in enumerate(runs[:2]):
+            run_key = hashlib.sha256(str(run.id).encode("utf-8")).hexdigest()
+            notebook_path = (
+                storage_roots.storage
+                / "sessions"
+                / security_store.owner_session_id
+                / "training_runs"
+                / run_key
+                / "analysis_pipeline.ipynb"
+            )
+            notebook_path.parent.mkdir(parents=True, exist_ok=True)
+            notebook_path.write_text(f'{{"run":{index}}}', encoding="utf-8")
+            paths.append(notebook_path)
+            db.add(
+                Artifact(
+                    session_id=security_store.owner_session_id,
+                    artifact_type="notebook",
+                    file_path=str(notebook_path),
+                    meta={"run_id": str(run.id)},
+                )
+            )
+
+        missing_path = storage_roots.storage / "sessions" / security_store.owner_session_id / "missing.ipynb"
+        db.add(
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="notebook",
+                file_path=str(missing_path),
+                meta={"run_id": str(runs[2].id)},
+            )
+        )
+        db.commit()
+
+        listing = artifact_routes.list_artifacts(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        assert {artifact.run_id for artifact in listing} == {
+            str(runs[0].id),
+            str(runs[1].id),
+        }
+
+        for run, expected_path in zip(runs[:2], paths):
+            response = artifact_routes.download_notebook(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+                run_id=str(run.id),
+            )
+            assert Path(response.path) == expected_path.resolve()
+            assert response.media_type == "application/x-ipynb+json"
+            assert response.filename == "owner_data_notebook.ipynb"
+            assert response.headers["content-disposition"] == 'attachment; filename="owner_data_notebook.ipynb"'
+            assert security_store.owner_session_id not in response.filename
+
+        with pytest.raises(HTTPException) as missing:
+            artifact_routes.download_notebook(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+                run_id=str(runs[2].id),
+            )
+        assert missing.value.status_code == 404
+
+        for user, session_id, run_id in (
+            (_user(security_store.other_id), security_store.owner_session_id, str(runs[0].id)),
+            (_user(security_store.owner_id), security_store.owner_session_id, str(foreign_run.id)),
+        ):
+            with pytest.raises(HTTPException) as denied:
+                artifact_routes.download_notebook(session_id, db, user, run_id=run_id)
+            assert denied.value.status_code == 404
 
 
 def test_html_only_report_is_available_without_being_mislabeled_as_pdf(
@@ -519,6 +809,7 @@ def test_upload_streams_to_generated_path_and_registers_owner(
                 _user(security_store.owner_id),
                 _MemoryUpload(r"..\..\synthetic.csv", b"feature,target\n1,yes\n2,no\n"),
                 "target",
+                "standard",
             )
         )
         assert uuid.UUID(result.task_id)
@@ -528,11 +819,12 @@ def test_upload_streams_to_generated_path_and_registers_owner(
         assert stored_path.parent == storage_roots.uploads.resolve()
         assert stored_path.name == f"{result.task_id}.csv"
         assert stored_path.read_bytes().startswith(b"feature,target")
-        assert queued_args == ["upload", str(stored_path), "target"]
+        assert queued_args == ["upload", str(stored_path), "target", "standard"]
 
         run = db.scalar(select(AnalysisRun).where(AnalysisRun.task_id == result.task_id))
         assert run is not None
         assert run.requested_by == security_store.owner_id
+        assert run.config_json["report_mode"] == "standard"
         session = db.get(UserSession, run.session_id)
         assert session.user_id == security_store.owner_id
         assert session.dataset_meta["original_filename"] == "synthetic.csv"
@@ -552,18 +844,20 @@ def test_url_submission_creates_owner_record_before_queueing(
                 SimpleNamespace(
                     url="https://example.test/synthetic.csv",
                     target_column="target",
+                    report_mode="ai",
                 ),
                 db,
                 _user(security_store.owner_id),
             )
         )
         enqueue.assert_called_once_with(
-            args=["url", "https://example.test/synthetic.csv", "target"],
+            args=["url", "https://example.test/synthetic.csv", "target", "ai"],
             task_id=result.task_id,
         )
         run = db.scalar(select(AnalysisRun).where(AnalysisRun.task_id == result.task_id))
         assert run is not None
         assert run.requested_by == security_store.owner_id
+        assert run.config_json["report_mode"] == "ai"
         session = db.get(UserSession, run.session_id)
         assert session.user_id == security_store.owner_id
         assert session.source_type == "url"
@@ -665,6 +959,8 @@ def test_queue_failure_cleans_upload_and_ownership_records(
                     db,
                     _user(security_store.owner_id),
                     _MemoryUpload("dataset.csv", b"x,y\n1,2\n"),
+                    None,
+                    "standard",
                 )
             )
         assert error.value.status_code == 503

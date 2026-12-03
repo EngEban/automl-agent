@@ -30,6 +30,7 @@ from app.core.data_loader import (
     load_from_bytes,
     load_from_path,
     load_from_url,
+    preview_from_url,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.db.crud import create_session, get_active_run_for_session
@@ -44,6 +45,11 @@ from app.db.models import (
 )
 from app.core.connectors.kaggle import KaggleConnector, normalize_kaggle_reference
 from app.services.account_service import lock_active_user
+from app.services.uci_import_service import (
+    consume_uci_preview,
+    consume_url_preview,
+    store_url_preview,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -737,16 +743,111 @@ def _clean_json(obj: Any) -> Any:
 def create_session_from_url(
     db: DBSession, *, user_id: str, name: str, url: str,
     target_column: str | None = None, notes: str | None = None,
+    delimiter: str = "auto", has_header: bool = True,
+    archive_member: str | None = None,
+    expected_sha256: str | None = None,
+    preview_id: str | None = None,
 ) -> SessionModel:
-    """Load from URL, cache raw pickle, persist the session row."""
+    """Create from a validated preview when supplied, otherwise load the URL."""
     name = normalize_session_name(name)
-    df = load_from_url(url)
+    if preview_id is not None:
+        preview = consume_url_preview(
+            user_id=user_id,
+            preview_id=preview_id,
+            url=url,
+            delimiter=delimiter,
+            has_header=has_header,
+            archive_member=archive_member,
+        )
+        df = preview.frame
+    elif (
+        delimiter == "auto"
+        and has_header
+        and archive_member is None
+        and expected_sha256 is None
+    ):
+        df = load_from_url(url)
+    else:
+        df = load_from_url(
+            url,
+            delimiter=delimiter,
+            has_header=has_header,
+            archive_member=archive_member,
+            expected_sha256=expected_sha256,
+        )
     original_filename = Path(unquote(urlsplit(url).path)).name or name or "data.csv"
     return _finish_create(
         db, user_id=user_id, name=name, source_type="url", source_path=url,
         df=df, target_column=target_column, notes=notes,
         original_filename=original_filename,
     )
+
+
+def create_session_from_uci(
+    db: DBSession,
+    *,
+    user_id: str,
+    name: str,
+    preview_id: str,
+    target_column: str | None = None,
+    notes: str | None = None,
+) -> SessionModel:
+    """Persist a previously previewed UCI dataset without fetching it again."""
+    name = normalize_session_name(name)
+    result = consume_uci_preview(
+        user_id=user_id,
+        preview_id=preview_id,
+        target_column=target_column,
+    )
+    return _finish_create(
+        db,
+        user_id=user_id,
+        name=name,
+        source_type="uci",
+        source_path=result.repository_url,
+        df=result.frame,
+        target_column=target_column,
+        notes=notes,
+        original_filename=f"uci-{result.uci_id}.csv",
+        source_metadata={
+            "uci": {
+                "uci_id": result.uci_id,
+                "repository_url": result.repository_url,
+                "metadata": result.metadata,
+                "variables": result.variables,
+                "id_columns": result.id_columns,
+            }
+        },
+    )
+
+
+def preview_session_from_url(
+    *,
+    user_id: str,
+    url: str,
+    delimiter: str = "auto",
+    has_header: bool = True,
+    archive_member: str | None = None,
+) -> tuple[Any | None, list[str], str, str | None]:
+    """Fetch and inspect a URL without creating or persisting a session."""
+    frame, members, source_sha256 = preview_from_url(
+        url,
+        delimiter=delimiter,
+        has_header=has_header,
+        archive_member=archive_member,
+    )
+    preview_id = None
+    if frame is not None:
+        preview_id = store_url_preview(
+            user_id=user_id,
+            url=url,
+            delimiter=delimiter,
+            has_header=has_header,
+            archive_member=archive_member,
+            source_sha256=source_sha256,
+            frame=frame,
+        )
+    return frame, members, source_sha256, preview_id
 
 
 def create_session_from_upload(
@@ -962,6 +1063,7 @@ def _finish_create(
     db: DBSession, *, user_id: str, name: str, source_type: str, source_path: str,
     df: Any, target_column: str | None, notes: str | None,
     original_filename: str,
+    source_metadata: dict[str, Any] | None = None,
     forced_id: str | None = None,
     upload_idempotency_key: str | None = None,
     upload_request_hash: str | None = None,
@@ -985,6 +1087,8 @@ def _finish_create(
 
     meta = describe(df)
     meta["original_filename"] = original_filename
+    if source_metadata:
+        meta.update(_clean_json(source_metadata))
     # Clean the sample rows to remove NaN values before saving to PostgreSQL
     sample_data = df.head(5).to_dict(orient="records")
     meta["sample_rows"] = _clean_json(sample_data)

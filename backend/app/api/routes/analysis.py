@@ -22,8 +22,10 @@ from app.core.upload_validation import (
 from app.db import crud
 from app.db.models import AnalysisRun, Session as SessionModel
 from app.schemas import AnalyzeURLRequest, TaskResponse, TaskStatus
+from app.schemas.reports import ReportMode
 from app.services.run_service import emit_event, reconcile_run_task_state
 from app.services.account_service import AccountServiceError, lock_active_user
+from app.utils.filenames import dataset_artifact_filename
 from app.tasks.analyze import analyze_dataset
 from app.utils.artifact_paths import resolve_artifact_path
 from app.worker.worker import celery_app
@@ -70,6 +72,7 @@ def _create_task_owner(
     source_path: str,
     name: str,
     original_filename: str | None = None,
+    report_mode: ReportMode = "standard",
 ) -> AnalysisRun:
     """Create the DB ownership chain before dispatching a legacy task."""
     try:
@@ -95,7 +98,7 @@ def _create_task_owner(
         requested_by=user_id,
         task_id=task_id,
         status="queued",
-        config_json={"legacy_analysis": True},
+        config_json={"legacy_analysis": True, "report_mode": report_mode},
     )
     db.add(run)
     db.commit()
@@ -168,6 +171,7 @@ async def analyze_upload(
     current_user: CurrentUser,
     file: UploadFile = File(...),
     target_column: str | None = Form(None),
+    report_mode: ReportMode = Form("standard"),
 ) -> TaskResponse:
     """Stream a supported dataset into storage and queue its analysis."""
     partial_path: Path | None = None
@@ -212,12 +216,13 @@ async def analyze_upload(
             source_path=str(destination),
             name=original_filename,
             original_filename=original_filename,
+            report_mode=report_mode,
         )
         return _queue_task(
             db=db,
             run=run,
             task_id=task_id,
-            args=["upload", str(destination), target_column],
+            args=["upload", str(destination), target_column, report_mode],
             upload_path=destination,
         )
     except HTTPException:
@@ -253,6 +258,7 @@ async def analyze_url(
             source_path=req.url,
             name=url_name,
             original_filename=url_name,
+            report_mode=req.report_mode,
         )
     except Exception as exc:
         db.rollback()
@@ -262,7 +268,7 @@ async def analyze_url(
         db=db,
         run=run,
         task_id=task_id,
-        args=["url", req.url, req.target_column],
+        args=["url", req.url, req.target_column, req.report_mode],
     )
 
 
@@ -336,11 +342,15 @@ async def download_report(
     current_user: CurrentUser,
 ) -> FileResponse:
     run = _owned_task(task_id, db, current_user)
+    session = crud.get_session(db, run.session_id)
     path = _latest_task_artifact(run, db, "report", settings.REPORT_DIR, "Report")
     return FileResponse(
         path,
         media_type="application/pdf",
-        filename=f"report_{run.task_id}.pdf",
+        filename=dataset_artifact_filename(
+            session.name if session is not None else None,
+            "report",
+        ),
     )
 
 
