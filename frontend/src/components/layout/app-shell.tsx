@@ -7,14 +7,15 @@ import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import {
   Activity, Boxes, ChartNoAxesCombined, ChevronRight, Command,
-  FileBarChart, FolderKanban, LayoutDashboard, Menu, PanelLeftClose,
-  Monitor, Moon, Settings2, Sparkles, Sun, X,
+  FolderKanban, LayoutDashboard, Menu, PanelLeftClose,
+  Cpu, Monitor, Moon, ShieldCheck, Sparkles, Sun, X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { useAuth } from "@/features/auth/auth-provider";
 import type { ThemePreference } from "@/features/theme/theme-preference";
 import { useTheme } from "@/features/theme/theme-provider";
+import { isNavigationItemActive, navigationGroups, type NavigationItemKey } from "@/components/layout/navigation";
 
 interface NavigationItem {
   label: string;
@@ -23,20 +24,17 @@ interface NavigationItem {
   active?: boolean;
 }
 
-const navigationGroups: Array<{ label: string; items: NavigationItem[] }> = [
-  { label: "Workspace", items: [
-    { label: "Overview", icon: LayoutDashboard, href: "/workspace" },
-    { label: "AI Workspace", icon: Sparkles, href: "/workspace/agent" },
-    { label: "Datasets", icon: FolderKanban, href: "/workspace/datasets" },
-  ] },
-  { label: "Intelligence", items: [
-    { label: "Results", icon: ChartNoAxesCombined, href: "/workspace/results" },
-    { label: "Runs", icon: Activity, href: "/workspace/runs" },
-    { label: "Models", icon: Boxes, href: "/workspace/models" },
-    { label: "Playground", icon: ChartNoAxesCombined, href: "/workspace/playground" },
-    { label: "Reports", icon: FileBarChart, href: "/workspace/reports" },
-  ] },
-];
+const navigationIcons: Record<NavigationItemKey, LucideIcon> = {
+  overview: LayoutDashboard,
+  datasets: FolderKanban,
+  "agent-workspace": Sparkles,
+  "results-reports": ChartNoAxesCombined,
+  models: Boxes,
+  runs: Activity,
+  playground: ChartNoAxesCombined,
+  "account-settings": ShieldCheck,
+  "ai-providers": Cpu,
+};
 
 export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: NavigationItem; collapsed?: boolean; onNavigate?: () => void }) {
   const Icon = item.icon;
@@ -76,16 +74,11 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
             <p className="sidebar-group-label">{group.label}</p>
-            {group.items.map((item) => <SidebarNavItem key={item.label} item={{ ...item, active: item.label === activeItem }} collapsed={collapsed} onNavigate={onNavigate} />)}
+            {group.items.map((item) => <SidebarNavItem key={item.key} item={{ ...item, icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem) }} collapsed={collapsed} onNavigate={onNavigate} />)}
           </div>
         ))}
       </nav>
       <div className="sidebar-footer">
-        <SidebarNavItem
-          item={{ label: "Settings", icon: Settings2, href: "/workspace/settings/account", active: activeItem === "Settings" }}
-          collapsed={collapsed}
-          onNavigate={onNavigate}
-        />
         <div className="sidebar-build-note"><span className="sidebar-build-dot" /> <span>AutoML Agent</span></div>
       </div>
     </aside>
@@ -218,6 +211,7 @@ export function AppShell({
   homeHref = "/",
   statusLabel = "Preview environment",
   actions,
+  embedded = false,
 }: {
   children: ReactNode;
   title?: string;
@@ -228,6 +222,7 @@ export function AppShell({
   homeHref?: string;
   statusLabel?: string;
   actions?: ReactNode;
+  embedded?: boolean;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -276,6 +271,8 @@ export function AppShell({
       returnFocusTarget?.focus();
     };
   }, [mobileOpen]);
+
+  if (embedded) return <>{children}</>;
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>

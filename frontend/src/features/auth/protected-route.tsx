@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/feedback";
 import { useAuth } from "@/features/auth/auth-provider";
+import { authLoginHref } from "@/features/auth/auth-utils";
 
 export function ProtectedRoute({ children }: { children: ReactNode }) {
   const { status, user, isAuthenticated, verifySession } = useAuth();
@@ -27,11 +28,17 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
     ? verificationResult.status
     : "checking";
 
+  const redirectToLogin = useCallback(() => {
+    const search = typeof window === "undefined" ? "" : window.location.search;
+    const hash = typeof window === "undefined" ? "" : window.location.hash;
+    router.replace(authLoginHref(pathname, search, hash));
+  }, [pathname, router]);
+
   useEffect(() => {
     if (status === "unauthenticated") {
-      router.replace(`/login?next=${encodeURIComponent(pathname || "/workspace")}`);
+      redirectToLogin();
     }
-  }, [status, pathname, router]);
+  }, [status, redirectToLogin]);
 
   useEffect(() => {
     if (status !== "authenticated") return;
@@ -40,13 +47,13 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
       .then((valid) => {
         if (!active) return;
         if (valid) setVerificationResult({ key: verificationKey, status: "verified" });
-        else router.replace(`/login?next=${encodeURIComponent(pathname || "/workspace")}`);
+        else redirectToLogin();
       })
       .catch(() => {
         if (active) setVerificationResult({ key: verificationKey, status: "failed" });
       });
     return () => { active = false; };
-  }, [status, pathname, router, verifySession, verificationKey]);
+  }, [status, redirectToLogin, verifySession, verificationKey]);
 
   const retryVerification = useCallback(async () => {
     if (verificationLock.current) return;
@@ -55,13 +62,13 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
     try {
       const valid = await verifySession();
       if (valid) setVerificationResult({ key: verificationKey, status: "verified" });
-      else router.replace(`/login?next=${encodeURIComponent(pathname || "/workspace")}`);
+      else redirectToLogin();
     } catch {
       setVerificationResult({ key: verificationKey, status: "failed" });
     } finally {
       verificationLock.current = false;
     }
-  }, [verifySession, router, pathname, verificationKey]);
+  }, [verifySession, redirectToLogin, verificationKey]);
 
   if (status !== "authenticated" || !isAuthenticated || verification === "checking") {
     return (

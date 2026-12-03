@@ -1,19 +1,9 @@
 import { ApiNetworkError } from "@/lib/api/errors";
-
-export function safeAuthDestination(candidate: string | null | undefined): string {
-  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//") || candidate.includes("\\")) {
-    return "/workspace";
-  }
-
-  try {
-    const parsed = new URL(candidate, "http://automl-agent.local");
-    if (parsed.origin !== "http://automl-agent.local") return "/workspace";
-    if (["/login", "/register"].includes(parsed.pathname)) return "/workspace";
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
-  } catch {
-    return "/workspace";
-  }
-}
+export {
+  authLoginHref,
+  DEFAULT_AUTH_DESTINATION,
+  safeAuthDestination,
+} from "./auth-destination";
 
 export function firstAuthSearchParam(value: string | string[] | undefined): string | null {
   return Array.isArray(value) ? value[0] ?? null : value ?? null;
