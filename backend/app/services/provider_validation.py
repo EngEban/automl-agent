@@ -21,10 +21,14 @@ from app.services.provider_endpoint_security import (
     openai_chat_completions_url,
     resolve_and_pin_endpoint_async,
 )
-from app.services.provider_errors import ProviderManagementError
+from app.services.provider_errors import (
+    ProviderManagementError,
+    provider_exception_status_code,
+)
 from app.services.provider_registry import (
     CAPABILITIES,
     get_provider,
+    is_gemini_3_or_later,
     resolve_litellm_model,
 )
 
@@ -73,21 +77,33 @@ def _first_message(response: Any) -> Any | None:
 
 
 def _classify_provider_exception(exc: Exception) -> tuple[str, str]:
-    status_code = getattr(exc, "status_code", None)
+    status_code = provider_exception_status_code(exc)
     error_type = type(exc).__name__.casefold()
-    if status_code in (401, 403) or "authentication" in error_type or "permission" in error_type:
+    if status_code == 401 or status_code == 403:
         return "authentication_failed", "The provider rejected the configured credential."
-    if status_code == 404 or "modelnotfound" in error_type or "model_not_found" in error_type:
+    if status_code == 404:
         return "unsupported_model", "The provider does not recognize this model identifier."
-    if status_code == 429 or "ratelimit" in error_type:
+    if status_code == 429:
         return "rate_limited", "The provider is rate limiting this connection test."
-    if status_code in (408, 504) or "timeout" in error_type:
+    if status_code in (408, 504):
         return "timeout", "The provider did not respond before the configured timeout."
-    if status_code in (500, 502, 503) or any(
-        marker in error_type for marker in ("connect", "network")
-    ):
+    if status_code in (400, 422):
+        return "capability_failure", "The provider rejected this capability probe."
+    if status_code is not None:
+        if status_code >= 500:
+            return "network_failure", "The provider could not be reached."
+        return "provider_error", "The provider could not complete the connection test."
+    if "authentication" in error_type or "permission" in error_type:
+        return "authentication_failed", "The provider rejected the configured credential."
+    if "modelnotfound" in error_type or "model_not_found" in error_type:
+        return "unsupported_model", "The provider does not recognize this model identifier."
+    if "ratelimit" in error_type:
+        return "rate_limited", "The provider is rate limiting this connection test."
+    if "timeout" in error_type:
+        return "timeout", "The provider did not respond before the configured timeout."
+    if any(marker in error_type for marker in ("connect", "network")):
         return "network_failure", "The provider could not be reached."
-    if status_code in (400, 422) or "badrequest" in error_type or "invalidrequest" in error_type:
+    if "badrequest" in error_type or "invalidrequest" in error_type:
         return "capability_failure", "The provider rejected this capability probe."
     return "provider_error", "The provider could not complete the connection test."
 
@@ -183,12 +199,13 @@ def _litellm_payload(profile: AIProviderProfile, credential: str | None, probe: 
 
     payload.update({
         "model": resolve_litellm_model(profile.provider_id, profile.model_identifier),
-        "temperature": 0,
         "max_tokens": 64,
         "timeout": settings.PROVIDER_TEST_TIMEOUT_SECONDS,
         "stream": False,
         "num_retries": 0,
     })
+    if not is_gemini_3_or_later(profile.provider_id, profile.model_identifier):
+        payload["temperature"] = 0
     if credential:
         payload["api_key"] = credential
     return payload
@@ -359,6 +376,14 @@ async def _call_probe(
     try:
         return await _litellm_acompletion(**_litellm_payload(profile, credential, probe))
     except Exception as exc:
+        logger.warning(
+            "AI provider LiteLLM probe failed "
+            "(provider=%s model=%s error_type=%s status_code=%s)",
+            profile.provider_id,
+            profile.model_identifier,
+            type(exc).__name__,
+            provider_exception_status_code(exc),
+        )
         category, message = _classify_provider_exception(exc)
         raise _ProbeFailure(category, message) from None
 

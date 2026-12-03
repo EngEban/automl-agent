@@ -174,6 +174,23 @@ def test_pipeline_resolution_uses_each_authenticated_owner_and_role(provider_sto
     assert SECRET_B not in repr(pipeline_b)
 
 
+def test_new_profile_resolves_for_pipeline_without_a_role_selection_request(provider_store):
+    db, user, session, run = (
+        provider_store["db"], provider_store["users"][0],
+        provider_store["sessions"][0], provider_store["runs"][0],
+    )
+    profile = _profile(
+        db, user, provider_id="openai", model="automatic-default",
+        credential=SECRET_A,
+    )
+
+    runtime = _resolve(db, user, session, run)
+
+    assert runtime.agent_role == "pipeline_agent"
+    assert runtime.model_identifier == profile.model_identifier
+    assert runtime.credential == SECRET_A
+
+
 def test_owner_run_role_and_missing_assignment_are_checked(provider_store):
     db, users, sessions, runs = (
         provider_store["db"], provider_store["users"],
@@ -477,6 +494,52 @@ def test_pipeline_tool_call_uses_selected_models_credentials_and_parameters(
     assert captured["num_retries"] == 0
 
 
+@pytest.mark.parametrize("role", ["pipeline_agent", "report_agent"])
+def test_gemini_3_runtime_parameters_omit_configured_temperature(role):
+    provider = RuntimeProvider(
+        user_id="owner-1",
+        agent_role=role,
+        provider_id="google_gemini",
+        model_identifier="gemini-3.8-flash",
+        model="gemini/gemini-3.8-flash",
+        endpoint_url=None,
+        configuration={"temperature": 0.15, "max_tokens": 256},
+        capabilities={name: "supported" for name in CAPABILITIES},
+        unknown_required_capabilities=(),
+    )
+
+    parameters = provider_runtime._generation_parameters(
+        provider, role=role, timeout=30,
+    )
+
+    assert "temperature" not in parameters
+    assert parameters["max_tokens"] == 256
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "model_identifier"),
+    [("openai", "gpt-test"), ("google_gemini", "gemini-2.5-flash")],
+)
+def test_other_runtime_models_keep_configured_temperature(provider_id, model_identifier):
+    provider = RuntimeProvider(
+        user_id="owner-1",
+        agent_role="pipeline_agent",
+        provider_id=provider_id,
+        model_identifier=model_identifier,
+        model=model_identifier,
+        endpoint_url=None,
+        configuration={"temperature": 0.15, "max_tokens": 256},
+        capabilities={name: "supported" for name in CAPABILITIES},
+        unknown_required_capabilities=(),
+    )
+
+    parameters = provider_runtime._generation_parameters(
+        provider, role="pipeline_agent", timeout=30,
+    )
+
+    assert parameters["temperature"] == 0.15
+
+
 def test_concurrent_provider_calls_do_not_share_credentials(provider_store, monkeypatch):
     db, users = provider_store["db"], provider_store["users"]
     a = _profile(db, users[0], provider_id="openai", model="gpt-a", credential=SECRET_A)
@@ -774,6 +837,34 @@ def test_provider_failure_errors_and_logs_do_not_echo_credentials(provider_store
     assert error.value.code == "provider_authentication_failed"
     assert SECRET_A not in str(error.value)
     assert SECRET_A not in caplog.text
+    assert "provider=openai" in caplog.text
+    assert "model=gpt-test" in caplog.text
+    assert "error_type=AuthError" in caplog.text
+    assert "status_code=401" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_code"),
+    [
+        (400, "provider_capability_rejected"),
+        (401, "provider_authentication_failed"),
+        (403, "provider_authentication_failed"),
+        (404, "provider_model_not_found"),
+        (429, "provider_rate_limited"),
+        (503, "provider_server_error"),
+    ],
+)
+def test_http_status_category_takes_precedence_over_network_error_type(
+    status_code, expected_code,
+):
+    failure = provider_runtime._safe_provider_failure(
+        provider=_custom_runtime(),
+        status_code=status_code,
+        error_type="NetworkFailure",
+    )
+
+    assert failure.code == expected_code
+    assert failure.status_code == status_code
 
 
 @pytest.mark.parametrize(

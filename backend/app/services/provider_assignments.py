@@ -161,6 +161,44 @@ def assign_profile(
     return assignment, profile, _unverified_capabilities(profile, agent_role)
 
 
+def activate_tested_profile_for_pipeline(
+    db: DBSession, *, user_id: str, profile_id: str,
+) -> None:
+    """Make a successfully tested, Pipeline-compatible profile the default."""
+    db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+    profile = get_owned_profile(db, user_id, profile_id)
+    if profile.connection_status != "connected":
+        db.rollback()
+        return
+
+    statuses = profile.capability_status_json or {}
+    unsupported = [
+        capability
+        for capability in ROLE_REQUIRED_CAPABILITIES["pipeline_agent"]
+        if statuses.get(capability, "unknown") == "unsupported"
+    ]
+    if unsupported:
+        assignment = db.scalar(
+            select(UserAgentProviderAssignment).where(
+                UserAgentProviderAssignment.user_id == user_id,
+                UserAgentProviderAssignment.agent_role == "pipeline_agent",
+            )
+        )
+        if assignment is not None and assignment.profile_id == profile.id:
+            db.delete(assignment)
+            db.commit()
+        else:
+            db.rollback()
+        return
+
+    assign_profile(
+        db,
+        user_id=user_id,
+        agent_role="pipeline_agent",
+        profile_id=profile.id,
+    )
+
+
 def clear_assignment(
     db: DBSession, *, user_id: str, agent_role: str,
 ) -> None:

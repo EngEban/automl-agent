@@ -245,6 +245,15 @@ async def test_provider_connection(
                 "message": "The provider test result could not be saved.",
             },
         ) from None
+    if outcome.status == "connected":
+        try:
+            provider_assignments.activate_tested_profile_for_pipeline(
+                db,
+                user_id=str(current_user.id),
+                profile_id=profile.id,
+            )
+        except ProviderManagementError as exc:
+            _raise_http_error(exc)
     return ProviderConnectionTestRead(
         status=outcome.status,
         category=outcome.category,

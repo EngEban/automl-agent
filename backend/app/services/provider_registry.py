@@ -181,3 +181,18 @@ def resolve_litellm_model(provider_id: str, model_identifier: str) -> str:
         if not allowed_nested_prefix:
             raise ValueError("The model identifier uses a different LiteLLM provider prefix.")
     return prefix + model_identifier
+
+
+def is_gemini_3_or_later(provider_id: str, model_identifier: str) -> bool:
+    if provider_id.strip().casefold() != "google_gemini":
+        return False
+    model_name = model_identifier.strip().casefold()
+    if model_name.startswith("gemini/"):
+        model_name = model_name[len("gemini/"):]
+    if not model_name.startswith("gemini-"):
+        return False
+    major_version = model_name[len("gemini-"):].split("-", 1)[0].split(".", 1)[0]
+    try:
+        return int(major_version) >= 3
+    except ValueError:
+        return False

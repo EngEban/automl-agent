@@ -24,11 +24,15 @@ from app.services.provider_endpoint_security import (
     resolve_and_pin_endpoint_async,
     validate_endpoint_syntax,
 )
-from app.services.provider_errors import ProviderManagementError
+from app.services.provider_errors import (
+    ProviderManagementError,
+    provider_exception_status_code,
+)
 from app.services.provider_profiles import validate_configuration
 from app.services.provider_registry import (
     ROLE_REQUIRED_CAPABILITIES,
     get_provider,
+    is_gemini_3_or_later,
     litellm_api_base_for,
     resolve_litellm_model,
     supported_configuration_for,
@@ -245,6 +249,8 @@ def _generation_parameters(
         for key in allowed
         if provider.configuration.get(key, defaults.get(key)) is not None
     }
+    if is_gemini_3_or_later(provider.provider_id, provider.model_identifier):
+        parameters.pop("temperature", None)
     parameters["timeout"] = float(timeout)
     return parameters
 
@@ -338,38 +344,62 @@ def _safe_provider_failure(
     error_type: str = "",
 ) -> ProviderRuntimeError:
     error_name = error_type.casefold()
-    retryable = status_code in {408, 429, 500, 502, 503, 504} or any(
+    if status_code is not None:
+        if status_code in {401, 403}:
+            return ProviderRuntimeError(
+                f"{provider.display_name} rejected the saved credential. Update it and test the connection.",
+                code="provider_authentication_failed", status_code=status_code,
+            )
+        if status_code == 404:
+            return ProviderRuntimeError(
+                f"{provider.display_name} did not recognize this model identifier. Check the profile model name.",
+                code="provider_model_not_found", status_code=status_code,
+            )
+        if status_code == 429:
+            return ProviderRuntimeError(
+                f"{provider.display_name} is rate limiting this request. Retry later.",
+                code="provider_rate_limited", status_code=status_code, retryable=True,
+            )
+        if status_code >= 500:
+            return ProviderRuntimeError(
+                f"{provider.display_name} returned a temporary server error. Retry later.",
+                code="provider_server_error", status_code=status_code, retryable=True,
+            )
+        if status_code in {400, 422}:
+            message = (
+                f"{provider.display_name} rejected the required Agent capability request. "
+                "Run the profile capability test or choose a compatible model."
+            )
+            return ProviderRuntimeError(
+                message, code="provider_capability_rejected", status_code=status_code,
+            )
+        if status_code == 408:
+            return ProviderRuntimeError(
+                f"{provider.display_name} did not respond before the configured timeout.",
+                code="provider_timeout", status_code=status_code, retryable=True,
+            )
+        return ProviderRuntimeError(
+            f"The {provider.display_name} request failed. Test the profile and check model compatibility.",
+            code="provider_request_failed", status_code=status_code,
+        )
+
+    retryable = any(
         item in error_name for item in ("timeout", "connect", "network", "serviceunavailable")
     )
-    if status_code in {401, 403} or any(
-        item in error_name for item in ("authentication", "permission", "unauthorized")
-    ):
+    if any(item in error_name for item in ("authentication", "permission", "unauthorized")):
         return ProviderRuntimeError(
             f"{provider.display_name} rejected the saved credential. Update it and test the connection.",
-            code="provider_authentication_failed", status_code=status_code,
+            code="provider_authentication_failed",
         )
-    if status_code == 404 or "modelnotfound" in error_name:
+    if "modelnotfound" in error_name:
         return ProviderRuntimeError(
             f"{provider.display_name} did not recognize this model identifier. Check the profile model name.",
-            code="provider_model_not_found", status_code=status_code,
+            code="provider_model_not_found",
         )
-    if status_code == 429 or "ratelimit" in error_name:
+    if "ratelimit" in error_name:
         return ProviderRuntimeError(
             f"{provider.display_name} is rate limiting this request. Retry later.",
-            code="provider_rate_limited", status_code=status_code, retryable=True,
-        )
-    if status_code is not None and status_code >= 500:
-        return ProviderRuntimeError(
-            f"{provider.display_name} returned a temporary server error. Retry later.",
-            code="provider_server_error", status_code=status_code, retryable=True,
-        )
-    if status_code in {400, 422}:
-        message = (
-            f"{provider.display_name} rejected the required Agent capability request. "
-            "Run the profile capability test or choose a compatible model."
-        )
-        return ProviderRuntimeError(
-            message, code="provider_capability_rejected", status_code=status_code,
+            code="provider_rate_limited", retryable=True,
         )
     if "timeout" in error_name:
         return ProviderRuntimeError(
@@ -380,6 +410,14 @@ def _safe_provider_failure(
         return ProviderRuntimeError(
             f"Could not connect to {provider.display_name}. Test the saved endpoint and retry.",
             code="provider_network_error", retryable=True,
+        )
+    if "badrequest" in error_name or "invalidrequest" in error_name:
+        message = (
+            f"{provider.display_name} rejected the required Agent capability request. "
+            "Run the profile capability test or choose a compatible model."
+        )
+        return ProviderRuntimeError(
+            message, code="provider_capability_rejected",
         )
     return ProviderRuntimeError(
         f"The {provider.display_name} request failed. Test the profile and check model compatibility.",
@@ -671,14 +709,17 @@ async def complete_async(
     except Exception as exc:
         safe = _safe_provider_failure(
             provider=provider,
-            status_code=getattr(exc, "status_code", None),
+            status_code=provider_exception_status_code(exc),
             error_type=type(exc).__name__,
         )
         logger.warning(
-            "User provider request failed (provider=%s role=%s error_type=%s code=%s)",
+            "User provider request failed "
+            "(provider=%s model=%s role=%s error_type=%s status_code=%s code=%s)",
             provider.provider_id,
+            provider.model_identifier,
             role,
             type(exc).__name__,
+            provider_exception_status_code(exc),
             safe.code,
         )
         raise safe from None
@@ -747,14 +788,17 @@ def complete_sync(
             raise
         safe = _safe_provider_failure(
             provider=provider,
-            status_code=getattr(exc, "status_code", None),
+            status_code=provider_exception_status_code(exc),
             error_type=type(exc).__name__,
         )
         logger.warning(
-            "User provider request failed (provider=%s role=%s error_type=%s code=%s)",
+            "User provider request failed "
+            "(provider=%s model=%s role=%s error_type=%s status_code=%s code=%s)",
             provider.provider_id,
+            provider.model_identifier,
             role,
             type(exc).__name__,
+            provider_exception_status_code(exc),
             safe.code,
         )
         raise safe from None

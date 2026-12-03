@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
@@ -243,8 +243,22 @@ def create_profile(
         credential_ciphertext=encrypted,
         credential_key_version=key_version,
     )
+    _lock_owner(db, user_id)
     db.add(profile)
     try:
+        db.flush()
+        pipeline_assignment = db.scalar(
+            select(UserAgentProviderAssignment).where(
+                UserAgentProviderAssignment.user_id == user_id,
+                UserAgentProviderAssignment.agent_role == "pipeline_agent",
+            )
+        )
+        if pipeline_assignment is None:
+            db.add(UserAgentProviderAssignment(
+                user_id=user_id,
+                profile_id=profile.id,
+                agent_role="pipeline_agent",
+            ))
         db.commit()
         db.refresh(profile)
     except IntegrityError:
@@ -351,21 +365,12 @@ def remove_credential(
 def delete_profile(db: DBSession, *, user_id: str, profile_id: str) -> None:
     _lock_owner(db, user_id)
     profile = get_owned_profile(db, user_id, profile_id)
-    assigned_role = db.scalar(
-        select(UserAgentProviderAssignment.agent_role)
-        .where(
+    db.execute(
+        delete(UserAgentProviderAssignment).where(
             UserAgentProviderAssignment.user_id == user_id,
             UserAgentProviderAssignment.profile_id == profile.id,
         )
-        .limit(1)
     )
-    if assigned_role is not None:
-        db.rollback()
-        raise ProviderManagementError(
-            "provider_profile_assigned",
-            "Clear Agent assignments before removing this provider profile.",
-            409,
-        )
     db.delete(profile)
     try:
         db.commit()

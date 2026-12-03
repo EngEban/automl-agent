@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import socket
 from datetime import datetime, timezone
 
@@ -298,6 +299,63 @@ def test_profile_crud_encrypts_credentials_and_never_serializes_them(provider_co
     assert db.get(AIProviderProfile, profile_id) is None
 
 
+def test_create_profile_without_agent_role_defaults_to_pipeline(provider_context):
+    db, user = provider_context["db"], provider_context["users"][0]
+    created = _create_profile(provider_context, credential=SECRET)
+    assignment = provider_routes.get_provider_assignment(
+        "pipeline_agent", db, user,
+    )
+
+    assert assignment is not None
+    assert assignment.profile_id == created.id
+    assert assignment.profile.connection_status is None
+    saved = db.get(AIProviderProfile, created.id)
+    assert decrypt_provider_credential(
+        saved.credential_ciphertext, saved.credential_key_version,
+    ) == SECRET
+
+
+def test_successful_test_activates_legacy_report_profile_without_replacing_its_record(
+    provider_context, monkeypatch,
+):
+    _enable_mock_cloud_probes(monkeypatch)
+    db, user = provider_context["db"], provider_context["users"][0]
+    profile = _create_profile(provider_context, credential=SECRET)
+    pipeline_assignment = provider_routes.get_provider_assignment(
+        "pipeline_agent", db, user,
+    )
+    pipeline_row = db.scalar(
+        select(UserAgentProviderAssignment).where(
+            UserAgentProviderAssignment.user_id == user.id,
+            UserAgentProviderAssignment.agent_role == "pipeline_agent",
+        )
+    )
+    assert pipeline_assignment.profile_id == profile.id
+    assert pipeline_row is not None
+    db.delete(pipeline_row)
+    db.add(UserAgentProviderAssignment(
+        user_id=user.id,
+        profile_id=profile.id,
+        agent_role="report_agent",
+    ))
+    db.commit()
+    ciphertext = db.get(AIProviderProfile, profile.id).credential_ciphertext
+
+    outcome = _run_immediate(provider_routes.test_provider_connection(
+        profile.id, db, user,
+    ))
+
+    assert outcome.status == "connected"
+    assert provider_routes.get_provider_assignment(
+        "report_agent", db, user,
+    ).profile_id == profile.id
+    assert provider_routes.get_provider_assignment(
+        "pipeline_agent", db, user,
+    ).profile_id == profile.id
+    assert db.get(AIProviderProfile, profile.id).credential_ciphertext == ciphertext
+    assert decrypt_provider_credential(ciphertext, "v1") == SECRET
+
+
 def test_missing_or_invalid_encryption_key_fails_closed_but_reads_work(
     provider_context, monkeypatch,
 ):
@@ -551,10 +609,16 @@ def test_connection_test_cannot_overwrite_a_profile_changed_while_awaiting(
 @pytest.mark.parametrize(
     ("status_code", "expected_category"),
     [
+        (400, "capability_failure"),
         (401, "authentication_failed"),
+        (403, "authentication_failed"),
         (404, "unsupported_model"),
+        (429, "rate_limited"),
+        (500, "network_failure"),
+        (502, "network_failure"),
         (503, "network_failure"),
         (408, "timeout"),
+        (504, "timeout"),
     ],
 )
 def test_provider_errors_are_classified_without_echoing_exception_text(
@@ -562,24 +626,63 @@ def test_provider_errors_are_classified_without_echoing_exception_text(
 ):
     profile = _create_profile(provider_context, credential=SECRET)
 
-    class ProviderFailure(Exception):
+    class NetworkFailure(Exception):
         def __init__(self):
             super().__init__(f"upstream included {SECRET}")
             self.status_code = status_code
 
     async def raise_provider_failure(**_kwargs):
-        raise ProviderFailure()
+        raise NetworkFailure()
 
     monkeypatch.setattr(
         provider_validation, "_litellm_acompletion", raise_provider_failure,
     )
-    outcome = _run_immediate(provider_routes.test_provider_connection(
-        profile.id, provider_context["db"], provider_context["users"][0],
-    ))
+    with caplog.at_level(logging.WARNING):
+        outcome = _run_immediate(provider_routes.test_provider_connection(
+            profile.id, provider_context["db"], provider_context["users"][0],
+        ))
     assert outcome.status == "failed"
     assert outcome.category == expected_category
     assert SECRET not in outcome.message
     assert SECRET not in caplog.text
+    assert "provider=openai" in caplog.text
+    assert "model=arbitrary-model-id" in caplog.text
+    assert "error_type=NetworkFailure" in caplog.text
+    assert f"status_code={status_code}" in caplog.text
+
+
+@pytest.mark.parametrize("probe", ["chat", "tools", "json_schema"])
+def test_gemini_38_connection_probes_omit_temperature(provider_context, probe):
+    profile_read = _create_profile(
+        provider_context,
+        provider_id="google_gemini",
+        model_identifier="gemini-3.8-flash",
+        credential=SECRET,
+    )
+    profile = provider_context["db"].get(AIProviderProfile, profile_read.id)
+
+    payload = provider_validation._litellm_payload(profile, SECRET, probe)
+
+    assert payload["model"] == "gemini/gemini-3.8-flash"
+    assert "temperature" not in payload
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "model_identifier"),
+    [("google_gemini", "gemini-2.5-flash"), ("openai", "gpt-test")],
+)
+def test_non_gemini_3_connection_probes_keep_temperature(
+    provider_context, provider_id, model_identifier,
+):
+    profile_read = _create_profile(
+        provider_context,
+        provider_id=provider_id,
+        model_identifier=model_identifier,
+        credential=SECRET,
+    )
+    profile = provider_context["db"].get(AIProviderProfile, profile_read.id)
+
+    assert provider_validation._litellm_payload(profile, SECRET, "chat")["temperature"] == 0
 
 
 @pytest.mark.parametrize(
@@ -628,6 +731,14 @@ def test_provider_timeout_exception_is_classified_separately():
     )
     assert category == "timeout"
     assert "secret timeout text" not in message
+
+
+def test_provider_connection_exception_is_classified_as_network_failure():
+    category, message = provider_validation._classify_provider_exception(
+        httpx.ConnectError("secret connection text")
+    )
+    assert category == "network_failure"
+    assert "secret connection text" not in message
 
 
 def test_compatible_endpoint_timeout_is_not_reported_as_network_failure(provider_context):
@@ -683,6 +794,9 @@ def test_capability_rejection_is_distinguished_from_connection_failure(
     assert outcome.status == "connected"
     assert outcome.capabilities["tool_calling"] == "unsupported"
     assert outcome.capabilities["json_schema"] == "supported"
+    assert provider_routes.get_provider_assignment(
+        "pipeline_agent", provider_context["db"], provider_context["users"][0],
+    ) is None
 
 
 def test_assignment_switching_roles_clearing_and_constraints(
@@ -692,11 +806,19 @@ def test_assignment_switching_roles_clearing_and_constraints(
     db, user = provider_context["db"], provider_context["users"][0]
     first = _create_profile(provider_context, display_name="First", credential=SECRET)
     second = _create_profile(provider_context, display_name="Second", credential=NEW_SECRET)
+    initial_pipeline = provider_routes.get_provider_assignment(
+        "pipeline_agent", db, user,
+    )
+    assert initial_pipeline is not None
+    assert initial_pipeline.profile_id == first.id
     for profile in (first, second):
         outcome = _run_immediate(provider_routes.test_provider_connection(
             profile.id, db, user,
         ))
         assert outcome.status == "connected"
+    assert provider_routes.get_provider_assignment(
+        "pipeline_agent", db, user,
+    ).profile_id == second.id
 
     pipeline = provider_routes.set_provider_assignment(
         "pipeline_agent", ProviderAssignmentSet(profile_id=first.id), db, user,
@@ -727,7 +849,7 @@ def test_assignment_switching_roles_clearing_and_constraints(
     assert provider_routes.get_provider_assignment("report_agent", db, user).profile_id == first.id
 
 
-def test_cross_user_assignment_is_rejected_and_assigned_profile_cannot_be_deleted(
+def test_cross_user_assignment_is_rejected_and_deleting_profile_clears_its_assignments(
     provider_context, monkeypatch,
 ):
     _enable_mock_cloud_probes(monkeypatch)
@@ -756,15 +878,16 @@ def test_cross_user_assignment_is_rejected_and_assigned_profile_cannot_be_delete
         db,
         user_one,
     )
-    _assert_http_error(
-        lambda: provider_routes.delete_provider_profile(profile.id, db, user_one),
-        409,
-        "provider_profile_assigned",
+    provider_routes.set_provider_assignment(
+        "report_agent",
+        ProviderAssignmentSet(profile_id=profile.id),
+        db,
+        user_one,
     )
-    assert len(provider_routes.get_provider_assignments(db, user_one)) == 1
-    provider_routes.clear_provider_assignment("pipeline_agent", db, user_one)
+    assert len(provider_routes.get_provider_assignments(db, user_one)) == 2
     provider_routes.delete_provider_profile(profile.id, db, user_one)
     assert provider_routes.get_provider_assignments(db, user_one) == []
+    assert db.get(AIProviderProfile, profile.id) is None
 
 
 def test_model_changes_and_credential_rotation_invalidate_assignment(
