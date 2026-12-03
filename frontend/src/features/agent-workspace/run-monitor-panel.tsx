@@ -71,7 +71,6 @@ function safeMetadata(event: RunEventRead): string[] {
   else if (event.payload.success === false) items.push("Step did not complete");
   if (typeof event.payload.agent_status === "string") items.push(`Agent status: ${stageLabel(event.payload.agent_status)}`);
   if (typeof event.payload.analysis_status === "string") items.push(`Analysis: ${stageLabel(event.payload.analysis_status)}`);
-  if (event.payload.mode === "simple" || event.payload.mode === "advanced") items.push(`${event.payload.mode} mode`);
   if (event.payload.operation_still_running === true) items.push("Operation continues in the backend");
   if (typeof event.payload.error_code === "string") items.push("The backend reported an execution error");
   return items;

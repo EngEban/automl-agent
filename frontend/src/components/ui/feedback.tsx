@@ -62,7 +62,7 @@ export function Alert({ tone, title, children, className }: AlertProps) {
   return (
     <div className={cn("alert", `alert-${tone}`, className)} role={tone === "error" ? "alert" : "status"}>
       <span className="alert-mark" aria-hidden="true">{tone === "success" ? "✓" : tone === "error" ? "!" : tone === "warning" ? "!" : "i"}</span>
-      <div><strong>{title}</strong><p>{children}</p></div>
+      <div><strong>{title}</strong><div className="alert-message">{children}</div></div>
     </div>
   );
 }

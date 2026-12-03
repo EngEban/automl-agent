@@ -7,7 +7,6 @@ import {
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
   featureSelectionConfigFromDraft,
-  modeFromSearchParams,
   preprocessingConfigFromDraft,
   preprocessingSummaryLabel,
   validatePreprocessingDraft,
@@ -24,12 +23,6 @@ const baseFeatureSelection = {
   trees: "50",
 };
 
-test("mode selection is route-compatible and defaults to Simple", () => {
-  assert.equal(modeFromSearchParams("?session_id=abc"), "simple");
-  assert.equal(modeFromSearchParams("?session_id=abc&mode=advanced"), "advanced");
-  assert.equal(modeFromSearchParams("?mode=unsupported"), "simple");
-});
-
 test("feature-selection drafts validate into backend-shaped options", () => {
   assert.equal(validateFeatureSelectionDraft(baseFeatureSelection), "");
   assert.deepEqual(featureSelectionConfigFromDraft(baseFeatureSelection), {
@@ -39,6 +32,34 @@ test("feature-selection drafts validate into backend-shaped options", () => {
   });
   assert.match(validateFeatureSelectionDraft({ ...baseFeatureSelection, minimum: "21" }), /minimum at or below/i);
   assert.equal(featureSelectionConfigFromDraft({ ...baseFeatureSelection, minimum: "21" }), undefined);
+});
+
+test("automatic tuning leaves the backend's existing dataset-size policy unchanged", () => {
+  const options = buildAdvancedAnalysisOptions({
+    targetColumn: "",
+    taskType: "",
+    featureSelection: { ...baseFeatureSelection, enabled: false },
+    trainingControls: {
+      modelSelection: [],
+      cvFolds: "",
+      cvScoring: "",
+      tuningEnabled: null,
+      tuningTrials: "10",
+    },
+    preprocessing: {
+      numericImputation: "automatic",
+      numericFillValue: "0",
+      numericMissingIndicator: false,
+      categoricalImputation: "automatic",
+      categoricalFillValue: "__MISSING__",
+      categoricalMissingIndicator: false,
+      scaling: "automatic",
+      categoricalUnknownHandling: "automatic",
+      rareThreshold: "",
+      maxCategories: "",
+    },
+  });
+  assert.deepEqual(options, {});
 });
 
 test("Advanced payload preserves explicit target, task, and selector settings", () => {

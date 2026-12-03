@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { ArrowUpRight, Download, FileBarChart, FileCode2, FileSpreadsheet } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
@@ -20,9 +19,15 @@ import {
   listSessionModelVersions,
 } from "@/features/results/results-api";
 import type { DownloadableArtifactType } from "@/features/results/results-api";
-import { evaluationMetricBars, metricPresentation, readEvaluation } from "@/features/results/results-state";
+import {
+  evaluationMetricBars,
+  latestArtifactsForRun,
+  metricPresentation,
+  readEvaluation,
+} from "@/features/results/results-state";
 import { availableReportFormats } from "@/features/reports/report-state";
 import { modelVersionDetailHref } from "@/features/models/model-registry-state";
+import { ResultsVisualizationWorkspace } from "@/features/results/visualization/results-visualization-workspace";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type {
   AnalysisRunStatus,
@@ -191,12 +196,6 @@ function sortComparisonRows(rows: ComparisonRow[], metric: string): ComparisonRo
   });
 }
 
-function latestArtifacts(artifacts: SessionArtifact[]): SessionArtifact[] {
-  const byType = new Map<string, SessionArtifact>();
-  for (const artifact of artifacts) byType.set(artifact.artifact_type, artifact);
-  return [...byType.values()];
-}
-
 function SessionSkeleton() {
   return <div className="results-loading-card"><Skeleton /><Skeleton /><Skeleton /></div>;
 }
@@ -235,7 +234,7 @@ function RunStatusCard({ run, sessionId, runError }: {
       <Alert tone={tone} title={`Run status: ${run.status}`}>{message}</Alert>
       {!isReady && (
         <Link className="button button-outline results-return-link" href={agentWorkspaceHref(sessionId, run?.id)}>
-          Return to AI Workspace <ArrowUpRight size={14} aria-hidden="true" />
+          Return to Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
         </Link>
       )}
     </Card>
@@ -410,15 +409,18 @@ export function ResultsPage({
   initialSessionId,
   initialRunId,
   selectionError,
+  onContextChange,
+  embedded = false,
 }: {
   initialSessionId: string | null;
   initialRunId: string | null;
   selectionError: string;
+  onContextChange: (sessionId: string | null, runId: string | null) => void;
+  embedded?: boolean;
 }) {
   const { accessToken, logout } = useAuth();
-  const router = useRouter();
   const [selectedSessionId, setSelectedSessionId] = useState(initialSessionId);
-  const [selectedRunId, setSelectedRunId] = useState(initialRunId);
+  const selectedRunId = initialRunId;
   const [selectionErrorMessage, setSelectionErrorMessage] = useState(selectionError);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -439,13 +441,7 @@ export function ResultsPage({
   const [downloadError, setDownloadError] = useState("");
   const [downloadNotice, setDownloadNotice] = useState("");
 
-  const replaceResultsUrl = useCallback((sessionId: string | null, runId: string | null) => {
-    const query = new URLSearchParams();
-    if (sessionId) query.set("session_id", sessionId);
-    if (runId) query.set("run_id", runId);
-    const suffix = query.toString();
-    router.replace(`/workspace/results${suffix ? `?${suffix}` : ""}`, { scroll: false });
-  }, [router]);
+  const replaceResultsUrl = useCallback(onContextChange, [onContextChange]);
 
   useEffect(() => {
     if (!accessToken) return;
@@ -706,7 +702,10 @@ export function ResultsPage({
     );
   }, [modelSearch, modelStatusFilter, models]);
   const selectedEvaluation = useMemo(() => readEvaluation(modelMetrics), [modelMetrics]);
-  const artifacts = useMemo(() => latestArtifacts(visibleData?.artifacts ?? []), [visibleData?.artifacts]);
+  const artifactsForDisplay = useMemo(
+    () => latestArtifactsForRun(visibleData?.artifacts ?? [], selectedRunId),
+    [selectedRunId, visibleData?.artifacts],
+  );
   const detailModel = models.find((model) => model.id === detailModelId) ?? null;
   const isLoadingResults = Boolean(
     accessToken && !selectionErrorMessage && (selectedSessionId || selectedRunId) && !visibleData,
@@ -716,8 +715,6 @@ export function ResultsPage({
 
   function selectSession(value: string) {
     setSelectionErrorMessage("");
-    setSelectedSessionId(value || null);
-    setSelectedRunId(null);
     setActiveModelId(null);
     setDetailModelId(null);
     setModelSearch("");
@@ -730,7 +727,6 @@ export function ResultsPage({
   }
 
   function clearRunSelection() {
-    setSelectedRunId(null);
     setResultData(null);
     replaceResultsUrl(selectedSessionId, null);
   }
@@ -765,11 +761,22 @@ export function ResultsPage({
     setDownloadError("");
     setDownloadNotice("");
     try {
-      const blob = await downloadSessionArtifact(accessToken, selectedSession.id, config.downloadType);
-      const objectUrl = URL.createObjectURL(blob);
+      const file = await downloadSessionArtifact(
+        accessToken,
+        selectedSession.id,
+        config.downloadType,
+        undefined,
+        artifact.artifact_type === "notebook" ? artifact.run_id ?? undefined : undefined,
+      );
+      const objectUrl = URL.createObjectURL(file.blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
-      anchor.download = config.fileName;
+      const filenameKey = downloadType === "report"
+        ? "pdf"
+        : downloadType === "report_html" ? "html" : downloadType;
+      anchor.download = file.filename
+        || artifact.download_filenames?.[filenameKey]
+        || config.fileName;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
@@ -795,15 +802,12 @@ export function ResultsPage({
   const selectorSessions = selectedSession && !sessions.some((item) => item.id === selectedSession.id)
     ? [selectedSession, ...sessions]
     : sessions;
-  const artifactsForDisplay = artifacts;
   const runIsPending = Boolean(visibleData?.run && !isTerminalRunStatus(visibleData.run.status));
   const runDidNotSucceed = Boolean(visibleData?.run && ["failed", "cancelled"].includes(visibleData.run.status));
   const reportsHref = visibleData?.session
     ? `/workspace/reports?session_id=${encodeURIComponent(visibleData.session.id)}${visibleData.run?.id ? `&run_id=${encodeURIComponent(visibleData.run.id)}` : ""}`
     : undefined;
-  const reportRequestHref = visibleData?.session
-    ? agentWorkspaceHref(visibleData.session.id, selectedRunId, "generate_report")
-    : undefined;
+  const reportRequestHref = reportsHref ? `${reportsHref}#report-generator` : undefined;
 
   return (
     <AppShell
@@ -814,13 +818,14 @@ export function ResultsPage({
       activeItem="Results"
       homeHref="/workspace"
       statusLabel="Private workspace"
+      embedded={embedded}
       actions={reportsHref && reportRequestHref ? (
         <>
           <Link className="button button-outline" href={reportsHref}>
             View session reports <ArrowUpRight size={14} aria-hidden="true" />
           </Link>
           <Link className="button button-ghost" href={reportRequestHref}>
-            Ask Pipeline Agent for a session report <ArrowUpRight size={14} aria-hidden="true" />
+            Choose report mode <ArrowUpRight size={14} aria-hidden="true" />
           </Link>
         </>
       ) : undefined}
@@ -881,9 +886,9 @@ export function ResultsPage({
               <Card className="results-no-final-card">
                 <div className="results-empty-state">
                   <h2>Final results are not ready</h2>
-                  <p>The selected run is still in progress. Check its live timeline in the AI Workspace.</p>
+                  <p>The selected run is still in progress. Check its live timeline in the Agent Workspace.</p>
                   <Link className="button button-outline" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>
-                    Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" />
+                    Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
                   </Link>
                 </div>
               </Card>
@@ -894,7 +899,7 @@ export function ResultsPage({
                   <h2>This run has no final results</h2>
                   <p>Its exact backend status is shown above. Model versions returned for the session cannot be reliably associated with this run.</p>
                   <Link className="button button-outline" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>
-                    Return to AI Workspace <ArrowUpRight size={14} aria-hidden="true" />
+                    Return to Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
                   </Link>
                 </div>
               </Card>
@@ -922,10 +927,16 @@ export function ResultsPage({
                   </dl>
                   <div className="results-overview-actions">
                     <Link className="button button-ghost" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>
-                      Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" />
+                      Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
                     </Link>
                   </div>
                 </Card>
+
+                <ResultsVisualizationWorkspace
+                  token={accessToken ?? ""}
+                  sessionId={visibleData.session.id}
+                  runId={selectedRunId}
+                />
 
                 {visibleData.modelsError ? (
                   <div className="results-error-row"><Alert tone="error" title="Model results unavailable">{visibleData.modelsError}</Alert><Button variant="outline" onClick={retryResults}>Retry</Button></div>
@@ -936,8 +947,8 @@ export function ResultsPage({
                       title="No registered model results"
                       description={selectedRunId
                         ? "No model versions are registered for this run. Other runs in this dataset session are not included."
-                        : "This session has no model versions in the registry yet. Start or continue an analysis in the AI Workspace."}
-                      action={<Link className="button button-outline" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>}
+                        : "This session has no model versions in the registry yet. Start or continue an analysis in the Agent Workspace."}
+                      action={<Link className="button button-outline" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>}
                     />
                   </Card>
                 ) : (
@@ -1074,12 +1085,20 @@ export function ResultsPage({
                           <small>{artifact.artifact_type === "report" && artifactDownloads.length === 0
                             ? "The report record exists, but no downloadable PDF or HTML file is available."
                             : artifact.artifact_type === "report"
-                              ? "Available for this dataset session; the API does not associate reports with a specific run."
+                              ? `${artifact.report_mode === "ai" ? "AI-Enhanced Report" : artifact.report_mode === "standard" ? "Standard Report" : "Report"} · ${artifact.generation_status?.replaceAll("_", " ") ?? "status unavailable"}${artifact.created_at ? ` · created ${dateLabel(artifact.created_at)}` : ""}${artifact.run_id ? ` · run ${artifact.run_id}` : ""}${formats.length ? ` · ${formats.map((format) => artifact.download_filenames?.[format] ?? `${format.toUpperCase()} report`).join(" and ")}` : ""}`
+                              : artifact.artifact_type === "notebook"
+                                ? artifact.download_filenames?.notebook ?? config?.fileName ?? "Notebook"
                               : config?.fileName ?? "No download route is available for this artifact type."}</small>
                         </div>
                         {artifactDownloads.map((downloadConfig) => downloadConfig && (
                           <Button key={downloadConfig.downloadType} type="button" variant="outline" loading={downloadingArtifact === `${artifact.id}:${downloadConfig.downloadType}`} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleDownload(artifact, downloadConfig.downloadType); }}>
-                            Download {downloadConfig.downloadType === "report_html" ? "HTML" : downloadConfig.downloadType === "report" ? "PDF" : "file"}
+                            Download {downloadConfig.downloadType === "report_html"
+                              ? "HTML"
+                              : downloadConfig.downloadType === "report"
+                                ? "PDF"
+                                : downloadConfig.downloadType === "notebook"
+                                  ? "Notebook"
+                                  : "file"}
                           </Button>
                         ))}
                       </li>;
@@ -1099,8 +1118,8 @@ export function ResultsPage({
               <EmptyState
                 illustration={RESULT_IMAGE}
                 title="No dataset sessions yet"
-                description="Create a dataset session in the AI Workspace before reviewing model results."
-                action={<Link className="button button-outline" href="/workspace/agent">Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>}
+                description="Create a dataset session in the Agent Workspace before reviewing model results."
+                action={<Link className="button button-outline" href="/workspace/agent">Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" /></Link>}
               />
             ) : (
               <EmptyState

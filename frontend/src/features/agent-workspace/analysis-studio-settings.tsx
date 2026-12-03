@@ -11,7 +11,6 @@ import {
   analysisTaskLabel,
   analysisTargetLabel,
   preprocessingSummaryLabel,
-  type AnalysisMode,
   type AnalysisTaskType,
   type FeatureSelectionDraft,
   type PreprocessingDraft,
@@ -20,7 +19,6 @@ import {
 import type { ModelSelection } from "@/types/api";
 
 interface AnalysisStudioSettingsProps {
-  mode: AnalysisMode;
   session: SessionDetails | null;
   columns: string[];
   targetColumn: string;
@@ -57,7 +55,6 @@ function Section({ title, description, icon, children, open = false }: { title: 
 }
 
 export function AnalysisStudioSettings({
-  mode,
   session,
   columns,
   targetColumn,
@@ -83,13 +80,12 @@ export function AnalysisStudioSettings({
       <div className="analysis-studio-heading">
         <div>
           <span className="section-overline">ANALYSIS STUDIO</span>
-          <h2>{mode === "simple" ? "Guided analysis" : "Advanced configuration"}</h2>
-          <p>{mode === "simple" ? "Choose the essentials. The Agent keeps technical decisions safe and automatic." : "Review the supported training controls before sending this analysis."}</p>
+          <h2>Configure your analysis</h2>
+          <p>Choose the dataset and prediction task. Optional settings below let you refine data preparation, model selection, and evaluation.</p>
         </div>
-        <span className="analysis-studio-mode-badge">{mode === "simple" ? "Guided" : "Technical"}</span>
       </div>
 
-      <Section title="Target and task" description="Shared by Simple and Advanced modes" icon={<Database size={15} aria-hidden="true" />} open>
+      <Section title="Target and task" description="Choose the dataset column the models should predict and whether the outcome is a category or a number." icon={<Database size={15} aria-hidden="true" />} open>
         <div className="analysis-studio-fields">
           <SelectField
             label="Target column"
@@ -120,13 +116,12 @@ export function AnalysisStudioSettings({
           <strong>{analysisTargetLabel(targetColumn)} · {analysisTaskLabel(taskType)} · {preprocessingSummaryLabel(preprocessing)}</strong>
         </div>
         <Button type="button" disabled={!session || isSubmitting} onClick={onStart}>
-          {mode === "simple" ? "Start guided analysis" : "Start configured analysis"}
+          Start analysis
         </Button>
       </Section>
 
-      {mode === "advanced" && (
-        <>
-          <Section title="Data preprocessing" description="Choose supported overrides; every value is fitted inside training folds" icon={<Layers3 size={15} aria-hidden="true" />}>
+      <>
+          <Section title="Data preprocessing" description="Adjust missing-value handling and feature preparation when the automatic choices do not fit your data." icon={<Layers3 size={15} aria-hidden="true" />}>
             <div className="analysis-studio-preprocessing-section">
               <div className="analysis-studio-subheading">Missing values</div>
               <div className="analysis-studio-fields">
@@ -190,7 +185,7 @@ export function AnalysisStudioSettings({
             </div>
           </Section>
 
-          <Section title="Feature selection" description="Optional leakage-safe selector" icon={<SlidersHorizontal size={15} aria-hidden="true" />}>
+          <Section title="Feature selection" description="Optionally keep useful input columns; selection is fitted only on training folds." icon={<SlidersHorizontal size={15} aria-hidden="true" />}>
             <Toggle
               label="Use feature selection"
               description="The selector is fitted again inside each training fold and never on final holdout rows."
@@ -230,7 +225,7 @@ export function AnalysisStudioSettings({
             <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the holdout isolated.` : "No selector will be added to the training pipeline."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
           </Section>
 
-          <Section title="Model selection" description="Choose registered candidates or keep automatic selection" icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Model selection" description="Choose candidate algorithms to compare, or let Melyron select compatible models automatically." icon={<Gauge size={15} aria-hidden="true" />}>
             <fieldset className="analysis-studio-model-options">
               <legend>Candidate models (up to five)</legend>
               {candidates.map((candidate) => {
@@ -254,7 +249,7 @@ export function AnalysisStudioSettings({
             <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Explicit task selection is recommended when choosing a task-specific model.</p>
           </Section>
 
-          <Section title="Cross-validation and tuning" description="Control training-only comparison and bounded Optuna search" icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final holdout stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
             <div className="analysis-studio-fields">
               <SelectField
                 label="Cross-validation folds"
@@ -280,18 +275,27 @@ export function AnalysisStudioSettings({
                 onChange={(event) => onTrainingControlsChange({ cvScoring: event.currentTarget.value as TrainingControlsDraft["cvScoring"] })}
               />
             </div>
-            <Toggle
-              label="Enable Optuna tuning"
-              description="Uses the existing bounded search spaces for supported Random Forest and HistGradientBoosting models."
-              checked={trainingControls.tuningEnabled}
-              onCheckedChange={(checked) => onTrainingControlsChange({ tuningEnabled: checked })}
-              disabled={!session || isSubmitting}
-            />
-            {trainingControls.tuningEnabled && <TextInput label="Optuna trials" hint="Safe limit: 1–10 trials; the backend also enforces its timeout." type="number" min={1} max={10} step={1} value={trainingControls.tuningTrials} disabled={!session || isSubmitting} onChange={(event) => onTrainingControlsChange({ tuningTrials: event.currentTarget.value })} />}
-            <p className="analysis-studio-note">The independent holdout is reserved before candidate comparison and remains excluded from cross-validation and tuning.</p>
+            <p className="analysis-studio-note">The independent holdout is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
-        </>
-      )}
+          <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>
+            <SelectField
+              label="Tuning behavior"
+              hint="Automatic follows Melyron's existing dataset-size policy."
+              value={trainingControls.tuningEnabled === null ? "automatic" : trainingControls.tuningEnabled ? "enabled" : "disabled"}
+              disabled={!session || isSubmitting}
+              options={[
+                { label: "Automatic (recommended)", value: "automatic" },
+                { label: "Always tune", value: "enabled" },
+                { label: "Do not tune", value: "disabled" },
+              ]}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                onTrainingControlsChange({ tuningEnabled: value === "automatic" ? null : value === "enabled" });
+              }}
+            />
+            {trainingControls.tuningEnabled === true && <TextInput label="Tuning trials" hint="More trials can improve parameter search but take longer. Limit: 1–10." type="number" min={1} max={10} step={1} value={trainingControls.tuningTrials} disabled={!session || isSubmitting} onChange={(event) => onTrainingControlsChange({ tuningTrials: event.currentTarget.value })} />}
+          </Section>
+      </>
     </Card>
   );
 }

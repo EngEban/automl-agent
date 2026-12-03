@@ -139,6 +139,7 @@ export interface ChatRequest {
   message: string;
   mode?: "simple" | "advanced";
   analysis_options?: AnalysisOptions;
+  report_mode?: "standard" | "ai";
 }
 
 export interface ChatAcceptedResponse {
@@ -253,6 +254,13 @@ export interface SessionArtifact {
   session_id: string;
   artifact_type: string;
   formats?: Array<"pdf" | "html">;
+  created_at?: string | null;
+  report_mode?: "standard" | "ai" | null;
+  report_type?: string | null;
+  generator?: string | null;
+  generation_status?: string | null;
+  run_id?: string | null;
+  download_filenames?: Record<string, string>;
 }
 
 /** Persisted event shape returned by the run history endpoint and embedded in SSE data. */

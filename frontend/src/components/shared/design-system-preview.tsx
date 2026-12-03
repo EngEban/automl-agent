@@ -89,7 +89,7 @@ export function DesignSystemPreview() {
               <div className="form-showcase">
                 <TextInput label="Workspace name" placeholder="e.g. Research team" hint="A clear name helps identify this workspace." />
                 <PasswordInput label="Password" placeholder="Enter a password" autoComplete="new-password" />
-                <SelectField label="Analysis mode" options={[{ value: "simple", label: "Simple mode" }, { value: "advanced", label: "Advanced mode" }]} />
+                <SelectField label="Task type" options={[{ value: "", label: "Automatic inference" }, { value: "classification", label: "Classification" }, { value: "regression", label: "Regression" }]} />
                 <CheckboxField label="Keep this preference for the session" />
                 <Toggle label="Compact density" description="A reusable preference toggle." checked={compact} onCheckedChange={setCompact} />
                 <TextInput label="Email address" placeholder="name@example.com" defaultValue="not-an-email" error="Enter a valid email address." />

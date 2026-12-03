@@ -17,15 +17,25 @@ import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
 import { useAuth } from "@/features/auth/auth-provider";
-import { getAgentRun, getAgentRunEventPage, getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
+import {
+  getAgentRun,
+  getAgentRunEventPage,
+  getAgentSession,
+  listAgentSessionRecommendations,
+  listAgentSessions,
+} from "@/features/agent-workspace/agent-api";
 import { isTerminalRunStatus } from "@/features/agent-workspace/run-state";
 import {
   downloadSessionReport,
+  generateSessionReport,
   getLatestSessionReport,
   isHtmlFile,
   isPdfFile,
 } from "@/features/reports/reports-api";
-import type { ReportRecord, ReportFormat } from "@/features/reports/reports-api";
+import type {
+  ReportRecord,
+  ReportFormat,
+} from "@/features/reports/reports-api";
 import { reportGenerationState } from "@/features/reports/report-state";
 import type { ReportGenerationState } from "@/features/reports/report-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
@@ -74,6 +84,25 @@ function safeDownloadError(error: unknown, format: ReportFormat): string {
   }
   if (error instanceof ApiNetworkError) return error.message;
   return `The report could not be retrieved as a ${format.toUpperCase()} file.`;
+}
+
+function safeGenerationError(error: unknown): string {
+  if (isApiCancelled(error)) return "";
+  if (error instanceof ApiTimeoutError) return "Report generation took too long. Your analysis results are unchanged; try again.";
+  if (error instanceof ApiError) {
+    if (error.status === 401) return "Your sign-in has expired. Sign in again to generate this report.";
+    if (error.status === 403) return "You do not have permission to generate a report for this session.";
+    if (error.status === 404) return "The selected session or run is unavailable to your account.";
+    if (error.status === 422) return "The report request was not accepted. Review the selected session and try again.";
+    if (error.status === 502) return "The Standard Report PDF could not be generated. Your analysis results remain available; try again.";
+    if (error.status >= 500) return "Report generation is temporarily unavailable. Your analysis results remain available.";
+  }
+  if (error instanceof ApiNetworkError) return error.message;
+  return "The report could not be generated. Your analysis results remain available.";
+}
+
+function reportTitle(generator: string | null): string {
+  return generator === "standard_report_generator" ? "Standard Report" : "Report";
 }
 
 function dateLabel(value: string): string {
@@ -138,18 +167,25 @@ function ReportDetails({ report }: { report: ReportRecord }) {
         <div><dt>Session ID</dt><dd><code>{report.sessionId}</code></dd></div>
         <div><dt>Artifact ID</dt><dd><code>{report.artifactId}</code></dd></div>
         <div><dt>Available formats</dt><dd>{formats}</dd></div>
-        <div><dt>Report type</dt><dd>Not returned by the artifact API</dd></div>
-        <div><dt>Report creation time</dt><dd>Not returned by the artifact API</dd></div>
-        <div><dt>Associated run</dt><dd>Not returned by the artifact API</dd></div>
+        <div><dt>Generation status</dt><dd>{report.generationStatus?.replaceAll("_", " ") ?? "Unavailable"}</dd></div>
+        <div><dt>Report type</dt><dd>{report.reportType?.replaceAll("_", " ") ?? "Unavailable"}</dd></div>
+        <div><dt>Generator</dt><dd>{report.generator === "standard_report_generator" ? "Standard Report Generator" : "Not available"}</dd></div>
+        <div><dt>Report created</dt><dd>{report.createdAt ? dateLabel(report.createdAt) : "Unavailable"}</dd></div>
+        <div><dt>Associated run</dt><dd>{report.runId ? <code>{report.runId}</code> : "Not associated with a run"}</dd></div>
         <div><dt>Dataset session created</dt><dd>{dateLabel(report.sessionCreatedAt)}</dd></div>
         <div><dt>Dataset session status</dt><dd>{report.sessionStatus.replaceAll("_", " ")}</dd></div>
       </dl>
-      <p className="reports-detail-note">The backend serves the latest report registered for this session. The artifact API does not expose report-specific metadata, file size, or a run identifier.</p>
+      <p className="reports-detail-note">The backend serves the latest report registered for this session. Report generation uses saved analysis results and does not start model training.</p>
     </div>
   );
 }
 
-function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: { initialSessionId: string | null; contextRunId: string | null; selectionError: string }) {
+function ReportsPageContent({ initialSessionId, contextRunId, selectionError, embedded }: {
+  initialSessionId: string | null;
+  contextRunId: string | null;
+  selectionError: string;
+  embedded: boolean;
+}) {
   const { accessToken, logout } = useAuth();
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [pageRequest, setPageRequest] = useState<PageRequest>({ offset: 0, generation: 0, sessionId: initialSessionId });
@@ -162,6 +198,16 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   const [sessionsScanned, setSessionsScanned] = useState(0);
   const [search, setSearch] = useState("");
   const [sessionFilter, setSessionFilter] = useState(initialSessionId ?? "");
+  const [generationSessions, setGenerationSessions] = useState<Array<{
+    id: string;
+    name: string;
+    recommended: boolean;
+  }>>([]);
+  const [generationRecommendationsError, setGenerationRecommendationsError] = useState("");
+  const [generationSessionId, setGenerationSessionId] = useState(initialSessionId ?? "");
+  const [generationState, setGenerationState] = useState<"idle" | "generating" | "success" | "failed">("idle");
+  const [generationError, setGenerationError] = useState("");
+  const [generatedReport, setGeneratedReport] = useState<ReportRecord | null>(null);
   const [selectedReport, setSelectedReport] = useState<ReportRecord | null>(null);
   const [previewFile, setPreviewFile] = useState<{ artifactId: string; format: ReportFormat; url: string; blob: Blob; filename: string | null } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -177,6 +223,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   const previewUrlRef = useRef<string | null>(null);
   const previewControllerRef = useRef<AbortController | null>(null);
   const downloadControllerRef = useRef<AbortController | null>(null);
+  const generationControllerRef = useRef<AbortController | null>(null);
   const downloadResourcesRef = useRef<Array<{ url: string; timer: number }>>([]);
   const artifactFailureCount = Object.values(artifactFailuresByOffset).reduce((total, count) => total + count, 0);
 
@@ -192,12 +239,56 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   useEffect(() => () => {
     previewControllerRef.current?.abort();
     downloadControllerRef.current?.abort();
+    generationControllerRef.current?.abort();
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
     for (const resource of downloadResourcesRef.current) {
       window.clearTimeout(resource.timer);
       URL.revokeObjectURL(resource.url);
     }
   }, []);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    const controller = new AbortController();
+    async function loadGenerationSessions() {
+      try {
+        const sessions = await listAgentSessions(accessToken!, SESSION_PAGE_SIZE, 0, controller.signal);
+        let recommendations: Awaited<ReturnType<typeof listAgentSessionRecommendations>> = [];
+        try {
+          recommendations = await listAgentSessionRecommendations(accessToken!, controller.signal);
+          setGenerationRecommendationsError("");
+        } catch (error) {
+          if (controller.signal.aborted || isApiCancelled(error)) return;
+          if (isAuthorizationError(error)) {
+            logout();
+            return;
+          }
+          setGenerationRecommendationsError(
+            "Dataset recommendations are unavailable; all sessions remain selectable.",
+          );
+        }
+        const recommendedIds = new Set(recommendations.map(({ id }) => id));
+        const options = [
+          ...recommendations.map(({ id, name }) => ({ id, name, recommended: true })),
+          ...sessions
+            .filter(({ id }) => !recommendedIds.has(id))
+            .map(({ id, name }) => ({ id, name, recommended: false })),
+        ];
+        if (initialSessionId && !options.some(({ id }) => id === initialSessionId)) {
+          const selected = await getAgentSession(accessToken!, initialSessionId, controller.signal);
+          options.unshift({ id: selected.id, name: selected.name, recommended: false });
+        }
+        if (controller.signal.aborted) return;
+        setGenerationSessions(options);
+      } catch (error) {
+        if (controller.signal.aborted || isApiCancelled(error)) return;
+        if (isAuthorizationError(error)) logout();
+        setGenerationSessions([]);
+      }
+    }
+    void loadGenerationSessions();
+    return () => controller.abort();
+  }, [accessToken, initialSessionId, logout]);
 
   useEffect(() => {
     if (!accessToken) return;
@@ -319,7 +410,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
         if (isAuthorizationError(error)) logout();
         setReportProgress({
           state: "unavailable",
-          message: "Report-generation progress could not be loaded. Open the AI Workspace to inspect the run.",
+          message: "Report-generation progress could not be loaded. Open the Agent Workspace to inspect the run.",
         });
       }
     }
@@ -470,7 +561,9 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
       const url = URL.createObjectURL(reportBlob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = file.filename || `report_${report.sessionId}.${format}`;
+      anchor.download = file.filename
+        || report.downloadFilenames[format]
+        || `dataset_report.${format}`;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
@@ -502,12 +595,76 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
     }
   }
 
-  const workspaceHref = sessionFilter
-    ? `/workspace/agent?session_id=${encodeURIComponent(sessionFilter)}`
-    : "/workspace/agent";
-  const generateReportHref = sessionFilter
-    ? `${workspaceHref}&intent=generate_report`
-    : workspaceHref;
+  async function generateSelectedReport() {
+    if (!accessToken || !generationSessionId || generationState === "generating") return;
+
+    generationControllerRef.current?.abort();
+    const controller = new AbortController();
+    generationControllerRef.current = controller;
+    setGenerationState("generating");
+    setGenerationError("");
+    setGeneratedReport(null);
+
+    const selectedRunId = generationSessionId === initialSessionId ? contextRunId : null;
+    try {
+      const result = await generateSessionReport(
+        accessToken,
+        generationSessionId,
+        selectedRunId,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const formats = result.formats;
+      if (result.status === "failed" || formats.length === 0) {
+        setGenerationState("failed");
+        setGenerationError(result.message || "The report could not be generated. Your analysis results remain available.");
+        return;
+      }
+
+      const session = generationSessions.find(({ id }) => id === generationSessionId);
+      const created: ReportRecord = {
+        artifactId: result.artifact_id || result.report_id,
+        sessionId: generationSessionId,
+        sessionName: session?.name ?? "Selected dataset session",
+        sessionStatus: "reported",
+        sessionCreatedAt: "",
+        formats,
+        downloadFilenames: result.download_filenames,
+        reportType: null,
+        generator: "standard_report_generator",
+        generationStatus: result.status,
+        runId: result.run_id ?? selectedRunId,
+        createdAt: result.generated_at ?? new Date().toISOString(),
+      };
+      setGeneratedReport(created);
+      setGenerationState("success");
+      setSessionFilter(generationSessionId);
+      setReports([]);
+      setPageError("");
+      setPageStatus("loading");
+      setPageRequest((current) => ({
+        offset: 0,
+        generation: current.generation + 1,
+        sessionId: generationSessionId,
+      }));
+    } catch (error) {
+      if (controller.signal.aborted || isApiCancelled(error)) return;
+      if (isAuthorizationError(error)) logout();
+      setGenerationState("failed");
+      setGenerationError(safeGenerationError(error));
+    } finally {
+      if (!controller.signal.aborted) setGenerationState((current) => current === "generating" ? "idle" : current);
+      if (generationControllerRef.current === controller) generationControllerRef.current = null;
+    }
+  }
+
+  const generationSessionOptions = useMemo(() => [
+    { label: "Choose a dataset session", value: "" },
+    ...generationSessions.map(({ id, name, recommended }) => ({
+      label: recommended ? `Suggested · ${name}` : name,
+      value: id,
+    })),
+  ], [generationSessions]);
   const canShowEmptyState = pageStatus === "ready" && reports.length === 0;
 
   return (
@@ -520,7 +677,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
         activeItem="Reports"
         homeHref="/workspace"
         statusLabel="Private workspace"
-        actions={<Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={refreshReports}>Refresh reports</Button>}
+        embedded={embedded}
       >
         <div className="reports-page">
           {selectionError && <Alert tone="warning" title="Invalid report link">{selectionError}</Alert>}
@@ -528,13 +685,62 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
             <span className="reports-intro-icon"><FileBarChart size={18} aria-hidden="true" /></span>
             <div>
               <span className="section-overline">REPORT WORKFLOW</span>
-              <h2>Reports follow a completed analysis</h2>
-              <p>Ask the Pipeline Agent to generate a report from completed analysis results. Reports and their files belong to a dataset session; the artifact API does not associate them with an individual run.</p>
-              {contextRunId && <small className="reports-run-context">Opened from run <code>{contextRunId}</code>. The artifact API does not associate reports with run IDs.</small>}
+              <h2>Generate from saved analysis results</h2>
+              <p>Generate a Standard Report from this session&apos;s saved results. Report generation never retrains models.</p>
+              {contextRunId && <small className="reports-run-context">Opened from run <code>{contextRunId}</code>. This run will be used to generate the report.</small>}
             </div>
-            <Link className="button button-ghost" href={generateReportHref}>
-              {sessionFilter ? "Ask Pipeline Agent for a report" : "Choose a session in AI Workspace"} <ArrowUpRight size={14} aria-hidden="true" />
-            </Link>
+          </Card>
+
+          <Card className="reports-create-card" id="report-generator">
+            <div className="reports-create-heading">
+              <div><span className="section-overline">CREATE REPORT</span><h2>Standard Report</h2></div>
+            </div>
+            <div className="reports-create-controls">
+              <SelectField
+                label="Dataset session"
+                value={generationSessionId}
+                options={generationSessionOptions}
+                onChange={(event) => {
+                  setGenerationSessionId(event.currentTarget.value);
+                  setGenerationState("idle");
+                  setGenerationError("");
+                }}
+              />
+            </div>
+            {generationRecommendationsError && (
+              <Alert tone="info" title="Recommendations unavailable">
+                {generationRecommendationsError}
+              </Alert>
+            )}
+            <div className="reports-create-actions">
+              <Button
+                type="button"
+                variant="primary"
+                loading={generationState === "generating"}
+                disabled={!generationSessionId || generationState === "generating"}
+                leadingIcon={<FileBarChart size={14} aria-hidden="true" />}
+                onClick={() => { void generateSelectedReport(); }}
+              >
+                Generate Standard Report
+              </Button>
+            </div>
+            {generationError && (
+              <div className="reports-generation-error" role="alert">
+                <Alert tone="error" title="Report generation failed">{generationError}</Alert>
+              </div>
+            )}
+            {generationState === "success" && generatedReport && (
+              <Alert tone="success" title="Standard Report generated">
+                <div className="reports-generation-success">
+                  <span>Created {generatedReport.createdAt ? dateLabel(generatedReport.createdAt) : "just now"} for {generatedReport.sessionName}.</span>
+                  {generatedReport.formats.map((format) => (
+                    <Button key={format} type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(generatedReport, format); }}>
+                      Download {format.toUpperCase()} Report
+                    </Button>
+                  ))}
+                </div>
+              </Alert>
+            )}
           </Card>
 
           {contextRunId && (
@@ -567,7 +773,10 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
           <Card className="reports-toolbar-card">
             <div className="reports-toolbar-heading">
               <div><span className="section-overline">YOUR SESSION REPORTS</span><h2>Registered reports</h2></div>
-              {pageStatus === "ready" && <span className="reports-count">{visibleReports.length.toLocaleString()} shown · {reports.length.toLocaleString()} loaded</span>}
+              <div className="reports-toolbar-actions">
+                {pageStatus === "ready" && <span className="reports-count">{visibleReports.length.toLocaleString()} shown · {reports.length.toLocaleString()} loaded</span>}
+                <Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={refreshReports}>Refresh reports</Button>
+              </div>
             </div>
             <div className="reports-filters">
               <TextInput
@@ -587,8 +796,8 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
             </div>
             <p className="reports-data-note">
               {pageRequest.sessionId
-                ? "Showing the requested session. Report creation dates, report types, file sizes, and run IDs are not returned by the artifact API."
-                : `${sessionsScanned.toLocaleString()} dataset sessions scanned. The API is paginated; older sessions are checked only when you load more. Report rows follow associated session order, not report creation time.`}
+                ? "Showing the selected session. Report status, creation date, and associated run are shown when recorded by the backend."
+                : `${sessionsScanned.toLocaleString()} dataset sessions scanned. The API is paginated; older sessions are checked only when you load more.`}
             </p>
           </Card>
 
@@ -605,9 +814,9 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
                   <div className="reports-record-copy">
                     <div className="reports-record-title"><h3>Session analysis report</h3><Badge tone={report.formats.length > 0 ? "blue" : "amber"}>{report.formats.length > 0 ? "Available" : "File unavailable"}</Badge></div>
                     <p>{report.sessionName}</p>
-                    <small>Dataset session · {dateLabel(report.sessionCreatedAt)} · {report.formats.length > 0 ? report.formats.map((format) => format.toUpperCase()).join(" and ") : "No downloadable format"}</small>
+                    <small>{reportTitle(report.generator)} · {report.generationStatus?.replaceAll("_", " ") ?? "status unavailable"} · {report.createdAt ? dateLabel(report.createdAt) : "creation date unavailable"} · {report.formats.length > 0 ? report.formats.map((format) => report.downloadFilenames[format] ?? `${format.toUpperCase()} report`).join(" and ") : "No downloadable format"}</small>
                     <code title={report.artifactId}>Artifact · {report.artifactId}</code>
-                    <small>Session-level report; no individual run association is available.</small>
+                    <small>{report.runId ? `Run · ${report.runId}` : "Session-level report"}</small>
                   </div>
                   <div className="reports-record-actions">
                     {report.formats.map((format) => <span className="reports-format-actions" key={format}>
@@ -615,7 +824,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
                       <Button type="button" variant="primary" loading={downloadingId === `${report.artifactId}:${format}`} disabled={Boolean(downloadingId) || previewLoading} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadReport(report, format); }}>Download {format.toUpperCase()}</Button>
                     </span>)}
                     <Button type="button" variant="outline" leadingIcon={<FileText size={14} aria-hidden="true" />} onClick={() => openDetails(report)} disabled={previewLoading}>Details</Button>
-                    <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(report.sessionId)}&intent=generate_report`}>Ask Agent to update <ArrowUpRight size={14} aria-hidden="true" /></Link>
+                    <Link className="button button-ghost" href={`/workspace/reports?session_id=${encodeURIComponent(report.sessionId)}${report.runId ? `&run_id=${encodeURIComponent(report.runId)}` : ""}#report-generator`}>Generate another report <ArrowUpRight size={14} aria-hidden="true" /></Link>
                   </div>
                 </Card>
               ))}
@@ -627,13 +836,13 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
                 title={reports.length === 0 ? "No report artifacts found" : "No reports match these filters"}
                 description={reports.length === 0
                   ? pageRequest.sessionId
-                    ? "This dataset session has no registered report yet. Ask the Pipeline Agent to generate one after analysis results are available."
+                    ? "This dataset session has no registered report yet. Generate a Standard Report from its saved analysis results."
                     : hasMore
                       ? "No registered report was found in the sessions scanned so far. Load older sessions to continue searching."
                       : "No report artifacts are registered for the sessions returned by the backend."
                   : "Try another search or choose a different loaded dataset session."}
                 action={reports.length === 0
-                  ? <Link className="button button-outline" href={generateReportHref}>{pageRequest.sessionId ? "Ask Pipeline Agent for a report" : "Open AI Workspace"} <ArrowUpRight size={14} aria-hidden="true" /></Link>
+                  ? <Link className="button button-outline" href="#report-generator">Generate a report</Link>
                   : <Button type="button" variant="outline" onClick={clearFilters}>Clear filters</Button>}
               />
             </Card>
@@ -677,6 +886,11 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError }: 
   );
 }
 
-export function ReportsPage({ initialSessionId, contextRunId, selectionError }: { initialSessionId: string | null; contextRunId: string | null; selectionError: string }) {
-  return <ReportsPageContent initialSessionId={initialSessionId} contextRunId={contextRunId} selectionError={selectionError} />;
+export function ReportsPage({ initialSessionId, contextRunId, selectionError, embedded = false }: {
+  initialSessionId: string | null;
+  contextRunId: string | null;
+  selectionError: string;
+  embedded?: boolean;
+}) {
+  return <ReportsPageContent key={`${initialSessionId ?? ""}:${contextRunId ?? ""}`} initialSessionId={initialSessionId} contextRunId={contextRunId} selectionError={selectionError} embedded={embedded} />;
 }

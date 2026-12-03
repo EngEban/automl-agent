@@ -185,7 +185,7 @@ export function AccountSettingsPage() {
       title="Account settings"
       eyebrow="ACCOUNT & SECURITY"
       description="Manage your account email, password, active sessions, and personal data."
-      activeItem="Settings"
+      activeItem="Account & Security"
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Settings" }, { label: "Account" }]}
     >
       <div className="account-settings-page">

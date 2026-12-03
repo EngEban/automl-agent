@@ -1,6 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
 import type {
-  AgentRole,
   ProviderAssignment,
   ProviderCatalogResponse,
   ProviderConnectionTest,
@@ -80,20 +79,4 @@ export function listProviderAssignments(
   signal?: AbortSignal,
 ): Promise<ProviderAssignment[]> {
   return apiRequest(`${providerPath}/assignments`, { token, signal });
-}
-
-export function assignProvider(
-  token: string,
-  role: AgentRole,
-  profileId: string,
-): Promise<ProviderAssignment> {
-  return apiRequest(`${providerPath}/assignments/${role}`, {
-    token,
-    method: "PUT",
-    body: { profile_id: profileId },
-  });
-}
-
-export function clearProviderAssignment(token: string, role: AgentRole): Promise<void> {
-  return apiRequest(`${providerPath}/assignments/${role}`, { token, method: "DELETE" });
 }

@@ -1,7 +1,39 @@
 import type { SessionListItem } from "@/types/api";
 
 export type DatasetSortOrder = "newest" | "oldest" | "name_asc" | "name_desc";
-export type DatasetImportSource = "url" | "kaggle";
+export type DatasetImportSource = "url" | "uci" | "kaggle";
+
+export interface DatasetURLPreviewSettings {
+  delimiter: "auto" | "," | "\t" | ";" | "|";
+  hasHeader: boolean;
+  archiveMember: string;
+}
+
+export function datasetURLPreviewKey(url: string, settings: DatasetURLPreviewSettings): string {
+  return JSON.stringify([url.trim(), settings.delimiter, settings.hasHeader, settings.archiveMember]);
+}
+
+export function hasReusableDatasetURLPreview(
+  preview: { preview_id: string | null; requires_archive_member: boolean } | null,
+  previewKey: string | null,
+  currentKey: string,
+): boolean {
+  return Boolean(
+    preview
+    && preview.preview_id
+    && !preview.requires_archive_member
+    && previewKey === currentKey,
+  );
+}
+
+export function canShowDatasetURLImportButton(
+  step: "source" | "preview",
+  preview: { preview_id: string | null; requires_archive_member: boolean } | null,
+  previewKey: string | null,
+  currentKey: string,
+): boolean {
+  return step === "preview" && hasReusableDatasetURLPreview(preview, previewKey, currentKey);
+}
 
 export class DatasetActionGate {
   private active = false;
@@ -81,6 +113,18 @@ export function datasetImportFailureMessage(error: unknown, source: DatasetImpor
     return "The import result may be uncertain. Check the Dataset Library before retrying.";
   }
   if (failure.name === "ApiError" && (failure.status === 401 || failure.status === 403)) return "Your sign-in session expired. Sign in again to continue.";
+  if (source === "uci" && failure.name === "ApiError" && failure.status === 502) {
+    return "The UCI Repository could not be reached. Check the connection and try again.";
+  }
+  if (source === "uci" && failure.name === "ApiError" && failure.status === 504) {
+    return "The UCI Repository request timed out. Try previewing the dataset again.";
+  }
+  if (source === "uci" && failure.name === "ApiError" && failure.status === 413) {
+    return "This UCI dataset exceeds the server's import size limit.";
+  }
+  if (source === "url" && failure.name === "ApiError" && failure.status === 409) {
+    return "The remote dataset preview expired or is no longer valid. Preview it again before importing.";
+  }
   if (failure.name === "ApiError" && failure.status === 422) {
     return source === "url"
       ? "The URL or downloaded file could not be used. Check the URL and supported CSV, TSV, JSON, or Excel format."
@@ -89,5 +133,6 @@ export function datasetImportFailureMessage(error: unknown, source: DatasetImpor
   if (source === "kaggle" && failure.name === "ApiError" && failure.status === 503) return "Kaggle credentials are missing or invalid. Ask the administrator to configure Kaggle access.";
   if (failure.name === "ApiError" && failure.status === 504) return "The import timed out. Check the Dataset Library before retrying.";
   if (failure.name === "ApiError" && typeof failure.status === "number" && failure.status >= 500) return "The import service could not complete the request. Check the Dataset Library before retrying.";
+  if (source === "uci") return "The UCI import could not be completed.";
   return source === "url" ? "The URL import could not be completed." : "The Kaggle import could not be completed.";
 }

@@ -151,7 +151,7 @@ function DatasetDetails({
           {session.task_type && <div><dt>Task type</dt><dd>{session.task_type}</dd></div>}
         </dl>
         <Link className="button button-outline dataset-open-workspace" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
-          Open AI Workspace <ArrowUpRight size={14} aria-hidden="true" />
+          Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
         </Link>
         {["trained", "reported"].includes(session.status.toLowerCase()) && (
           <Link className="button button-outline dataset-open-workspace" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>

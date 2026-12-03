@@ -6,7 +6,6 @@ import type {
   PreprocessingConfig,
 } from "@/types/api";
 
-export type AnalysisMode = "simple" | "advanced";
 export type AnalysisTaskType = "" | "classification" | "regression";
 
 export interface FeatureSelectionDraft {
@@ -22,7 +21,7 @@ export interface TrainingControlsDraft {
   modelSelection: ModelSelection[];
   cvFolds: string;
   cvScoring: CvScoring | "";
-  tuningEnabled: boolean;
+  tuningEnabled: boolean | null;
   tuningTrials: string;
 }
 
@@ -45,11 +44,6 @@ export interface AnalysisStudioDraft {
   featureSelection: FeatureSelectionDraft;
   trainingControls?: TrainingControlsDraft;
   preprocessing?: PreprocessingDraft;
-}
-
-export function modeFromSearchParams(search: string): AnalysisMode {
-  const mode = new URLSearchParams(search).get("mode");
-  return mode === "advanced" ? "advanced" : "simple";
 }
 
 export function validateFeatureSelectionDraft(draft: FeatureSelectionDraft): string {
@@ -178,8 +172,8 @@ export function buildAdvancedAnalysisOptions(draft: AnalysisStudioDraft): Analys
     ...(controls && controls.modelSelection.length > 0 ? { model_selection: controls.modelSelection } : {}),
     ...(controls && controls.cvFolds.trim() ? { cv_folds: Number(controls.cvFolds) } : {}),
     ...(controls && controls.cvScoring ? { cv_scoring: controls.cvScoring } : {}),
-    ...(controls ? { tuning_enabled: controls.tuningEnabled } : {}),
-    ...(controls && controls.tuningEnabled ? { tuning_trials: Number(controls.tuningTrials) } : {}),
+    ...(controls && controls.tuningEnabled !== null ? { tuning_enabled: controls.tuningEnabled } : {}),
+    ...(controls && controls.tuningEnabled === true ? { tuning_trials: Number(controls.tuningTrials) } : {}),
   };
 }
 

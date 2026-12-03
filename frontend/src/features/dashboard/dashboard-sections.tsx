@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Activity, ArrowRight, Boxes, CheckCircle2, Clock3, FolderKanban, Upload } from "lucide-react";
+import { Activity, ArrowRight, Boxes, CheckCircle2, Clock3, Database, FolderKanban } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Badge, Card, MetricCard } from "@/components/ui/surfaces";
@@ -36,7 +36,7 @@ export function DashboardMetrics({ summary, state }: { summary: DashboardSummary
   );
 }
 
-export function DashboardQuickActions({ onUpload }: { onUpload: () => void }) {
+export function DashboardQuickActions({ onImport }: { onImport: () => void }) {
   return (
     <section className="dashboard-quick-actions" aria-labelledby="quick-actions-title">
       <div className="dashboard-section-heading">
@@ -44,14 +44,14 @@ export function DashboardQuickActions({ onUpload }: { onUpload: () => void }) {
       </div>
       <div className="dashboard-action-grid">
         <Card className="dashboard-action-card">
-          <span className="dashboard-action-icon"><Upload size={17} aria-hidden="true" /></span>
-          <div><h3>Upload a dataset</h3><p>Create a dataset session from a local file.</p></div>
-          <Button variant="outline" onClick={onUpload}>Upload dataset</Button>
+          <span className="dashboard-action-icon"><Database size={17} aria-hidden="true" /></span>
+          <div><h3>Import a dataset</h3><p>Create a dataset session from a file, URL, Kaggle, or UCI.</p></div>
+          <Button variant="outline" onClick={onImport}>Import dataset</Button>
         </Card>
         <Card className="dashboard-action-card">
           <span className="dashboard-action-icon"><Activity size={17} aria-hidden="true" /></span>
           <div><h3>Analysis workspace</h3><p>Open the Agent and choose a dataset session to continue.</p></div>
-          <Link className="button button-ghost" href="/workspace/agent">Open AI Workspace <ArrowRight size={14} aria-hidden="true" /></Link>
+          <Link className="button button-ghost" href="/workspace/agent">Open Agent Workspace <ArrowRight size={14} aria-hidden="true" /></Link>
         </Card>
         <Card className="dashboard-action-card">
           <span className="dashboard-action-icon"><FolderKanban size={17} aria-hidden="true" /></span>
@@ -102,10 +102,10 @@ export function WeeklyActivityHistogram({
   );
 }
 
-export function RecentActivity({ activity, state, onUpload }: {
+export function RecentActivity({ activity, state, onImport }: {
   activity: DashboardActivityItem[];
   state: DashboardLoadState;
-  onUpload: () => void;
+  onImport: () => void;
 }) {
   const contentState = dashboardContentState(state, activity.length > 0);
   return (
@@ -114,7 +114,7 @@ export function RecentActivity({ activity, state, onUpload }: {
       {contentState === "loading" ? <ActivitySkeleton /> : contentState === "error" ? (
         <EmptyState title="Activity is unavailable" description="Use the dashboard retry action to check your recent sessions again." />
       ) : contentState === "empty" ? (
-        <EmptyState title="No activity yet" description="Create a dataset session to see activity here." action={<Button onClick={onUpload}>Upload a dataset</Button>} />
+        <EmptyState title="No activity yet" description="Create a dataset session to see activity here." action={<Button onClick={onImport}>Import dataset</Button>} />
       ) : (
         <ol className="dashboard-activity-list">
           {activity.slice(0, 10).map((item) => (
@@ -159,10 +159,10 @@ export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; st
   );
 }
 
-export function RecentDatasets({ sessions, state, onUpload }: {
+export function RecentDatasets({ sessions, state, onImport }: {
   sessions: DashboardSession[];
   state: DashboardLoadState;
-  onUpload: () => void;
+  onImport: () => void;
 }) {
   const contentState = dashboardContentState(state, sessions.length > 0);
   return (
@@ -175,7 +175,7 @@ export function RecentDatasets({ sessions, state, onUpload }: {
         {contentState === "loading" ? <DatasetSkeleton /> : contentState === "error" ? (
           <EmptyState title="Datasets are unavailable" description="Use the dashboard retry action to check your sessions again." />
         ) : contentState === "empty" ? (
-          <EmptyState title="No datasets yet" description="Upload a CSV, TSV, JSON, or Excel file to create your first dataset session." action={<Button onClick={onUpload}>Upload a dataset</Button>} />
+          <EmptyState title="No datasets yet" description="Import a dataset from a file, public URL, Kaggle, or the UCI Repository." action={<Button onClick={onImport}>Import dataset</Button>} />
         ) : (
           <div className="dashboard-table-scroll">
             <table className="dashboard-table">

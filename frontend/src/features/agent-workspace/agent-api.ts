@@ -20,6 +20,13 @@ export function listAgentSessions(
   return apiRequest<SessionListItem[]>(`/sessions?${query.toString()}`, { token, signal });
 }
 
+export function listAgentSessionRecommendations(
+  token: string,
+  signal?: AbortSignal,
+): Promise<SessionListItem[]> {
+  return apiRequest<SessionListItem[]>("/sessions/recommendations", { token, signal });
+}
+
 export function getAgentSession(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionDetails> {
   return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}`, { token, signal });
 }

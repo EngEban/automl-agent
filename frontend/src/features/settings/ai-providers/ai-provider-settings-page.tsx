@@ -5,7 +5,7 @@ import type { FormEvent } from "react";
 import Link from "next/link";
 import {
   Check, Cloud, Cpu, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck,
-  Trash2, Unplug, Zap,
+  Trash2, Unplug,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, Skeleton } from "@/components/ui/feedback";
@@ -17,8 +17,6 @@ import { useAuth } from "@/features/auth/auth-provider";
 import { ApiError } from "@/lib/api/client";
 import { providerErrorMessage } from "./provider-error-message";
 import {
-  assignProvider,
-  clearProviderAssignment,
   createProviderProfile,
   deleteProviderProfile,
   getProviderCatalog,
@@ -30,7 +28,6 @@ import {
   updateProviderProfile,
 } from "./api";
 import type {
-  AgentRole,
   CapabilityState,
   ProviderAssignment,
   ProviderCatalogEntry,
@@ -51,13 +48,7 @@ type ProfileDraft = ProviderProfileCreate;
 
 type Confirmation =
   | { kind: "delete-profile"; profile: ProviderProfile }
-  | { kind: "remove-credential"; profile: ProviderProfile }
-  | { kind: "clear-assignment"; role: AgentRole };
-
-const ROLE_LABEL: Record<AgentRole, string> = {
-  pipeline_agent: "Pipeline Agent",
-  report_agent: "Report Agent",
-};
+  | { kind: "remove-credential"; profile: ProviderProfile };
 
 const CAPABILITY_LABEL: Record<string, string> = {
   chat_completion: "Chat",
@@ -110,40 +101,6 @@ function displayDate(value: string | null): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function roleRequirements(
-  data: SettingsData,
-  profile: ProviderProfile | undefined,
-  role: AgentRole,
-): string[] {
-  const provider = data.catalog.find((entry) => entry.provider_id === profile?.provider_id)
-    ?? data.catalog[0];
-  return provider?.agent_requirements[role] ?? [];
-}
-
-function isAssignable(
-  profile: ProviderProfile,
-  role: AgentRole,
-  data: SettingsData,
-): { eligible: boolean; reason: string; unverified: string[] } {
-  const provider = data.catalog.find((entry) => entry.provider_id === profile.provider_id);
-  if (!provider) return { eligible: false, reason: "Provider metadata is unavailable.", unverified: [] };
-  if (provider.api_key_requirement === "required" && !profile.credential_configured) {
-    return { eligible: false, reason: "Configure its credential first.", unverified: [] };
-  }
-  if (profile.connection_status !== "connected") {
-    return { eligible: false, reason: "Test the connection successfully first.", unverified: [] };
-  }
-  const required = provider.agent_requirements[role] ?? [];
-  if (required.some((name) => profile.capability_status[name] === "unsupported")) {
-    return { eligible: false, reason: "A required capability is unsupported.", unverified: [] };
-  }
-  return {
-    eligible: true,
-    reason: "",
-    unverified: required.filter((name) => (profile.capability_status[name] ?? "unknown") === "unknown"),
-  };
-}
-
 function SessionNotice({ notice }: { notice: SettingsNotice }) {
   return (
     <div className="provider-notice">
@@ -172,9 +129,8 @@ export function AIProviderSettingsPage() {
   const [editor, setEditor] = useState<ProviderProfile | null | undefined>(undefined);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
-  const [assignmentStateStale, setAssignmentStateStale] = useState(false);
+  const [providerStateStale, setProviderStateStale] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, ProviderConnectionTest>>({});
-  const [roleSelections, setRoleSelections] = useState<Partial<Record<AgentRole, string>>>({});
 
   useEffect(() => {
     const controller = new AbortController();
@@ -182,8 +138,7 @@ export function AIProviderSettingsPage() {
     loadSettingsData(accessToken, controller.signal)
       .then((nextData) => {
         setData(nextData);
-        setAssignmentStateStale(false);
-        setRoleSelections({});
+        setProviderStateStale(false);
         setLoadNotice(null);
       })
       .catch((error: unknown) => {
@@ -195,11 +150,10 @@ export function AIProviderSettingsPage() {
     return () => controller.abort();
   }, [accessToken, reloadKey]);
 
-  const assignmentsByRole = useMemo(() => {
-    const map = new Map<AgentRole, ProviderAssignment>();
-    data?.assignments.forEach((assignment) => map.set(assignment.agent_role, assignment));
-    return map;
-  }, [data?.assignments]);
+  const activeProfileId = useMemo(
+    () => data?.assignments.find((assignment) => assignment.agent_role === "pipeline_agent")?.profile_id ?? null,
+    [data?.assignments],
+  );
 
   function mergeProfile(profile: ProviderProfile) {
     setData((current) => {
@@ -212,44 +166,42 @@ export function AIProviderSettingsPage() {
     });
   }
 
-  function markAssignmentStateStale() {
-    setAssignmentStateStale(true);
-    setRoleSelections({});
+  function markProviderStateStale() {
+    setProviderStateStale(true);
   }
 
-  async function refreshCanonicalState(token: string): Promise<boolean> {
-    markAssignmentStateStale();
+  async function refreshProviderState(token: string): Promise<boolean> {
+    markProviderStateStale();
     try {
       const [profiles, assignments] = await Promise.all([
         listProviderProfiles(token),
         listProviderAssignments(token),
       ]);
       setData((current) => current ? { ...current, profiles, assignments } : current);
-      setAssignmentStateStale(false);
-      setRoleSelections({});
+      setProviderStateStale(false);
       return true;
     } catch {
       return false;
     }
   }
 
-  function assignmentSyncNotice(): SettingsNotice {
+  function providerSyncNotice(): SettingsNotice {
     return {
       tone: "warning",
-      title: "Assignment state could not be verified",
-      message: "The latest provider request could not be fully confirmed, and Agent assignments could not be reloaded. Retry the refresh before changing an assignment.",
+      title: "Active provider could not be verified",
+      message: "The latest provider request could not be fully confirmed. Refresh provider settings to verify which profile is active for analysis.",
     };
   }
 
-  async function retryAssignmentRefresh() {
+  async function retryProviderRefresh() {
     if (!accessToken) return;
-    setPendingAction("refresh-assignments");
+    setPendingAction("refresh-providers");
     setNotice(null);
     try {
-      const refreshed = await refreshCanonicalState(accessToken);
+      const refreshed = await refreshProviderState(accessToken);
       setNotice(refreshed
-        ? { tone: "success", title: "Assignments refreshed", message: "Provider profiles and Agent assignments now match the backend." }
-        : assignmentSyncNotice());
+        ? { tone: "success", title: "Provider settings refreshed", message: "The active provider and saved profiles now match the backend." }
+        : providerSyncNotice());
     } finally {
       setPendingAction(null);
     }
@@ -273,19 +225,19 @@ export function AIProviderSettingsPage() {
           configuration: profileFields.configuration,
         };
         const updated = await updateProviderProfile(accessToken, existingProfile.id, updates);
-        markAssignmentStateStale();
+        markProviderStateStale();
         mergeProfile(updated);
         if (credential) {
           const credentialUpdated = await replaceProviderCredential(accessToken, existingProfile.id, credential);
-          markAssignmentStateStale();
+          markProviderStateStale();
           mergeProfile(credentialUpdated);
         }
       } else {
         const created = await createProviderProfile(accessToken, draft);
-        markAssignmentStateStale();
+        markProviderStateStale();
         mergeProfile(created);
       }
-      const refreshed = await refreshCanonicalState(accessToken);
+      const refreshed = await refreshProviderState(accessToken);
       setNotice({
         ...(refreshed
           ? {
@@ -293,16 +245,16 @@ export function AIProviderSettingsPage() {
             title: existingProfile ? "Provider profile saved" : "Provider added",
             message: existingProfile
               ? needsRetest
-                ? "The profile was saved. Existing Agent assignments remain linked and will be usable after the profile passes a new connection test."
-                : "The saved profile and Agent assignments now match the backend."
-              : "The provider was added. Test its connection before assigning it to an Agent.",
+                ? "The profile was saved. Pass a new connection test before using it for analysis."
+                : "The provider profile was saved."
+              : "Test the new provider connection to make it active for analysis.",
           }
-          : assignmentSyncNotice()),
+          : providerSyncNotice()),
       });
       setEditor(undefined);
     } catch (error) {
-      const refreshed = await refreshCanonicalState(accessToken);
-      if (!refreshed) setNotice(assignmentSyncNotice());
+      const refreshed = await refreshProviderState(accessToken);
+      if (!refreshed) setNotice(providerSyncNotice());
       throw error;
     }
   }
@@ -314,7 +266,7 @@ export function AIProviderSettingsPage() {
     try {
       const result = await testProviderConnection(accessToken, profile.id);
       setTestResults((current) => ({ ...current, [profile.id]: result }));
-      markAssignmentStateStale();
+      markProviderStateStale();
       const testedProfile = {
         ...profile,
         connection_status: result.status,
@@ -323,40 +275,27 @@ export function AIProviderSettingsPage() {
         last_connection_checked_at: result.checked_at,
       } satisfies ProviderProfile;
       mergeProfile(testedProfile);
-      const refreshed = await refreshCanonicalState(accessToken);
+      const refreshed = await refreshProviderState(accessToken);
+      const pipelineCompatible = ["chat_completion", "tool_calling"].every(
+        (capability) => result.capabilities[capability] !== "unsupported",
+      );
       setNotice(!refreshed
-        ? assignmentSyncNotice()
+        ? providerSyncNotice()
         : {
-          tone: result.status === "connected" ? "success" : "error",
-          title: result.status === "connected" ? "Connection test completed" : "Connection test failed",
-          message: result.message,
+          tone: result.status === "connected" && pipelineCompatible ? "success" : "error",
+          title: result.status !== "connected"
+            ? "Connection test failed"
+            : pipelineCompatible
+              ? "Provider is active"
+              : "Provider is not compatible",
+          message: result.status !== "connected"
+            ? result.message
+            : pipelineCompatible
+              ? "Connection test passed. This provider is now active for analysis."
+              : "The connection works, but this model does not support all capabilities required for analysis.",
         });
     } catch (error) {
-      await refreshCanonicalState(accessToken);
-      setNotice(noticeForError(error));
-    } finally {
-      setPendingAction(null);
-    }
-  }
-
-  async function saveAssignment(role: AgentRole, profileId: string) {
-    if (!accessToken) return;
-    setPendingAction("assignment:" + role);
-    setNotice(null);
-    try {
-      const assignment = await assignProvider(accessToken, role, profileId);
-      const refreshed = await refreshCanonicalState(accessToken);
-      setNotice(!refreshed
-        ? assignmentSyncNotice()
-        : {
-          tone: assignment.unverified_capabilities.length ? "warning" : "success",
-          title: ROLE_LABEL[role] + " assignment saved",
-          message: assignment.unverified_capabilities.length
-            ? "Assignment saved. Some required capabilities remain unverified: " + assignment.unverified_capabilities.map((name) => CAPABILITY_LABEL[name] ?? name).join(", ") + "."
-            : "The selected provider is assigned to this Agent.",
-        });
-    } catch (error) {
-      await refreshCanonicalState(accessToken);
+      await refreshProviderState(accessToken);
       setNotice(noticeForError(error));
     } finally {
       setPendingAction(null);
@@ -371,54 +310,44 @@ export function AIProviderSettingsPage() {
     try {
       if (action.kind === "delete-profile") {
         await deleteProviderProfile(accessToken, action.profile.id);
-        markAssignmentStateStale();
+        markProviderStateStale();
         setData((current) => current ? {
           ...current,
           profiles: current.profiles.filter((profile) => profile.id !== action.profile.id),
         } : current);
-        const refreshed = await refreshCanonicalState(accessToken);
+        const refreshed = await refreshProviderState(accessToken);
         setNotice(refreshed
-          ? { tone: "success", title: "Provider removed", message: "The provider profile and related assignments were refreshed from the backend." }
-          : assignmentSyncNotice());
+          ? { tone: "success", title: "Provider removed", message: "The provider profile was removed." }
+          : providerSyncNotice());
       } else if (action.kind === "remove-credential") {
         const updated = await removeProviderCredential(accessToken, action.profile.id);
-        markAssignmentStateStale();
+        markProviderStateStale();
         mergeProfile(updated);
-        const refreshed = await refreshCanonicalState(accessToken);
+        const refreshed = await refreshProviderState(accessToken);
         setNotice(refreshed
-          ? { tone: "success", title: "Credential removed", message: "Existing Agent assignments remain linked. Configure a valid credential and pass a new connection test before using this profile." }
-          : assignmentSyncNotice());
-      } else {
-        await clearProviderAssignment(accessToken, action.role);
-        markAssignmentStateStale();
-        const refreshed = await refreshCanonicalState(accessToken);
-        setNotice(refreshed
-          ? { tone: "success", title: "Assignment cleared", message: ROLE_LABEL[action.role] + " assignment state now matches the backend." }
-          : assignmentSyncNotice());
+          ? { tone: "success", title: "Credential removed", message: "Add a valid credential and pass a new connection test before using this profile for analysis." }
+          : providerSyncNotice());
       }
       setConfirmation(null);
     } catch (error) {
-      await refreshCanonicalState(accessToken);
+      await refreshProviderState(accessToken);
       setNotice(noticeForError(error));
     } finally {
       setPendingAction(null);
     }
   }
 
-  const roleNames: AgentRole[] = ["pipeline_agent", "report_agent"];
   const confirmationTitle = confirmation?.kind === "delete-profile"
     ? "Remove provider profile?"
-    : confirmation?.kind === "remove-credential"
-      ? "Remove saved credential?"
-      : "Clear Agent assignment?";
+    : "Remove saved credential?";
 
   return (
     <AppShell
       title="AI provider settings"
       eyebrow="SETTINGS"
-      description="Connect your own models and choose which provider powers each Agent."
+      description="Connect a provider to power AI-assisted analysis."
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Settings" }, { label: "AI providers" }]}
-      activeItem="Settings"
+      activeItem="AI Providers"
       homeHref="/workspace"
       statusLabel="Provider configuration"
       actions={<Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={16} />} disabled={!data}>Add provider</Button>}
@@ -435,6 +364,22 @@ export function AIProviderSettingsPage() {
             Retry loading
           </Button>
         )}
+        {providerStateStale && (
+          <div className="provider-notice">
+            <Alert tone="warning" title="Active provider could not be verified">
+              Refresh provider settings to confirm which profile is active for analysis.
+            </Alert>
+            <Button
+              variant="outline"
+              onClick={() => void retryProviderRefresh()}
+              loading={pendingAction === "refresh-providers"}
+              disabled={pendingAction !== null && pendingAction !== "refresh-providers"}
+              leadingIcon={<RefreshCw size={14} />}
+            >
+              Refresh provider settings
+            </Button>
+          </div>
+        )}
         {loading && !data ? (
           <div className="provider-loading-list" aria-label="Loading AI provider settings">
             <Card><Skeleton /><Skeleton /><Skeleton /></Card>
@@ -447,7 +392,7 @@ export function AIProviderSettingsPage() {
                 <div>
                   <p className="section-overline">YOUR CONFIGURATION</p>
                   <h2 id="provider-profiles-title">Provider profiles</h2>
-                  <p>Credentials stay private. Capability checks run only when you request them.</p>
+                  <p>Credentials stay private. A successful connection test activates a compatible provider for analysis.</p>
                 </div>
                 <span className="provider-count">{data.profiles.length} {data.profiles.length === 1 ? "profile" : "profiles"}</span>
               </div>
@@ -456,7 +401,7 @@ export function AIProviderSettingsPage() {
                   <div className="provider-empty-icon"><KeyRound size={21} /></div>
                   <div>
                     <h3>Connect an AI provider to get started</h3>
-                    <p>Add a cloud, local, or compatible endpoint profile. You can assign it to an Agent after its connection test succeeds.</p>
+                    <p>Add a cloud, local, or compatible endpoint profile, then test its connection to activate it for analysis.</p>
                     <Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={15} />}>Add your first provider</Button>
                   </div>
                 </Card>
@@ -467,11 +412,7 @@ export function AIProviderSettingsPage() {
                     const capabilities = Object.keys(provider?.capabilities ?? profile.capability_status);
                     const testResult = testResults[profile.id];
                     const testing = pendingAction === "test:" + profile.id;
-                    const assignedRoles = assignmentStateStale
-                      ? []
-                      : data.assignments
-                        .filter((assignment) => assignment.profile_id === profile.id)
-                        .map((assignment) => ROLE_LABEL[assignment.agent_role]);
+                    const isDefault = !providerStateStale && activeProfileId === profile.id;
                     return (
                       <Card className="provider-profile-card" key={profile.id}>
                         <div className="provider-profile-head">
@@ -485,6 +426,11 @@ export function AIProviderSettingsPage() {
                                 {provider?.display_name ?? profile.provider_id}
                               </Badge>
                               {provider && <Badge tone="neutral">{provider.category.replace("_", " ")}</Badge>}
+                              {isDefault && (
+                                <Badge tone={profile.connection_status === "connected" ? "green" : "amber"}>
+                                  {profile.connection_status === "connected" ? "Active" : "Default · test required"}
+                                </Badge>
+                              )}
                             </div>
                             <p><span>Model</span><code>{profile.model_identifier}</code></p>
                             {provider?.endpoint_requirement === "required" && profile.endpoint_url && (
@@ -520,9 +466,9 @@ export function AIProviderSettingsPage() {
                             <small>Category: {testResult.category} · Checked {displayDate(testResult.checked_at)}</small>
                           </div>
                         )}
-                        {assignedRoles.length > 0 && profile.connection_status !== "connected" && (
+                        {isDefault && profile.connection_status !== "connected" && (
                           <p className="provider-unverified-note" role="status">
-                            Still assigned to {assignedRoles.join(" and ")}, but unavailable until this profile passes a new connection test.
+                            This profile cannot power analysis until it passes a new connection test.
                           </p>
                         )}
                         <div className="provider-profile-actions">
@@ -538,120 +484,6 @@ export function AIProviderSettingsPage() {
               )}
             </section>
 
-            <section className="provider-section" aria-labelledby="provider-assignment-title">
-              <div className="provider-section-heading">
-                <div>
-                  <p className="section-overline">AGENT CONFIGURATION</p>
-                  <h2 id="provider-assignment-title">Agent assignments</h2>
-                  <p>Each Agent can use a different profile. The backend validates tested capabilities before saving.</p>
-                </div>
-                <span className="provider-assignment-icon"><ShieldCheck size={19} /></span>
-              </div>
-              {assignmentStateStale && (
-                <div className="provider-assignment-sync-error">
-                  <Alert tone="warning" title="Assignment state not verified">
-                    Current assignments could not be confirmed after the latest request. Refresh them before making another assignment.
-                  </Alert>
-                  <Button
-                    variant="outline"
-                    onClick={() => void retryAssignmentRefresh()}
-                    loading={pendingAction === "refresh-assignments"}
-                    disabled={pendingAction !== null && pendingAction !== "refresh-assignments"}
-                    leadingIcon={<RefreshCw size={14} />}
-                  >
-                    Refresh assignments
-                  </Button>
-                </div>
-              )}
-              {!data.profiles.length ? (
-                <Card className="provider-assignment-empty">
-                  <p>Add a provider profile and test its connection before assigning a model to either Agent.</p>
-                </Card>
-              ) : (
-                <div className="provider-assignment-grid">
-                  {roleNames.map((role) => {
-                    const assignment = assignmentStateStale ? undefined : assignmentsByRole.get(role);
-                    const selectedId = assignmentStateStale ? "" : roleSelections[role] ?? assignment?.profile_id ?? "";
-                    const selectedProfile = data.profiles.find((profile) => profile.id === selectedId);
-                    const requirements = roleRequirements(data, assignment?.profile ?? selectedProfile, role);
-                    const eligibility = selectedProfile ? isAssignable(selectedProfile, role, data) : null;
-                    const currentIsSelected = selectedId === assignment?.profile_id;
-                    return (
-                      <Card className="provider-assignment-card" key={role}>
-                        <div className="provider-assignment-heading">
-                          <span className="provider-role-icon">{role === "pipeline_agent" ? <Zap size={17} /> : <ShieldCheck size={17} />}</span>
-                          <div><h3>{ROLE_LABEL[role]}</h3><p>{role === "pipeline_agent" ? "Runs data analysis and tool-based workflows." : "Creates structured, evidence-based reports."}</p></div>
-                        </div>
-                        <label className="field">
-                          <span className="field-label">Assigned provider</span>
-                          <div className="select-wrap">
-                            <select
-                              className="input select-input"
-                              value={selectedId}
-                              onChange={(event) => setRoleSelections((current) => ({ ...current, [role]: event.target.value }))}
-                              aria-label={ROLE_LABEL[role] + " provider"}
-                              disabled={pendingAction !== null || assignmentStateStale}
-                            >
-                              <option value="">Choose a provider profile</option>
-                              {data.profiles.map((profile) => {
-                                const valid = isAssignable(profile, role, data);
-                                return (
-                                  <option key={profile.id} value={profile.id} disabled={!valid.eligible && profile.id !== assignment?.profile_id}>
-                                    {profile.display_name + " · " + profile.model_identifier + (valid.eligible && valid.unverified.length ? " · capabilities unverified" : !valid.eligible ? " · " + valid.reason : "")}
-                                  </option>
-                                );
-                              })}
-                            </select>
-                          </div>
-                        </label>
-                        <div className="provider-role-requirements">
-                          <span className="field-label">Required capabilities</span>
-                          <ul>
-                            {requirements.map((name) => {
-                              const value = assignment?.profile_id === selectedId
-                                ? assignment.profile.capability_status[name] ?? "unknown"
-                                : selectedProfile?.capability_status[name] ?? "unknown";
-                              return <li key={name}><span>{CAPABILITY_LABEL[name] ?? name.replaceAll("_", " ")}</span><Badge tone={capabilityTone(value)}>{capabilityText(value)}</Badge></li>;
-                            })}
-                          </ul>
-                        </div>
-                        {assignment && (
-                          <div className="provider-current-assignment">
-                            <Check size={14} aria-hidden="true" />
-                            <span>Currently using <strong>{assignment.profile.display_name}</strong> · {assignment.profile.model_identifier}</span>
-                          </div>
-                        )}
-                        {eligibility?.eligible && eligibility.unverified.length > 0 && (
-                          <p className="provider-unverified-note">The backend allows this assignment, but these required capabilities are still unknown: {eligibility.unverified.map((name) => CAPABILITY_LABEL[name] ?? name).join(", ")}.</p>
-                        )}
-                        {selectedProfile && eligibility && !eligibility.eligible && (
-                          <p className="provider-eligibility-note">{eligibility.reason}</p>
-                        )}
-                        <div className="provider-assignment-actions">
-                          <Button
-                            onClick={() => void saveAssignment(role, selectedId)}
-                            loading={pendingAction === "assignment:" + role}
-                            disabled={!selectedProfile || !eligibility?.eligible || currentIsSelected || pendingAction !== null || assignmentStateStale}
-                            leadingIcon={<Check size={14} />}
-                          >
-                            {currentIsSelected ? "Assigned" : "Assign provider"}
-                          </Button>
-                          {assignment && (
-                            <Button
-                              variant="ghost"
-                              onClick={() => setConfirmation({ kind: "clear-assignment", role })}
-                              disabled={pendingAction !== null}
-                            >
-                              Clear assignment
-                            </Button>
-                          )}
-                        </div>
-                      </Card>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
           </>
         )}
       </div>
@@ -677,13 +509,8 @@ export function AIProviderSettingsPage() {
       <Modal open={confirmation !== null} onClose={() => { if (pendingAction !== "confirm") setConfirmation(null); }} title={confirmationTitle ?? "Confirm action"}>
         <div className="provider-confirmation">
           <p>
-            {confirmation?.kind === "delete-profile" && (assignmentStateStale
-              ? "Refresh Agent assignments before removing this profile."
-              : data?.assignments.some((assignment) => assignment.profile_id === confirmation.profile.id)
-                ? "This profile is assigned to an Agent. Clear each assignment before removing the profile."
-                : "This removes the provider profile from your account. This action cannot be undone.")}
-            {confirmation?.kind === "remove-credential" && "The saved credential will be deleted. Existing Agent assignments remain linked, but the profile must have a valid credential and pass a new connection test before it can run."}
-            {confirmation?.kind === "clear-assignment" && "The selected Agent will no longer have a provider assigned."}
+            {confirmation?.kind === "delete-profile" && "This removes the provider profile and its saved credential. Any active selection will be cleared. This action cannot be undone."}
+            {confirmation?.kind === "remove-credential" && "The saved credential will be deleted. Add a valid credential and pass a new connection test before using this profile for analysis."}
           </p>
           <div className="provider-modal-actions">
             <Button variant="outline" onClick={() => setConfirmation(null)} disabled={pendingAction === "confirm"}>Cancel</Button>
@@ -691,10 +518,6 @@ export function AIProviderSettingsPage() {
               variant="destructive"
               onClick={() => void confirmAction()}
               loading={pendingAction === "confirm"}
-              disabled={confirmation?.kind === "delete-profile" && (
-                assignmentStateStale
-                || Boolean(data?.assignments.some((assignment) => assignment.profile_id === confirmation.profile.id))
-              )}
             >Confirm</Button>
           </div>
         </div>
@@ -798,7 +621,7 @@ function ProviderProfileForm({
       <form className="provider-form" onSubmit={submit}>
         {formNotice && <SessionNotice notice={formNotice} />}
         <div className="provider-form-intro">
-          <p>{profile ? "Update the model settings or enter a new credential to replace the saved one." : "Add a provider profile for one of your Agents. Model IDs are entered manually because available models vary by account."}</p>
+          <p>{profile ? "Update the model settings or enter a new credential to replace the saved one." : "Add a provider profile. After a successful connection test, it becomes active for analysis. Model IDs are entered manually because available models vary by account."}</p>
         </div>
         {!profile && (
           <label className="field">

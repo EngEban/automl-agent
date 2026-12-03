@@ -9,12 +9,10 @@ import {
   Bot,
   CheckCircle2,
   Database,
-  FileText,
   Plus,
   RotateCw,
   Send,
   Sparkles,
-  Upload,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
@@ -24,10 +22,12 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { ProtectedRoute } from "@/features/auth/protected-route";
 import { useAuth } from "@/features/auth/auth-provider";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
+import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   getAgentRun,
   getAgentSession,
   listAgentMessages,
+  listAgentSessionRecommendations,
   listAgentSessions,
   sendAgentMessage,
 } from "@/features/agent-workspace/agent-api";
@@ -36,11 +36,9 @@ import { AnalysisStudioSettings } from "@/features/agent-workspace/analysis-stud
 import {
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
-  modeFromSearchParams,
   validatePreprocessingDraft,
   validateFeatureSelectionDraft,
   validateTrainingControlsDraft,
-  type AnalysisMode,
   type AnalysisTaskType,
   type FeatureSelectionDraft,
   type PreprocessingDraft,
@@ -48,6 +46,15 @@ import {
 } from "@/features/agent-workspace/analysis-studio-state";
 import { RunMonitorPanel } from "@/features/agent-workspace/run-monitor-panel";
 import { useRunMonitor } from "@/features/agent-workspace/use-run-monitor";
+import {
+  clearWorkspaceState,
+  getWorkspaceSessionStorage,
+  initialWorkspaceSessionId,
+  readWorkspaceState,
+  saveWorkspaceState,
+  shouldRestoreWorkspaceState,
+} from "@/features/agent-workspace/workspace-state";
+import type { WorkspaceStateSnapshot } from "@/features/agent-workspace/workspace-state";
 import { GENERATE_REPORT_PROMPT } from "@/features/reports/report-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import { messageHistoryFailure } from "@/lib/api/cancellation-state";
@@ -91,7 +98,7 @@ function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat"
   if (error instanceof ApiError) {
     if (error.status === 404) return area === "run"
       ? "This run is no longer available. Refresh the conversation to review saved messages."
-      : "This dataset session is unavailable. Choose another session or upload a dataset.";
+      : "This dataset session is unavailable. Choose another session or import a dataset.";
     if (error.status === 422) return area === "chat"
       ? "The message or selected analysis options were not accepted. Review them and try again."
       : "The request was not accepted. Please try again.";
@@ -145,6 +152,11 @@ function AgentWorkspacePageContent() {
   const { accessToken, user, logout } = useAuth();
   const router = useRouter();
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
+  const [recommendations, setRecommendations] = useState<{
+    ownerId: string;
+    sessions: SessionListItem[];
+    error: string;
+  }>({ ownerId: "", sessions: [], error: "" });
   const [sessionsState, setSessionsState] = useState<LoadState>("loading");
   const [sessionsReload, setSessionsReload] = useState(0);
   const [sessionsError, setSessionsError] = useState("");
@@ -159,7 +171,6 @@ function AgentWorkspacePageContent() {
   const [messages, setMessages] = useState<AgentMessageRead[]>([]);
   const [messagesState, setMessagesState] = useState<LoadState>("ready");
   const [messagesError, setMessagesError] = useState("");
-  const [mode, setMode] = useState<AnalysisMode>(() => typeof window === "undefined" ? "simple" : modeFromSearchParams(window.location.search));
   const [targetColumn, setTargetColumn] = useState("");
   const [taskType, setTaskType] = useState<AnalysisTaskType>("");
   const [featureSelectionEnabled, setFeatureSelectionEnabled] = useState(false);
@@ -171,7 +182,7 @@ function AgentWorkspacePageContent() {
   const [modelSelection, setModelSelection] = useState<ModelSelection[]>([]);
   const [cvFolds, setCvFolds] = useState("");
   const [cvScoring, setCvScoring] = useState<TrainingControlsDraft["cvScoring"]>("");
-  const [tuningEnabled, setTuningEnabled] = useState(true);
+  const [tuningEnabled, setTuningEnabled] = useState<boolean | null>(null);
   const [tuningTrials, setTuningTrials] = useState("10");
   const [preprocessing, setPreprocessing] = useState<PreprocessingDraft>(DEFAULT_PREPROCESSING);
   const [draft, setDraft] = useState("");
@@ -179,10 +190,14 @@ function AgentWorkspacePageContent() {
   const [requestError, setRequestError] = useState("");
   const [preprocessingError, setPreprocessingError] = useState("");
   const [requestNotice, setRequestNotice] = useState("");
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
+  const [workspaceStateOwner, setWorkspaceStateOwner] = useState("");
+  const [workspacePersistenceError, setWorkspacePersistenceError] = useState("");
   const messageEndRef = useRef<HTMLDivElement>(null);
   const selectedSessionRef = useRef("");
-  const modeRef = useRef<AnalysisMode>(mode);
+  const workspaceOwnerRef = useRef("");
   const selectionRevision = useRef(0);
   const sendLock = useRef(false);
   const refreshedRunState = useRef("");
@@ -221,7 +236,11 @@ function AgentWorkspacePageContent() {
     }
   }, [accessToken, logout]);
 
-  const selectSession = useCallback(async (sessionId: string, knownSession?: SessionDetails, runId?: string) => {
+  const selectSession = useCallback(async (
+    sessionId: string,
+    knownSession?: SessionDetails,
+    restoreState?: WorkspaceStateSnapshot,
+  ) => {
     const id = sessionId.trim();
     const revision = ++selectionRevision.current;
     selectedSessionRef.current = id;
@@ -232,6 +251,7 @@ function AgentWorkspacePageContent() {
     setMessagesError("");
     setRequestError("");
     setRequestNotice("");
+    setDraft("");
     setTargetColumn("");
     setTaskType("");
     setFeatureSelectionEnabled(false);
@@ -243,19 +263,13 @@ function AgentWorkspacePageContent() {
     setModelSelection([]);
     setCvFolds("");
     setCvScoring("");
-    setTuningEnabled(true);
+    setTuningEnabled(null);
     setTuningTrials("10");
     setPreprocessing({ ...DEFAULT_PREPROCESSING });
     setPreprocessingError("");
     setSessionLoading(Boolean(id));
     setMessagesState(id ? "loading" : "ready");
-    if (id) {
-      const query = new URLSearchParams({ session_id: id });
-      if (runId) query.set("run_id", runId);
-      if (modeRef.current === "advanced") query.set("mode", "advanced");
-      router.replace(`/workspace/agent?${query.toString()}`, { scroll: false });
-    }
-    else router.replace(modeRef.current === "advanced" ? "/workspace/agent?mode=advanced" : "/workspace/agent", { scroll: false });
+    router.replace("/workspace/agent", { scroll: false });
     if (!id) return;
     if (!accessToken) {
       setSessionLoading(false);
@@ -269,6 +283,23 @@ function AgentWorkspacePageContent() {
       setSession(details);
       setTargetColumn(details.target_column ?? "");
       setTaskType(details.task_type === "classification" || details.task_type === "regression" ? details.task_type : "");
+      if (restoreState?.sessionId === id) {
+        setDraft(restoreState.draft);
+        setTargetColumn(restoreState.targetColumn);
+        setTaskType(restoreState.taskType);
+        setFeatureSelectionEnabled(restoreState.featureSelectionEnabled);
+        setFeatureSelectionMethod(restoreState.featureSelectionMethod);
+        setFeatureSelectionTopK(restoreState.featureSelectionTopK);
+        setFeatureSelectionMinimum(restoreState.featureSelectionMinimum);
+        setFeatureSelectionThreshold(restoreState.featureSelectionThreshold);
+        setFeatureSelectionTrees(restoreState.featureSelectionTrees);
+        setModelSelection(restoreState.modelSelection);
+        setCvFolds(restoreState.cvFolds);
+        setCvScoring(restoreState.cvScoring);
+        setTuningEnabled(restoreState.tuningEnabled);
+        setTuningTrials(restoreState.tuningTrials);
+        setPreprocessing(restoreState.preprocessing);
+      }
       setSessions((current) => [details, ...current.filter((item) => item.id !== details.id)]);
       setSessionLoading(false);
       try {
@@ -306,8 +337,34 @@ function AgentWorkspacePageContent() {
 
   useEffect(() => {
     if (!accessToken) return;
+    const params = new URLSearchParams(window.location.search);
+    const requestedId = params.get("session_id");
+    const requestedRunId = params.get("run_id");
+    const requestedIntent = params.get("intent");
+    const ownerId = user?.id ?? "";
+    if (workspaceOwnerRef.current && workspaceOwnerRef.current !== ownerId) {
+      void selectSession("");
+    }
+    workspaceOwnerRef.current = ownerId;
     let active = true;
     const controller = new AbortController();
+    listAgentSessionRecommendations(accessToken, controller.signal)
+      .then((recommendations) => {
+        if (!active || controller.signal.aborted) return;
+        setRecommendations({ ownerId, sessions: recommendations, error: "" });
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted || isApiCancelled(error)) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          logout();
+          return;
+        }
+        setRecommendations({
+          ownerId,
+          sessions: [],
+          error: "Dataset recommendations are unavailable; all sessions remain selectable.",
+        });
+      });
     listAgentSessions(accessToken, SESSION_PAGE_SIZE, 0, controller.signal)
       .then(async (result) => {
         if (!active || controller.signal.aborted) return;
@@ -317,12 +374,15 @@ function AgentWorkspacePageContent() {
         setSessionsState("ready");
         setSessionsError("");
         setSessionsMoreError("");
-        const params = new URLSearchParams(window.location.search);
-        const requestedId = params.get("session_id");
-        const requestedRunId = params.get("run_id");
-        const requestedIntent = params.get("intent");
-        let initialId = requestedId || selectedSessionRef.current || (!requestedRunId ? result[0]?.id : "") || "";
-        let verifiedRunId: string | undefined;
+        const savedWorkspace = readWorkspaceState(
+          getWorkspaceSessionStorage(),
+          ownerId,
+        );
+        let initialId = initialWorkspaceSessionId(
+          requestedId,
+          requestedRunId,
+          savedWorkspace?.sessionId ?? null,
+        );
 
         if (requestedRunId) {
           if (!UUID_PATTERN.test(requestedRunId)) {
@@ -333,11 +393,17 @@ function AgentWorkspacePageContent() {
               if (!active || controller.signal.aborted) return;
               if (requestedId && run.session_id !== requestedId) {
                 setRequestError("The selected run does not belong to the selected dataset session.");
-                if (requestedId) void selectSession(requestedId);
+                if (requestedId) {
+                  void selectSession(requestedId).then(() => {
+                    if (active) {
+                      setWorkspaceStateOwner(user?.id ?? "");
+                      setWorkspaceStateReady(true);
+                    }
+                  });
+                }
                 return;
               }
               initialId = run.session_id;
-              verifiedRunId = run.id;
               startRun(run.id, run.session_id);
             } catch (error) {
               if (!active || controller.signal.aborted) return;
@@ -353,12 +419,33 @@ function AgentWorkspacePageContent() {
             }
           }
         }
-        if (initialId) {
-          void selectSession(initialId, undefined, verifiedRunId);
+        const markWorkspaceReady = () => {
+          setWorkspaceStateOwner(ownerId);
+          setWorkspaceStateReady(true);
           if (requestedIntent === "generate_report") {
             setDraft((current) => current || GENERATE_REPORT_PROMPT);
             setRequestNotice("A report request is drafted for this dataset session. Review it and press Send to start generation.");
           }
+        };
+        if (initialId && selectedSessionRef.current !== initialId) {
+          const shouldRestoreSavedState = shouldRestoreWorkspaceState(
+            savedWorkspace?.sessionId ?? null,
+            initialId,
+            requestedId,
+          );
+          void selectSession(
+            initialId,
+            undefined,
+            shouldRestoreSavedState ? savedWorkspace ?? undefined : undefined,
+          ).then(() => {
+            if (!active) return;
+            markWorkspaceReady();
+          });
+        } else if (initialId) {
+          markWorkspaceReady();
+        } else {
+          setWorkspaceStateOwner(ownerId);
+          setWorkspaceStateReady(true);
         }
       })
       .catch((error: unknown) => {
@@ -382,7 +469,62 @@ function AgentWorkspacePageContent() {
       sessionsPageControllerRef.current = null;
       sessionsPageLock.current = false;
     };
-  }, [accessToken, logout, selectSession, sessionsReload, startRun]);
+  }, [accessToken, logout, selectSession, sessionsReload, startRun, user?.id]);
+
+  useEffect(() => {
+    if (!workspaceStateReady || !user?.id || workspaceStateOwner !== user.id) return;
+    const storage = getWorkspaceSessionStorage();
+    if (!selectedSessionId) {
+      clearWorkspaceState(storage, user.id);
+      return;
+    }
+
+    const saved = saveWorkspaceState(storage, user.id, {
+      sessionId: selectedSessionId,
+      draft,
+      targetColumn,
+      taskType,
+      featureSelectionEnabled,
+      featureSelectionMethod,
+      featureSelectionTopK,
+      featureSelectionMinimum,
+      featureSelectionThreshold,
+      featureSelectionTrees,
+      modelSelection,
+      cvFolds,
+      cvScoring,
+      tuningEnabled,
+      tuningTrials,
+      preprocessing,
+    });
+    const persistenceMessage = saved
+      ? ""
+      : "This browser tab could not save the unsent workspace draft. It will remain available until you leave the page.";
+    if (persistenceMessage !== workspacePersistenceError) {
+      queueMicrotask(() => setWorkspacePersistenceError(persistenceMessage));
+    }
+  }, [
+    workspaceStateReady,
+    workspaceStateOwner,
+    user?.id,
+    selectedSessionId,
+    draft,
+    targetColumn,
+    taskType,
+    featureSelectionEnabled,
+    featureSelectionMethod,
+    featureSelectionTopK,
+    featureSelectionMinimum,
+    featureSelectionThreshold,
+    featureSelectionTrees,
+    modelSelection,
+    cvFolds,
+    cvScoring,
+    tuningEnabled,
+    tuningTrials,
+    preprocessing,
+    workspacePersistenceError,
+  ]);
 
   const loadMoreSessions = useCallback(async () => {
     if (!accessToken || !sessionsHasMore || sessionsPageLock.current) return;
@@ -467,16 +609,6 @@ function AgentWorkspacePageContent() {
     return () => { active = false; };
   }, [accessToken, logout, completedRunId, completedRunSessionId, completedRunStatus, session?.id]);
 
-  function updateMode(nextMode: AnalysisMode) {
-    modeRef.current = nextMode;
-    setMode(nextMode);
-    const params = new URLSearchParams(window.location.search);
-    if (nextMode === "advanced") params.set("mode", "advanced");
-    else params.delete("mode");
-    const query = params.toString();
-    router.replace(`/workspace/agent${query ? `?${query}` : ""}`, { scroll: false });
-  }
-
   async function submitAnalysis(content: string) {
     const message = content.trim();
     if (!message || !session || !accessToken || messagesState !== "ready" || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
@@ -489,12 +621,10 @@ function AgentWorkspacePageContent() {
       threshold: featureSelectionThreshold,
       trees: featureSelectionTrees,
     };
-    if (modeRef.current === "advanced") {
-      const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
-      if (featureSelectionError) {
-        setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
-        return;
-      }
+    const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
+    if (featureSelectionError) {
+      setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
+      return;
     }
     const trainingControls: TrainingControlsDraft = {
       modelSelection,
@@ -503,24 +633,21 @@ function AgentWorkspacePageContent() {
       tuningEnabled,
       tuningTrials,
     };
-    if (modeRef.current === "advanced") {
-      const nextPreprocessingError = validatePreprocessingDraft(preprocessing);
-      if (nextPreprocessingError) {
-        setPreprocessingError(nextPreprocessingError);
-        setRequestError(`Review the preprocessing settings: ${nextPreprocessingError}`);
-        return;
-      }
+    const nextPreprocessingError = validatePreprocessingDraft(preprocessing);
+    if (nextPreprocessingError) {
+      setPreprocessingError(nextPreprocessingError);
+      setRequestError(`Review the preprocessing settings: ${nextPreprocessingError}`);
+      return;
     }
     setPreprocessingError("");
-    if (modeRef.current === "advanced") {
-      const trainingControlsError = validateTrainingControlsDraft(trainingControls);
-      if (trainingControlsError) {
-        setRequestError(`Review the training controls: ${trainingControlsError}`);
-        return;
-      }
+    const trainingControlsError = validateTrainingControlsDraft(trainingControls);
+    if (trainingControlsError) {
+      setRequestError(`Review the training controls: ${trainingControlsError}`);
+      return;
     }
     const draftState = { targetColumn, taskType, featureSelection, trainingControls, preprocessing };
     const selectedOptions = buildAdvancedAnalysisOptions(draftState);
+    const hasAnalysisOptions = Object.keys(selectedOptions).length > 0;
     sendLock.current = true;
     setIsSubmitting(true);
     setRequestError("");
@@ -528,8 +655,8 @@ function AgentWorkspacePageContent() {
     try {
       const response = await sendAgentMessage(accessToken, session.id, {
         message,
-        mode: modeRef.current,
-        ...(modeRef.current === "advanced" && Object.keys(selectedOptions).length > 0
+        mode: hasAnalysisOptions ? "advanced" : "simple",
+        ...(hasAnalysisOptions
           ? { analysis_options: selectedOptions }
           : {}),
       });
@@ -569,6 +696,18 @@ function AgentWorkspacePageContent() {
     await selectSession(created.id, created);
   }
 
+  function startNewWorkspace() {
+    const cleared = clearWorkspaceState(getWorkspaceSessionStorage(), user?.id ?? "");
+    setWorkspacePersistenceError(cleared
+      ? ""
+      : "This browser tab could not clear its saved workspace draft.");
+    setWorkspaceStateReady(false);
+    void selectSession("").then(() => {
+      setWorkspaceStateOwner(user?.id ?? "");
+      setWorkspaceStateReady(true);
+    });
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -577,34 +716,44 @@ function AgentWorkspacePageContent() {
   }
 
   const columns = metadataColumns(session);
+  const currentRecommendations = recommendations.ownerId === user?.id ? recommendations : null;
+  const recommendedSessions = currentRecommendations?.sessions ?? [];
+  const recommendedSessionIds = new Set(recommendedSessions.map((item) => item.id));
   const selectedSessionOptions = [
     { label: "Choose a dataset session", value: "" },
-    ...(selectedSessionId && !sessions.some((item) => item.id === selectedSessionId)
+    ...(selectedSessionId
+      && !sessions.some((item) => item.id === selectedSessionId)
+      && !recommendedSessionIds.has(selectedSessionId)
       ? [{ label: "Selected session", value: selectedSessionId }]
       : []),
-    ...sessions.map((item) => ({ label: item.name, value: item.id })),
+    ...recommendedSessions.map((item) => ({ label: `Suggested · ${item.name}`, value: item.id })),
+    ...sessions
+      .filter((item) => !recommendedSessionIds.has(item.id))
+      .map((item) => ({ label: item.name, value: item.id })),
   ];
   const isRunActive = runMonitor.blocksSubmission;
 
   return (
     <>
       <AppShell
-        title="AI Workspace"
+        title="Agent Workspace"
         eyebrow="PIPELINE AGENT"
         description="Explore your dataset and guide an analysis through a conversation with the Agent."
-        breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "AI Workspace" }]}
-        activeItem="AI Workspace"
+        breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Agent Workspace" }]}
+        activeItem="Agent Workspace"
         homeHref="/workspace"
         statusLabel="Agent workspace"
       >
         <div className="agent-workspace">
           {sessionsError && <Alert tone="error" title="Sessions unavailable">{sessionsError}</Alert>}
+          {currentRecommendations?.error && <Alert tone="info" title="Recommendations unavailable">{currentRecommendations.error}</Alert>}
           {sessionsMoreError && <Alert tone="warning" title="Older sessions unavailable">{sessionsMoreError} You can retry loading them below.</Alert>}
+          {workspacePersistenceError && <Alert tone="warning" title="Workspace draft not saved">{workspacePersistenceError}</Alert>}
           <div className="agent-session-toolbar">
             <div className="agent-session-picker">
               <SelectField
                 label="Dataset session"
-                hint="The conversation and saved history belong to the selected session."
+                hint="Sessions with the most prior Pipeline runs appear first. Conversation and saved history belong to the selected session."
                 value={selectedSessionId}
                 options={selectedSessionOptions}
                 disabled={sessionsState === "loading" || isSubmitting}
@@ -612,20 +761,12 @@ function AgentWorkspacePageContent() {
               />
             </div>
             <div className="agent-session-actions">
+              <Button type="button" variant="outline" leadingIcon={<Plus size={14} />} onClick={startNewWorkspace}>New Workspace</Button>
               {sessionsState === "error" && <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={retrySessions}>Retry sessions</Button>}
               {sessionsHasMore && <Button type="button" variant="ghost" loading={sessionsLoadingMore} disabled={sessionsLoadingMore} onClick={() => { void loadMoreSessions(); }}>{sessionsMoreError ? "Retry older sessions" : "Load older sessions"}</Button>}
               {selectedSessionId && <Link className="button button-outline" href={`/workspace/reports?session_id=${encodeURIComponent(selectedSessionId)}${runMonitor.run?.session_id === selectedSessionId ? `&run_id=${encodeURIComponent(runMonitor.run.id)}` : ""}`}>Session Reports</Link>}
-              <Button type="button" variant="outline" disabled={isSubmitting} leadingIcon={<Upload size={14} />} onClick={() => setUploadOpen(true)}>Upload dataset</Button>
+              <Button type="button" variant="outline" disabled={isSubmitting} leadingIcon={<Database size={14} />} onClick={() => setImportDialogOpen(true)}>Import dataset</Button>
             </div>
-          </div>
-
-          <div className="agent-mode-switch" role="group" aria-label="Agent mode">
-            <button type="button" className={mode === "simple" ? "is-active" : ""} aria-pressed={mode === "simple"} onClick={() => updateMode("simple")}>
-              <Sparkles size={15} aria-hidden="true" /><span>Simple</span><small>Agent guided</small>
-            </button>
-            <button type="button" className={mode === "advanced" ? "is-active" : ""} aria-pressed={mode === "advanced"} onClick={() => updateMode("advanced")}>
-              <FileText size={15} aria-hidden="true" /><span>Advanced</span><small>Set target and task</small>
-            </button>
           </div>
 
           {requestNotice && <Alert tone="info" title="Existing run">{requestNotice}</Alert>}
@@ -663,13 +804,12 @@ function AgentWorkspacePageContent() {
                 ) : (
                   <div className="agent-context-empty">
                     <p>Select a dataset session to see its metadata and start a conversation.</p>
-                    {sessions.length === 0 && sessionsState === "ready" && <Button type="button" leadingIcon={<Plus size={14} />} onClick={() => setUploadOpen(true)}>Upload a dataset</Button>}
+                    {sessions.length === 0 && sessionsState === "ready" && <Button type="button" leadingIcon={<Plus size={14} />} onClick={() => setImportDialogOpen(true)}>Import a dataset</Button>}
                   </div>
                 )}
               </Card>
 
               <AnalysisStudioSettings
-                mode={mode}
                 session={session}
                 columns={columns}
                 targetColumn={targetColumn}
@@ -717,7 +857,6 @@ function AgentWorkspacePageContent() {
               <header className="agent-conversation-header">
                 <span className="agent-avatar"><Bot size={18} aria-hidden="true" /></span>
                 <div><strong>Pipeline Agent</strong><span>Dataset assistant</span></div>
-                <Badge tone={mode === "simple" ? "blue" : "purple"}>{mode === "simple" ? "Simple mode" : "Advanced mode"}</Badge>
               </header>
 
               {requestError && <div className="agent-inline-alert"><Alert tone="error" title="Message not sent">{requestError}</Alert></div>}
@@ -732,8 +871,8 @@ function AgentWorkspacePageContent() {
                     <span className="agent-welcome-icon"><Sparkles size={21} aria-hidden="true" /></span>
                     <span className="section-overline">YOUR DATA, WITH CONTEXT</span>
                     <h2>Choose a dataset to begin</h2>
-                    <p>Select one of your sessions above, or upload a dataset to start a new conversation.</p>
-                    {sessions.length === 0 && sessionsState === "ready" && <Button type="button" leadingIcon={<Upload size={14} />} onClick={() => setUploadOpen(true)}>Upload dataset</Button>}
+                    <p>Select one of your sessions above, or import a dataset to start a new conversation.</p>
+                    {sessions.length === 0 && sessionsState === "ready" && <Button type="button" leadingIcon={<Database size={14} />} onClick={() => setImportDialogOpen(true)}>Import dataset</Button>}
                   </div>
                 ) : messagesState === "error" ? (
                   <div className="agent-welcome"><span className="section-overline">CONVERSATION</span><h2>History could not be loaded</h2><p>{messagesError || "Retry loading the saved messages before continuing this session."}</p><Button type="button" variant="outline" onClick={() => void refreshMessages(session.id)}>Retry history</Button></div>
@@ -805,6 +944,17 @@ function AgentWorkspacePageContent() {
           )}
         </div>
       </AppShell>
+
+      {accessToken && (
+        <DatasetImportDialog
+          open={importDialogOpen}
+          token={accessToken}
+          onClose={() => setImportDialogOpen(false)}
+          onUpload={() => setUploadOpen(true)}
+          onCreated={(created) => { void handleCreated(created); }}
+          onUnauthorized={logout}
+        />
+      )}
 
       {accessToken && (
         <UploadDatasetDialog

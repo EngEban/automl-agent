@@ -14,7 +14,7 @@ test("provider conflict errors use a safe actionable message", () => {
 
   assert.equal(
     providerErrorMessage(error),
-    "Clear the Agent assignments before removing this provider profile.",
+    "This provider profile is still in use and could not be removed.",
   );
   assert.equal(providerErrorMessage(error).includes("untrusted"), false);
 });

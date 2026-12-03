@@ -12,6 +12,27 @@ export interface ReportRecord {
   sessionStatus: string;
   sessionCreatedAt: string;
   formats: ReportFormat[];
+  downloadFilenames: Record<string, string>;
+  reportType: string | null;
+  generator: string | null;
+  generationStatus: string | null;
+  runId: string | null;
+  createdAt: string | null;
+}
+
+export type ReportMode = "standard" | "ai";
+
+export interface ReportGenerationResult {
+  report_id: string;
+  run_id: string | null;
+  artifact_id: string | null;
+  report_mode: ReportMode;
+  status: "success" | "html_only" | "failed";
+  formats: ReportFormat[];
+  download_filenames: Record<string, string>;
+  generated_at: string | null;
+  error_code: string | null;
+  message: string | null;
 }
 
 /**
@@ -38,7 +59,31 @@ export async function getLatestSessionReport(
     sessionStatus: session.status,
     sessionCreatedAt: session.created_at,
     formats: availableReportFormats(report.formats),
+    downloadFilenames: report.download_filenames ?? {},
+    reportType: report.report_type ?? null,
+    generator: report.generator ?? null,
+    generationStatus: report.generation_status ?? null,
+    runId: report.run_id ?? null,
+    createdAt: report.created_at ?? null,
   };
+}
+
+export function generateSessionReport(
+  token: string,
+  sessionId: string,
+  runId?: string | null,
+  signal?: AbortSignal,
+) {
+  return apiRequest<ReportGenerationResult, { report_mode: ReportMode; run_id?: string }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/report`,
+    {
+      method: "POST",
+      body: { report_mode: "standard", ...(runId ? { run_id: runId } : {}) },
+      token,
+      signal,
+      timeoutMs: 120_000,
+    },
+  );
 }
 
 export function downloadSessionReport(

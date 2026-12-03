@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { ArrowUpRight, Database, Plus } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
@@ -12,6 +11,7 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import { useAuth } from "@/features/auth/auth-provider";
 import { loadDashboard, type DashboardData } from "@/features/dashboard/dashboard-api";
 import { dashboardFailureState, dashboardGreeting, isCurrentDashboardRequest } from "@/features/dashboard/dashboard-state";
+import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   DashboardMetrics,
   DashboardQuickActions,
@@ -34,13 +34,13 @@ function dashboardErrorMessage(error: unknown): string {
 }
 
 function DashboardPageContent() {
-  const router = useRouter();
   const { accessToken, user, logout } = useAuth();
   const [sessions, setSessions] = useState<DashboardSession[]>([]);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading");
   const [dashboardReload, setDashboardReload] = useState(0);
   const [loadError, setLoadError] = useState("");
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [greeting, setGreeting] = useState("Welcome back");
@@ -48,7 +48,6 @@ function DashboardPageContent() {
   const dashboardRequest = useRef<{ token: string; promise: Promise<DashboardData> } | null>(null);
   const dashboardLoadLock = useRef(false);
   const dashboardRevision = useRef(0);
-  const uploadNavigationSession = useRef<string | null>(null);
 
   const refreshGreeting = useCallback(() => {
     const now = new Date();
@@ -122,15 +121,7 @@ function DashboardPageContent() {
     setLoadState("loading");
     setLoadError("");
     setDashboardReload((current) => current + 1);
-    uploadNavigationSession.current = created.id;
   }, []);
-
-  const closeUploadDialog = useCallback(() => {
-    setUploadOpen(false);
-    const sessionId = uploadNavigationSession.current;
-    uploadNavigationSession.current = null;
-    if (sessionId) router.push(`/workspace/agent?session_id=${encodeURIComponent(sessionId)}`);
-  }, [router]);
 
   const welcomeDescription = user?.email
     ? `Signed in as ${user.email}. Review your recent dataset sessions and prepare your next analysis.`
@@ -157,7 +148,7 @@ function DashboardPageContent() {
               aria-hidden="true"
               priority
             />
-            <Button onClick={() => { setUploadNotice(""); setUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>New Analysis</Button>
+            <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>New Analysis</Button>
             <Link className="button button-outline" href="#recent-datasets"><Database size={14} aria-hidden="true" /> View datasets</Link>
           </div>
         )}
@@ -172,14 +163,14 @@ function DashboardPageContent() {
           )}
 
           <DashboardMetrics summary={summary} state={loadState} />
-          <DashboardQuickActions onUpload={() => { setUploadNotice(""); setUploadOpen(true); }} />
+          <DashboardQuickActions onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }} />
           <WeeklyActivityHistogram activity={summary?.activity ?? []} referenceDate={dashboardNow} />
 
           <div className="dashboard-two-column">
             <RecentActivity
               activity={summary?.activity ?? []}
               state={loadState}
-              onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
+              onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }}
             />
             <RecentAnalyses runs={summary?.recent_runs ?? []} state={loadState} />
           </div>
@@ -187,17 +178,28 @@ function DashboardPageContent() {
           <RecentDatasets
             sessions={sessions}
             state={loadState}
-            onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
+            onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }}
           />
           <p className="dashboard-data-note"><ArrowUpRight size={13} aria-hidden="true" /> Only data available for your account is shown.</p>
         </div>
       </AppShell>
 
       {accessToken && (
+        <DatasetImportDialog
+          open={importDialogOpen}
+          token={accessToken}
+          onClose={() => setImportDialogOpen(false)}
+          onUpload={() => setUploadOpen(true)}
+          onCreated={handleSessionCreated}
+          onUnauthorized={logout}
+        />
+      )}
+
+      {accessToken && (
         <UploadDatasetDialog
           open={uploadOpen}
           token={accessToken}
-          onClose={closeUploadDialog}
+          onClose={() => setUploadOpen(false)}
           onCreated={handleSessionCreated}
         />
       )}

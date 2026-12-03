@@ -2,15 +2,24 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowLeft, FileUp, Link2, Database } from "lucide-react";
+import { ArrowLeft, BookOpen, FileUp, Link2, Database } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Modal } from "@/components/ui/modal";
-import { createSessionFromKaggle, createSessionFromUrl } from "@/features/datasets/dataset-api";
+import {
+  createSessionFromKaggle,
+  createSessionFromUrl,
+  createSessionFromUCI,
+  previewSessionFromUrl,
+  previewUCIImport,
+} from "@/features/datasets/dataset-api";
 import {
   DatasetActionGate,
+  canShowDatasetURLImportButton,
+  datasetURLPreviewKey,
   datasetImportFailureMessage,
+  hasReusableDatasetURLPreview,
   type DatasetImportSource,
 } from "@/features/datasets/dataset-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
@@ -32,15 +41,26 @@ export function DatasetImportDialog({
   onUnauthorized: () => void;
 }) {
   const [source, setSource] = useState<"choose" | DatasetImportSource>("choose");
+  const [urlStep, setUrlStep] = useState<"source" | "preview">("source");
   const [name, setName] = useState("");
   const [targetColumn, setTargetColumn] = useState("");
   const [url, setUrl] = useState("");
+  const [delimiter, setDelimiter] = useState<"auto" | "," | "\t" | ";" | "|">("auto");
+  const [hasHeader, setHasHeader] = useState(true);
+  const [archiveMembers, setArchiveMembers] = useState<string[]>([]);
+  const [archiveMember, setArchiveMember] = useState("");
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewSessionFromUrl>> | null>(null);
+  const [urlPreviewKey, setUrlPreviewKey] = useState<string | null>(null);
+  const [uciReference, setUciReference] = useState("");
+  const [uciPreview, setUciPreview] = useState<Awaited<ReturnType<typeof previewUCIImport>> | null>(null);
   const [kaggleReference, setKaggleReference] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const gate = useRef(new DatasetActionGate());
   const controller = useRef<AbortController | null>(null);
   const mounted = useRef(false);
+  const previewLock = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -52,35 +72,59 @@ export function DatasetImportDialog({
 
   function resetForm() {
     setSource("choose");
+    setUrlStep("source");
     setName("");
     setTargetColumn("");
     setUrl("");
+    setDelimiter("auto");
+    setHasHeader(true);
+    setArchiveMembers([]);
+    setArchiveMember("");
+    setPreview(null);
+    setUrlPreviewKey(null);
+    setUciReference("");
+    setUciPreview(null);
     setKaggleReference("");
     setError("");
   }
 
   function closeDialog() {
-    if (submitting) return;
+    if (submitting || previewing || previewLock.current) return;
     resetForm();
     onClose();
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (source === "choose" || submitting || !gate.current.tryStart()) return;
+    if (source === "choose" || submitting || previewLock.current || !gate.current.tryStart()) return;
     const normalizedName = name.trim();
-    const reference = source === "url" ? url.trim() : kaggleReference.trim();
+    const reference = source === "url"
+      ? url.trim()
+      : source === "uci" ? uciReference.trim() : kaggleReference.trim();
+    const activeURLPreview = hasReusableDatasetURLPreview(
+      preview,
+      urlPreviewKey,
+      datasetURLPreviewKey(url, { delimiter, hasHeader, archiveMember }),
+    );
+    const activeURLPreviewId = preview?.preview_id ?? undefined;
     if (!normalizedName || normalizedName.length > 255) {
       setError("Enter a dataset name with 1 to 255 characters.");
       gate.current.release();
       return;
     }
     if (!reference) {
-      setError(source === "url" ? "Enter a dataset URL." : "Enter a Kaggle dataset identifier or URL.");
+      setError(source === "url"
+        ? "Enter a dataset URL."
+        : source === "uci" ? "Enter a UCI dataset URL, ID, or name." : "Enter a Kaggle dataset identifier or URL.");
       gate.current.release();
       return;
     }
     if (source === "url") {
+      if (!activeURLPreview || !activeURLPreviewId) {
+        setError("Preview this URL and select a ZIP member before importing.");
+        gate.current.release();
+        return;
+      }
       try {
         const parsed = new URL(reference);
         if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("unsupported scheme");
@@ -100,9 +144,33 @@ export function DatasetImportDialog({
         name: normalizedName,
         ...(targetColumn.trim() ? { target_column: targetColumn.trim() } : {}),
       };
-      const created = source === "url"
-        ? await createSessionFromUrl(token, { ...fields, url: reference }, requestController.signal)
-        : await createSessionFromKaggle(token, { ...fields, kaggle_ref: reference }, requestController.signal);
+      let created: SessionDetails;
+      if (source === "url") {
+        created = await createSessionFromUrl(token, {
+          ...fields,
+          url: reference,
+          delimiter,
+          has_header: hasHeader,
+          ...(archiveMember ? { archive_member: archiveMember } : {}),
+          preview_id: activeURLPreviewId,
+        }, requestController.signal);
+      } else if (source === "uci") {
+        const activePreview = uciPreview;
+        if (!activePreview?.import_supported || !activePreview.preview_id) {
+          setError("Preview a supported UCI dataset before importing.");
+          return;
+        }
+        created = await createSessionFromUCI(token, {
+          ...fields,
+          preview_id: activePreview.preview_id,
+        }, requestController.signal);
+      } else {
+        created = await createSessionFromKaggle(
+          token,
+          { ...fields, kaggle_ref: reference },
+          requestController.signal,
+        );
+      }
       if (!mounted.current || requestController.signal.aborted) return;
       onCreated(created);
       resetForm();
@@ -112,7 +180,17 @@ export function DatasetImportDialog({
       if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
         onUnauthorized();
       }
-      setError(datasetImportFailureMessage(requestError, source));
+      if (source === "uci" && requestError instanceof ApiError && requestError.status === 409) {
+        setUciPreview(null);
+        setError("This UCI preview expired or is no longer valid. Preview the dataset again.");
+      } else if (source === "url" && requestError instanceof ApiError && requestError.status === 409) {
+        setPreview(null);
+        setUrlPreviewKey(null);
+        setUrlStep("source");
+        setError("This URL preview expired or is no longer valid. Preview the dataset again.");
+      } else {
+        setError(datasetImportFailureMessage(requestError, source));
+      }
     } finally {
       if (controller.current === requestController) controller.current = null;
       gate.current.release();
@@ -120,7 +198,106 @@ export function DatasetImportDialog({
     }
   }
 
-  const sourceLabel = source === "url" ? "URL" : "Kaggle";
+  async function previewUrl() {
+    if (source !== "url" || submitting || previewing || previewLock.current) return;
+    const reference = url.trim();
+    const requestPreviewKey = datasetURLPreviewKey(reference, { delimiter, hasHeader, archiveMember });
+    if (hasReusableDatasetURLPreview(preview, urlPreviewKey, requestPreviewKey)) {
+      setError("");
+      setUrlStep("preview");
+      return;
+    }
+    try {
+      const parsed = new URL(reference);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("unsupported scheme");
+    } catch {
+      setError("Enter an absolute HTTP or HTTPS URL to a supported dataset file.");
+      return;
+    }
+
+    const requestController = new AbortController();
+    controller.current = requestController;
+    previewLock.current = true;
+    setPreview(null);
+    setUrlPreviewKey(null);
+    setUrlStep("source");
+    setError("");
+    setPreviewing(true);
+    try {
+      const result = await previewSessionFromUrl(token, {
+        url: reference,
+        delimiter,
+        has_header: hasHeader,
+        ...(archiveMember ? { archive_member: archiveMember } : {}),
+      }, requestController.signal);
+      if (!mounted.current || requestController.signal.aborted) return;
+      if (result.archive_members.length > 0) setArchiveMembers(result.archive_members);
+      setPreview(result);
+      setUrlPreviewKey(result.preview_id ? requestPreviewKey : null);
+      if (result.preview_id) setUrlStep("preview");
+    } catch (requestError) {
+      if (!mounted.current || isApiCancelled(requestError)) return;
+      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+        onUnauthorized();
+      }
+      setError(datasetImportFailureMessage(requestError, "url"));
+    } finally {
+      if (controller.current === requestController) controller.current = null;
+      previewLock.current = false;
+      if (mounted.current) setPreviewing(false);
+    }
+  }
+
+  async function previewUci() {
+    if (source !== "uci" || submitting || previewing || previewLock.current) return;
+    const reference = uciReference.trim();
+    if (!reference) {
+      setError("Enter a UCI dataset URL, ID, or name.");
+      return;
+    }
+
+    const requestController = new AbortController();
+    controller.current = requestController;
+    previewLock.current = true;
+    setUciPreview(null);
+    setError("");
+    setPreviewing(true);
+    try {
+      const result = await previewUCIImport(token, { reference }, requestController.signal);
+      if (!mounted.current || requestController.signal.aborted) return;
+      setUciPreview(result);
+      if (result.import_supported && result.name) {
+        setName(result.name);
+        setTargetColumn(result.suggested_target ?? "");
+      }
+    } catch (requestError) {
+      if (!mounted.current || isApiCancelled(requestError)) return;
+      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+        onUnauthorized();
+      }
+      setError(requestError instanceof ApiError && requestError.status === 404
+        ? "No UCI dataset matched that ID or name."
+        : datasetImportFailureMessage(requestError, "url"));
+    } finally {
+      if (controller.current === requestController) controller.current = null;
+      previewLock.current = false;
+      if (mounted.current) setPreviewing(false);
+    }
+  }
+
+  const sourceLabel = source === "url" ? "URL" : source === "uci" ? "UCI" : "Kaggle";
+  const busy = submitting || previewing;
+  const urlPreviewReady = hasReusableDatasetURLPreview(
+    preview,
+    urlPreviewKey,
+    datasetURLPreviewKey(url, { delimiter, hasHeader, archiveMember }),
+  );
+  const showURLImportButton = canShowDatasetURLImportButton(
+    urlStep,
+    preview,
+    urlPreviewKey,
+    datasetURLPreviewKey(url, { delimiter, hasHeader, archiveMember }),
+  );
   return (
     <Modal open={open} onClose={closeDialog} title={source === "choose" ? "Import a dataset" : `Import from ${sourceLabel}`}>
       {source === "choose" ? (
@@ -132,13 +309,16 @@ export function DatasetImportDialog({
           <Button type="button" variant="outline" leadingIcon={<Link2 size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("url"); }}>
             Import from URL
           </Button>
+          <Button type="button" variant="outline" leadingIcon={<BookOpen size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("uci"); }}>
+            Import from UCI Repository
+          </Button>
           <Button type="button" variant="outline" leadingIcon={<Database size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("kaggle"); }}>
             Import from Kaggle
           </Button>
         </div>
       ) : (
         <form className="dataset-source-import-form" onSubmit={submit} noValidate>
-          <Button type="button" variant="ghost" leadingIcon={<ArrowLeft size={14} aria-hidden="true" />} disabled={submitting} onClick={() => { setSource("choose"); setError(""); }}>
+          <Button type="button" variant="ghost" leadingIcon={<ArrowLeft size={14} aria-hidden="true" />} disabled={busy} onClick={() => { setSource("choose"); setError(""); }}>
             Choose another source
           </Button>
           <TextInput
@@ -150,50 +330,287 @@ export function DatasetImportDialog({
             onChange={(event) => setName(event.currentTarget.value)}
             placeholder="e.g. Customer churn"
           />
-          {source === "url" ? (
-            <TextInput
-              label="Dataset URL"
-              type="url"
-              value={url}
-              maxLength={2048}
-              required
-              disabled={submitting}
-              onChange={(event) => setUrl(event.currentTarget.value)}
-              placeholder="https://example.com/data.csv"
-              hint="Supported sources are public HTTP or HTTPS CSV, TSV, JSON, JSONL, XLS, or XLSX files."
-            />
+          {source === "uci" ? (
+            <>
+              <TextInput
+                label="UCI dataset URL, ID, or name"
+                value={uciReference}
+                maxLength={2048}
+                required
+                disabled={busy}
+                onChange={(event) => {
+                  setUciReference(event.currentTarget.value);
+                  setUciPreview(null);
+                  setTargetColumn("");
+                  setError("");
+                }}
+                placeholder="17, Breast Cancer Wisconsin Diagnostic, or an archive.ics.uci.edu dataset URL"
+                hint="UCI URLs must use the official archive.ics.uci.edu dataset page."
+              />
+              <Button type="button" variant="outline" loading={previewing} disabled={busy} onClick={() => { void previewUci(); }}>
+                {previewing ? "Loading UCI dataset" : "Preview UCI dataset"}
+              </Button>
+              {uciPreview?.import_supported && (
+                <div className="dataset-url-preview" aria-live="polite">
+                  <h3>{uciPreview.name}</h3>
+                  {uciPreview.description && <p>{uciPreview.description}</p>}
+                  <p>
+                    UCI ID {uciPreview.uci_id}: {uciPreview.row_count?.toLocaleString() ?? "Unknown"} rows,{" "}
+                    {uciPreview.column_count?.toLocaleString() ?? "Unknown"} columns.
+                  </p>
+                  <p>
+                    Missing values: {uciPreview.missing_total.toLocaleString()}
+                    {uciPreview.id_columns.length > 0
+                      ? ` · ID columns excluded from features: ${uciPreview.id_columns.join(", ")}`
+                      : ""}
+                  </p>
+                  <SelectField
+                    label="Target column (suggested)"
+                    value={targetColumn}
+                    disabled={busy}
+                    options={[
+                      { label: "No target", value: "" },
+                      ...uciPreview.columns.map((column) => ({
+                        label: `${column.name} (${column.role.toLowerCase()})`,
+                        value: column.name,
+                      })),
+                    ]}
+                    onChange={(event) => setTargetColumn(event.currentTarget.value)}
+                  />
+                  <div className="data-table-scroll">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          {uciPreview.columns.map((column) => (
+                            <th key={column.name} title={column.description ?? undefined}>
+                              {column.name}
+                              <small>{column.role} · {column.data_type}</small>
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {uciPreview.sample_rows.map((row, index) => (
+                          <tr key={index}>
+                            {uciPreview.columns.map((column) => (
+                              <td key={column.name}>{String(row[column.name] ?? "")}</td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <details>
+                    <summary>Variable descriptions and missing-value counts</summary>
+                    <div className="data-table-scroll">
+                      <table className="data-table">
+                        <thead>
+                          <tr><th>Variable</th><th>Role</th><th>Type</th><th>Missing</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                          {uciPreview.columns.map((column) => (
+                            <tr key={column.name}>
+                              <td>{column.name}</td>
+                              <td>{column.role}</td>
+                              <td>{column.data_type}</td>
+                              <td>{column.missing_count.toLocaleString()}</td>
+                              <td>{column.description || "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {Object.keys(uciPreview.missing_per_column).length > 0 && (
+                      <p>
+                        Columns with missing values: {Object.entries(uciPreview.missing_per_column)
+                          .map(([column, count]) => `${column} (${count})`)
+                          .join(", ")}
+                      </p>
+                    )}
+                  </details>
+                </div>
+              )}
+              {uciPreview?.fallback_required && (
+                <Alert tone="info" title="Official UCI import is unavailable">
+                  <p>{uciPreview.message}</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setSource("url");
+                      setUrl("");
+                      setPreview(null);
+                      setError("");
+                    }}
+                  >
+                    Use URL / ZIP Importer
+                  </Button>
+                </Alert>
+              )}
+            </>
+          ) : source === "url" ? (
+            urlStep === "preview" && urlPreviewReady && preview ? (
+              <section className="dataset-url-preview" aria-live="polite">
+                <h3>Dataset preview ready</h3>
+                <p>
+                  {preview.row_count?.toLocaleString() ?? "Unknown"} rows,{" "}
+                  {preview.columns.length.toLocaleString()} columns. Showing up to five rows.
+                </p>
+                <p className="dataset-import-progress">
+                  This preview is saved for up to 10 minutes and will be reused during import.
+                </p>
+                <div className="data-table-scroll">
+                  <table className="data-table">
+                    <thead><tr>{preview.columns.map((column) => <th key={column}>{column}</th>)}</tr></thead>
+                    <tbody>
+                      {preview.sample_rows.map((row, index) => (
+                        <tr key={index}>
+                          {preview.columns.map((column) => (
+                            <td key={column}>{String(row[column] ?? "")}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => { setUrlStep("source"); setError(""); }}
+                >
+                  Back / Edit Source
+                </Button>
+              </section>
+            ) : (
+              <>
+                <TextInput
+                  label="Dataset URL"
+                  type="url"
+                  value={url}
+                  maxLength={2048}
+                  required
+                  disabled={busy}
+                  onChange={(event) => {
+                    setUrl(event.currentTarget.value);
+                    setPreview(null);
+                    setUrlPreviewKey(null);
+                    setUrlStep("source");
+                    setArchiveMembers([]);
+                    setArchiveMember("");
+                  }}
+                  placeholder="https://example.com/data.csv"
+                  hint="Preview public HTTP or HTTPS CSV, TSV, JSON, JSONL, XLS, XLSX, or ZIP sources before importing."
+                />
+                <SelectField
+                  label="Delimiter"
+                  value={delimiter}
+                  disabled={busy}
+                  options={[
+                    { label: "Automatic (comma for CSV, tab for TSV)", value: "auto" },
+                    { label: "Comma", value: "," },
+                    { label: "Tab", value: "\t" },
+                    { label: "Semicolon", value: ";" },
+                    { label: "Pipe", value: "|" },
+                  ]}
+                  onChange={(event) => {
+                    setDelimiter(event.currentTarget.value as typeof delimiter);
+                    setPreview(null);
+                    setUrlPreviewKey(null);
+                    setUrlStep("source");
+                  }}
+                />
+                <CheckboxField
+                  label="First row contains column headers"
+                  checked={hasHeader}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setHasHeader(event.currentTarget.checked);
+                    setPreview(null);
+                    setUrlPreviewKey(null);
+                    setUrlStep("source");
+                  }}
+                />
+                {archiveMembers.length > 0 && (
+                  <SelectField
+                    label="Dataset file in ZIP"
+                    value={archiveMember}
+                    disabled={busy}
+                    options={[
+                      { label: "Choose a file", value: "" },
+                      ...archiveMembers.map((member) => ({ label: member, value: member })),
+                    ]}
+                    onChange={(event) => {
+                      setArchiveMember(event.currentTarget.value);
+                      setPreview(null);
+                      setUrlPreviewKey(null);
+                      setUrlStep("source");
+                    }}
+                  />
+                )}
+                {urlPreviewReady && (
+                  <Alert tone="success" title="A successful preview is available">
+                    Return to the preview without downloading the URL again.
+                  </Alert>
+                )}
+                {preview?.requires_archive_member && (
+                  <Alert tone="info" title="Choose a dataset file">
+                    Select one supported data file from the ZIP archive, then preview it.
+                  </Alert>
+                )}
+                <Button type="button" variant="outline" loading={previewing} disabled={busy} onClick={() => { void previewUrl(); }}>
+                  {previewing ? "Previewing dataset" : "Preview Data"}
+                </Button>
+              </>
+            )
           ) : (
             <TextInput
               label="Kaggle dataset identifier or URL"
               value={kaggleReference}
               maxLength={2048}
               required
-              disabled={submitting}
+              disabled={busy}
               onChange={(event) => setKaggleReference(event.currentTarget.value)}
               placeholder="owner/dataset or kaggle.com/datasets/owner/dataset"
               hint="Uses the first CSV file in the dataset. The server must have valid Kaggle credentials configured."
             />
           )}
-          <TextInput
-            label="Target column (optional)"
-            value={targetColumn}
-            maxLength={255}
-            disabled={submitting}
-            onChange={(event) => setTargetColumn(event.currentTarget.value)}
-            placeholder="e.g. churned"
-          />
-          {submitting && (
+          {source !== "uci" && (
+            <TextInput
+              label="Target column (optional)"
+              value={targetColumn}
+              maxLength={255}
+              disabled={submitting}
+              onChange={(event) => setTargetColumn(event.currentTarget.value)}
+              placeholder="e.g. churned"
+            />
+          )}
+          {busy && (
             <div className="dataset-import-progress" role="status" aria-live="polite">
-              <span>Downloading and validating the dataset. This source does not report byte-level progress or support server-side cancellation.</span>
-              <progress aria-label={`${sourceLabel} import in progress`} />
+              <span>
+                {previewing
+                  ? source === "uci"
+                    ? "Fetching metadata and data from the official UCI Repository."
+                    : "Downloading and inspecting a sample without creating a session."
+                  : source === "uci"
+                    ? "Saving the previously previewed UCI dataset without fetching it again."
+                    : "Downloading and validating the dataset. This source does not report byte-level progress or support server-side cancellation."}
+              </span>
+              <progress aria-label={`${sourceLabel} ${previewing ? "preview" : "import"} in progress`} />
             </div>
           )}
           {error && <Alert tone="error" title={`${sourceLabel} import status`}>{error}</Alert>}
           <div className="dataset-import-actions">
-            <Button type="button" variant="ghost" disabled={submitting} onClick={closeDialog}>Close</Button>
-            <Button type="submit" loading={submitting} disabled={submitting}>
-              {submitting ? "Importing dataset" : `Import from ${sourceLabel}`}
-            </Button>
+            <Button type="button" variant="ghost" disabled={busy} onClick={closeDialog}>Close</Button>
+            {(source !== "url" || showURLImportButton) && (
+              <Button type="submit" loading={submitting} disabled={busy}>
+                {submitting
+                  ? "Importing dataset"
+                  : source === "url" ? "Import Dataset"
+                    : source === "uci" ? "Import UCI dataset"
+                      : "Import from Kaggle"}
+              </Button>
+            )}
           </div>
         </form>
       )}
