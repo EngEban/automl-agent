@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import os
+import pickle
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from app.config.settings import settings
+from app.core.uci_import import (
+    UCIDatasetUnsupported,
+    UCIImportResult,
+    UCIImportTooLarge,
+    UCIPreviewInvalidTarget,
+    UCIPreviewNotFound,
+    fetch_uci_dataset,
+    parse_uci_reference,
+)
+
+UCI_PREVIEW_TTL_SECONDS = 600
+UCI_PREVIEW_MAX_ENTRIES = 10
+_PREVIEW_DIRECTORY_NAME = ".uci-import-previews"
+
+
+@dataclass
+class URLImportPreview:
+    url: str
+    delimiter: str
+    has_header: bool
+    archive_member: str | None
+    source_sha256: str
+    frame: Any
+
+
+def preview_uci_dataset(*, user_id: str, reference: str) -> tuple[str, UCIImportResult]:
+    parsed_reference = parse_uci_reference(reference)
+    result = fetch_uci_dataset(parsed_reference)
+    estimated_bytes = int(result.frame.memory_usage(index=True, deep=True).sum())
+    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    if estimated_bytes > max_bytes:
+        raise UCIImportTooLarge
+
+    preview_id = _store_preview(user_id=user_id, result=result, max_bytes=max_bytes)
+    return preview_id, result
+
+
+def store_url_preview(
+    *,
+    user_id: str,
+    url: str,
+    delimiter: str,
+    has_header: bool,
+    archive_member: str | None,
+    source_sha256: str,
+    frame: Any,
+) -> str:
+    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    estimated_bytes = int(frame.memory_usage(index=True, deep=True).sum())
+    if estimated_bytes > max_bytes:
+        raise UCIImportTooLarge
+    result = URLImportPreview(
+        url=url,
+        delimiter=delimiter,
+        has_header=has_header,
+        archive_member=archive_member,
+        source_sha256=source_sha256,
+        frame=frame,
+    )
+    return _store_preview(user_id=user_id, result=result, max_bytes=max_bytes)
+
+
+def consume_url_preview(
+    *,
+    user_id: str,
+    preview_id: str,
+    url: str,
+    delimiter: str,
+    has_header: bool,
+    archive_member: str | None,
+) -> URLImportPreview:
+    def validate(result: Any) -> None:
+        if not isinstance(result, URLImportPreview) or (
+            result.url != url
+            or result.delimiter != delimiter
+            or result.has_header != has_header
+            or result.archive_member != archive_member
+        ):
+            raise URLPreviewNotFound
+
+    return _consume_preview(
+        user_id=user_id,
+        preview_id=preview_id,
+        validate=validate,
+    )
+
+
+def consume_uci_preview(
+    *,
+    user_id: str,
+    preview_id: str,
+    target_column: str | None,
+) -> UCIImportResult:
+    def validate(result: Any) -> None:
+        if not isinstance(result, UCIImportResult):
+            raise UCIPreviewNotFound
+        if target_column and target_column not in result.frame.columns:
+            raise UCIPreviewInvalidTarget
+
+    return _consume_preview(
+        user_id=user_id,
+        preview_id=preview_id,
+        validate=validate,
+    )
+
+
+class URLPreviewNotFound(Exception):
+    pass
+
+
+def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
+    directory = _preview_directory()
+    _remove_expired(directory)
+    current_entries = list(directory.glob("*.pkl"))
+    current_size = sum(
+        entry.stat().st_size
+        for entry in current_entries
+        if not entry.is_symlink() and entry.is_file()
+    )
+    if len(current_entries) >= UCI_PREVIEW_MAX_ENTRIES:
+        raise UCIImportTooLarge
+
+    preview_id = uuid.uuid4().hex
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=directory,
+            prefix=".uci-preview-",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            pickle.dump(
+                (user_id, time.time() + UCI_PREVIEW_TTL_SECONDS, result),
+                temporary,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            if current_size + temporary.tell() > max_bytes:
+                raise UCIImportTooLarge
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, directory / f"{preview_id}.pkl")
+    except Exception:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+    return preview_id
+
+
+def _consume_preview(
+    *,
+    user_id: str,
+    preview_id: str,
+    validate: Callable[[Any], None],
+) -> Any:
+    if len(preview_id) != 32 or any(
+        character not in "0123456789abcdef" for character in preview_id
+    ):
+        raise UCIPreviewNotFound
+    directory = _preview_directory()
+    path = directory / f"{preview_id}.pkl"
+    if path.is_symlink() or not path.is_file():
+        raise UCIPreviewNotFound
+    claimed_path = directory / f".{preview_id}.{uuid.uuid4().hex}.consuming"
+    try:
+        os.replace(path, claimed_path)
+    except OSError as exc:
+        raise UCIPreviewNotFound from exc
+    try:
+        with claimed_path.open("rb") as source:
+            stored_user_id, expires_at, result = pickle.load(source)
+    except (OSError, EOFError, pickle.PickleError, ValueError, TypeError) as exc:
+        claimed_path.unlink(missing_ok=True)
+        raise UCIPreviewNotFound from exc
+    if expires_at <= time.time():
+        claimed_path.unlink(missing_ok=True)
+        raise UCIPreviewNotFound
+    if stored_user_id != user_id:
+        os.replace(claimed_path, path)
+        raise UCIPreviewNotFound
+    try:
+        validate(result)
+    except Exception:
+        os.replace(claimed_path, path)
+        raise
+    claimed_path.unlink(missing_ok=True)
+    return result
+
+
+def _preview_directory() -> Path:
+    storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
+    directory = Path(settings.STORAGE_DIR) / _PREVIEW_DIRECTORY_NAME
+    if directory.is_symlink():
+        raise UCIPreviewNotFound
+    directory.mkdir(parents=True, exist_ok=True)
+    resolved = directory.resolve(strict=True)
+    try:
+        resolved.relative_to(storage_root)
+    except ValueError as exc:
+        raise UCIPreviewNotFound from exc
+    return resolved
+
+
+def _remove_expired(directory: Path) -> None:
+    for path in directory.glob("*.pkl"):
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            if time.time() - path.stat().st_mtime > UCI_PREVIEW_TTL_SECONDS:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+__all__ = [
+    "URLImportPreview",
+    "URLPreviewNotFound",
+    "UCIDatasetUnsupported",
+    "UCIImportTooLarge",
+    "UCIPreviewInvalidTarget",
+    "UCIPreviewNotFound",
+    "consume_url_preview",
+    "consume_uci_preview",
+    "preview_uci_dataset",
+    "store_url_preview",
+]
