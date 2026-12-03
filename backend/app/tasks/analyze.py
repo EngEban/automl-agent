@@ -18,6 +18,8 @@ from app.core.trainer import TrainingCancelled, train_and_evaluate
 from app.db import crud
 from app.db.models import AnalysisRun, Artifact
 from app.db.session import SessionLocal
+from app.schemas.reports import ReportMode
+from app.services.report_training_state import save_report_training_state
 from app.services.session_service import persist_legacy_analysis_dataset
 from app.services.run_lease import RunExecutionLease
 from app.services.run_service import (
@@ -267,7 +269,12 @@ def _cleanup_cancelled_outputs(
             raise
 
 
-def _record_legacy_artifact(task_id: str, artifact_type: str, file_path: Path) -> None:
+def _record_legacy_artifact(
+    task_id: str,
+    artifact_type: str,
+    file_path: Path,
+    metadata: dict | None = None,
+) -> None:
     """Persist a generated artifact against the run's owned session."""
     allowed_root = settings.MODEL_DIR if artifact_type == "model" else settings.REPORT_DIR
     try:
@@ -299,7 +306,7 @@ def _record_legacy_artifact(task_id: str, artifact_type: str, file_path: Path) -
                         session_id=session.id,
                         artifact_type=artifact_type,
                         file_path=str(resolved),
-                        meta={"legacy_analysis": True},
+                        meta={"legacy_analysis": True, **(metadata or {})},
                     )
                 )
                 db.commit()
@@ -321,6 +328,7 @@ def analyze_dataset(
     source_type: str,
     source: str,
     target_column: str | None = None,
+    report_mode: ReportMode = "standard",
 ) -> dict:
     """Run the legacy full-dataset analysis pipeline.
 
@@ -441,6 +449,61 @@ def analyze_dataset(
         _update_legacy_progress(task_id, "eda", 75)
         eda = TabularWorkflow().run_eda(df, target, task_type=task_type)
         eda["figures"]["model_comparison"] = training["comparison_chart"]
+        report_loading_metadata = (
+            dict(df.attrs.get("loading_metadata", {}))
+            if isinstance(df.attrs.get("loading_metadata"), dict)
+            else {}
+        )
+        save_report_training_state(
+            session_id,
+            run_id,
+            {
+                "results": training.get("results", []),
+                "best_model": training.get("best_model_name"),
+                "best_score": training.get("best_score"),
+                "metric": training.get("metric"),
+                "metric_names": training.get("metric_names", []),
+                "cv_selection_score": training.get(
+                    "cv_selection_score", training.get("best_score")
+                ),
+                "selection_metric": training.get(
+                    "selection_metric", training.get("metric")
+                ),
+                "evaluation": training.get("evaluation"),
+                "final_test_metrics": training.get("final_test_metrics"),
+                "preprocessing_operations": training.get(
+                    "preprocessing_operations", []
+                ),
+                "feature_selection": training.get("feature_selection", {}),
+                "memory_summary": memory_summary,
+                "training_failures": training.get("failures", []),
+                "training_controls": training.get("training_controls", {}),
+                "preprocessing_config": training.get(
+                    "preprocessing_config", prepared.preprocessing_config
+                ),
+                "loading_metadata": report_loading_metadata,
+                "tuning_params": training.get("tuning_params", {}),
+                "task_type": task_type,
+                "target_column": target,
+                "report_figures": {
+                    **(
+                        {"model_comparison": training["comparison_chart"]}
+                        if training.get("comparison_chart")
+                        else {}
+                    ),
+                    **(
+                        {"feature_importance": training["importance_chart"]}
+                        if training.get("importance_chart")
+                        else {}
+                    ),
+                    **(
+                        training["extra_charts"]
+                        if isinstance(training.get("extra_charts"), dict)
+                        else {}
+                    ),
+                },
+            },
+        )
 
         _check_legacy_cancellation(run_id)
         self.update_state(
@@ -479,6 +542,7 @@ def analyze_dataset(
         report_result = generate_report_safely(
             report_id=task_id,
             analysis_id=task_id,
+            report_mode=report_mode,
             session_id=session_id,
             expected_user_id=owner_id,
             run_id=run_id,
@@ -520,7 +584,21 @@ def analyze_dataset(
             }
 
         for report_artifact in valid_report_paths:
-            _record_legacy_artifact(task_id, "report", report_artifact)
+            _record_legacy_artifact(
+                task_id,
+                "report",
+                report_artifact,
+                metadata={
+                    "format": report_artifact.suffix.removeprefix("."),
+                    "pdf_available": report_artifact.suffix.casefold() == ".pdf",
+                    "report_mode": report_result.get("report_mode", report_mode),
+                    "generator": report_result.get("generator"),
+                    "generation_status": report_status,
+                    "report_type": report_result.get("report_type"),
+                    "run_id": run_id,
+                    "generated_at": report_result.get("generated_at"),
+                },
+            )
 
         if not lease.renew_once():
             raise RuntimeError("The run execution lease was lost.")

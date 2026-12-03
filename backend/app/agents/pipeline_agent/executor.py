@@ -4,8 +4,10 @@ All results are JSON-serialisable dicts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ from app.core.model_selector import (
     is_categorical_target_schema,
     validate_target_column,
 )
+from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.agents.pipeline_agent.tools import ToolValidationError, validate_tool_arguments
 from app.agents.report_agent.service import generate_report_safely
 from app.db.crud import (
@@ -35,6 +38,7 @@ from app.db.crud import (
 )
 from app.db.session import SessionLocal
 from app.services.notification_service import send_completion_email
+from app.services.report_training_state import load_report_training_state, save_report_training_state
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.provider_runtime import ProviderRuntimeError
 from app.workflows.tabular_workflow import TabularWorkflow
@@ -44,6 +48,10 @@ logger = logging.getLogger(__name__)
 
 class OperationCancelled(RuntimeError):
     """A run cancellation was observed before starting another pipeline stage."""
+
+
+class ReportPrerequisiteError(ValueError):
+    """Raised when a requested report lacks the saved inputs it requires."""
 
 
 def _check_run_cancellation(run_id: str | None) -> None:
@@ -543,7 +551,22 @@ def _tool_train_models(
     )
     state["loading_metadata"] = loading_metadata
     state["tuning_params"] = training.get("tuning_params", {})
+    state["run_id"] = run_id
+    state["training_completed"] = bool(training.get("results"))
+    report_figures = {}
+    if training.get("comparison_chart"):
+        report_figures["model_comparison"] = training["comparison_chart"]
+    if training.get("importance_chart"):
+        report_figures["feature_importance"] = training["importance_chart"]
+    if isinstance(training.get("extra_charts"), dict):
+        report_figures.update(training["extra_charts"])
     _save_state(session_id, state)
+    if run_id:
+        save_report_training_state(
+            session_id,
+            run_id,
+            {**state, "report_figures": report_figures},
+        )
 
     if training.get("comparison_chart"):
         (session_dir / "training_chart.json").write_text(json.dumps(training["comparison_chart"], ensure_ascii=False), encoding="utf-8")
@@ -697,12 +720,15 @@ def _tool_generate_report(
     db: DBSession,
     run_id: str | None = None,
     user_id: str | None = None,
+    allow_eda_only: bool = False,
 ) -> dict:
     _check_run_cancellation(run_id)
+    report_mode = "standard"
     session = get_session(db, session_id)
     if session is None or (user_id is not None and str(session.user_id) != str(user_id)):
         raise PermissionError("Session is not available to its authenticated owner.")
     owner_id = str(session.user_id)
+    emit_report_events = False
     if run_id:
         run = get_run(db, run_id)
         if (
@@ -712,24 +738,47 @@ def _tool_generate_report(
             or (user_id is not None and str(run.requested_by) != str(user_id))
         ):
             raise PermissionError("Analysis run is not available to its session owner.")
+        emit_report_events = run.status in ACTIVE_RUN_STATUSES
     session_dir = _session_dir(session_id)
-    state = _load_state(session_id)
-    if not state.get("results"):
-        raise ValueError("Train models before generating the report.")
+    state = {} if allow_eda_only else _load_state(session_id)
+    if run_id:
+        run_state = load_report_training_state(session_id, run_id)
+        if run_state is not None:
+            state = run_state
+        elif state.get("run_id") == run_id and state.get("results"):
+            pass
+        elif not state.get("run_id") and state.get("results"):
+            latest_run = get_latest_run_for_session(db, session_id)
+            if latest_run is None or str(latest_run.id) != str(run_id):
+                state = {}
+        else:
+            state = {}
+        if not state.get("results") and report_mode == "ai":
+            raise ReportPrerequisiteError(
+                "Saved training results for this run are unavailable. Run analysis again before generating this report."
+            )
+    elif report_mode == "ai" and not state.get("results"):
+        raise ReportPrerequisiteError(
+            "AI-Enhanced Reports require completed model training results."
+        )
 
     figures = {}
     figures_path = session_dir / "eda_figures.json"
     if figures_path.exists():
         figures = json.loads(figures_path.read_text(encoding="utf-8"))
-    chart_path = session_dir / "training_chart.json"
-    if chart_path.exists():
-        figures["model_comparison"] = json.loads(chart_path.read_text(encoding="utf-8"))
-    importance_chart_path = session_dir / "importance_chart.json"
-    if importance_chart_path.exists():
-        figures["feature_importance"] = json.loads(importance_chart_path.read_text(encoding="utf-8"))
-    extra_charts_path = session_dir / "extra_charts.json"
-    if extra_charts_path.exists():
-        figures.update(json.loads(extra_charts_path.read_text(encoding="utf-8")))
+    if isinstance(state.get("report_figures"), dict):
+        figures.update(state["report_figures"])
+    elif state.get("results"):
+        for chart_name, filename in (
+            ("model_comparison", "training_chart.json"),
+            ("feature_importance", "importance_chart.json"),
+        ):
+            chart_path = session_dir / filename
+            if chart_path.exists():
+                figures[chart_name] = json.loads(chart_path.read_text(encoding="utf-8"))
+        extra_charts_path = session_dir / "extra_charts.json"
+        if extra_charts_path.exists():
+            figures.update(json.loads(extra_charts_path.read_text(encoding="utf-8")))
 
     df = _load_raw(db, session_id)
     data_desc = describe(df)
@@ -755,10 +804,13 @@ def _tool_generate_report(
             operations.append({"type": operation.op_type, "details": operation.details})
 
     training_payload = {
-        "results": state["results"], "best_model_name": state["best_model"],
-        "best_score": state["best_score"], "metric": state["metric"], "metric_names": state["metric_names"],
-        "cv_selection_score": state.get("cv_selection_score", state["best_score"]),
-        "selection_metric": state.get("selection_metric", state["metric"]),
+        "results": state.get("results", []),
+        "best_model_name": state.get("best_model"),
+        "best_score": state.get("best_score"),
+        "metric": state.get("metric"),
+        "metric_names": state.get("metric_names", []),
+        "cv_selection_score": state.get("cv_selection_score", state.get("best_score")),
+        "selection_metric": state.get("selection_metric", state.get("metric")),
         "evaluation": state.get("evaluation"),
         "final_test_metrics": state.get("final_test_metrics"),
         "preprocessing_operations": state.get("preprocessing_operations", []),
@@ -771,11 +823,6 @@ def _tool_generate_report(
         "preprocessing_config": state.get("preprocessing_config", {}),
     }
 
-    try:
-        latest_run = get_latest_run_for_session(db, session_id)
-    except Exception as exc:
-        logger.warning("Optional AnalysisRun report facts unavailable (error_type=%s)", type(exc).__name__)
-        latest_run = None
     experiment_info = {}
     registry_info = {}
     try:
@@ -795,7 +842,7 @@ def _tool_generate_report(
     except Exception as exc:
         logger.warning("Optional Model Registry report facts unavailable (error_type=%s)", type(exc).__name__)
 
-    if run_id:
+    if run_id and emit_report_events:
         emit_event(
             db,
             run_id,
@@ -807,15 +854,17 @@ def _tool_generate_report(
     db.close()
     report_result = generate_report_safely(
         report_id=session_id,
-        analysis_id=run_id or getattr(latest_run, "id", None) or session_id,
+        storage_id=uuid.uuid4().hex,
+        analysis_id=run_id or session_id,
+        report_mode=report_mode,
         report_type=str(args.get("report_type", "machine_learning_analysis")),
         language=str(args.get("language", "English")),
         data=data_desc,
         eda=eda_summary,
         operations=operations,
         training=training_payload,
-        task_type=state.get("task_type", "classification"),
-        target_column=state.get("target_column", ""),
+        task_type=state.get("task_type") or getattr(session, "task_type", None) or "unknown",
+        target_column=state.get("target_column") or getattr(session, "target_column", None) or "",
         experiment=experiment_info,
         model_registry=registry_info,
         session_id=session_id,
@@ -849,7 +898,7 @@ def _tool_generate_report(
 
     if report_status in {"success", "html_only"} and report_artifact_exists:
         try:
-            create_artifact(
+            artifact = create_artifact(
                 db,
                 session_id=session_id,
                 artifact_type="report",
@@ -861,12 +910,17 @@ def _tool_generate_report(
                     "model": report_result.get("model"),
                     "report_type": report_result.get("report_type"),
                     "language": report_result.get("language"),
+                    "report_mode": report_result.get("report_mode", report_mode),
+                    "generator": report_result.get("generator"),
                     "generation_status": report_status,
                     "validation_status": report_result.get("validation_status"),
+                    "generated_at": report_result.get("generated_at"),
+                    "run_id": run_id,
                     "html_path": html_path,
                     "metadata_path": report_result.get("metadata_path"),
                 },
             )
+            report_result["artifact_id"] = getattr(artifact, "id", None)
         except Exception as exc:
             logger.warning("Generated report artifact could not be registered (error_type=%s)", type(exc).__name__)
             report_result = {
@@ -883,7 +937,7 @@ def _tool_generate_report(
     else:
         report_result["artifact_registered"] = False
 
-    if run_id:
+    if run_id and emit_report_events:
         report_completed = (
             report_result.get("status") in {"success", "html_only"}
             and report_result.get("artifact_registered") is True
@@ -911,13 +965,33 @@ def _tool_generate_report(
         if not dataset_filename or dataset_filename in {".", ".."}:
             dataset_filename = Path(str(session.source_path or "")).name
 
+        run_key = hashlib.sha256(
+            (run_id or uuid.uuid4().hex).encode("utf-8")
+        ).hexdigest()
+        notebook_dir = session_dir / "training_runs" / run_key
         notebook_path = generate_notebook(
-            session_id=session_id, dataset_filename=dataset_filename,
-            target_column=state.get("target_column", ""), task_type=state.get("task_type", "classification"),
-            best_model_name=state.get("best_model", ""), tuning_params=state.get("tuning_params"),
+            session_id=session_id,
+            dataset_filename=dataset_filename,
+            target_column=state.get("target_column", ""),
+            task_type=state.get("task_type", "classification"),
+            best_model_name=state.get("best_model", ""),
+            tuning_params=state.get("tuning_params"),
             feature_selection=state.get("feature_selection", {"enabled": False}),
+            dataset_name=str(session.name or ""),
+            output_dir=notebook_dir,
         )
-        create_artifact(db, session_id=session_id, artifact_type="notebook", file_path=str(notebook_path), meta={})
+        if not notebook_path.is_file():
+            logger.warning("Generated notebook file is missing (session_id=%s)", session_id)
+            notebook_path = None
+
+        if notebook_path is not None:
+            create_artifact(
+                db,
+                session_id=session_id,
+                artifact_type="notebook",
+                file_path=str(notebook_path),
+                meta={"run_id": run_id},
+            )
 
     if (
         report_status in {"success", "html_only"}
@@ -1250,6 +1324,7 @@ def _tool_rerun_pipeline(
         {
             "report_type": args.get("report_type", "machine_learning_analysis"),
             "language": args.get("language", "English"),
+            "report_mode": "standard",
         },
         db,
         run_id=run_id,

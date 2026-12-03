@@ -14,6 +14,10 @@ from app.agents.report_agent import agent as report_model
 from app.agents.report_agent.facts_builder import ReportFactsError, build_report_facts
 from app.agents.report_agent.html_renderer import render_html, render_pdf
 from app.agents.report_agent.prompts import PLAN_USER, REPORT_SYSTEM, REVISE_USER, WRITE_USER
+from app.agents.report_agent.references import (
+    assign_document_evidence_refs,
+    assign_outline_evidence_refs,
+)
 from app.agents.report_agent.state import ReportAgentState
 from app.agents.report_agent.schemas import (
     REPORT_SECTIONS,
@@ -114,6 +118,7 @@ def plan_report(
                 response_schema=ReportOutline,
                 provider=provider,
             )
+            outline = assign_outline_evidence_refs(outline, facts)
             checked = validate_outline(outline, facts)
             if checked.valid:
                 return {"outline": outline.model_dump(mode="json"), "status": "writing"}
@@ -168,6 +173,7 @@ def _write_document(
         response_schema=ReportDocument,
         provider=provider,
     )
+    document = assign_document_evidence_refs(document, facts)
     return {"document": document.model_dump(mode="json"), "status": "validating_report"}
 
 
@@ -246,7 +252,7 @@ def route_after_revision(state: ReportAgentState) -> str:
 def render_report_html(state: ReportAgentState) -> dict[str, Any]:
     try:
         path = render_html(
-            state["report_id"],
+            state.get("storage_id") or state["report_id"],
             ReportDocument.model_validate(state["document"]),
             ReportFacts.model_validate(state["facts"]),
             state.get("chart_paths", {}),
@@ -267,7 +273,10 @@ def route_after_html(state: ReportAgentState) -> str:
 
 def render_report_pdf(state: ReportAgentState) -> dict[str, Any]:
     try:
-        result = render_pdf(state["report_id"], Path(state["html_path"]))
+        result = render_pdf(
+            state.get("storage_id") or state["report_id"],
+            Path(state["html_path"]),
+        )
     except Exception as exc:
         logger.warning("Report PDF rendering failed (error_type=%s)", type(exc).__name__)
         result = {"status": "unavailable", "path": None, "reason": "browser_render_failed"}
@@ -287,12 +296,17 @@ def render_report_pdf(state: ReportAgentState) -> dict[str, Any]:
 
 def save_report(state: ReportAgentState) -> dict[str, Any]:
     report_id = state.get("report_id", "")
-    metadata_path = settings.REPORT_DIR / f"{report_id}.report.json"
+    storage_id = state.get("storage_id") or report_id
+    metadata_path = settings.REPORT_DIR / f"{storage_id}.report.json"
+    generated_at = datetime.now(timezone.utc).isoformat()
     metadata = {
         "report_id": report_id,
         "analysis_id": state.get("analysis_id"),
+        "run_id": state.get("run_id"),
         "report_type": state.get("report_type"),
         "language": state.get("language"),
+        "report_mode": state.get("report_mode", "ai"),
+        "generator": "report_agent",
         "provider": state.get("provider_id") or "unconfigured",
         "model": state.get("model_identifier"),
         "generation_status": state.get("status", "failed"),
@@ -304,12 +318,17 @@ def save_report(state: ReportAgentState) -> dict[str, Any]:
         "error_code": state.get("error_code") or None,
         "message": state.get("message") or None,
         "validation_errors": state.get("validation_errors", []),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": generated_at,
     }
     try:
         metadata_path.parent.mkdir(parents=True, exist_ok=True)
         metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-        return {"metadata_path": str(metadata_path)}
+        return {
+            "metadata_path": str(metadata_path),
+            "report_mode": state.get("report_mode", "ai"),
+            "generator": "report_agent",
+            "generated_at": generated_at,
+        }
     except OSError as exc:
         logger.warning("Report metadata could not be saved (error_type=%s)", type(exc).__name__)
         return {"metadata_path": "", "metadata_save_error": True}

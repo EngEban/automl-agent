@@ -20,10 +20,17 @@ from app.agents.report_agent.graph import MAX_REPORT_REVISIONS, build_report_gra
 from app.agents.report_agent.html_renderer import render_html, render_pdf, stage_figures
 from app.agents.report_agent.schemas import (
     OutlineSection,
+    REPORT_SECTIONS,
     ReportDocument,
     ReportFacts,
     ReportOutline,
     ReportSection,
+)
+from app.agents.report_agent.references import (
+    SECTION_EVIDENCE,
+    assign_document_evidence_refs,
+    assign_outline_evidence_refs,
+    evidence_refs_for_section,
 )
 from app.agents.report_agent.service import generate_report, generate_report_safely
 from app.agents.report_agent import service as report_service
@@ -198,6 +205,7 @@ def _invoke_service(tmp_path, monkeypatch, *, invalid_documents: int = 0):
     return generate_report(
         report_id="report-1",
         analysis_id="run-1",
+        report_mode="ai",
         report_type="model_comparison",
         language="English",
         **args,
@@ -305,7 +313,7 @@ def test_invalid_essential_facts_stop_before_model_invocation(tmp_path, monkeypa
     args["training"]["results"] = []
 
     result = generate_report(
-        report_id="report-invalid", analysis_id="run-1", **args
+        report_id="report-invalid", analysis_id="run-1", report_mode="ai", **args
     )
 
     assert result["status"] == "failed"
@@ -328,6 +336,120 @@ def test_outline_requires_report_type_sections_and_valid_fact_references():
     assert result.valid is False
     assert any("required sections" in error for error in result.errors)
     assert any("references facts" in error for error in result.errors)
+
+
+def test_backend_reference_mapping_covers_every_supported_report_section():
+    facts = _facts()
+    supported_sections = {
+        key
+        for report in REPORT_SECTIONS.values()
+        for key in report["required"] + report["optional"]
+    }
+
+    assert set(SECTION_EVIDENCE) == supported_sections
+    for section_key in supported_sections:
+        refs = evidence_refs_for_section(section_key, facts)
+        assert refs
+        assert set(refs) <= set(facts.evidence)
+
+
+def test_optional_evidence_is_filtered_without_dropping_section_references():
+    args = _analysis_inputs()
+    args["data"]["loading_metadata"].pop("original_row_count")
+    facts = _facts(**args)
+
+    dataset_refs = evidence_refs_for_section("dataset", facts)
+    comparison_refs = evidence_refs_for_section("model_comparison", facts)
+
+    assert "dataset.source_rows" not in facts.evidence
+    assert "registry.model" not in facts.evidence
+    assert "dataset.source_rows" not in dataset_refs
+    assert "registry.model" not in comparison_refs
+    assert dataset_refs
+    assert comparison_refs
+    assert set(dataset_refs + comparison_refs) <= set(facts.evidence)
+
+
+def test_graph_replaces_invalid_model_references_in_outline_and_document(monkeypatch):
+    from app.agents.report_agent import graph as report_graph
+
+    facts = _facts()
+    invalid_refs = [
+        "model_registry.model",
+        "training.selection_metric",
+        "holdout.metrics",
+        "holdout.test_size",
+        "dataset.missing_values",
+    ]
+    outline_payload = _outline(facts).model_dump(mode="python")
+    for section in outline_payload["sections"]:
+        section["fact_refs"] = invalid_refs
+    generated_outline = ReportOutline.model_validate(outline_payload)
+
+    document_payload = _document().model_dump(mode="python")
+    for section in document_payload["sections"]:
+        section["evidence_refs"] = invalid_refs
+    generated_document = ReportDocument.model_validate(document_payload)
+
+    def invoke_structured(*, response_schema, **_kwargs):
+        return (
+            generated_outline
+            if response_schema is ReportOutline
+            else generated_document
+        )
+
+    monkeypatch.setattr(report_model, "invoke_structured", invoke_structured)
+    state = {"facts": facts.model_dump(mode="json")}
+
+    planned = report_graph.plan_report(state)
+    assert planned["status"] == "writing"
+    outline = ReportOutline.model_validate(planned["outline"])
+    assert validate_outline(outline, facts).valid
+    assert all(
+        set(section.fact_refs) <= set(facts.evidence)
+        and not set(section.fact_refs).intersection(invalid_refs)
+        for section in outline.sections
+    )
+
+    written = report_graph.write_report({**state, **planned})
+    assert written["status"] == "validating_report"
+    document = ReportDocument.model_validate(written["document"])
+    assert validate_document(document, facts, outline).valid
+    assert all(
+        set(section.evidence_refs) <= set(facts.evidence)
+        and not set(section.evidence_refs).intersection(invalid_refs)
+        for section in document.sections
+    )
+
+
+def test_reference_assignment_preserves_strict_models_and_uses_empty_placeholders():
+    facts = _facts()
+    outline = ReportOutline.model_validate({
+        **_outline(facts).model_dump(mode="python"),
+        "sections": [
+            {
+                **section.model_dump(mode="python"),
+                "fact_refs": [],
+            }
+            for section in _outline(facts).sections
+        ],
+    })
+    document = ReportDocument.model_validate({
+        **_document().model_dump(mode="python"),
+        "sections": [
+            {
+                **section.model_dump(mode="python"),
+                "evidence_refs": [],
+            }
+            for section in _document().sections
+        ],
+    })
+
+    assigned_outline = assign_outline_evidence_refs(outline, facts)
+    assigned_document = assign_document_evidence_refs(document, facts)
+
+    assert validate_outline(assigned_outline, facts).valid
+    assert validate_document(assigned_document, facts, assigned_outline).valid
 
 
 def test_numeric_claims_and_unavailable_methods_are_rejected():
@@ -371,7 +493,7 @@ def test_graph_runs_outline_write_validation_html_and_pdf_with_mocked_model(tmp_
     args = _analysis_inputs()
     result = generate_report(
         report_id="report-valid", analysis_id="run-valid",
-        report_type="model_comparison", language="French", **args,
+        report_mode="ai", report_type="model_comparison", language="French", **args,
     )
 
     assert calls == {"outline": 1, "document": 1}
@@ -400,7 +522,7 @@ def test_graph_revises_at_most_twice_then_returns_controlled_failure(tmp_path, m
     args = _analysis_inputs()
     result = generate_report(
         report_id="report-retries", analysis_id="run-1",
-        report_type="model_comparison", **args,
+        report_mode="ai", report_type="model_comparison", **args,
     )
 
     assert calls["document"] == MAX_REPORT_REVISIONS + 1
@@ -645,7 +767,8 @@ def test_missing_report_assignment_is_lazy_and_application_import_still_succeeds
     args = _analysis_inputs()
 
     result = generate_report(
-        report_id="no-key", analysis_id="run-1", report_type="model_comparison", **args
+        report_id="no-key", analysis_id="run-1", report_mode="ai",
+        report_type="model_comparison", **args
     )
 
     assert result["status"] == "failed"
@@ -690,7 +813,7 @@ def test_selected_provider_receives_strict_schema_and_pydantic_validates_respons
     assert "tools" not in captured
 
 
-def test_disabled_agent_uses_legacy_pdf_and_marks_generator(tmp_path, monkeypatch):
+def test_standard_mode_works_when_agent_is_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", False)
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
 
@@ -703,13 +826,182 @@ def test_disabled_agent_uses_legacy_pdf_and_marks_generator(tmp_path, monkeypatc
     monkeypatch.setattr(legacy, "generate_report", fake_legacy)
     args = _analysis_inputs()
 
-    result = generate_report(report_id="legacy-report", **args)
+    result = generate_report(report_id="standard-report", report_mode="standard", **args)
 
     assert result["status"] == "success"
-    assert result["provider"] == "legacy"
+    assert result["provider"] is None
+    assert result["report_mode"] == "standard"
+    assert result["generator"] == "standard_report_generator"
     assert result["pdf_status"] == "success"
     metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
-    assert metadata["provider"] == "legacy"
+    assert metadata["provider"] is None
+    assert metadata["report_mode"] == "standard"
+
+
+def test_standard_mode_never_resolves_provider_when_agent_is_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    legacy = importlib.import_module("app.core.report_generator")
+    captured = {}
+
+    def fake_standard(**kwargs):
+        captured.update(kwargs)
+        path = tmp_path / f"{kwargs['task_id']}.pdf"
+        path.write_bytes(b"%PDF-standard")
+        return path
+
+    monkeypatch.setattr(legacy, "generate_report", fake_standard)
+    monkeypatch.setattr(
+        report_service,
+        "_resolve_report_provider",
+        Mock(side_effect=AssertionError("Standard mode must not resolve an AI provider.")),
+    )
+    args = _analysis_inputs()
+    args["training"] = {}
+    args["task_type"] = "unknown"
+
+    result = generate_report(
+        report_id="no-provider", report_mode="standard", **args
+    )
+
+    assert result["status"] == "success"
+    assert result["report_mode"] == "standard"
+    assert result["generator"] == "standard_report_generator"
+    assert captured["training"] == {}
+
+
+def test_same_session_reports_use_unique_storage_ids_without_changing_report_identity(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    legacy = importlib.import_module("app.core.report_generator")
+    generated_task_ids = []
+
+    def fake_standard(**kwargs):
+        task_id = kwargs["task_id"]
+        generated_task_ids.append(task_id)
+        path = tmp_path / f"{task_id}.pdf"
+        path.write_bytes(b"%PDF-unique")
+        return path
+
+    monkeypatch.setattr(legacy, "generate_report", fake_standard)
+    args = _analysis_inputs()
+    first = generate_report(
+        report_id="same-session",
+        storage_id="report-storage-run-one",
+        analysis_id="run-one",
+        report_mode="standard",
+        **args,
+    )
+    second = generate_report(
+        report_id="same-session",
+        storage_id="report-storage-run-two",
+        analysis_id="run-two",
+        report_mode="standard",
+        **args,
+    )
+
+    assert generated_task_ids == ["report-storage-run-one", "report-storage-run-two"]
+    assert first["pdf_path"] != second["pdf_path"]
+    assert Path(first["pdf_path"]).is_file() and Path(second["pdf_path"]).is_file()
+    assert first["metadata_path"] != second["metadata_path"]
+    assert json.loads(Path(first["metadata_path"]).read_text())["report_id"] == "same-session"
+    assert json.loads(Path(second["metadata_path"]).read_text())["report_id"] == "same-session"
+
+
+def test_standard_mode_returns_failure_when_pdf_generation_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    legacy = importlib.import_module("app.core.report_generator")
+    monkeypatch.setattr(
+        legacy,
+        "generate_report",
+        Mock(side_effect=NotImplementedError("subprocess loop unavailable")),
+    )
+
+    result = generate_report(
+        report_id="standard-render-failure", report_mode="standard", **_analysis_inputs()
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_code"] == "standard_report_failed"
+    assert result["pdf_status"] == "failed"
+    assert result["pdf_path"] is None
+    metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+    assert metadata["generation_status"] == "failed"
+    assert metadata["pdf_path"] is None
+
+
+@pytest.mark.parametrize("pdf_bytes", [b"", b"not a PDF"])
+def test_standard_mode_rejects_empty_or_invalid_pdf(tmp_path, monkeypatch, pdf_bytes):
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    legacy = importlib.import_module("app.core.report_generator")
+
+    def fake_legacy(**kwargs):
+        path = tmp_path / f"{kwargs['task_id']}.pdf"
+        path.write_bytes(pdf_bytes)
+        return path
+
+    monkeypatch.setattr(legacy, "generate_report", fake_legacy)
+
+    result = generate_report(
+        report_id="standard-invalid-pdf", report_mode="standard", **_analysis_inputs()
+    )
+
+    assert result["status"] == "failed"
+    assert result["pdf_status"] == "failed"
+    assert result["pdf_path"] is None
+
+
+def test_standard_generator_renders_eda_report_without_training(tmp_path, monkeypatch):
+    generator = importlib.import_module("app.core.report_generator")
+    rendered = {}
+
+    def render_pdf(html, path):
+        rendered["html"] = html
+        Path(path).write_bytes(b"%PDF-EDA-only")
+
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(generator, "_render_pdf_in_worker", render_pdf)
+
+    path = generator.generate_report(
+        task_id="eda-only",
+        data={
+            "n_rows": 3,
+            "n_columns": 2,
+            "columns": ["feature", "target"],
+            "missing_total": 0,
+            "duplicate_rows": 0,
+        },
+        eda={},
+        operations=[],
+        training={},
+        task_type="unknown",
+        target_column="",
+    )
+
+    assert path.is_file()
+    assert path.read_bytes().startswith(b"%PDF-")
+    assert "N/A" in rendered["html"]
+    assert "No cross-validation comparison results were supplied" in rendered["html"]
+
+
+def test_ai_mode_does_not_fall_back_to_standard_when_agent_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORT_AGENT_ENABLED", False)
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    legacy = importlib.import_module("app.core.report_generator")
+    monkeypatch.setattr(
+        legacy,
+        "generate_report",
+        Mock(side_effect=AssertionError("AI failure must not trigger standard generation.")),
+    )
+
+    result = generate_report(
+        report_id="ai-disabled", report_mode="ai", **_analysis_inputs()
+    )
+
+    assert result["status"] == "failed"
+    assert result["report_mode"] == "ai"
+    assert result["error_code"] == "report_agent_disabled"
 
 
 def test_unexpected_report_failure_is_separate_from_analysis_result(monkeypatch):

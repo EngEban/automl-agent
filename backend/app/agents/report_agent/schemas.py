@@ -119,7 +119,7 @@ class OutlineSection(StrictModel):
     key: StrictStr = Field(min_length=1, max_length=48)
     title: StrictStr = Field(min_length=1, max_length=120)
     purpose: StrictStr = Field(min_length=1, max_length=500)
-    fact_refs: list[StrictStr] = Field(min_length=1, max_length=12)
+    fact_refs: list[StrictStr] = Field(max_length=12)
 
 
 class ReportOutline(StrictModel):
@@ -132,7 +132,7 @@ class ReportSection(StrictModel):
     title: StrictStr = Field(min_length=1, max_length=120)
     paragraphs: list[StrictStr] = Field(default_factory=list, max_length=12)
     bullets: list[StrictStr] = Field(default_factory=list, max_length=16)
-    evidence_refs: list[StrictStr] = Field(min_length=1, max_length=12)
+    evidence_refs: list[StrictStr] = Field(max_length=12)
 
 
 class ReportDocument(StrictModel):

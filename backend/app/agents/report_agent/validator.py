@@ -158,6 +158,8 @@ def validate_outline(value: Any, facts_value: Any) -> ValidationResult:
     if facts.limitations and "limitations" not in keys:
         errors.append("The outline must include recorded limitations and warnings.")
     known_refs = set(facts.evidence)
+    if any(not section.fact_refs for section in outline.sections):
+        errors.append("The outline contains a section with no supporting fact references.")
     if any(ref not in known_refs for section in outline.sections for ref in section.fact_refs):
         invalid_refs = set(ref for section in outline.sections for ref in section.fact_refs if ref not in known_refs)
         errors.append(f"The outline references facts that were not supplied by the analysis. Invalid refs: {invalid_refs}")

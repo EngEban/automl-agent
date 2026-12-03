@@ -10,6 +10,7 @@ from typing import Any
 
 from app.config.settings import settings
 from app.db.session import SessionLocal
+from app.schemas.reports import ReportMode
 from app.services.provider_runtime import (
     RuntimeProvider,
     ProviderRuntimeError,
@@ -24,15 +25,33 @@ def _metadata_path(report_id: str) -> Path:
     return settings.REPORT_DIR / f"{report_id}.report.json"
 
 
+def _validate_pdf_output(pdf_path: Any) -> Path:
+    path = Path(pdf_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError("The standard report generator did not produce a PDF file.")
+    with path.open("rb") as pdf_file:
+        if pdf_file.read(5) != b"%PDF-":
+            raise RuntimeError("The standard report generator produced an invalid PDF file.")
+    return path
+
+
 def _save_failure_metadata(
     *, report_id: str, analysis_id: str, report_type: str, language: str,
     code: str, message: str, provider: str, model: str | None,
+    report_mode: ReportMode = "ai", run_id: str | None = None,
+    storage_id: str | None = None,
 ) -> str | None:
+    generated_at = datetime.now(timezone.utc).isoformat()
     metadata = {
         "report_id": report_id,
         "analysis_id": analysis_id,
+        "run_id": run_id,
         "report_type": report_type,
         "language": language,
+        "report_mode": report_mode,
+        "generator": (
+            "standard_report_generator" if report_mode == "standard" else "report_agent"
+        ),
         "provider": provider,
         "model": model,
         "generation_status": "failed",
@@ -42,10 +61,10 @@ def _save_failure_metadata(
         "pdf_status": "not_run",
         "error_code": code,
         "message": message,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": generated_at,
     }
     try:
-        path = _metadata_path(report_id)
+        path = _metadata_path(storage_id or report_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
         return str(path)
@@ -65,6 +84,9 @@ def _result_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "analysis_id": state.get("analysis_id"),
         "report_type": state.get("report_type"),
         "language": state.get("language"),
+        "report_mode": state.get("report_mode", "ai"),
+        "generator": state.get("generator", "report_agent"),
+        "run_id": state.get("run_id"),
         "provider": state.get("provider_id") or "unconfigured",
         "model": state.get("model_identifier"),
         "validation_status": state.get("validation_status", "not_run"),
@@ -73,6 +95,7 @@ def _result_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "html_path": html_path,
         "pdf_path": pdf_path,
         "metadata_path": metadata_path,
+        "generated_at": state.get("generated_at"),
         "pdf_status": state.get("pdf_status", "not_run"),
         "error_code": state.get("error_code") or None,
         "message": state.get("message") or None,
@@ -172,7 +195,9 @@ def _compact_analysis_inputs(
 
 def generate_report(
     *,
+    report_mode: ReportMode = "standard",
     report_id: str | None = None,
+    storage_id: str | None = None,
     task_id: str | None = None,
     analysis_id: str | None = None,
     report_type: str = "machine_learning_analysis",
@@ -193,7 +218,12 @@ def generate_report(
     """Generate a report without allowing report failures to escape into ML status."""
     identifier = report_id or task_id or ""
     analysis_identifier = analysis_id or identifier
-    if not _REPORT_ID.fullmatch(identifier) or not _REPORT_ID.fullmatch(analysis_identifier):
+    storage_identifier = storage_id or identifier
+    if (
+        not _REPORT_ID.fullmatch(identifier)
+        or not _REPORT_ID.fullmatch(analysis_identifier)
+        or not _REPORT_ID.fullmatch(storage_identifier)
+    ):
         return {
             "status": "failed", "error_code": "invalid_report_id",
             "message": "Report and analysis identifiers are invalid.",
@@ -201,67 +231,123 @@ def generate_report(
         }
     language = str(language or "English")[:48]
 
-    if not settings.REPORT_AGENT_ENABLED:
+    if report_mode not in {"standard", "ai"}:
+        return {
+            "status": "failed",
+            "report_id": identifier,
+            "analysis_id": analysis_identifier,
+            "report_mode": "standard",
+            "error_code": "invalid_report_mode",
+            "message": "Choose Standard Report or AI-Enhanced Report.",
+            "html_path": None,
+            "pdf_path": None,
+        }
+
+    if report_mode == "standard":
+        generated_at = datetime.now(timezone.utc).isoformat()
         try:
             from app.core.report_generator import generate_report as generate_legacy_report
 
-            pdf_path = generate_legacy_report(
-                task_id=identifier,
-                data=data,
-                eda=eda,
-                operations=operations,
-                training=training,
-                task_type=task_type,
-                target_column=target_column,
+            pdf_path = _validate_pdf_output(
+                generate_legacy_report(
+                    task_id=storage_identifier,
+                    data=data,
+                    eda=eda,
+                    operations=operations,
+                    training=training,
+                    task_type=task_type,
+                    target_column=target_column,
+                )
             )
             metadata = {
                 "report_id": identifier,
                 "analysis_id": analysis_identifier,
+                "run_id": run_id,
                 "report_type": report_type,
                 "language": language,
-                "provider": "legacy",
+                "report_mode": report_mode,
+                "generator": "standard_report_generator",
+                "provider": None,
                 "model": None,
                 "generation_status": "success",
                 "validation_status": "not_applicable",
                 "html_path": None,
                 "pdf_path": str(pdf_path),
                 "pdf_status": "success",
-                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generated_at": generated_at,
             }
-            metadata_file = _metadata_path(identifier)
+            metadata_file = _metadata_path(storage_identifier)
             metadata_file.parent.mkdir(parents=True, exist_ok=True)
             metadata_file.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
             return {
                 "status": "success", "report_id": identifier,
                 "analysis_id": analysis_identifier, "report_type": report_type,
-                "language": language, "provider": "legacy", "model": None,
+                "language": language, "report_mode": report_mode,
+                "generator": "standard_report_generator",
+                "provider": None, "model": None,
                 "validation_status": "not_applicable", "pdf_status": "success",
                 "pdf_path": str(pdf_path), "html_path": None,
                 "metadata_path": str(metadata_file), "error_code": None,
-                "message": "Legacy report generated.",
+                "generated_at": generated_at,
+                "message": "Standard report generated.",
             }
         except Exception as exc:
-            logger.warning("Legacy report generation failed (error_type=%s)", type(exc).__name__)
-            message = "The legacy report could not be generated. The analysis results remain available."
+            logger.warning("Standard report generation failed (error_type=%s)", type(exc).__name__)
+            message = "The standard report could not be generated. The analysis results remain available."
             metadata_file = _save_failure_metadata(
                 report_id=identifier,
                 analysis_id=analysis_identifier,
                 report_type=report_type,
                 language=language,
-                code="legacy_report_failed",
+                code="standard_report_failed",
                 message=message,
-                provider="legacy",
+                provider="",
                 model=None,
+                report_mode=report_mode,
+                run_id=run_id,
+                storage_id=storage_identifier,
             )
             return {
                 "status": "failed", "report_id": identifier,
                 "analysis_id": analysis_identifier, "report_type": report_type,
-                "language": language, "provider": "legacy", "model": None,
+                "language": language, "report_mode": report_mode,
+                "generator": "standard_report_generator",
+                "provider": None, "model": None,
                 "validation_status": "not_applicable", "pdf_status": "failed",
                 "html_path": None, "pdf_path": None,
-                "metadata_path": metadata_file, "error_code": "legacy_report_failed",
-                "message": message,
+                "metadata_path": metadata_file, "error_code": "standard_report_failed",
+                "generated_at": generated_at, "message": message,
             }
+
+    if not settings.REPORT_AGENT_ENABLED:
+        message = (
+            "AI-Enhanced Reports are disabled by the system. "
+            "Choose Standard Report to generate a report without AI."
+        )
+        metadata_file = _save_failure_metadata(
+            report_id=identifier,
+            analysis_id=analysis_identifier,
+            report_type=report_type,
+            language=language,
+            code="report_agent_disabled",
+            message=message,
+            provider="unconfigured",
+            model=None,
+            report_mode="ai",
+            run_id=run_id,
+            storage_id=storage_identifier,
+        )
+        return {
+            "status": "failed", "report_id": identifier,
+            "analysis_id": analysis_identifier, "report_type": report_type,
+            "language": language, "report_mode": "ai",
+            "generator": "report_agent",
+            "provider": "unconfigured", "model": None,
+            "validation_status": "not_run", "pdf_status": "not_run",
+            "html_path": None, "pdf_path": None, "metadata_path": metadata_file,
+            "error_code": "report_agent_disabled", "message": message,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     runtime_provider = None
     try:
@@ -280,14 +366,19 @@ def generate_report(
             message=str(exc),
             provider="unconfigured",
             model=None,
+            report_mode="ai",
+            run_id=run_id,
+            storage_id=storage_identifier,
         )
         return {
             "status": "failed", "report_id": identifier,
             "analysis_id": analysis_identifier, "report_type": report_type,
-            "language": language, "provider": "unconfigured", "model": None,
+            "language": language, "report_mode": "ai", "generator": "report_agent",
+            "provider": "unconfigured", "model": None,
             "validation_status": "not_run", "pdf_status": "not_run",
             "html_path": None, "pdf_path": None, "metadata_path": metadata_file,
             "error_code": f"report_{exc.code}", "message": str(exc),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
         }
 
     try:
@@ -296,14 +387,17 @@ def generate_report(
 
         eda = eda if isinstance(eda, dict) else {}
         graph_figures = figures if figures is not None else eda.get("figures", {})
-        chart_paths = stage_figures(identifier, graph_figures)
+        chart_paths = stage_figures(storage_identifier, graph_figures)
         initial_state = {
             "report_id": identifier,
+            "storage_id": storage_identifier,
             "analysis_id": analysis_identifier,
             "report_type": report_type,
             "language": language,
             "provider_id": runtime_provider.provider_id,
             "model_identifier": runtime_provider.model_identifier,
+            "report_mode": "ai",
+            "run_id": run_id,
             "input_facts": _compact_analysis_inputs(
                 data=data,
                 eda=eda,
@@ -335,6 +429,9 @@ def generate_report(
                 message=result.get("message") or "Report metadata could not be saved.",
                 provider=runtime_provider.provider_id,
                 model=result.get("model"),
+                report_mode="ai",
+                run_id=run_id,
+                storage_id=storage_identifier,
             )
         return result
     except Exception as exc:
@@ -350,14 +447,19 @@ def generate_report(
             message=message,
             provider=runtime_provider.provider_id,
             model=model,
+            report_mode="ai",
+            run_id=run_id,
+            storage_id=storage_identifier,
         )
         return {
             "status": "failed", "report_id": identifier,
             "analysis_id": analysis_identifier, "report_type": report_type,
-            "language": language, "provider": runtime_provider.provider_id,
+            "language": language, "report_mode": "ai", "generator": "report_agent",
+            "provider": runtime_provider.provider_id,
             "model": model, "validation_status": "not_run", "pdf_status": "not_run",
             "html_path": None, "pdf_path": None, "metadata_path": metadata_file,
             "error_code": "report_agent_failed", "message": message,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
         }
 
 
