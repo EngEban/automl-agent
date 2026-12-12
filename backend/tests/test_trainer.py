@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import hashlib
 import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -614,3 +616,54 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
     exported = pd.read_csv(tmp_path / "cleaned_data.csv")
     assert pd.isna(exported.loc[1, "feature"])
     assert artifact_metadata[0]["imputed"] is False
+
+    run_results = [
+        executor._tool_run_preprocessing(
+            "session-1", {"target_column": "target"}, object(), run_id=run_id
+        )
+        for run_id in ("run-one", "run-two")
+    ]
+    run_paths = [Path(result["cleaned_data_path"]) for result in run_results]
+    assert run_paths[0] != run_paths[1]
+    for run_id, path in zip(("run-one", "run-two"), run_paths):
+        assert path == tmp_path / "training_runs" / hashlib.sha256(run_id.encode()).hexdigest() / "cleaned_data.csv"
+        assert pd.isna(pd.read_csv(path).loc[1, "feature"])
+    assert artifact_metadata[1]["run_id"] == "run-one"
+    assert artifact_metadata[2]["run_id"] == "run-two"
+
+
+def test_preprocessing_tool_receives_the_authenticated_run_context(monkeypatch):
+    captured = {}
+
+    def run_preprocessing(_session_id, _args, _db, *, run_id=None):
+        captured["run_id"] = run_id
+        return {"task_type": None}
+
+    monkeypatch.setattr(
+        executor,
+        "validate_tool_arguments",
+        lambda _tool, arguments: arguments,
+    )
+    monkeypatch.setattr(
+        executor,
+        "get_session",
+        lambda *_args: SimpleNamespace(user_id="owner-1"),
+    )
+    monkeypatch.setattr(
+        executor,
+        "get_run",
+        lambda *_args: SimpleNamespace(session_id="session-1", requested_by="owner-1"),
+    )
+    monkeypatch.setitem(executor._DISPATCH, "run_preprocessing", run_preprocessing)
+
+    result = executor.execute_tool(
+        "session-1",
+        "run_preprocessing",
+        {"target_column": "target"},
+        object(),
+        run_id="run-1",
+        user_id="owner-1",
+    )
+
+    assert result["ok"] is True
+    assert captured["run_id"] == "run-1"

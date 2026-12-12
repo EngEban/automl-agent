@@ -6,6 +6,7 @@ import {
   isCurrentRunsHistoryRequest,
   reconcileRunsHistoryPage,
   runHistoryNavigation,
+  runHistoryResultLinks,
   runHistoryRowPresentation,
   runsHistoryContentState,
   runsHistoryFailureState,
@@ -100,9 +101,48 @@ test("history row presentation uses persisted dataset metadata and only shows ac
     progress: 37,
     taskType: "regression",
     targetColumn: "temperature",
+    currentStep: null,
+    errorSummary: null,
+    canRerun: false,
   });
   assert.equal(runHistoryRowPresentation({ ...run, status: "succeeded" }, runStatusPresentation, ACTIVE_RUN_STATUSES).progress, null);
   assert.equal(runHistoryRowPresentation({ ...run, task_type: null, target_column: null }, runStatusPresentation, ACTIVE_RUN_STATUSES).taskType, null);
+});
+
+test("history exposes only backend-eligible reruns and same-origin result links", () => {
+  const run = {
+    id: "b1234567-1234-1234-1234-123456789abc",
+    session_id: "a1234567-1234-1234-1234-123456789abc",
+    dataset_name: "Climate records",
+    status: "failed",
+    progress_percent: 0,
+    task_type: null,
+    target_column: null,
+    created_at: "2026-02-10T12:00:00Z",
+    updated_at: "2026-02-10T12:05:00Z",
+    current_step: "working",
+    error_summary: "The provider could not complete the request.",
+    can_rerun: true,
+    user_response: {
+      outcome: "partial",
+      summary: "Some work completed.",
+      achievements: [],
+      limitations: [],
+      next_action: null,
+      results: [
+        { label: "View results", href: "/workspace/results?run_id=run-1" },
+        { label: "Unsafe", href: "https://example.test" },
+        { label: "Protocol-relative", href: "//example.test/path" },
+      ],
+    },
+  };
+  const row = runHistoryRowPresentation(run, runStatusPresentation, ACTIVE_RUN_STATUSES);
+  assert.equal(row.currentStep, "working");
+  assert.equal(row.errorSummary, "The provider could not complete the request.");
+  assert.equal(row.canRerun, true);
+  assert.deepEqual(runHistoryResultLinks(run), [
+    { label: "View results", href: "/workspace/results?run_id=run-1" },
+  ]);
 });
 
 test("stale history requests are ignored and cancellations do not become generic errors", () => {
@@ -128,7 +168,7 @@ test("history links navigate with the real run and session identifiers", () => {
   const sessionId = "a1234567-1234-1234-1234-123456789abc";
   assert.equal(shortRunId(id), "b1234567");
   assert.deepEqual(runHistoryNavigation({ id, session_id: sessionId }), {
-    resultsHref: `/workspace/results?run_id=${id}`,
-    reportsHref: `/workspace/reports?session_id=${sessionId}&run_id=${id}`,
+    resultsHref: `/workspace/results?session_id=${sessionId}&run_id=${id}`,
+    monitorHref: `/workspace/agent?session_id=${sessionId}&run_id=${id}`,
   });
 });

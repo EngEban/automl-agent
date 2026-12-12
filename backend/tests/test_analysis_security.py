@@ -525,6 +525,15 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
     report.write_bytes(b"synthetic report")
     html_report.write_text("<!doctype html><html><body>synthetic</body></html>", encoding="utf-8")
     with security_store.factory() as db:
+        run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add(run)
+        db.flush()
         db.add(
             Artifact(
                 session_id=security_store.owner_session_id,
@@ -537,18 +546,10 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
                     "report_type": "model_comparison",
                     "generator": "report_agent",
                     "generation_status": "success",
-                    "run_id": "owned-run",
+                    "run_id": str(run.id),
                 },
             )
         )
-        run = AnalysisRun(
-            session_id=security_store.owner_session_id,
-            requested_by=security_store.owner_id,
-            task_id=str(uuid.uuid4()),
-            status="succeeded",
-            config_json={},
-        )
-        db.add(run)
         db.commit()
         listing = artifact_routes.list_artifacts(
             security_store.owner_session_id,
@@ -562,7 +563,7 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
         assert listing[0].report_type == "model_comparison"
         assert listing[0].generator == "report_agent"
         assert listing[0].generation_status == "success"
-        assert listing[0].run_id == "owned-run"
+        assert listing[0].run_id == str(run.id)
         assert listing[0].created_at is not None
         assert listing[0].download_filenames == {
             "pdf": "owner_data_report.pdf",
@@ -594,6 +595,152 @@ def test_modern_artifacts_are_owner_scoped_and_hide_storage_paths(
         assert Path(html_response.path) == html_report.resolve()
         assert html_response.media_type == "text/html; charset=utf-8"
         assert html_response.filename == "owner_data_report.html"
+
+
+def test_unassociated_artifacts_are_separate_and_retrievable_by_exact_id(
+    security_store, storage_roots
+) -> None:
+    pdf = storage_roots.reports / "historical.pdf"
+    html = storage_roots.reports / "historical.html"
+    notebook = storage_roots.storage / "sessions" / security_store.owner_session_id / "legacy.ipynb"
+    cleaned = storage_roots.storage / "sessions" / security_store.owner_session_id / "cleaned_data.csv"
+    model = storage_roots.models / "legacy-model.pkl"
+    for path in (notebook, cleaned):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"%PDF-1.7 historical")
+    html.write_text("<!doctype html><html>historical</html>", encoding="utf-8")
+    notebook.write_text('{"cells":[],"nbformat":4}', encoding="utf-8")
+    cleaned.write_text("feature,target\n1,0\n", encoding="utf-8")
+    model.write_bytes(b"model fixture")
+
+    with security_store.factory() as db:
+        run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add(run)
+        db.flush()
+        session_report = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="report",
+            file_path=str(pdf),
+            meta={"html_path": str(html), "pdf_available": True},
+        )
+        stale_run_report = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="report",
+            file_path=str(pdf),
+            meta={"run_id": str(uuid.uuid4()), "pdf_available": True},
+        )
+        run_report = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="report",
+            file_path=str(pdf),
+            meta={"run_id": str(run.id), "pdf_available": True},
+        )
+        notebook_artifact = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="notebook",
+            file_path=str(notebook),
+            meta={},
+        )
+        cleaned_artifact = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="cleaned_data",
+            file_path=str(cleaned),
+            meta={},
+        )
+        model_artifact = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="model",
+            file_path=str(model),
+            meta={"legacy_analysis": True},
+        )
+        db.add_all([
+            session_report, stale_run_report, run_report,
+            notebook_artifact, cleaned_artifact, model_artifact,
+        ])
+        db.commit()
+
+        listing = artifact_routes.list_artifacts(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        by_id = {item.id: item for item in listing}
+        assert by_id[str(session_report.id)].run_id is None
+        assert by_id[str(stale_run_report.id)].run_id is None
+        assert by_id[str(run_report.id)].run_id == str(run.id)
+        assert by_id[str(session_report.id)].formats == ["pdf", "html"]
+        assert by_id[str(cleaned_artifact.id)].download_filenames == {"cleaned_data": "cleaned_data.csv"}
+        assert by_id[str(model_artifact.id)].download_filenames == {"model": "model.pkl"}
+
+        exact_files = (
+            (session_report, "pdf", pdf),
+            (session_report, "html", html),
+            (notebook_artifact, None, notebook),
+            (cleaned_artifact, None, cleaned),
+            (model_artifact, None, model),
+        )
+        for artifact, report_format, expected_path in exact_files:
+            response = artifact_routes.download_artifact_by_id(
+                security_store.owner_session_id,
+                str(artifact.id),
+                db,
+                _user(security_store.owner_id),
+                format=report_format,
+            )
+            assert Path(response.path) == expected_path.resolve()
+            assert str(storage_roots.storage) not in str(response.headers)
+
+        original_meta = dict(session_report.meta)
+        assert session_report.meta == original_meta
+        assert pdf.is_file() and html.is_file()
+        with pytest.raises(HTTPException) as foreign:
+            artifact_routes.download_artifact_by_id(
+                security_store.owner_session_id,
+                str(session_report.id),
+                db,
+                _user(security_store.other_id),
+            )
+        assert foreign.value.status_code == 404
+        assert session_report.meta == {"html_path": str(html), "pdf_available": True}
+        assert stale_run_report.meta["run_id"] != str(run.id)
+        assert stale_run_report.meta["run_id"] is not None
+
+
+@pytest.mark.parametrize("unsafe_kind", ["outside", "missing"])
+def test_exact_artifact_download_rejects_unsafe_or_missing_paths(
+    security_store, storage_roots, tmp_path, unsafe_kind
+) -> None:
+    bad_path = (
+        tmp_path / "private.pdf"
+        if unsafe_kind == "outside"
+        else storage_roots.reports / "missing.pdf"
+    )
+    with security_store.factory() as db:
+        artifact = Artifact(
+            session_id=security_store.owner_session_id,
+            artifact_type="report",
+            file_path=str(bad_path),
+            meta={"pdf_available": True},
+        )
+        db.add(artifact)
+        db.commit()
+
+        with pytest.raises(HTTPException) as error:
+            artifact_routes.download_artifact_by_id(
+                security_store.owner_session_id,
+                str(artifact.id),
+                db,
+                _user(security_store.owner_id),
+            )
+        assert error.value.status_code == 404
+        assert str(bad_path) not in str(error.value.detail)
+        assert db.get(Artifact, artifact.id) is not None
         with pytest.raises(HTTPException) as error:
             artifact_routes.download_report(
                 security_store.owner_session_id,
@@ -711,6 +858,105 @@ def test_notebook_download_is_run_scoped_owner_checked_and_file_backed(
             assert denied.value.status_code == 404
 
 
+def test_report_and_cleaned_dataset_downloads_are_run_scoped_and_owner_checked(
+    security_store, storage_roots
+) -> None:
+    with security_store.factory() as db:
+        runs = []
+        for _ in range(2):
+            run = AnalysisRun(
+                session_id=security_store.owner_session_id,
+                requested_by=security_store.owner_id,
+                task_id=str(uuid.uuid4()),
+                status="succeeded",
+                config_json={},
+            )
+            db.add(run)
+            db.flush()
+            runs.append(run)
+        foreign_run = AnalysisRun(
+            session_id=security_store.other_session_id,
+            requested_by=security_store.other_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add(foreign_run)
+        db.flush()
+
+        expected = []
+        for index, run in enumerate(runs):
+            run_id = str(run.id)
+            pdf = storage_roots.reports / f"run-{index}.pdf"
+            html = storage_roots.reports / f"run-{index}.html"
+            cleaned = (
+                storage_roots.storage
+                / "sessions"
+                / security_store.owner_session_id
+                / "training_runs"
+                / hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+                / "cleaned_data.csv"
+            )
+            for path in (pdf, html, cleaned):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            pdf.write_bytes(f"pdf-{index}".encode())
+            html.write_text(f"<html>{index}</html>", encoding="utf-8")
+            cleaned.write_text(f"run,{index}\n", encoding="utf-8")
+            db.add_all([
+                Artifact(
+                    session_id=security_store.owner_session_id,
+                    artifact_type="report",
+                    file_path=str(pdf),
+                    meta={"run_id": run_id, "html_path": str(html), "pdf_available": True},
+                ),
+                Artifact(
+                    session_id=security_store.owner_session_id,
+                    artifact_type="cleaned_data",
+                    file_path=str(cleaned),
+                    meta={"run_id": run_id},
+                ),
+            ])
+            expected.append((pdf, html, cleaned, run_id))
+        db.commit()
+
+        for pdf, html, cleaned, run_id in expected:
+            pdf_response = artifact_routes.download_report(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+                run_id=run_id,
+            )
+            html_response = artifact_routes.download_report_html(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+                run_id=run_id,
+            )
+            cleaned_response = artifact_routes.download_cleaned_dataset(
+                security_store.owner_session_id,
+                db,
+                _user(security_store.owner_id),
+                run_id=run_id,
+            )
+            assert Path(pdf_response.path) == pdf.resolve()
+            assert Path(html_response.path) == html.resolve()
+            assert Path(cleaned_response.path) == cleaned.resolve()
+
+        for handler in (
+            artifact_routes.download_report,
+            artifact_routes.download_report_html,
+            artifact_routes.download_cleaned_dataset,
+        ):
+            with pytest.raises(HTTPException) as denied:
+                handler(
+                    security_store.owner_session_id,
+                    db,
+                    _user(security_store.owner_id),
+                    run_id=str(foreign_run.id),
+                )
+            assert denied.value.status_code == 404
+
+
 def test_html_only_report_is_available_without_being_mislabeled_as_pdf(
     security_store, storage_roots
 ) -> None:
@@ -781,6 +1027,72 @@ def test_report_html_path_outside_storage_is_not_listed_or_downloaded(
             )
         assert error.value.status_code == 404
         assert str(outside_html) not in str(error.value.detail)
+
+
+def test_session_artifact_listing_marks_only_verified_same_session_runs(
+    security_store, storage_roots
+) -> None:
+    report = storage_roots.reports / "association.pdf"
+    report.write_bytes(b"%PDF-1.7 fixture")
+    with security_store.factory() as db:
+        owner_run = AnalysisRun(
+            session_id=security_store.owner_session_id,
+            requested_by=security_store.owner_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        other_session_run = AnalysisRun(
+            session_id=security_store.other_session_id,
+            requested_by=security_store.other_id,
+            task_id=str(uuid.uuid4()),
+            status="succeeded",
+            config_json={},
+        )
+        db.add_all([owner_run, other_session_run])
+        db.flush()
+        artifacts = [
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(report),
+                meta={"run_id": str(owner_run.id)},
+            ),
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(report),
+                meta={"run_id": str(other_session_run.id)},
+            ),
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(report),
+                meta={"run_id": "not-a-run-id"},
+            ),
+            Artifact(
+                session_id=security_store.owner_session_id,
+                artifact_type="report",
+                file_path=str(report),
+                meta={},
+            ),
+        ]
+        db.add_all(artifacts)
+        db.commit()
+
+        listing = artifact_routes.list_artifacts(
+            security_store.owner_session_id,
+            db,
+            _user(security_store.owner_id),
+        )
+        associations = {item.id: item.run_id for item in listing}
+        assert associations[str(artifacts[0].id)] == str(owner_run.id)
+        assert associations[str(artifacts[1].id)] is None
+        assert associations[str(artifacts[2].id)] is None
+        assert associations[str(artifacts[3].id)] is None
+        assert artifacts[1].meta == {"run_id": str(other_session_run.id)}
+        assert artifacts[2].meta == {"run_id": "not-a-run-id"}
+        assert artifacts[3].meta == {}
 
 
 def test_session_response_does_not_expose_source_path(security_store, tmp_path) -> None:

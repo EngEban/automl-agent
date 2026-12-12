@@ -29,7 +29,7 @@ from app.db.models import (
     Session as SessionModel,
     User,
 )
-from app.schemas.session import SessionCreateKaggle, SessionRename
+from app.schemas.session import SessionCreateKaggle, SessionDeleteRequest, SessionRename
 from app.services import session_service
 
 
@@ -59,10 +59,16 @@ def dataset_store(tmp_path, monkeypatch):
     storage = tmp_path / "storage"
     sessions = storage / "sessions"
     uploads = storage / "uploads"
-    sessions.mkdir(parents=True)
-    uploads.mkdir()
+    reports = storage / "reports"
+    models = storage / "models"
+    figures = storage / "figures"
+    for directory in (sessions, uploads, reports, models, figures):
+        directory.mkdir(parents=True)
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(settings, "REPORT_DIR", reports)
+    monkeypatch.setattr(settings, "MODEL_DIR", models)
+    monkeypatch.setattr(settings, "FIGURE_DIR", figures)
     monkeypatch.setattr(session_service, "SESSIONS_DIR", sessions)
     result = SimpleNamespace(
         engine=engine,
@@ -72,6 +78,8 @@ def dataset_store(tmp_path, monkeypatch):
         storage=storage,
         sessions=sessions,
         uploads=uploads,
+        reports=reports,
+        models=models,
     )
     try:
         yield result
@@ -81,6 +89,19 @@ def dataset_store(tmp_path, monkeypatch):
 
 def _user(user_id):
     return SimpleNamespace(id=user_id)
+
+
+def _preview_and_delete(session_id, db, user):
+    preview = session_routes.preview_delete_session(session_id, db, user)
+    return session_routes.delete_session(
+        session_id,
+        SessionDeleteRequest(
+            confirmation_phrase=preview.confirmation_phrase,
+            dependency_fingerprint=preview.dependency_fingerprint,
+        ),
+        db,
+        user,
+    )
 
 
 def _create_session(db, store, *, owner_id=None, source_type="url", source_path="https://example.test/data.csv", status="created"):
@@ -141,7 +162,10 @@ def test_rename_and_delete_hide_sessions_from_other_owners(dataset_store):
                 session.id, SessionRename(name="Private"), db, _user(dataset_store.other_id)
             ),
             lambda: session_routes.delete_session(
-                session.id, db, _user(dataset_store.other_id)
+                session.id,
+                SessionDeleteRequest(confirmation_phrase="DELETE x", dependency_fingerprint="0" * 64),
+                db,
+                _user(dataset_store.other_id),
             ),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -327,7 +351,7 @@ def test_delete_removes_only_owned_session_storage_and_exact_upload_copy(dataset
         db.add(session)
         db.commit()
 
-        result = session_routes.delete_session(session_id, db, _user(dataset_store.owner_id))
+        result = _preview_and_delete(session_id, db, _user(dataset_store.owner_id))
 
         assert result.deleted is True
         assert result.cleanup_pending is False
@@ -346,7 +370,7 @@ def test_delete_blocks_active_session_without_touching_storage(dataset_store):
         raw_path.write_bytes(b"keep while active")
 
         with pytest.raises(HTTPException) as exc_info:
-            session_routes.delete_session(session.id, db, _user(dataset_store.owner_id))
+            _preview_and_delete(session.id, db, _user(dataset_store.owner_id))
 
         assert exc_info.value.status_code == 409
         assert raw_path.read_bytes() == b"keep while active"
@@ -380,28 +404,46 @@ def test_delete_preserves_runs_models_artifacts_messages_and_operations(dataset_
                 experiment_id=experiment.id,
                 version=1,
                 model_name="Saved model",
-                artifact_uri=str(dataset_store.storage / "model.pkl"),
+                artifact_uri=str(dataset_store.sessions / session.id / "model.pkl"),
                 schema_json={},
                 metrics_json={},
                 parameters_json={},
             ),
-            Artifact(session_id=session.id, artifact_type="report", file_path="report.json", meta={}),
+            Artifact(
+                session_id=session.id,
+                artifact_type="report",
+                file_path=str(dataset_store.reports / "report.json"),
+                meta={},
+            ),
             Message(session_id=session.id, role="assistant", content="Saved analysis history"),
             Operation(session_id=session.id, op_type="feature_selection", details={}),
             DatasetSource(session_id=session.id, provider="kaggle", source_id="owner/dataset"),
         ])
         db.commit()
 
-        with pytest.raises(HTTPException) as exc_info:
-            session_routes.delete_session(session.id, db, _user(dataset_store.owner_id))
-
-        assert exc_info.value.status_code == 409
-        assert db.get(SessionModel, session.id) is not None
-        assert db.get(AnalysisRun, run.id) is not None
-        assert db.scalar(select(func.count()).select_from(ModelVersion)) == 1
-        assert db.scalar(select(func.count()).select_from(Artifact)) == 1
-        assert db.scalar(select(func.count()).select_from(Message)) == 1
-        assert db.scalar(select(func.count()).select_from(Operation)) == 1
+        preview = session_routes.preview_delete_session(
+            session.id, db, _user(dataset_store.owner_id)
+        )
+        assert len(preview.runs) == 1
+        assert len(preview.experiments) == 1
+        assert len(preview.model_versions) == 1
+        assert len(preview.artifacts) == 1
+        result = session_routes.delete_session(
+            session.id,
+            SessionDeleteRequest(
+                confirmation_phrase=preview.confirmation_phrase,
+                dependency_fingerprint=preview.dependency_fingerprint,
+            ),
+            db,
+            _user(dataset_store.owner_id),
+        )
+        assert result.deleted is True
+        assert db.get(SessionModel, session.id) is None
+        assert db.get(AnalysisRun, run.id) is None
+        assert db.scalar(select(func.count()).select_from(ModelVersion)) == 0
+        assert db.scalar(select(func.count()).select_from(Artifact)) == 0
+        assert db.scalar(select(func.count()).select_from(Message)) == 0
+        assert db.scalar(select(func.count()).select_from(Operation)) == 0
 
 
 def test_delete_rejects_uncontained_upload_source_path(dataset_store):
@@ -415,8 +457,20 @@ def test_delete_rejects_uncontained_upload_source_path(dataset_store):
             source_path=str(outside),
         )
 
+        preview = session_routes.preview_delete_session(
+            session.id, db, _user(dataset_store.owner_id)
+        )
+        assert preview.safe_to_delete is False
         with pytest.raises(HTTPException) as exc_info:
-            session_routes.delete_session(session.id, db, _user(dataset_store.owner_id))
+            session_routes.delete_session(
+                session.id,
+                SessionDeleteRequest(
+                    confirmation_phrase=preview.confirmation_phrase,
+                    dependency_fingerprint=preview.dependency_fingerprint,
+                ),
+                db,
+                _user(dataset_store.owner_id),
+            )
 
         assert exc_info.value.status_code == 409
         assert outside.read_bytes() == b"not this session"
@@ -432,13 +486,13 @@ def test_partial_cleanup_is_reported_and_retried_on_later_library_load(dataset_s
         real_rmtree = session_service.shutil.rmtree
 
         def fail_tombstone_cleanup(path, *args, **kwargs):
-            if ".deleting-" in Path(path).name:
+            if ".dataset-delete-" in Path(path).name:
                 raise PermissionError("synthetic cleanup failure")
             return real_rmtree(path, *args, **kwargs)
 
         monkeypatch.setattr(session_service.shutil, "rmtree", fail_tombstone_cleanup)
-        result = session_routes.delete_session(session.id, db, _user(dataset_store.owner_id))
-        tombstones = list(dataset_store.sessions.glob(f".{session.id}.deleting-*"))
+        result = _preview_and_delete(session.id, db, _user(dataset_store.owner_id))
+        tombstones = list(dataset_store.sessions.glob(f".dataset-delete-{session.id}-*"))
         assert result.cleanup_pending is True
         assert db.get(SessionModel, session.id) is None
         assert len(tombstones) == 1
@@ -471,7 +525,7 @@ def test_delete_restores_storage_when_commit_fails_before_row_removal(dataset_st
 
         monkeypatch.setattr(db, "commit", lambda: (_ for _ in ()).throw(RuntimeError("db failure")))
         with pytest.raises(HTTPException) as exc_info:
-            session_routes.delete_session(session_id, db, _user(dataset_store.owner_id))
+            _preview_and_delete(session_id, db, _user(dataset_store.owner_id))
 
         assert exc_info.value.status_code == 503
         assert db.get(SessionModel, session_id) is not None
@@ -492,7 +546,7 @@ def test_delete_handles_lost_commit_acknowledgement_without_restoring_deleted_da
             raise RuntimeError("acknowledgement lost")
 
         monkeypatch.setattr(db, "commit", commit_then_raise)
-        result = session_routes.delete_session(session.id, db, _user(dataset_store.owner_id))
+        result = _preview_and_delete(session.id, db, _user(dataset_store.owner_id))
 
         assert result.deleted is True
         assert db.get(SessionModel, session.id) is None

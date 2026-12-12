@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
@@ -8,6 +9,8 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import configure_mappers, sessionmaker
 from sqlalchemy.pool import StaticPool
+
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from app.api.routes import runs as run_routes
 from app.db.base import Base
@@ -80,6 +83,11 @@ def _add_run(
     updated_at: datetime | None = None,
     other_owner: bool = False,
     session_id: str | None = None,
+    config_json: dict | None = None,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+    current_step: str | None = None,
+    user_response_json: dict | None = None,
 ) -> str:
     owner_id = store.other_id if other_owner else store.owner_id
     resolved_session_id = (
@@ -95,7 +103,11 @@ def _add_run(
                 requested_by=owner_id,
                 status=status,
                 progress_percent=37,
-                config_json={},
+                current_step=current_step,
+                config_json=config_json or {},
+                user_response_json=user_response_json,
+                started_at=started_at,
+                finished_at=finished_at,
                 created_at=timestamp,
                 updated_at=updated_at or timestamp,
             )
@@ -174,6 +186,82 @@ def test_run_history_paginates_with_stable_tie_break_and_current_status(history_
     assert first.items[0].progress_percent == 37
 
 
+def test_run_history_includes_persisted_times_safe_summary_and_rerun_eligibility(history_store):
+    start = datetime(2026, 4, 3, 10, tzinfo=timezone.utc)
+    finish = datetime(2026, 4, 3, 10, 12, tzinfo=timezone.utc)
+    eligible_id = _add_run(
+        history_store,
+        run_id=_run_id("e"),
+        status="partially_completed",
+        config_json={"message": "Analyze the data", "mode": "simple", "analysis_options": {}, "report_mode": "standard"},
+        started_at=start,
+        finished_at=finish,
+        current_step="generate_report",
+        user_response_json={
+            "outcome": "partial",
+            "summary": "Analysis completed, but the report was unavailable.",
+            "achievements": [],
+            "results": [],
+            "limitations": ["The report could not be generated."],
+            "next_action": "Review the run details.",
+        },
+    )
+    ineligible_id = _add_run(
+        history_store,
+        run_id=_run_id("f"),
+        status="failed",
+        config_json={"legacy_analysis": True, "source_path": "private.csv"},
+    )
+
+    with history_store.factory() as db:
+        page = _api_history(db, history_store.owner_id, sort_by="created_at", sort_order="asc")
+
+    eligible = next(item for item in page.items if item.id == eligible_id)
+    ineligible = next(item for item in page.items if item.id == ineligible_id)
+    assert eligible.started_at.replace(tzinfo=timezone.utc) == start
+    assert eligible.finished_at.replace(tzinfo=timezone.utc) == finish
+    assert eligible.current_step == "report"
+    assert eligible.error_summary == "Analysis completed, but the report was unavailable."
+    assert eligible.can_rerun is True
+    assert eligible.user_response is not None
+    assert eligible.user_response.outcome == "partial"
+    assert eligible.user_response.results == []
+    assert ineligible.can_rerun is False
+    assert "private.csv" not in (ineligible.error_summary or "")
+
+
+def test_run_history_disables_rerun_for_archived_session(history_store):
+    run_id = _add_run(
+        history_store,
+        run_id=_run_id("a"),
+        status="failed",
+        config_json={"message": "Analyze the data", "mode": "simple", "analysis_options": {}},
+    )
+    with history_store.factory() as db:
+        session = db.get(DatasetSession, history_store.session_id)
+        session.archived_at = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        db.commit()
+        page = _api_history(db, history_store.owner_id)
+
+    run = next(item for item in page.items if item.id == run_id)
+    assert run.can_rerun is False
+
+
+def test_run_history_disables_rerun_when_session_has_an_active_run(history_store):
+    terminal_id = _add_run(
+        history_store,
+        run_id=_run_id("b"),
+        status="failed",
+        config_json={"message": "Analyze the data", "mode": "simple", "analysis_options": {}},
+    )
+    _add_run(history_store, run_id=_run_id("c"), status="running")
+    with history_store.factory() as db:
+        page = _api_history(db, history_store.owner_id)
+
+    terminal = next(item for item in page.items if item.id == terminal_id)
+    assert terminal.can_rerun is False
+
+
 def test_run_history_filters_by_inclusive_created_dates_search_and_sort(history_store):
     january = datetime(2026, 1, 15, 9, tzinfo=timezone.utc)
     february = datetime(2026, 2, 10, 16, tzinfo=timezone.utc)
@@ -248,3 +336,39 @@ def test_run_detail_returns_not_found_for_another_users_run(history_store, monke
             run_routes.get_run_status(private_id, db, SimpleNamespace(id=history_store.owner_id))
 
     assert error.value.status_code == 404
+
+
+def test_provider_attribution_is_returned_in_run_status_and_history(history_store, monkeypatch):
+    run_id = _run_id("f")
+    attribution = {
+        "execution_attempt_id": "attempt-private-internal-id",
+        "agent_role": "pipeline_agent",
+        "provider_id": "openai",
+        "provider_name": "OpenAI",
+        "profile_id": "profile-123",
+        "profile_name": "Primary profile",
+        "model_identifier": "gpt-test",
+        "resolved_at": "2026-12-01T12:30:00+00:00",
+        "credential": "must-not-be-returned",
+    }
+    _add_run(
+        history_store,
+        run_id=run_id,
+        config_json={"_provider_attributions": [attribution]},
+    )
+    monkeypatch.setattr(
+        run_routes,
+        "reconcile_run_task_state",
+        lambda db, value: db.get(AnalysisRun, value),
+    )
+    monkeypatch.setattr(run_routes.crud, "get_latest_event_sequence", lambda db, value: 0)
+
+    with history_store.factory() as db:
+        status = run_routes.get_run_status(run_id, db, SimpleNamespace(id=history_store.owner_id))
+        history = _api_history(db, history_store.owner_id)
+
+    assert status.provider_attributions[0].model_identifier == "gpt-test"
+    assert status.provider_attributions[0].profile_name == "Primary profile"
+    assert "credential" not in status.provider_attributions[0].model_dump()
+    assert history.items[0].provider_attributions[0].provider_name == "OpenAI"
+    assert "must-not-be-returned" not in history.model_dump_json()

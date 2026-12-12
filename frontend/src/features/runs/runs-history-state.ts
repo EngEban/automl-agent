@@ -64,6 +64,9 @@ export function runHistoryRowPresentation(
   progress: number | null;
   taskType: string | null;
   targetColumn: string | null;
+  currentStep: string | null;
+  errorSummary: string | null;
+  canRerun: boolean;
 } {
   const presentation = presentStatus(run.status);
   const statusTone = presentation.tone === "info"
@@ -89,7 +92,19 @@ export function runHistoryRowPresentation(
     progress,
     taskType: run.task_type,
     targetColumn: run.target_column,
+    currentStep: run.current_step ?? null,
+    errorSummary: run.error_summary ?? null,
+    canRerun: run.can_rerun === true,
   };
+}
+
+export function runHistoryResultLinks(run: RunHistoryItem): Array<{ label: string; href: string }> {
+  return run.user_response?.results.filter((result) =>
+    (result.href.startsWith("/workspace/results?") || result.href.startsWith("/workspace/reports?"))
+    && !result.href.startsWith("//")
+    && !result.href.includes("\\")
+    && !/[\r\n]/.test(result.href),
+  ) ?? [];
 }
 
 export function reconcileRunsHistoryPage(page: number, totalPages: number): number {
@@ -107,16 +122,15 @@ export function runsHistoryFailureState(
 
 export function runHistoryNavigation(run: { id: string; session_id: string }): {
   resultsHref: string;
-  reportsHref: string;
+  monitorHref: string;
 } {
-  const runId = encodeURIComponent(run.id);
-  const reportQuery = new URLSearchParams({
+  const resultQuery = new URLSearchParams({
     session_id: run.session_id,
     run_id: run.id,
   });
   return {
-    resultsHref: `/workspace/results?run_id=${runId}`,
-    reportsHref: `/workspace/reports?${reportQuery.toString()}`,
+    resultsHref: `/workspace/results?${resultQuery.toString()}`,
+    monitorHref: `/workspace/agent?${resultQuery.toString()}`,
   };
 }
 

@@ -18,6 +18,8 @@ from app.services import inference_service
 
 
 class _FakeEstimator:
+    classes_ = np.array([0, 1, 2])
+
     def predict_proba(self, features):
         return np.array([[0.7, 0.2, 0.1], [0.1, 0.2, 0.7]])[: len(features)]
 
@@ -95,6 +97,7 @@ def test_bundle_prediction_restores_labels_and_probability_class_order(
     assert response.predictions == ["High", "Medium"]
     assert all(isinstance(label, str) for label in response.predictions)
     assert response.probabilities == [[0.7, 0.2, 0.1], [0.1, 0.2, 0.7]]
+    assert response.class_labels == expected_class_order
     # LabelEncoder assigns integer class IDs in classes_ order, so probability
     # columns remain aligned as High, Low, Medium.
     assert expected_class_order == list(target_encoder.classes_)

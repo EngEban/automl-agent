@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Activity, ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
@@ -10,13 +11,14 @@ import { Button } from "@/components/ui/button";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
-import { ACTIVE_RUN_STATUSES, runStatusPresentation } from "@/features/agent-workspace/run-state";
-import { listRunHistory } from "@/features/runs/runs-history-api";
+import { ACTIVE_RUN_STATUSES, formatRunDuration, runDurationMilliseconds, runStatusPresentation } from "@/features/agent-workspace/run-state";
+import { listRunHistory, rerunRun } from "@/features/runs/runs-history-api";
 import {
   buildRunsHistoryQuery,
   isCurrentRunsHistoryRequest,
   reconcileRunsHistoryPage,
   runHistoryNavigation,
+  runHistoryResultLinks,
   runsHistoryFailureState,
   runsHistoryContentState,
   runHistoryRowPresentation,
@@ -71,6 +73,15 @@ function dateTimeLabel(value: string): string {
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
 }
 
+function rerunErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.status === 404) return "This run is no longer available. Refresh the run list.";
+  if (error instanceof ApiError && error.status === 409) return "This run cannot be rerun now. Refresh history and check the dataset session status.";
+  if (error instanceof ApiError && error.status === 422) return "The saved settings are no longer reusable. Start a new analysis from the Agent workspace.";
+  if (error instanceof ApiError && error.status >= 500) return "The service could not start this run. Retry to safely check the same request.";
+  if (error instanceof ApiNetworkError || error instanceof ApiTimeoutError) return "The response was interrupted. Retry to safely check the same request.";
+  return "The run could not be started. Refresh history and try again.";
+}
+
 function HistorySkeleton() {
   return (
     <div className="runs-history-skeleton" role="status" aria-label="Loading run history">
@@ -79,18 +90,52 @@ function HistorySkeleton() {
   );
 }
 
-function RunRow({ run }: { run: RunHistoryItem }) {
+function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; accessToken: string | null; onUnauthorized: () => void }) {
+  const router = useRouter();
+  const [isRerunning, setIsRerunning] = useState(false);
+  const [rerunError, setRerunError] = useState("");
+  const idempotencyKey = useRef<string | null>(null);
   const presentation = runHistoryRowPresentation(run, runStatusPresentation, ACTIVE_RUN_STATUSES);
   const navigation = runHistoryNavigation(run);
   const progress = presentation.progress;
+  const duration = runDurationMilliseconds(run.started_at, run.finished_at);
+  const results = runHistoryResultLinks(run);
+
+  const startRerun = async () => {
+    if (!accessToken || isRerunning) return;
+    setIsRerunning(true);
+    setRerunError("");
+    idempotencyKey.current ??= `rerun-${run.id}-${crypto.randomUUID()}`;
+    try {
+      const accepted = await rerunRun(accessToken, run.id, idempotencyKey.current);
+      idempotencyKey.current = null;
+      router.push(`/workspace/agent?session_id=${encodeURIComponent(run.session_id)}&run_id=${encodeURIComponent(accepted.run_id)}`);
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        onUnauthorized();
+        return;
+      }
+      setRerunError(rerunErrorMessage(error));
+    } finally {
+      setIsRerunning(false);
+    }
+  };
 
   return (
     <tr>
       <th scope="row">
         <span className="runs-history-dataset">{run.dataset_name}</span>
         <code className="runs-history-id" title={run.id}>{presentation.runIdLabel}</code>
+        {run.provider_attributions?.map((attribution) => (
+          <small className="runs-history-provider" key={`${attribution.resolved_at}-${attribution.profile_id ?? attribution.provider_id}`}>
+            Provider · {attribution.profile_name || attribution.provider_name} · {attribution.model_identifier}
+          </small>
+        ))}
       </th>
-      <td><Badge tone={presentation.statusTone}>{presentation.statusLabel}</Badge></td>
+      <td>
+        <Badge tone={presentation.statusTone}>{presentation.statusLabel}</Badge>
+        {run.error_summary && <small className="runs-history-error-summary">{run.error_summary}</small>}
+      </td>
       <td>
         {progress !== null ? (
           <div className="runs-history-progress">
@@ -98,16 +143,22 @@ function RunRow({ run }: { run: RunHistoryItem }) {
             <span>{progress}%</span>
           </div>
         ) : "—"}
+        {run.current_step && <small className="runs-history-current-stage">Stage · {run.current_step.replaceAll("_", " ")}</small>}
       </td>
       <td>{presentation.taskType || "—"}</td>
       <td>{presentation.targetColumn || "—"}</td>
       <td><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
+      <td>{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>
+      <td>{run.finished_at ? <time dateTime={run.finished_at}>{dateTimeLabel(run.finished_at)}</time> : "—"}</td>
+      <td>{formatRunDuration(duration)}</td>
       <td><time dateTime={run.updated_at}>{dateTimeLabel(run.updated_at)}</time></td>
       <td>
         <div className="runs-history-row-actions">
-          <Link className="button button-ghost" href={navigation.resultsHref} aria-label={`View details for run ${run.id}`}>Run details</Link>
-          <Link className="button button-ghost" href={navigation.reportsHref} aria-label={`View session reports for ${run.dataset_name}`}>Session reports</Link>
+          <Link className="button button-ghost" href={navigation.monitorHref} aria-label={`View activity for run ${run.id}`}>Run details</Link>
+          {results.map((result) => <Link className="button button-ghost" href={result.href} key={result.href}>{result.label}</Link>)}
+          {run.can_rerun && <Button type="button" variant="outline" loading={isRerunning} disabled={!accessToken} onClick={() => void startRerun()}>Run again</Button>}
         </div>
+        {rerunError && <span className="runs-history-rerun-error" role="alert">{rerunError}</span>}
       </td>
     </tr>
   );
@@ -283,9 +334,10 @@ export function RunsHistoryPage() {
                   <thead><tr>
                     <th scope="col">Dataset / run</th><th scope="col">Status</th><th scope="col">Progress</th>
                     <th scope="col">Task type</th><th scope="col">Target</th><th scope="col">Created</th>
+                    <th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Duration</th>
                     <th scope="col">Last updated</th><th scope="col">Open</th>
                   </tr></thead>
-                  <tbody>{data?.items.map((run) => <RunRow key={run.id} run={run} />)}</tbody>
+                  <tbody>{data?.items.map((run) => <RunRow key={run.id} run={run} accessToken={accessToken} onUnauthorized={logout} />)}</tbody>
                 </table>
               </div>
             )}
