@@ -9,11 +9,24 @@ import { Button } from "@/components/ui/button";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
+import { DatasetPicker } from "@/features/datasets/dataset-picker";
 import { getModelRegistryDetail, listModelRegistry } from "@/features/models/model-registry-api";
-import { predictSingleRecord } from "@/features/models/model-playground-api";
+import {
+  explainSinglePrediction,
+  predictSingleRecord,
+  type LocalExplanationContribution,
+  type LocalPredictionExplanation,
+} from "@/features/models/model-playground-api";
+import { topLocalContributions } from "@/features/models/local-explanation-state";
+import { ModelComparisonPanel } from "@/features/models/model-comparison-panel";
+import { BatchCsvPredictionPanel } from "@/features/models/batch-csv-prediction-panel";
+import { PredictionHistoryPanel } from "@/features/models/prediction-history-panel";
+import { createPredictionHistory } from "@/features/models/prediction-history-api";
+import { buildSingleHistoryInput, historyErrorCodeFrom } from "@/features/models/prediction-history-state";
 import {
   emptyPlaygroundValues,
   formatPlaygroundResult,
+  formatRegressionPrediction,
   getFeatureInputFields,
   isCurrentPlaygroundRequest,
   modelSelectionLabel,
@@ -24,7 +37,7 @@ import {
 } from "@/features/models/model-playground-state";
 import { modelRegistryFailureMessage } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
-import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse } from "@/types/api";
+import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse, SessionListItem } from "@/types/api";
 
 const SELECTOR_PAGE_SIZE = 100;
 
@@ -39,6 +52,15 @@ interface PredictionState {
   state: "idle" | "loading" | "success" | "error" | "cancelled";
   modelId: string;
   result?: PlaygroundResult;
+  inputRecord?: Record<string, unknown>;
+  error?: string;
+  elapsedMs?: number;
+}
+
+interface ExplanationState {
+  state: "idle" | "loading" | "ready" | "error";
+  modelId: string;
+  data?: LocalPredictionExplanation;
   error?: string;
 }
 
@@ -47,31 +69,194 @@ function formatDate(value: string): string {
   return Number.isNaN(date.getTime()) ? "Date unavailable" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
 }
 
-function PlaygroundResultCard({ result }: { result: PlaygroundResult }) {
+function formatRequestTime(elapsedMs?: number): string {
+  if (elapsedMs === undefined || !Number.isFinite(elapsedMs)) return "Unavailable";
+  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(elapsedMs)} ms`;
+}
+
+function formatProbability(probability: number): string {
+  return new Intl.NumberFormat(undefined, {
+    style: "percent",
+    maximumFractionDigits: 2,
+  }).format(probability);
+}
+
+function PlaygroundResultCard({
+  result,
+  modelLabel,
+  elapsedMs,
+}: {
+  result: PlaygroundResult;
+  modelLabel: string;
+  elapsedMs?: number;
+}) {
   if (result.kind === "invalid") return <Alert tone="error" title="Prediction result unavailable">{result.message}</Alert>;
+  const resultDetails = (
+    <dl className="playground-result-meta">
+      <div><dt>Model</dt><dd>{modelLabel}</dd></div>
+      <div><dt>Status</dt><dd><Badge tone="green">Completed</Badge></dd></div>
+      <div><dt>Request time</dt><dd>{formatRequestTime(elapsedMs)}</dd></div>
+    </dl>
+  );
   if (result.kind === "classification") {
     return (
       <Card className="playground-result-card" aria-live="polite">
         <span className="section-overline">CLASSIFICATION PREDICTION</span>
         <h2>{result.label}</h2>
-        {result.confidence !== null
-          ? <p>Probability for the predicted class: <strong>{new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 }).format(result.confidence)}</strong></p>
-          : <p>Class probability was not available from this model.</p>}
+        {resultDetails}
+        {result.classProbabilities?.length ? (
+          <section className="playground-class-probabilities" aria-label="Class probabilities">
+            <span className="section-overline">CLASS PROBABILITIES</span>
+            <ul>
+              {result.classProbabilities.map((item, index) => (
+                <li key={`${item.label}-${index}`}>
+                  <span>{item.label}{item.predicted && <Badge tone="green">Predicted</Badge>}</span>
+                  <strong>{formatProbability(item.probability)}</strong>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : <p>Class probabilities are not available from this model.</p>}
       </Card>
     );
   }
   return (
     <Card className="playground-result-card" aria-live="polite">
       <span className="section-overline">REGRESSION PREDICTION</span>
-      <h2>{new Intl.NumberFormat(undefined, { maximumFractionDigits: 12 }).format(result.value)}</h2>
+      <h2>{formatRegressionPrediction(result.value)}</h2>
       <p>Predicted numeric value</p>
+      {resultDetails}
+    </Card>
+  );
+}
+
+function formatExplanationScore(value: number, scoreType: LocalPredictionExplanation["score_type"]): string {
+  return scoreType === "class_probability"
+    ? formatProbability(value)
+    : formatRegressionPrediction(value);
+}
+
+function formatContribution(value: number, scoreType: LocalPredictionExplanation["score_type"]): string {
+  const formatted = scoreType === "class_probability"
+    ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(Math.abs(value) * 100)
+    : formatRegressionPrediction(Math.abs(value));
+  const sign = value > 0 ? "+" : "-";
+  return scoreType === "class_probability" ? `${sign}${formatted} pp` : `${sign}${formatted}`;
+}
+
+function explanationUnavailableMessage(reason: LocalPredictionExplanation["reason"]): string {
+  switch (reason) {
+    case "unsupported_artifact":
+      return "This saved model artifact does not contain a supported fitted preprocessing pipeline.";
+    case "unsupported_model":
+      return "This estimator cannot provide a reliable local score for the predicted result.";
+    case "unsupported_preprocessing":
+      return "The fitted feature transformation does not provide safe reference values for all mapped features.";
+    case "feature_limit":
+      return "This model exceeds the local explanation feature or resource limit.";
+    case "runtime_limit":
+      return "The explanation exceeded the available time budget. Try a simpler model or fewer features.";
+    case "resource_limit":
+      return "The explanation exceeded a safe memory or computation limit.";
+    case "invalid_output":
+      return "The model returned invalid or unaligned explanation scores.";
+    case "explanation_failed":
+    default:
+      return "A reliable local explanation could not be produced for this prediction.";
+  }
+}
+
+function ContributionGroup({
+  title,
+  contributions,
+  scoreType,
+  tone,
+  maxRelativeContribution,
+}: {
+  title: string;
+  contributions: LocalExplanationContribution[];
+  scoreType: LocalPredictionExplanation["score_type"];
+  tone: "positive" | "negative";
+  maxRelativeContribution: number;
+}) {
+  return (
+    <section className={`playground-explanation-group playground-explanation-${tone}`} aria-label={title}>
+      <h4>{title}</h4>
+      {contributions.length ? (
+        <ul>
+          {contributions.map((item) => (
+            <li key={item.feature_name}>
+              <div className="playground-explanation-feature">
+                <strong>{item.feature_name}</strong>
+                <span>{formatContribution(item.contribution, scoreType)} · {item.relative_contribution.toFixed(1)}% of local effects</span>
+              </div>
+              <div
+                className="playground-explanation-track"
+                role="img"
+                aria-label={`${item.feature_name}: ${formatContribution(item.contribution, scoreType)}, ${item.relative_contribution.toFixed(1)} percent relative contribution`}
+              >
+                <span style={{ width: `${Math.max(2, item.relative_contribution / maxRelativeContribution * 100)}%` }} />
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : <p>No feature effects in this direction.</p>}
+    </section>
+  );
+}
+
+function LocalExplanationCard({ explanation }: { explanation: LocalPredictionExplanation }) {
+  if (!explanation.supported || explanation.score === null || explanation.baseline_score === null || !explanation.score_type) {
+    return <Alert tone="info" title="Local explanation unavailable">{explanationUnavailableMessage(explanation.reason)}</Alert>;
+  }
+
+  const { positive, negative } = topLocalContributions(explanation.contributions);
+  const maxRelativeContribution = Math.max(
+    1,
+    ...explanation.contributions.map((item) => item.relative_contribution),
+  );
+
+  return (
+    <Card className="playground-explanation-card" aria-live="polite">
+      <span className="section-overline">LOCAL EXPLANATION</span>
+      <h3>Why this prediction?</h3>
+      <p className="playground-explanation-result">
+        Explaining <strong>{String(explanation.prediction)}</strong>
+        {explanation.task_type === "classification" ? " · predicted-class probability" : " · predicted value"}
+        {" "}{formatExplanationScore(explanation.score, explanation.score_type)}
+      </p>
+      <p className="playground-explanation-baseline">
+        Fitted-reference score: {formatExplanationScore(explanation.baseline_score, explanation.score_type)}
+      </p>
+      <div className="playground-explanation-groups">
+        <ContributionGroup
+          title="Pushed the score higher"
+          contributions={positive}
+          scoreType={explanation.score_type}
+          tone="positive"
+          maxRelativeContribution={maxRelativeContribution}
+        />
+        <ContributionGroup
+          title="Pushed the score lower"
+          contributions={negative}
+          scoreType={explanation.score_type}
+          tone="negative"
+          maxRelativeContribution={maxRelativeContribution}
+        />
+      </div>
+      {!positive.length && !negative.length && <p className="playground-explanation-baseline">No input feature shifted the score from its fitted-reference value.</p>}
+      <p className="playground-explanation-note">
+        Each value compares this input with that feature replaced by its fitted imputation reference while other inputs stay fixed. Effects may not add up when features interact; they describe model behavior, not causation.
+      </p>
     </Card>
   );
 }
 
 export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }: { initialModelId?: string; selectionError?: string }) {
   const { accessToken, user, logout } = useAuth();
+  const [playgroundMode, setPlaygroundMode] = useState<"single" | "comparison" | "batch-csv" | "history">("single");
   const [selectedModelId, setSelectedModelId] = useState(initialModelId);
+  const [selectedDataset, setSelectedDataset] = useState<SessionListItem | null>(null);
   const [modelsPage, setModelsPage] = useState(1);
   const [searchDraft, setSearchDraft] = useState("");
   const [search, setSearch] = useState("");
@@ -81,30 +266,40 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
   const [prediction, setPrediction] = useState<PredictionState>({ state: "idle", modelId: initialModelId });
+  const [explanation, setExplanation] = useState<ExplanationState>({ state: "idle", modelId: initialModelId });
+  const [historySaveError, setHistorySaveError] = useState("");
   const listGeneration = useRef(0);
   const detailGeneration = useRef(0);
   const predictionGeneration = useRef(0);
   const predictionController = useRef<AbortController | null>(null);
   const predictionGate = useRef(new PredictionSubmissionGate());
+  const explanationGeneration = useRef(0);
+  const explanationController = useRef<AbortController | null>(null);
 
-  const listKey = `${user?.id ?? ""}:${modelsPage}:${search}`;
+  const selectedSessionId = selectedDataset?.id ?? null;
+  const listKey = `${user?.id ?? ""}:${modelsPage}:${search}:${selectedSessionId ?? ""}`;
   const currentModelsResult = modelsResult?.key === listKey ? modelsResult : null;
   const modelPage = currentModelsResult?.state === "ready" ? currentModelsResult.data : undefined;
   const query = useMemo(() => ({
     page: modelsPage,
     pageSize: SELECTOR_PAGE_SIZE,
     search,
+    sessionId: selectedSessionId ?? undefined,
     taskType: "" as const,
+    activeOnly: true,
     sortBy: "created_at" as const,
     sortOrder: "desc" as const,
-  }), [modelsPage, search]);
+  }), [modelsPage, search, selectedSessionId]);
   const detailKey = `${user?.id ?? ""}:${selectedModelId}`;
   const currentDetailResult = detailResult?.key === detailKey ? detailResult : null;
   const selectedModel = currentDetailResult?.state === "ready" ? currentDetailResult.data : undefined;
-  const featureForm = selectedModel ? getFeatureInputFields(selectedModel.feature_schema) : null;
+  const featureForm = selectedModel
+    ? getFeatureInputFields(selectedModel.feature_schema, selectedModel.feature_metadata)
+    : null;
   const canPredict = Boolean(
     accessToken
       && selectedModel
+      && selectedModel.lifecycle_status !== "archived"
       && selectedModel.artifact_available
       && featureForm?.supported
       && (selectedModel.task_type === "classification" || selectedModel.task_type === "regression"),
@@ -164,13 +359,23 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
     predictionGeneration.current += 1;
     predictionGate.current.release();
     predictionController.current?.abort();
+    explanationGeneration.current += 1;
+    explanationController.current?.abort();
   }, []);
+
+  function clearExplanation(modelId = selectedModelId) {
+    explanationController.current?.abort();
+    explanationController.current = null;
+    explanationGeneration.current += 1;
+    setExplanation({ state: "idle", modelId });
+  }
 
   function changeSelection(modelId: string) {
     predictionController.current?.abort();
     predictionController.current = null;
     predictionGate.current.release();
     predictionGeneration.current += 1;
+    clearExplanation(modelId);
     setSelectedModelId(modelId);
     setValues({});
     setFieldErrors({});
@@ -179,6 +384,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
   }
 
   function updateValue(name: string, value: string) {
+    clearExplanation();
     setValues((current) => ({ ...current, [name]: value }));
     setFieldErrors((current) => ({ ...current, [name]: "" }));
     setFormError("");
@@ -191,11 +397,17 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
     setModelsPage(1);
   }
 
+  function clearDatasetFilter() {
+    setSelectedDataset(null);
+    setModelsPage(1);
+  }
+
   function resetForm() {
     predictionController.current?.abort();
     predictionController.current = null;
     predictionGate.current.release();
     predictionGeneration.current += 1;
+    clearExplanation();
     setValues(selectedModel ? emptyPlaygroundValues(selectedModel.feature_schema) : {});
     setFieldErrors({});
     setFormError("");
@@ -205,7 +417,11 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
   async function submitPrediction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canPredict || !selectedModel || !accessToken || predictionGate.current.isActive()) return;
-    const validation = validatePlaygroundInput(selectedModel.feature_schema, values);
+    const validation = validatePlaygroundInput(
+      selectedModel.feature_schema,
+      values,
+      selectedModel.feature_metadata,
+    );
     setFieldErrors(validation.errors);
     if (!validation.ok) {
       setFormError(validation.reason ?? "Review the highlighted feature values.");
@@ -215,18 +431,40 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
     if (!predictionGate.current.tryStart()) return;
     const requestId = ++predictionGeneration.current;
     const requestModelId = selectedModel.id;
+    clearExplanation(requestModelId);
     const controller = new AbortController();
+    const requestStartedAt = performance.now();
     predictionController.current = controller;
     setFormError("");
+    setHistorySaveError("");
     setPrediction({ state: "loading", modelId: requestModelId });
     try {
       const response: PredictResponse = await predictSingleRecord(accessToken, requestModelId, validation.record, controller.signal);
       if (!isCurrentPlaygroundRequest(true, requestId, predictionGeneration.current, requestModelId, selectedModelId)) return;
       const formatted = formatPlaygroundResult(selectedModel, response);
+      const elapsedMs = Math.max(0, performance.now() - requestStartedAt);
       if (formatted.kind === "invalid") {
         setPrediction({ state: "error", modelId: requestModelId, error: formatted.message });
+        try {
+          await createPredictionHistory(accessToken, buildSingleHistoryInput(requestModelId, Math.round(elapsedMs), null));
+          setHistorySaveError("");
+        } catch {
+          setHistorySaveError("The prediction completed, but its history record could not be saved.");
+        }
       } else {
-        setPrediction({ state: "success", modelId: requestModelId, result: formatted });
+        setPrediction({
+          state: "success",
+          modelId: requestModelId,
+          result: formatted,
+          inputRecord: validation.record,
+          elapsedMs,
+        });
+        try {
+          await createPredictionHistory(accessToken, buildSingleHistoryInput(requestModelId, Math.round(elapsedMs), formatted));
+          setHistorySaveError("");
+        } catch {
+          setHistorySaveError("The prediction completed, but its history record could not be saved.");
+        }
       }
     } catch (error: unknown) {
       if (!isCurrentPlaygroundRequest(true, requestId, predictionGeneration.current, requestModelId, selectedModelId)) return;
@@ -234,6 +472,20 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
         setPrediction({ state: "cancelled", modelId: requestModelId });
       } else {
         setPrediction({ state: "error", modelId: requestModelId, error: playgroundFailureMessage(error) });
+        if (error instanceof ApiError && error.status !== 401 && error.status !== 403) {
+          const durationMs = Math.round(Math.max(0, performance.now() - requestStartedAt));
+          try {
+            await createPredictionHistory(accessToken, buildSingleHistoryInput(
+              requestModelId,
+              durationMs,
+              null,
+              historyErrorCodeFrom(error),
+            ));
+            setHistorySaveError("");
+          } catch {
+            setHistorySaveError("The failed prediction outcome could not be saved to history.");
+          }
+        }
       }
     } finally {
       if (predictionController.current === controller) predictionController.current = null;
@@ -241,28 +493,117 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
     }
   }
 
+  async function explainCurrentPrediction() {
+    if (
+      !accessToken
+      || prediction.state !== "success"
+      || !prediction.result
+      || prediction.result.kind === "invalid"
+      || !prediction.inputRecord
+      || !selectedModel
+      || prediction.modelId !== selectedModel.id
+      || explanation.state === "loading"
+    ) return;
+    clearExplanation(prediction.modelId);
+    const requestId = explanationGeneration.current;
+    const controller = new AbortController();
+    explanationController.current = controller;
+    setExplanation({ state: "loading", modelId: prediction.modelId });
+    try {
+      const data = await explainSinglePrediction(
+        accessToken,
+        prediction.modelId,
+        prediction.inputRecord,
+        prediction.result.kind === "regression" ? prediction.result.value : prediction.result.label,
+        controller.signal,
+      );
+      if (requestId === explanationGeneration.current && selectedModelId === prediction.modelId) {
+        setExplanation({ state: "ready", modelId: prediction.modelId, data });
+      }
+    } catch (error: unknown) {
+      if (requestId !== explanationGeneration.current || isApiCancelled(error)) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) void logout();
+      setExplanation({
+        state: "error",
+        modelId: prediction.modelId,
+        error: "A reliable local explanation could not be produced. You can try again.",
+      });
+    } finally {
+      if (explanationController.current === controller) explanationController.current = null;
+    }
+  }
+
   const options = useMemo(() => {
-    const items = modelPage?.items ?? [];
+    const items = (modelPage?.items ?? []).filter((model) => model.lifecycle_status !== "archived");
     const selectedFromList = items.some((model) => model.id === selectedModelId);
     const result = [{ label: "Select a model version", value: "" }];
-    if (selectedModel && !selectedFromList) result.push({ label: modelSelectionLabel(selectedModel), value: selectedModel.id });
+    if (selectedModel && selectedModel.lifecycle_status !== "archived" && !selectedFromList) {
+      result.push({ label: modelSelectionLabel(selectedModel), value: selectedModel.id });
+    }
     result.push(...items.map((model) => ({ label: modelSelectionLabel(model), value: model.id })));
     return result;
   }, [modelPage?.items, selectedModel, selectedModelId]);
 
   const predictionCurrent = prediction.modelId === selectedModelId ? prediction : { state: "idle" as const, modelId: selectedModelId };
+  const explanationCurrent = explanation.modelId === selectedModelId
+    ? explanation
+    : { state: "idle" as const, modelId: selectedModelId };
 
   return (
     <AppShell
       title="Model Playground"
       eyebrow="INTERACTIVE PREDICTION"
-      description="Choose one of your registered model versions, enter a single record using its stored feature schema, and run a prediction."
+      description="Run a single prediction, compare model versions, or predict rows from a CSV using a registered model."
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Playground" }]}
       activeItem="Playground"
       homeHref="/workspace"
       statusLabel="Private workspace"
     >
       <div className="model-playground-page">
+        <div className="playground-mode-switch" role="group" aria-label="Playground mode">
+          <Button
+            type="button"
+            variant={playgroundMode === "single" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "single"}
+            onClick={() => setPlaygroundMode("single")}
+          >Single Prediction</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "comparison" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "comparison"}
+            onClick={() => setPlaygroundMode("comparison")}
+          >Model Comparison</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "batch-csv" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "batch-csv"}
+            onClick={() => setPlaygroundMode("batch-csv")}
+          >Batch CSV Prediction</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "history" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "history"}
+            onClick={() => setPlaygroundMode("history")}
+          >History</Button>
+        </div>
+        {playgroundMode !== "history" && (
+          <Card className="playground-dataset-filter">
+            <DatasetPicker
+              accessToken={accessToken ?? ""}
+              value={selectedSessionId}
+              selectedSession={selectedDataset}
+              label="Filter model versions by dataset"
+              hint="Choose a Dataset Session to narrow the model versions available in this Playground mode."
+              onChange={(session) => {
+                setSelectedDataset(session);
+                setModelsPage(1);
+              }}
+            />
+            {selectedSessionId && <Button type="button" variant="ghost" onClick={clearDatasetFilter}>Clear dataset filter</Button>}
+          </Card>
+        )}
+        {historySaveError && <Alert tone="warning" title="History was not saved">{historySaveError}</Alert>}
+        {playgroundMode === "single" ? <>
         {selectionError && <Alert tone="error" title="Invalid model selection">{selectionError}</Alert>}
         <Card className="playground-model-picker">
           <form className="playground-model-search" onSubmit={handleSearch}>
@@ -306,6 +647,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
             </Card>
 
             {!selectedModel.artifact_available && <Alert tone="warning" title="Model artifact unavailable">This registered version’s artifact is missing or outside its approved storage location. Select another version or restore the artifact.</Alert>}
+            {selectedModel.lifecycle_status === "archived" && <Alert tone="warning" title="Archived model version">Archived versions remain available in the registry history but cannot be used for new predictions. Restore this version first.</Alert>}
             {selectedModel.task_type !== "classification" && selectedModel.task_type !== "regression" && <Alert tone="warning" title="Unsupported task type">This model version does not have a supported classification or regression task recorded.</Alert>}
             {featureForm && !featureForm.supported && <Alert tone="warning" title="Unsupported input schema">{featureForm.reason} Choose a model version with a supported stored feature schema.</Alert>}
 
@@ -337,7 +679,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
                         error={fieldErrors[field.name]}
                         type={field.kind === "number" ? "number" : "text"}
                         step={field.kind === "number" ? "any" : undefined}
-                        maxLength={field.kind === "text" ? 4096 : undefined}
+                        maxLength={field.kind === "text" || field.kind === "date_text" ? 4096 : undefined}
                         value={values[field.name] ?? ""}
                         disabled={predictionCurrent.state === "loading"}
                         onChange={(event) => updateValue(field.name, event.currentTarget.value)}
@@ -355,8 +697,58 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
               </Card>
             )}
 
-            {predictionCurrent.state === "success" && predictionCurrent.result && <PlaygroundResultCard result={predictionCurrent.result} />}
+            {predictionCurrent.state === "success" && predictionCurrent.result && (
+              <>
+                <PlaygroundResultCard
+                  result={predictionCurrent.result}
+                  modelLabel={modelSelectionLabel(selectedModel)}
+                  elapsedMs={predictionCurrent.elapsedMs}
+                />
+                <div className="playground-explanation-actions">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => void explainCurrentPrediction()}
+                    disabled={explanationCurrent.state === "loading"}
+                    loading={explanationCurrent.state === "loading"}
+                  >
+                    {explanationCurrent.state === "loading" ? "Explaining prediction" : "Explain This Prediction"}
+                  </Button>
+                  {explanationCurrent.state === "error" && (
+                    <Alert tone="warning" title="Explanation unavailable">
+                      {explanationCurrent.error ?? "A reliable local explanation could not be produced."}
+                    </Alert>
+                  )}
+                  {explanationCurrent.state === "ready" && explanationCurrent.data && (
+                    <LocalExplanationCard explanation={explanationCurrent.data} />
+                  )}
+                </div>
+              </>
+            )}
           </>
+        )}
+        </> : playgroundMode === "comparison" ? (
+          <ModelComparisonPanel
+            accessToken={accessToken}
+            userId={user?.id ?? ""}
+            sessionId={selectedSessionId}
+            onUnauthorized={logout}
+            onHistorySaveError={setHistorySaveError}
+          />
+        ) : playgroundMode === "batch-csv" ? (
+          <BatchCsvPredictionPanel
+            accessToken={accessToken}
+            userId={user?.id ?? ""}
+            sessionId={selectedSessionId}
+            onUnauthorized={logout}
+            onHistorySaveError={setHistorySaveError}
+          />
+        ) : (
+          <PredictionHistoryPanel
+            accessToken={accessToken}
+            userId={user?.id ?? ""}
+            onUnauthorized={logout}
+          />
         )}
       </div>
     </AppShell>

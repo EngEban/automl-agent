@@ -3,16 +3,28 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.base import is_classifier, is_regressor
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.memory import DenseConversionLimitError
+from app.core.model_feature_schema import (
+    has_date_like_metadata,
+    unpack_stored_feature_schema,
+)
+from app.core.preprocessing import IntelligentPreprocessor
 from app.db.crud import get_model_version
-from app.schemas.predict import PredictResponse
+from app.schemas.predict import (
+    LocalExplanationContribution,
+    LocalPredictionExplanationResponse,
+    PredictResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +42,17 @@ _NUMERIC_DTYPE = re.compile(
     r"uint|int|float|double|decimal|number|long|short)$",
     re.IGNORECASE,
 )
+_MAX_LOCAL_EXPLANATION_FEATURES = 50
+_LOCAL_EXPLANATION_BATCH_SIZE = 8
+_LOCAL_EXPLANATION_RUNTIME_SECONDS = 5.0
+
+
+def is_numeric_feature_dtype(dtype: str) -> bool:
+    return bool(_NUMERIC_DTYPE.fullmatch(dtype))
 
 
 def _validate_single_record(model_version, records: list[dict]) -> None:
-    schema = model_version.schema_json
+    schema, feature_metadata = unpack_stored_feature_schema(model_version.schema_json)
     if not isinstance(schema, dict) or not schema or not all(
         isinstance(name, str) and isinstance(dtype, str)
         for name, dtype in schema.items()
@@ -84,12 +103,24 @@ def _validate_single_record(model_version, records: list[dict]) -> None:
                 raise InvalidPredictionInput("Text and date features require a non-empty value.")
             if len(value) > 4096:
                 raise InvalidPredictionInput("Text features must be 4096 characters or fewer.")
-            if kind.startswith("datetime64["):
-                parsed_date = pd.to_datetime(value, errors="coerce", format="mixed", utc=True)
+            if kind.startswith("datetime64[") or has_date_like_metadata(
+                feature_metadata, name
+            ):
+                try:
+                    parsed_date = pd.to_datetime(
+                        value, errors="coerce", format="mixed", utc=True
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    parsed_date = pd.NaT
                 if pd.isna(parsed_date):
                     raise InvalidPredictionInput("Date features require a valid date or timestamp.")
         else:
             raise InvalidPredictionInput("The model input schema contains an unsupported feature type.")
+
+
+def validate_prediction_record(model_version, record: dict) -> None:
+    """Validate one already-parsed input record against a registered model schema."""
+    _validate_single_record(model_version, [record])
 
 
 def _prediction_confidences(predictions, probabilities, model) -> list[float] | None:
@@ -118,6 +149,41 @@ def _prediction_confidences(predictions, probabilities, model) -> list[float] | 
                 return None
             confidence_values.append(float(row[int(matches[0])]))
         return confidence_values
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _prediction_class_labels(model, target_encoder, probabilities) -> list | None:
+    """Return labels in the exact class order used by predict_proba columns."""
+    classes = getattr(model, "classes_", None)
+    if classes is None or probabilities is None:
+        return None
+    try:
+        class_values = np.asarray(classes)
+        probability_values = np.asarray(probabilities, dtype=float)
+        if (
+            class_values.ndim != 1
+            or probability_values.ndim != 2
+            or probability_values.shape[1] != len(class_values)
+        ):
+            return None
+        label_values = (
+            target_encoder.inverse_transform(class_values)
+            if target_encoder is not None
+            else class_values
+        )
+        labels: list = []
+        for raw_value in label_values:
+            value = raw_value.item() if isinstance(raw_value, np.generic) else raw_value
+            if isinstance(value, bool) or isinstance(value, (str, int)):
+                labels.append(value)
+            elif isinstance(value, float) and math.isfinite(value):
+                labels.append(value)
+            else:
+                return None
+        if len({(type(value), value) for value in labels}) != len(labels):
+            return None
+        return labels
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -174,14 +240,18 @@ def run_inference(
     else:
         # Legacy registry artifacts contain the fitted pipeline directly.
         pipeline = artifact
-        expected_cols = list(model_version.schema_json.keys())
+        stored_features, _ = unpack_stored_feature_schema(model_version.schema_json)
+        if not isinstance(stored_features, dict):
+            raise InvalidPredictionInput("The stored model input schema is invalid.")
+        expected_cols = list(stored_features.keys())
 
     if pipeline is None:
         raise RuntimeError("Model artifact does not contain a fitted pipeline.")
 
     if strict_schema and (
         len(set(expected_cols)) != len(expected_cols)
-        or set(expected_cols) != set(model_version.schema_json)
+        or set(expected_cols)
+        != set(unpack_stored_feature_schema(model_version.schema_json)[0])
     ):
         raise InvalidPredictionInput("The stored model schema does not match its bundle.")
 
@@ -263,9 +333,11 @@ def run_inference(
         raise RuntimeError("Inference failed.") from exc
 
     try:
+        class_labels = _prediction_class_labels(model, target_encoder, probabilities)
         return PredictResponse(
             predictions=predictions,
             probabilities=probabilities,
+            class_labels=class_labels,
             confidences=confidences if confidences and len(confidences) == len(predictions) else None,
             model_version_id=model_version.id,
             model_name=model_version.model_name,
@@ -306,3 +378,309 @@ def _predict_batch(pipeline, batch: pd.DataFrame, model):
     else:
         probabilities = model.predict_proba(batch)
     return predictions, probabilities
+
+
+class _InvalidLocalExplanationOutput(ValueError):
+    """Raised when an estimator cannot return a finite, aligned local score."""
+
+
+def _local_explanation_baselines(preprocessor: IntelligentPreprocessor) -> dict[str, object] | None:
+    """Read fitted imputer reference values without opening training data."""
+    if not all(hasattr(preprocessor, name) for name in (
+        "date_columns_",
+        "numeric_features_",
+        "categorical_features_",
+        "kept_columns_",
+        "column_transformer_",
+    )) or preprocessor.date_columns_:
+        return None
+
+    numeric_features = [str(name) for name in preprocessor.numeric_features_]
+    categorical_features = [str(name) for name in preprocessor.categorical_features_]
+    baselines: dict[str, object] = {}
+
+    if numeric_features:
+        numeric_pipeline = preprocessor.named_transformers_.get("num")
+        imputer = getattr(numeric_pipeline, "named_steps", {}).get("imputer")
+        statistics = getattr(imputer, "statistics_", None)
+        if statistics is None or len(statistics) != len(numeric_features):
+            return None
+        for index, name in enumerate(numeric_features):
+            value = statistics[index]
+            try:
+                scalar = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(scalar):
+                return None
+            baselines[name] = scalar
+
+    if categorical_features:
+        categorical_pipeline = preprocessor.named_transformers_.get("cat")
+        imputer = getattr(categorical_pipeline, "named_steps", {}).get("imputer")
+        statistics = getattr(imputer, "statistics_", None)
+        if statistics is None or len(statistics) != len(categorical_features):
+            return None
+        for index, name in enumerate(categorical_features):
+            value = statistics[index]
+            if isinstance(value, np.generic):
+                value = value.item()
+            if not isinstance(value, str):
+                return None
+            baselines[name] = value
+
+    return baselines or None
+
+
+def _local_output_scores(
+    pipeline,
+    model,
+    target_encoder,
+    records: list[dict],
+    input_columns: list[str],
+    task_type: str,
+    selected_class_index: int | None = None,
+) -> tuple[list[float], int | None, object | None]:
+    batch = pd.DataFrame(records).reindex(columns=input_columns)
+    predictions, probabilities = _predict_batch(pipeline, batch, model)
+    if len(predictions) != len(records):
+        raise _InvalidLocalExplanationOutput("Unexpected prediction count.")
+
+    if task_type == "regression":
+        try:
+            scores = [float(value) for value in predictions]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise _InvalidLocalExplanationOutput("Invalid regression output.") from exc
+        if not all(math.isfinite(value) for value in scores):
+            raise _InvalidLocalExplanationOutput("Non-finite regression output.")
+        return scores, None, scores[0]
+
+    classes = getattr(model, "classes_", None)
+    if classes is None or probabilities is None:
+        raise _InvalidLocalExplanationOutput("Classification probabilities are unavailable.")
+    try:
+        class_values = np.asarray(classes)
+        probability_values = np.asarray(probabilities, dtype=float)
+        if (
+            class_values.ndim != 1
+            or probability_values.shape != (len(records), len(class_values))
+            or len(class_values) < 2
+            or not np.isfinite(probability_values).all()
+            or (probability_values < 0).any()
+            or (probability_values > 1).any()
+            or not np.allclose(probability_values.sum(axis=1), 1.0, atol=1e-3)
+        ):
+            raise _InvalidLocalExplanationOutput("Invalid classification probabilities.")
+        labels = _prediction_class_labels(model, target_encoder, probability_values)
+        if labels is None:
+            raise _InvalidLocalExplanationOutput("Classification labels cannot be aligned.")
+        if selected_class_index is None:
+            matches = np.flatnonzero(class_values == predictions[0])
+            if len(matches) != 1:
+                raise _InvalidLocalExplanationOutput("Predicted class cannot be aligned.")
+            selected_class_index = int(matches[0])
+        elif not 0 <= selected_class_index < len(class_values):
+            raise _InvalidLocalExplanationOutput("Selected class is unavailable.")
+        prediction_label = labels[selected_class_index]
+        return (
+            probability_values[:, selected_class_index].tolist(),
+            selected_class_index,
+            prediction_label,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        if isinstance(exc, _InvalidLocalExplanationOutput):
+            raise
+        raise _InvalidLocalExplanationOutput("Invalid classification output.") from exc
+
+
+def _unsupported_local_explanation(
+    reason: str,
+    task_type: str | None = None,
+) -> LocalPredictionExplanationResponse:
+    return LocalPredictionExplanationResponse(
+        supported=False,
+        reason=reason,
+        task_type=task_type if task_type in {"classification", "regression"} else None,
+    )
+
+
+def explain_prediction(
+    db: DBSession,
+    model_version_id: str,
+    record: dict,
+    expected_prediction: str | float | int | bool,
+) -> LocalPredictionExplanationResponse:
+    """Explain one prediction by bounded fitted-baseline feature ablation."""
+    model_version = get_model_version(db, model_version_id)
+    if model_version is None:
+        raise LookupError("Model version not found.")
+    _validate_single_record(model_version, [record])
+
+    try:
+        artifact = joblib.load(_validated_artifact_path(model_version.artifact_uri))
+    except Exception as exc:
+        logger.warning(
+            "Local explanation could not load model artifact (error_type=%s)",
+            type(exc).__name__,
+        )
+        return _unsupported_local_explanation("unsupported_artifact")
+
+    target_encoder = None
+    artifact_task = None
+    if isinstance(artifact, dict) and "artifact_format_version" in artifact:
+        if artifact.get("artifact_format_version") != 1:
+            return _unsupported_local_explanation("unsupported_artifact")
+        pipeline = artifact.get("pipeline")
+        target_encoder = artifact.get("target_encoder")
+        artifact_task = artifact.get("task_type")
+        input_columns = artifact.get("input_columns")
+        if not isinstance(input_columns, (list, tuple)) or not all(
+            isinstance(column, str) for column in input_columns
+        ):
+            return _unsupported_local_explanation("unsupported_artifact")
+        expected_columns = list(input_columns)
+    else:
+        pipeline = artifact
+        stored_features, _ = unpack_stored_feature_schema(model_version.schema_json)
+        if not isinstance(stored_features, dict):
+            return _unsupported_local_explanation("unsupported_artifact")
+        expected_columns = list(stored_features)
+
+    if (
+        pipeline is None
+        or len(set(expected_columns)) != len(expected_columns)
+        or set(expected_columns) != set(record)
+    ):
+        return _unsupported_local_explanation("unsupported_artifact")
+
+    steps = getattr(pipeline, "named_steps", None)
+    if not isinstance(steps, dict):
+        return _unsupported_local_explanation("unsupported_artifact")
+    preprocessor = steps.get("prep")
+    model = steps.get("model")
+    if not isinstance(preprocessor, IntelligentPreprocessor):
+        return _unsupported_local_explanation("unsupported_preprocessing")
+
+    task_type = (
+        artifact_task
+        if isinstance(artifact_task, str)
+        and artifact_task in {"classification", "regression"}
+        else None
+    )
+    if task_type is None:
+        task_type = (
+            "classification" if is_classifier(model)
+            else "regression" if is_regressor(model)
+            else None
+        )
+    if task_type == "classification":
+        if not is_classifier(model) or not callable(getattr(model, "predict_proba", None)):
+            return _unsupported_local_explanation("unsupported_model", task_type)
+    elif task_type == "regression":
+        if not is_regressor(model):
+            return _unsupported_local_explanation("unsupported_model", task_type)
+    else:
+        return _unsupported_local_explanation("unsupported_model")
+
+    baselines = _local_explanation_baselines(preprocessor)
+    if baselines is None:
+        return _unsupported_local_explanation("unsupported_preprocessing", task_type)
+    feature_names = [
+        str(name) for name in preprocessor.kept_columns_
+        if str(name) in baselines
+    ]
+    if not feature_names or len(feature_names) > _MAX_LOCAL_EXPLANATION_FEATURES:
+        return _unsupported_local_explanation("feature_limit", task_type)
+
+    baseline_record = {name: record[name] for name in expected_columns}
+    baseline_record.update({name: baselines[name] for name in feature_names})
+    started_at = time.monotonic()
+    try:
+        first_scores, selected_class_index, predicted_value = _local_output_scores(
+            pipeline,
+            model,
+            target_encoder,
+            [record, baseline_record],
+            expected_columns,
+            task_type,
+        )
+        if task_type == "classification":
+            actual_value = predicted_value
+            expected_value = expected_prediction
+            if isinstance(actual_value, np.generic):
+                actual_value = actual_value.item()
+            if type(actual_value) is not type(expected_value) or actual_value != expected_value:
+                return _unsupported_local_explanation("invalid_output", task_type)
+        else:
+            if isinstance(expected_prediction, bool) or not isinstance(
+                expected_prediction, (int, float)
+            ) or not math.isfinite(float(expected_prediction)) or not math.isclose(
+                first_scores[0],
+                float(expected_prediction),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                return _unsupported_local_explanation("invalid_output", task_type)
+        if time.monotonic() - started_at > _LOCAL_EXPLANATION_RUNTIME_SECONDS:
+            return _unsupported_local_explanation("runtime_limit", task_type)
+        prediction_score, baseline_score = first_scores
+        contributions: list[tuple[str, float]] = []
+        for offset in range(0, len(feature_names), _LOCAL_EXPLANATION_BATCH_SIZE):
+            batch_features = feature_names[offset : offset + _LOCAL_EXPLANATION_BATCH_SIZE]
+            changed_records = []
+            for feature_name in batch_features:
+                changed_record = dict(record)
+                changed_record[feature_name] = baselines[feature_name]
+                changed_records.append(changed_record)
+            changed_scores, _, _ = _local_output_scores(
+                pipeline,
+                model,
+                target_encoder,
+                changed_records,
+                expected_columns,
+                task_type,
+                selected_class_index,
+            )
+            contributions.extend(
+                (feature_name, prediction_score - changed_score)
+                for feature_name, changed_score in zip(
+                    batch_features, changed_scores, strict=True
+                )
+            )
+            if time.monotonic() - started_at > _LOCAL_EXPLANATION_RUNTIME_SECONDS:
+                return _unsupported_local_explanation("runtime_limit", task_type)
+    except (MemoryError, DenseConversionLimitError, OverflowError):
+        logger.info("Local explanation reached a resource limit for model %s", model_version_id)
+        return _unsupported_local_explanation("resource_limit", task_type)
+    except _InvalidLocalExplanationOutput:
+        return _unsupported_local_explanation("invalid_output", task_type)
+    except Exception as exc:
+        logger.warning(
+            "Local explanation failed for model %s (error_type=%s)",
+            model_version_id,
+            type(exc).__name__,
+        )
+        return _unsupported_local_explanation("explanation_failed", task_type)
+
+    total_effect = sum(abs(value) for _, value in contributions)
+    return LocalPredictionExplanationResponse(
+        supported=True,
+        task_type=task_type,
+        prediction=predicted_value,
+        score=prediction_score,
+        baseline_score=baseline_score,
+        score_type=(
+            "class_probability" if task_type == "classification"
+            else "regression_value"
+        ),
+        contributions=[
+            LocalExplanationContribution(
+                feature_name=name,
+                contribution=value,
+                relative_contribution=(
+                    abs(value) / total_effect * 100 if total_effect else 0
+                ),
+            )
+            for name, value in contributions
+        ],
+    )

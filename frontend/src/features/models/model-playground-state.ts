@@ -1,12 +1,17 @@
 import type { ModelRegistryDetail, ModelRegistryItem, PredictResponse } from "@/types/api";
 
-export type FeatureInputKind = "number" | "boolean" | "text" | "unsupported";
+export type FeatureInputKind = "number" | "boolean" | "text" | "date_text" | "unsupported";
 export interface FeatureInputField { name: string; dtype: string; kind: FeatureInputKind; hint: string }
+export type FeatureMetadata = { logical_type: "date_like" };
 export type PlaygroundValidation =
   | { ok: true; record: Record<string, unknown>; errors: Record<string, never> }
   | { ok: false; errors: Record<string, string>; reason?: string };
 export type PlaygroundResult =
-  | { kind: "classification"; label: string; confidence: number | null }
+  | {
+      kind: "classification";
+      label: string;
+      classProbabilities: Array<{ label: string; identity: string; probability: number; predicted: boolean }> | null;
+    }
   | { kind: "regression"; value: number }
   | { kind: "invalid"; message: string };
 
@@ -28,25 +33,30 @@ export class PredictionSubmissionGate {
   }
 }
 
-export function featureInputKind(dtype: string): FeatureInputKind {
+export function featureInputKind(dtype: string, metadata?: FeatureMetadata): FeatureInputKind {
   const type = dtype.trim().toLowerCase();
   if (type === "bool" || type === "boolean") return "boolean";
   if (/^(?:u?int(?:8|16|32|64|128)?|float(?:16|32|64|128)?|uint|int|float|double|decimal|number|long|short)$/.test(type)) return "number";
+  if (metadata?.logical_type === "date_like" || type.startsWith("datetime64[")) return "date_text";
   if (["object", "category", "string", "str"].includes(type) || type.startsWith("string[") || type.startsWith("datetime64[")) return "text";
   return "unsupported";
 }
 
-export function getFeatureInputFields(schema: Record<string, string>) {
+export function getFeatureInputFields(
+  schema: Record<string, string>,
+  metadata: Record<string, FeatureMetadata> | undefined = {},
+) {
   const entries = Object.entries(schema);
   if (entries.length === 0) return { fields: [], supported: false, reason: "This model version has no usable feature schema recorded." };
   if (entries.length > 200) return { fields: [], supported: false, reason: "This model has more than 200 input features, which this single-record form cannot safely display." };
   const fields: FeatureInputField[] = entries.map(([name, rawType]) => {
     const dtype = typeof rawType === "string" ? rawType : "unknown";
-    const kind = typeof rawType === "string" ? featureInputKind(dtype) : "unsupported";
+    const kind = typeof rawType === "string" ? featureInputKind(dtype, metadata?.[name]) : "unsupported";
     return {
       name, dtype, kind,
       hint: kind === "number" ? "Enter a finite number or leave blank to pass a missing value to fitted preprocessing."
         : kind === "boolean" ? "Choose true, false, or blank for a missing value; no default is selected."
+          : kind === "date_text" ? "Enter a valid date or timestamp, preferably in ISO 8601 format. Leave blank to pass a missing value to fitted preprocessing."
           : kind === "text" ? "Enter a value or leave blank for fitted preprocessing; categories are not enumerated in the stored schema."
             : "This stored feature type is not supported by the playground form.",
     };
@@ -63,8 +73,12 @@ export function emptyPlaygroundValues(schema: Record<string, string>): Record<st
   return Object.fromEntries(Object.keys(schema).map((name) => [name, ""]));
 }
 
-export function validatePlaygroundInput(schema: Record<string, string>, values: Record<string, string>): PlaygroundValidation {
-  const form = getFeatureInputFields(schema);
+export function validatePlaygroundInput(
+  schema: Record<string, string>,
+  values: Record<string, string>,
+  metadata: Record<string, FeatureMetadata> | undefined = {},
+): PlaygroundValidation {
+  const form = getFeatureInputFields(schema, metadata);
   if (!form.supported) return { ok: false, errors: {}, reason: form.reason };
   const expectedNames = new Set(form.fields.map((field) => field.name));
   if (Object.keys(values).some((name) => !expectedNames.has(name))) {
@@ -91,7 +105,7 @@ export function validatePlaygroundInput(schema: Record<string, string>, values: 
       if (!raw) { record[field.name] = null; continue; }
       if (raw !== "true" && raw !== "false") { errors[field.name] = "Choose true or false."; continue; }
       record[field.name] = raw === "true";
-    } else if (field.kind === "text") {
+    } else if (field.kind === "text" || field.kind === "date_text") {
       if (raw.length > 4096) { errors[field.name] = "Text features must be 4096 characters or fewer."; continue; }
       record[field.name] = raw.trim() ? raw.trim() : null;
     }
@@ -108,11 +122,52 @@ export function formatPlaygroundResult(model: Pick<ModelRegistryDetail, "task_ty
       : { kind: "invalid", message: "The model did not return a valid numeric regression result." };
   }
   if (model.task_type === "classification") {
-    const candidate = response.confidences?.[0];
-    const confidence = typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0 && candidate <= 1 ? candidate : null;
-    return { kind: "classification", label: String(prediction), confidence };
+    const labels = response.class_labels;
+    const probabilities = response.probabilities?.[0];
+    let classProbabilities: Array<{
+      label: string;
+      identity: string;
+      probability: number;
+      predicted: boolean;
+    }> | null = null;
+    if (
+      Array.isArray(labels)
+      && Array.isArray(probabilities)
+      && labels.length > 0
+      && labels.length === probabilities.length
+    ) {
+      const displayLabels = labels.map(String);
+      const total = probabilities.reduce((sum, probability) => sum + probability, 0);
+      const predictedMatches = labels.filter(
+        (classLabel) => Object.is(classLabel, prediction) || classLabel === prediction,
+      ).length;
+      const probabilitiesAreValid = probabilities.every(
+        (probability) => Number.isFinite(probability) && probability >= 0 && probability <= 1,
+      ) && Number.isFinite(total) && Math.abs(total - 1) <= 1e-3;
+      if (
+        probabilitiesAreValid
+        && predictedMatches === 1
+        && new Set(displayLabels).size === displayLabels.length
+      ) {
+        classProbabilities = labels.map((classLabel, index) => ({
+          label: displayLabels[index],
+          identity: classLabelIdentity(classLabel),
+          probability: probabilities[index],
+          predicted: Object.is(classLabel, prediction) || classLabel === prediction,
+        }));
+      }
+    }
+    return { kind: "classification", label: String(prediction), classProbabilities };
   }
   return { kind: "invalid", message: "The model task type is not supported by this playground." };
+}
+
+function classLabelIdentity(value: string | number | boolean): string {
+  return `${typeof value}:${Object.is(value, -0) ? "-0" : String(value)}`;
+}
+
+export function formatRegressionPrediction(value: number): string {
+  return Object.is(value, -0) ? "-0" : value.toString();
 }
 
 export function isCurrentPlaygroundRequest(active: boolean, requestGeneration: number, currentGeneration: number, requestModelId: string, selectedModelId: string): boolean {

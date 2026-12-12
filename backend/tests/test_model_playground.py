@@ -16,6 +16,7 @@ from sklearn.preprocessing import LabelEncoder
 
 from app.api.routes import predict as predict_routes
 from app.config.settings import settings
+from app.core.model_feature_schema import make_stored_feature_schema
 from app.core.preprocessing import IntelligentPreprocessor
 from app.schemas.predict import PredictSingleRequest
 from app.services import inference_service
@@ -101,6 +102,7 @@ def test_owned_classification_uses_fitted_preprocessor_target_encoder_and_confid
     )
 
     assert response.predictions[0] in {"no", "yes"}
+    assert response.class_labels == ["no", "yes"]
     assert response.model_version_id == model.id
     assert response.probabilities is not None and len(response.probabilities[0]) == 2
     assert response.confidences is not None and len(response.confidences) == 1
@@ -143,6 +145,7 @@ def test_owned_regression_prediction_is_numeric_and_has_no_fabricated_confidence
 
     assert response.predictions == [6.25]
     assert response.confidences is None
+    assert response.class_labels is None
 
 
 def test_single_prediction_rejects_cross_user_model_before_loading(monkeypatch, tmp_path):
@@ -161,6 +164,26 @@ def test_single_prediction_rejects_cross_user_model_before_loading(monkeypatch, 
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "Model version not found."
+    load.assert_not_called()
+
+
+def test_single_prediction_rejects_archived_model_before_loading(monkeypatch, tmp_path):
+    model = _registered_model(tmp_path / "should-not-load.pkl")
+    model.lifecycle_status = "archived"
+    _owned_route(monkeypatch, model)
+    load = Mock()
+    monkeypatch.setattr(inference_service.joblib, "load", load)
+
+    with pytest.raises(HTTPException) as exc_info:
+        predict_routes.predict_single(
+            model.id,
+            PredictSingleRequest(record=_RECORD),
+            object(),
+            SimpleNamespace(id="owner-1"),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == "Archived model versions must be restored before use."
     load.assert_not_called()
 
 
@@ -262,6 +285,92 @@ def test_single_prediction_accepts_missing_values_for_fitted_preprocessing(monke
     )
 
     assert len(response.predictions) == 1
+
+
+def test_single_prediction_accepts_valid_date_like_object_feature(monkeypatch, tmp_path):
+    X = pd.DataFrame({
+        "event_date": ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+    })
+    pipeline = Pipeline([
+        ("prep", IntelligentPreprocessor(list(X.columns))),
+        ("model", DummyClassifier(strategy="prior")),
+    ])
+    pipeline.fit(X, np.array([0, 1, 0, 1]))
+    assert pipeline.named_steps["prep"].date_columns_ == ["event_date"]
+    model = _registered_model(
+        tmp_path / "unused.pkl",
+        schema=make_stored_feature_schema(
+            {"event_date": "object"}, pipeline
+        ),
+    )
+    _store_bundle(
+        tmp_path,
+        monkeypatch,
+        model=model,
+        bundle={
+            "artifact_format_version": 1,
+            "pipeline": pipeline,
+            "target_encoder": None,
+            "task_type": "classification",
+            "input_columns": ["event_date"],
+        },
+    )
+    _owned_route(monkeypatch, model)
+
+    response = predict_routes.predict_single(
+        model.id,
+        PredictSingleRequest(record={"event_date": "2024-01-05T09:30:00Z"}),
+        object(),
+        SimpleNamespace(id="owner-1"),
+    )
+
+    assert len(response.predictions) == 1
+
+
+def test_single_prediction_rejects_invalid_registered_date_like_object_before_loading(
+    monkeypatch, tmp_path
+):
+    model = _registered_model(
+        tmp_path / "not-loaded.pkl",
+        schema={
+            "__melyron_schema_version__": 2,
+            "__melyron_features__": {"event_date": "object"},
+            "__melyron_feature_metadata__": {
+                "event_date": {"logical_type": "date_like"},
+            },
+        },
+    )
+    _owned_route(monkeypatch, model)
+    load = Mock()
+    monkeypatch.setattr(inference_service.joblib, "load", load)
+
+    with pytest.raises(HTTPException) as exc_info:
+        predict_routes.predict_single(
+            model.id,
+            PredictSingleRequest(record={"event_date": "not a date"}),
+            object(),
+            SimpleNamespace(id="owner-1"),
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "valid date or timestamp" in exc_info.value.detail
+    load.assert_not_called()
+
+
+def test_legacy_object_text_stays_text_and_datetime64_validation_is_preserved():
+    inference_service._validate_single_record(
+        SimpleNamespace(schema_json={"comment": "object"}),
+        [{"comment": "not a date"}],
+    )
+    inference_service._validate_single_record(
+        SimpleNamespace(schema_json={"occurred_at": "datetime64[ns]"}),
+        [{"occurred_at": "2024-01-05T09:30:00Z"}],
+    )
+    with pytest.raises(inference_service.InvalidPredictionInput, match="valid date"):
+        inference_service._validate_single_record(
+            SimpleNamespace(schema_json={"occurred_at": "datetime64[ns]"}),
+            [{"occurred_at": "not a date"}],
+        )
 
 
 def test_single_prediction_rejects_oversized_text_feature(monkeypatch, tmp_path):
