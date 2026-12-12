@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Download, FileBarChart, FileCode2, FileSpreadsheet } from "lucide-react";
+import { ArrowUpRight, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
@@ -11,9 +11,11 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
 import { useAuth } from "@/features/auth/auth-provider";
 import { getAgentRun, getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
+import { DatasetPicker } from "@/features/datasets/dataset-picker";
 import { isTerminalRunStatus, shouldAcceptRunSnapshot } from "@/features/agent-workspace/run-state";
 import {
   downloadSessionArtifact,
+  downloadSessionArtifactById,
   listRunModelVersions,
   listSessionArtifacts,
   listSessionModelVersions,
@@ -24,8 +26,9 @@ import {
   latestArtifactsForRun,
   metricPresentation,
   readEvaluation,
+  sessionLevelArtifactsForRun,
+  unassociatedSessionArtifacts,
 } from "@/features/results/results-state";
-import { availableReportFormats } from "@/features/reports/report-state";
 import { modelVersionDetailHref } from "@/features/models/model-registry-state";
 import { ResultsVisualizationWorkspace } from "@/features/results/visualization/results-visualization-workspace";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
@@ -75,10 +78,8 @@ const DOWNLOADABLE_ARTIFACTS: Record<string, {
   label: string;
   fileName: string;
   downloadType: DownloadableArtifactType;
-  icon: typeof FileBarChart;
+  icon: typeof FileCode2;
 }> = {
-  report: { label: "PDF analysis report", fileName: "analysis-report.pdf", downloadType: "report", icon: FileBarChart },
-  report_html: { label: "HTML analysis report", fileName: "analysis-report.html", downloadType: "report_html", icon: FileBarChart },
   notebook: { label: "Jupyter notebook", fileName: "analysis_pipeline.ipynb", downloadType: "notebook", icon: FileCode2 },
   cleaned_data: { label: "Cleaned dataset", fileName: "cleaned_data.csv", downloadType: "cleaned_data", icon: FileSpreadsheet },
 };
@@ -703,8 +704,23 @@ export function ResultsPage({
   }, [modelSearch, modelStatusFilter, models]);
   const selectedEvaluation = useMemo(() => readEvaluation(modelMetrics), [modelMetrics]);
   const artifactsForDisplay = useMemo(
-    () => latestArtifactsForRun(visibleData?.artifacts ?? [], selectedRunId),
+    () => latestArtifactsForRun(visibleData?.artifacts ?? [], selectedRunId)
+      .filter((artifact) => artifact.artifact_type === "notebook" || artifact.artifact_type === "cleaned_data"),
     [selectedRunId, visibleData?.artifacts],
+  );
+  const sessionLevelArtifacts = useMemo(
+    () => {
+      const artifacts = visibleData?.artifacts ?? [];
+      const unassociated = selectedRunId
+        ? visibleData?.run && !visibleData.runError
+          ? sessionLevelArtifactsForRun(artifacts, selectedRunId)
+          : []
+        : unassociatedSessionArtifacts(artifacts);
+      return unassociated.filter((artifact) =>
+        ["report", "notebook", "cleaned_data", "model"].includes(artifact.artifact_type),
+      );
+    },
+    [selectedRunId, visibleData?.artifacts, visibleData?.run, visibleData?.runError],
   );
   const detailModel = models.find((model) => model.id === detailModelId) ?? null;
   const isLoadingResults = Boolean(
@@ -766,7 +782,7 @@ export function ResultsPage({
         selectedSession.id,
         config.downloadType,
         undefined,
-        artifact.artifact_type === "notebook" ? artifact.run_id ?? undefined : undefined,
+        selectedRunId ?? undefined,
       );
       const objectUrl = URL.createObjectURL(file.blob);
       const anchor = document.createElement("a");
@@ -799,16 +815,67 @@ export function ResultsPage({
     }
   }
 
-  const selectorSessions = selectedSession && !sessions.some((item) => item.id === selectedSession.id)
-    ? [selectedSession, ...sessions]
-    : sessions;
+  async function handleSessionLevelArtifactDownload(
+    artifact: SessionArtifact,
+    format?: "pdf" | "html",
+  ) {
+    if (!accessToken || !selectedSession) return;
+    const downloadKey = `${artifact.id}:${format ?? artifact.artifact_type}`;
+    const artifactLabel = artifact.artifact_type === "report"
+      ? `${format?.toUpperCase() ?? "PDF"} report`
+      : artifact.artifact_type === "notebook"
+        ? "Jupyter notebook"
+        : artifact.artifact_type === "cleaned_data"
+          ? "Cleaned dataset"
+          : "Model artifact";
+    setDownloadingArtifact(downloadKey);
+    setDownloadError("");
+    setDownloadNotice("");
+    try {
+      const file = await downloadSessionArtifactById(
+        accessToken,
+        selectedSession.id,
+        artifact.id,
+        undefined,
+        format,
+      );
+      const objectUrl = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      const fallbackFilename = artifact.artifact_type === "report"
+        ? `report.${format ?? "pdf"}`
+        : artifact.artifact_type === "notebook"
+          ? "analysis_pipeline.ipynb"
+          : artifact.artifact_type === "cleaned_data"
+            ? "cleaned_data.csv"
+            : "model.pkl";
+      anchor.download = file.filename
+        || artifact.download_filenames?.[format ?? artifact.artifact_type]
+        || fallbackFilename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      setDownloadNotice(`${artifactLabel} download started.`);
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setDownloadError("");
+        return;
+      }
+      if (isAuthorizationError(error)) {
+        logout();
+        return;
+      }
+      setDownloadError(error instanceof ApiError && error.status === 404
+        ? "This artifact file is no longer available."
+        : safeErrorMessage(error, "artifacts"));
+    } finally {
+      setDownloadingArtifact("");
+    }
+  }
+
   const runIsPending = Boolean(visibleData?.run && !isTerminalRunStatus(visibleData.run.status));
   const runDidNotSucceed = Boolean(visibleData?.run && ["failed", "cancelled"].includes(visibleData.run.status));
-  const reportsHref = visibleData?.session
-    ? `/workspace/reports?session_id=${encodeURIComponent(visibleData.session.id)}${visibleData.run?.id ? `&run_id=${encodeURIComponent(visibleData.run.id)}` : ""}`
-    : undefined;
-  const reportRequestHref = reportsHref ? `${reportsHref}#report-generator` : undefined;
-
   return (
     <AppShell
       title="Results & Model Insights"
@@ -819,16 +886,6 @@ export function ResultsPage({
       homeHref="/workspace"
       statusLabel="Private workspace"
       embedded={embedded}
-      actions={reportsHref && reportRequestHref ? (
-        <>
-          <Link className="button button-outline" href={reportsHref}>
-            View session reports <ArrowUpRight size={14} aria-hidden="true" />
-          </Link>
-          <Link className="button button-ghost" href={reportRequestHref}>
-            Choose report mode <ArrowUpRight size={14} aria-hidden="true" />
-          </Link>
-        </>
-      ) : undefined}
     >
       <div className="results-page">
         {selectionErrorMessage && <Alert tone="error" title="Invalid results link">{selectionErrorMessage}</Alert>}
@@ -837,22 +894,14 @@ export function ResultsPage({
         <Card className="results-selector-card">
           <div className="results-selector-copy"><span className="section-overline">ANALYSIS CONTEXT</span><h2>Select a dataset session</h2><p>Results are loaded only after the backend confirms access to the selected session.</p></div>
           <div className="results-session-select">
-            <SelectField
-              label="Dataset session"
+            <DatasetPicker
+              accessToken={accessToken ?? ""}
               value={selectedSessionId ?? ""}
-              disabled={sessionsLoading && selectorSessions.length === 0}
-              options={[
-                { label: sessionsLoading && selectorSessions.length === 0 ? "Loading sessions…" : "Choose a session", value: "" },
-                ...selectorSessions.map((session) => ({ label: `${session.name} · ${session.status}`, value: session.id })),
-              ]}
-              onChange={(event) => selectSession(event.currentTarget.value)}
+              selectedSession={selectedSession}
+              disabled={!accessToken}
+              onChange={(session) => selectSession(session.id)}
+              hint="Select an existing session to reuse its saved results and artifacts. Search covers all of your dataset sessions."
             />
-            {sessionsHasMore && (
-              <Button type="button" variant="ghost" disabled={sessionsLoadingMore} loading={sessionsLoadingMore} onClick={loadMoreSessions}>
-                Load more sessions
-              </Button>
-            )}
-            {!sessionsHasMore && sessions.length > 0 && <span className="results-session-count">{sessions.length.toLocaleString()} sessions loaded</span>}
           </div>
         </Card>
 
@@ -876,10 +925,72 @@ export function ResultsPage({
         ) : visibleData?.session && (
           <>
             {visibleData.run && <RunStatusCard run={visibleData.run} sessionId={visibleData.session.id} runError={visibleData.runError} />}
-            {selectedRunId && visibleData.run && !visibleData.runError && (
+            {(sessionLevelArtifacts.length > 0 || Boolean(selectedRunId && visibleData.artifactsError))
+              && (!selectedRunId || (visibleData.run && !visibleData.runError)) && (
               <Alert tone="info" title="Run-specific model registry">
-                Model versions below are filtered by this exact run. Report artifacts remain session-scoped because the artifact API does not associate them with run IDs.
+                Model and Run artifacts below use this exact Run. Session-level artifacts are listed separately and are not attributed to it.
               </Alert>
+            )}
+
+            {selectedRunId && visibleData.run && !visibleData.runError && (
+              <Card className="results-section-card">
+                <div className="results-section-heading"><div><span className="section-overline">SESSION-LEVEL ARTIFACTS</span><h2>Not associated with a specific Run</h2></div></div>
+                <p className="results-ranking-note">These files belong to this dataset session and have no verified Run association. They are separate from outputs linked to a specific Run.</p>
+                {visibleData.artifactsError ? (
+                  <div className="results-error-row"><Alert tone="error" title="Artifact list unavailable">{visibleData.artifactsError}</Alert><Button variant="outline" onClick={retryResults}>Retry</Button></div>
+                ) : sessionLevelArtifacts.length === 0 ? (
+                  <p className="results-unavailable-copy">No session-level artifacts are available.</p>
+                ) : (
+                  <ul className="results-artifact-list">
+                    {sessionLevelArtifacts.map((artifact) => {
+                      const typeLabel = artifact.artifact_type === "report"
+                        ? "Historical report"
+                        : artifact.artifact_type === "notebook"
+                          ? "Jupyter notebook"
+                          : artifact.artifact_type === "cleaned_data"
+                            ? "Cleaned dataset"
+                            : "Model artifact";
+                      const formats = artifact.artifact_type === "report" ? artifact.formats ?? [] : [];
+                      return (
+                        <li key={artifact.id}>
+                          <span className="results-artifact-icon">
+                            {artifact.artifact_type === "notebook"
+                              ? <FileCode2 size={16} aria-hidden="true" />
+                              : artifact.artifact_type === "cleaned_data"
+                                ? <FileSpreadsheet size={16} aria-hidden="true" />
+                                : <FileText size={16} aria-hidden="true" />}
+                          </span>
+                          <div>
+                            <strong>{typeLabel}</strong>
+                            <small>
+                              {artifact.created_at ? dateLabel(artifact.created_at) : "Historical artifact"}
+                              {artifact.artifact_type === "report" && formats.length === 0
+                                ? " · No downloadable report format is available"
+                                : ` · Artifact ${artifact.id}`}
+                            </small>
+                          </div>
+                          {artifact.artifact_type === "report" ? (
+                            formats.map((format) => {
+                              const key = `${artifact.id}:${format}`;
+                              return (
+                                <Button key={format} type="button" variant="outline" loading={downloadingArtifact === key} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleSessionLevelArtifactDownload(artifact, format); }}>
+                                  Download {format.toUpperCase()}
+                                </Button>
+                              );
+                            })
+                          ) : (
+                            <Button type="button" variant="outline" loading={downloadingArtifact === `${artifact.id}:${artifact.artifact_type}`} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleSessionLevelArtifactDownload(artifact); }}>
+                              Download
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {downloadError && <Alert tone="error" title="Download failed">{downloadError}</Alert>}
+                {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
+              </Card>
             )}
 
             {runIsPending && (
@@ -904,6 +1015,12 @@ export function ResultsPage({
                 </div>
               </Card>
             )}
+
+            <ResultsVisualizationWorkspace
+              token={accessToken ?? ""}
+              sessionId={visibleData.session.id}
+              runId={selectedRunId}
+            />
 
             {canShowFinalResults && (
               <>
@@ -931,12 +1048,6 @@ export function ResultsPage({
                     </Link>
                   </div>
                 </Card>
-
-                <ResultsVisualizationWorkspace
-                  token={accessToken ?? ""}
-                  sessionId={visibleData.session.id}
-                  runId={selectedRunId}
-                />
 
                 {visibleData.modelsError ? (
                   <div className="results-error-row"><Alert tone="error" title="Model results unavailable">{visibleData.modelsError}</Alert><Button variant="outline" onClick={retryResults}>Retry</Button></div>
@@ -1065,45 +1176,35 @@ export function ResultsPage({
                 <FeatureSelectionSection metrics={modelMetrics} />
 
                 <Card className="results-section-card">
-                  <div className="results-section-heading"><div><span className="section-overline">ANALYSIS FILES</span><h2>Available artifacts</h2></div></div>
-                  {visibleData.artifactsError ? (
+                  <div className="results-section-heading"><div><span className="section-overline">{selectedRunId ? "RUN EXPORTS" : "LATEST SESSION EXPORTS"}</span><h2>{selectedRunId ? "Notebook and cleaned dataset" : "Latest notebook and cleaned dataset"}</h2></div></div>
+                  {visibleData.artifactsError && (
                     <div className="results-error-row"><Alert tone="error" title="Artifact list unavailable">{visibleData.artifactsError}</Alert><Button variant="outline" onClick={retryResults}>Retry</Button></div>
-                  ) : artifactsForDisplay.length === 0 ? (
-                    <p className="results-unavailable-copy">No downloadable report, notebook, or cleaned-data artifact is registered for this session.</p>
-                  ) : (
-                    <ul className="results-artifact-list">{artifactsForDisplay.map((artifact) => {
-                      const formats = artifact.artifact_type === "report" ? availableReportFormats(artifact.formats) : [];
-                      const artifactDownloads = artifact.artifact_type === "report"
-                        ? formats.map((format) => DOWNLOADABLE_ARTIFACTS[format === "pdf" ? "report" : "report_html"])
-                        : [DOWNLOADABLE_ARTIFACTS[artifact.artifact_type]].filter(Boolean);
-                      const config = artifactDownloads[0];
-                      const Icon = config?.icon ?? FileBarChart;
-                      return <li key={artifact.id}>
+                  )}
+                  <ul className="results-artifact-list">
+                    {(["notebook", "cleaned_data"] as const).map((artifactType) => {
+                      const artifact = artifactsForDisplay.find((item) => item.artifact_type === artifactType);
+                      const config = DOWNLOADABLE_ARTIFACTS[artifactType];
+                      const Icon = config.icon;
+                      return <li key={artifactType}>
                         <span className="results-artifact-icon"><Icon size={16} aria-hidden="true" /></span>
                         <div>
-                          <strong>{artifact.artifact_type === "report" ? "Session analysis report" : config?.label ?? artifact.artifact_type}</strong>
-                          <small>{artifact.artifact_type === "report" && artifactDownloads.length === 0
-                            ? "The report record exists, but no downloadable PDF or HTML file is available."
-                            : artifact.artifact_type === "report"
-                              ? `${artifact.report_mode === "ai" ? "AI-Enhanced Report" : artifact.report_mode === "standard" ? "Standard Report" : "Report"} · ${artifact.generation_status?.replaceAll("_", " ") ?? "status unavailable"}${artifact.created_at ? ` · created ${dateLabel(artifact.created_at)}` : ""}${artifact.run_id ? ` · run ${artifact.run_id}` : ""}${formats.length ? ` · ${formats.map((format) => artifact.download_filenames?.[format] ?? `${format.toUpperCase()} report`).join(" and ")}` : ""}`
-                              : artifact.artifact_type === "notebook"
-                                ? artifact.download_filenames?.notebook ?? config?.fileName ?? "Notebook"
-                              : config?.fileName ?? "No download route is available for this artifact type."}</small>
+                          <strong>{config.label}</strong>
+                          <small>{visibleData.artifactsError
+                            ? "Availability could not be checked."
+                            : artifact
+                              ? artifactType === "notebook"
+                                ? artifact.download_filenames?.notebook ?? config.fileName
+                                : config.fileName
+                              : `Unavailable for ${selectedRunId ? "this run" : "this session"}.`}</small>
                         </div>
-                        {artifactDownloads.map((downloadConfig) => downloadConfig && (
-                          <Button key={downloadConfig.downloadType} type="button" variant="outline" loading={downloadingArtifact === `${artifact.id}:${downloadConfig.downloadType}`} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleDownload(artifact, downloadConfig.downloadType); }}>
-                            Download {downloadConfig.downloadType === "report_html"
-                              ? "HTML"
-                              : downloadConfig.downloadType === "report"
-                                ? "PDF"
-                                : downloadConfig.downloadType === "notebook"
-                                  ? "Notebook"
-                                  : "file"}
+                        {artifact && (
+                          <Button type="button" variant="outline" loading={downloadingArtifact === `${artifact.id}:${config.downloadType}`} disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleDownload(artifact, config.downloadType); }}>
+                            Download {artifactType === "notebook" ? "Notebook" : "Cleaned dataset"}
                           </Button>
-                        ))}
+                        )}
                       </li>;
-                    })}</ul>
-                  )}
+                    })}
+                  </ul>
                   {downloadError && <Alert tone="error" title="Download failed">{downloadError}</Alert>}
                   {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
                 </Card>

@@ -30,6 +30,7 @@ export interface VisualizationResponse {
   x: string | null;
   y: string | null;
   group: string | null;
+  size: string | null;
   data: Array<Record<string, unknown>>;
   meta: Record<string, unknown>;
   limitations: string[];
@@ -40,7 +41,20 @@ export interface VisualizationQuery {
   x?: string;
   y?: string;
   group?: string;
+  size?: string;
   bins?: number;
+  binWidth?: number;
+  histogramMode?: "count" | "density";
+  valueMin?: number;
+  valueMax?: number;
+  xMin?: number;
+  xMax?: number;
+  yMin?: number;
+  yMax?: number;
+  groupA?: string;
+  groupB?: string;
+  fit?: "none" | "normal";
+  features?: string[];
   limit?: number;
   runId?: string | null;
 }

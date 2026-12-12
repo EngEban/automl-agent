@@ -28,6 +28,7 @@ class VisualizationResponse(BaseModel):
     x: str | None = None
     y: str | None = None
     group: str | None = None
+    size: str | None = None
     data: list[dict[str, Any]] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
     limitations: list[str] = Field(default_factory=list)

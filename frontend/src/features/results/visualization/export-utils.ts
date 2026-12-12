@@ -1,3 +1,32 @@
+function csvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const raw = typeof value === "object" ? JSON.stringify(value) : String(value);
+  // Spreadsheet apps may execute a CSV cell as a formula even when CSV quoting is correct.
+  const text = typeof value === "string" && /^[\t\r\n ]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+export function visualizationCsv(data: Array<Record<string, unknown>>): string {
+  if (data.length === 0) return "";
+  const columns = [...new Set(data.flatMap((row) => Object.keys(row)))];
+  if (columns.length === 0) return "";
+  return [
+    columns.map(csvCell).join(","),
+    ...data.map((row) => columns.map((column) => csvCell(row[column])).join(",")),
+  ].join("\r\n");
+}
+
+export function downloadCsv(data: Array<Record<string, unknown>>, filename: string): void {
+  if (data.length === 0) return;
+  const blob = new Blob([visualizationCsv(data)], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
 export function downloadSvg(svg: SVGSVGElement | null, filename: string): void {
   if (!svg) return;
   const source = new XMLSerializer().serializeToString(svg);
