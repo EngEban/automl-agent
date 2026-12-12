@@ -12,7 +12,9 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Integer,
     Index,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -143,6 +145,7 @@ class Session(Base):
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     upload_idempotency_key: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     upload_request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -173,6 +176,46 @@ class Session(Base):
 
     def __repr__(self) -> str:
         return f"<Session id={self.id} name={self.name!r} status={self.status}>"
+
+
+class SessionRecentUsage(Base):
+    """Owner-scoped usage and dismissal state for recent dataset suggestions."""
+
+    __tablename__ = "session_recent_usage"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "user_id",
+            "session_id",
+            name="pk_session_recent_usage",
+        ),
+        ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            ondelete="CASCADE",
+            name="fk_session_recent_usage_user",
+        ),
+        ForeignKeyConstraint(
+            ["session_id", "user_id"],
+            ["sessions.id", "sessions.user_id"],
+            ondelete="CASCADE",
+            name="fk_session_recent_usage_owned_session",
+        ),
+        Index(
+            "ix_session_recent_usage_owner_last_used",
+            "user_id",
+            "last_used_at",
+            "session_id",
+        ),
+    )
+
+    user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dismissed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class Message(Base):

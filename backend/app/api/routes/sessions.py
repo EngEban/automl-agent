@@ -55,6 +55,9 @@ from app.schemas.session import (
     UCIImportPreviewRequest,
     SessionRename,
     SessionDeleteResult,
+    SessionDeletePreview,
+    SessionDeleteRequest,
+    SessionRecentDismissalResult,
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
 from app.services import session_service
@@ -371,18 +374,58 @@ def list_sessions(
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    search: str | None = Query(default=None, max_length=100),
+    archived_only: bool = False,
 ) -> list[SessionListItem]:
-    """List sessions for the current user (newest first)."""
+    """List active sessions or, for Dataset management, archived sessions."""
     session_service.reconcile_session_deletion_storage(db)
-    items = crud.list_sessions(db, user_id=current_user.id, limit=limit, offset=offset)
+    items = crud.list_sessions(
+        db,
+        user_id=current_user.id,
+        limit=limit,
+        offset=offset,
+        search=search.strip() if isinstance(search, str) and search.strip() else None,
+        archived_only=archived_only,
+    )
     return [SessionListItem.model_validate(x) for x in items]
 
 
 @router.get("/recommendations", response_model=list[SessionListItem])
 def recommend_sessions(db: DB, current_user: CurrentUser) -> list[SessionListItem]:
-    """Return up to five owned sessions ranked by run frequency and recency."""
+    """Return up to five owned sessions used most recently and not dismissed."""
     items = crud.list_recommended_sessions(db, user_id=current_user.id, limit=5)
     return [SessionListItem.model_validate(item) for item in items]
+
+
+@router.post("/{session_id}/use", response_model=SessionListItem)
+def use_session(session_id: str, db: DB, current_user: CurrentUser) -> SessionListItem:
+    """Record explicit use of an owned Dataset Session."""
+    item = crud.use_session(db, user_id=current_user.id, session_id=session_id)
+    if item is None:
+        existing = crud.get_session(db, session_id)
+        if (
+            existing is not None
+            and str(existing.user_id) == str(current_user.id)
+            and existing.archived_at is not None
+        ):
+            raise HTTPException(409, "Restore this archived dataset before selecting it for new analysis.")
+        raise HTTPException(404, "Session not found")
+    return SessionListItem.model_validate(item)
+
+
+@router.delete("/{session_id}/recent", response_model=SessionRecentDismissalResult)
+def dismiss_session_recent(
+    session_id: str, db: DB, current_user: CurrentUser
+) -> SessionRecentDismissalResult:
+    """Dismiss only the session's recent suggestion; preserve all session data."""
+    dismissed = crud.dismiss_session_recent(
+        db,
+        user_id=current_user.id,
+        session_id=session_id,
+    )
+    if dismissed is None:
+        raise HTTPException(404, "Session not found")
+    return SessionRecentDismissalResult(dismissed=dismissed)
 
 
 @router.get("/{session_id}", response_model=SessionRead)
@@ -392,6 +435,50 @@ def get_session(session_id: str, db: DB, current_user: CurrentUser) -> SessionRe
     if obj is None or obj.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
     return SessionRead.model_validate(obj)
+
+
+@router.post("/{session_id}/archive", response_model=SessionRead)
+def archive_session(session_id: str, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Archive an owned Dataset Session without changing its existing history."""
+    try:
+        session = session_service.archive_owned_session(
+            db, session_id=session_id, user_id=current_user.id
+        )
+    except session_service.SessionNotFound as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except session_service.SessionMutationUnavailable as exc:
+        raise HTTPException(503, "The dataset could not be archived safely.") from exc
+    return SessionRead.model_validate(session)
+
+
+@router.post("/{session_id}/restore", response_model=SessionRead)
+def restore_session(session_id: str, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Restore an archived owner Dataset Session without re-importing it."""
+    try:
+        session = session_service.restore_owned_session(
+            db, session_id=session_id, user_id=current_user.id
+        )
+    except session_service.SessionNotFound as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except session_service.SessionMutationUnavailable as exc:
+        raise HTTPException(503, "The dataset could not be restored safely.") from exc
+    return SessionRead.model_validate(session)
+
+
+@router.get("/{session_id}/delete-preview", response_model=SessionDeletePreview)
+def preview_delete_session(
+    session_id: str, db: DB, current_user: CurrentUser
+) -> SessionDeletePreview:
+    """Show owner-only records and files that permanent deletion would affect."""
+    try:
+        preview = session_service.preview_owned_session_deletion(
+            db, session_id=session_id, user_id=current_user.id
+        )
+    except session_service.SessionNotFound as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except session_service.SessionStorageUnsafe as exc:
+        raise HTTPException(409, "Dataset storage could not be verified safely.") from exc
+    return SessionDeletePreview.model_validate(preview)
 
 
 @router.post(
@@ -413,6 +500,11 @@ def analyze_session_features(
     session = crud.get_session_for_update(db, canonical_id)
     if session is None or str(session.user_id) != str(current_user.id):
         raise HTTPException(status_code=404, detail="Session not found")
+    if session.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before running feature analysis.",
+        )
 
     sessions_root = (settings.STORAGE_DIR / "sessions").resolve()
     try:
@@ -496,27 +588,37 @@ def rename_session(
 @router.delete("/{session_id}", response_model=SessionDeleteResult)
 def delete_session(
     session_id: str,
+    payload: SessionDeleteRequest,
     db: DB,
     current_user: CurrentUser,
 ) -> SessionDeleteResult:
-    """Delete only an owned session without history or active dependencies."""
+    """Permanently delete an owned session after a reviewed dependency preview."""
     try:
-        cleanup_pending = session_service.delete_owned_session(
+        cleanup_pending, preserved_history = session_service.delete_owned_session(
             db,
             session_id=session_id,
             user_id=current_user.id,
+            confirmation_phrase=payload.confirmation_phrase,
+            dependency_fingerprint=payload.dependency_fingerprint,
         )
     except session_service.SessionNotFound as exc:
         raise HTTPException(404, "Session not found") from exc
     except session_service.SessionMutationConflict as exc:
-        message = (
-            "Dataset deletion is blocked while an operation is active."
-            if str(exc) == "active"
-            else "Dataset deletion is blocked because it has history or saved artifacts."
-        )
-        raise HTTPException(409, message) from exc
+        details = {
+            "active_runs": "Dataset deletion is blocked while a Run is active. Use the existing safe cancellation flow and retry after it reaches a terminal state.",
+            "active_session": "Dataset deletion is blocked while the session is still processing.",
+            "stale_preview": "The dataset dependencies changed after the preview. Review a refreshed preview before deleting.",
+            "confirmation": "The permanent deletion confirmation phrase does not match the reviewed dataset.",
+        }
+        detail = {"code": exc.code, "message": details.get(exc.code, "Dataset deletion is blocked.")}
+        detail.update(exc.details)
+        raise HTTPException(409, detail) from exc
     except session_service.SessionStorageUnsafe as exc:
         raise HTTPException(409, "Dataset storage could not be verified safely.") from exc
     except session_service.SessionMutationUnavailable as exc:
         raise HTTPException(503, "Dataset deletion could not be completed safely.") from exc
-    return SessionDeleteResult(deleted=True, cleanup_pending=cleanup_pending)
+    return SessionDeleteResult(
+        deleted=True,
+        cleanup_pending=cleanup_pending,
+        preserved_prediction_history_count=preserved_history,
+    )

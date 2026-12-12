@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import type { FormEvent } from "react";
-import { ArrowUpRight, Database, FileSearch, FolderKanban, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Archive, ArrowUpRight, Database, FileSearch, FolderKanban, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
@@ -12,17 +12,26 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
-import { deleteDatasetSession, renameDatasetSession } from "@/features/datasets/dataset-api";
 import {
+  archiveDatasetSession,
+  deleteDatasetSession,
+  previewDatasetSessionDeletion,
+  renameDatasetSession,
+  restoreDatasetSession,
+} from "@/features/datasets/dataset-api";
+import {
+  canConfirmDatasetDelete,
   DatasetActionGate,
+  datasetsForLifecycleView,
   datasetDeleteFailureMessage,
   datasetRenameFailureMessage,
   filterAndSortSessions,
+  isArchivedDataset,
   type DatasetSortOrder,
 } from "@/features/datasets/dataset-state";
 import { getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
-import type { SessionDetails, SessionListItem } from "@/types/api";
+import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
 import {
@@ -86,6 +95,12 @@ function formatDate(value: string): string {
   return Number.isNaN(date.getTime())
     ? "Date unavailable"
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function statusTone(status: string): "neutral" | "blue" | "green" | "amber" | "red" {
@@ -153,13 +168,8 @@ function DatasetDetails({
         <Link className="button button-outline dataset-open-workspace" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
           Open Agent Workspace <ArrowUpRight size={14} aria-hidden="true" />
         </Link>
-        {["trained", "reported"].includes(session.status.toLowerCase()) && (
-          <Link className="button button-outline dataset-open-workspace" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
-            View results <ArrowUpRight size={14} aria-hidden="true" />
-          </Link>
-        )}
-        <Link className="button button-outline dataset-open-workspace" href={`/workspace/reports?session_id=${encodeURIComponent(session.id)}`}>
-          View reports <ArrowUpRight size={14} aria-hidden="true" />
+        <Link className="button button-outline dataset-open-workspace" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
+          View Results <ArrowUpRight size={14} aria-hidden="true" />
         </Link>
       </section>
 
@@ -212,6 +222,7 @@ function DatasetsPageContent() {
   const createdSessions = useRef<SessionListItem[]>([]);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<DatasetSortOrder>("newest");
+  const [archivedView, setArchivedView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
@@ -223,6 +234,14 @@ function DatasetsPageContent() {
   const [renameError, setRenameError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SessionListItem | null>(null);
   const [deleteError, setDeleteError] = useState("");
+  const [deletePreview, setDeletePreview] = useState<SessionDeletePreview | null>(null);
+  const [deletePreviewLoading, setDeletePreviewLoading] = useState(false);
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [lifecycleTarget, setLifecycleTarget] = useState<{
+    session: SessionListItem;
+    action: "archive" | "restore";
+  } | null>(null);
+  const [lifecycleError, setLifecycleError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const actionGate = useRef(new DatasetActionGate());
   const actionController = useRef<AbortController | null>(null);
@@ -240,15 +259,18 @@ function DatasetsPageContent() {
     if (!accessToken) return;
     const controller = new AbortController();
     const { offset } = pageRequest;
-    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal)
+    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal, archivedView)
       .then((page) => {
         if (controller.signal.aborted) return;
         setSessions((current) => {
+          const matchingPage = page.filter((session) => isArchivedDataset(session) === archivedView);
           const loaded = offset === 0
-            ? page
-            : [...current, ...page.filter((session) => !current.some((item) => item.id === session.id))];
+            ? matchingPage
+            : [...current, ...matchingPage.filter((session) => !current.some((item) => item.id === session.id))];
           const loadedIds = new Set(loaded.map((session) => session.id));
-          const newlyCreated = createdSessions.current.filter((session) => !loadedIds.has(session.id));
+          const newlyCreated = createdSessions.current.filter((session) =>
+            !loadedIds.has(session.id) && isArchivedDataset(session) === archivedView,
+          );
           return [...newlyCreated, ...loaded];
         });
         setNextOffset(offset + page.length);
@@ -277,7 +299,7 @@ function DatasetsPageContent() {
         setLoadingMore(false);
       });
     return () => controller.abort();
-  }, [accessToken, logout, pageRequest]);
+  }, [accessToken, archivedView, logout, pageRequest]);
 
   useEffect(() => {
     if (!accessToken || !selectedSessionId) return;
@@ -309,8 +331,8 @@ function DatasetsPageContent() {
   }, [accessToken, detailRetry, logout, selectedSessionId]);
 
   const filteredSessions = useMemo(
-    () => filterAndSortSessions(sessions, search, sort),
-    [search, sessions, sort],
+    () => filterAndSortSessions(datasetsForLifecycleView(sessions, archivedView), search, sort),
+    [archivedView, search, sessions, sort],
   );
 
   const requestPage = useCallback((offset: number) => {
@@ -339,6 +361,7 @@ function DatasetsPageContent() {
   }
 
   function handleSessionCreated(created: SessionDetails) {
+    setArchivedView(false);
     createdSessions.current = [created, ...createdSessions.current.filter((session) => session.id !== created.id)];
     setSessions((current) => [created, ...current.filter((session) => session.id !== created.id)]);
     setHasMore(true);
@@ -388,25 +411,102 @@ function DatasetsPageContent() {
   function beginDelete(session: SessionListItem) {
     setDeleteTarget(session);
     setDeleteError("");
+    setDeletePreview(null);
+    setDeleteConfirmation("");
+    void loadDeletePreview(session);
+  }
+
+  async function loadDeletePreview(target: SessionListItem) {
+    if (!accessToken || !actionGate.current.tryStart()) return;
+    const controller = new AbortController();
+    actionController.current = controller;
+    setActionBusy(true);
+    setDeletePreviewLoading(true);
+    setDeleteError("");
+    try {
+      const preview = await previewDatasetSessionDeletion(accessToken, target.id, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
+      setDeletePreview(preview);
+      setDeleteConfirmation("");
+    } catch (error) {
+      if (!mounted.current || isApiCancelled(error)) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      setDeleteError(datasetDeleteFailureMessage(error));
+    } finally {
+      if (actionController.current === controller) actionController.current = null;
+      actionGate.current.release();
+      if (mounted.current) {
+        setActionBusy(false);
+        setDeletePreviewLoading(false);
+      }
+    }
+  }
+
+  function beginLifecycleAction(session: SessionListItem, action: "archive" | "restore") {
+    setLifecycleTarget({ session, action });
+    setLifecycleError("");
+  }
+
+  async function confirmLifecycleAction() {
+    if (!lifecycleTarget || !accessToken || !actionGate.current.tryStart()) return;
+    const { session, action } = lifecycleTarget;
+    const controller = new AbortController();
+    actionController.current = controller;
+    setActionBusy(true);
+    setLifecycleError("");
+    try {
+      const updated = action === "archive"
+        ? await archiveDatasetSession(accessToken, session.id, controller.signal)
+        : await restoreDatasetSession(accessToken, session.id, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
+      createdSessions.current = createdSessions.current.filter((item) => item.id !== updated.id);
+      setLifecycleTarget(null);
+      setUploadNotice(action === "archive"
+        ? `“${session.name}” was archived. Its files and history remain available.`
+        : `“${session.name}” was restored and is available for new analysis.`);
+      requestPage(0);
+    } catch (error) {
+      if (!mounted.current || isApiCancelled(error)) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      setLifecycleError(error instanceof ApiError && error.status === 404
+        ? "This dataset session is no longer available to your account."
+        : "The dataset status could not be changed. Refresh the library and try again.");
+    } finally {
+      if (actionController.current === controller) actionController.current = null;
+      actionGate.current.release();
+      if (mounted.current) setActionBusy(false);
+    }
   }
 
   async function confirmDelete() {
-    if (!deleteTarget || !accessToken || !actionGate.current.tryStart()) return;
+    const preview = deletePreview;
+    if (
+      !deleteTarget
+      || !accessToken
+      || !preview
+      || !canConfirmDatasetDelete(preview, deleteConfirmation)
+      || !actionGate.current.tryStart()
+    ) return;
     const target = deleteTarget;
     const controller = new AbortController();
     actionController.current = controller;
     setActionBusy(true);
     setDeleteError("");
     try {
-      const result = await deleteDatasetSession(accessToken, target.id, controller.signal);
+      const result = await deleteDatasetSession(accessToken, target.id, {
+        confirmation_phrase: preview.confirmation_phrase,
+        dependency_fingerprint: preview.dependency_fingerprint,
+      }, controller.signal);
       if (!mounted.current || controller.signal.aborted) return;
       setSessions((current) => current.filter((session) => session.id !== target.id));
       createdSessions.current = createdSessions.current.filter((session) => session.id !== target.id);
       if (selectedSessionId === target.id) closeSessionDetails();
       setDeleteTarget(null);
+      setDeletePreview(null);
+      setDeleteConfirmation("");
       setUploadNotice(result.cleanup_pending
-        ? `“${target.name}” was deleted. Storage cleanup remains pending and will be retried on a later library refresh.`
-        : `“${target.name}” was deleted.`);
+        ? `“${target.name}” was deleted. Storage cleanup remains pending and will be retried on a later library refresh.${result.preserved_prediction_history_count ? ` ${result.preserved_prediction_history_count} prediction history snapshot(s) were preserved.` : ""}`
+        : `“${target.name}” was deleted.${result.preserved_prediction_history_count ? ` ${result.preserved_prediction_history_count} prediction history snapshot(s) were preserved.` : ""}`);
       // Refresh from the first server page so an offset-based next-page request
       // cannot skip a session after the deletion shifts the result set.
       requestPage(0);
@@ -428,6 +528,14 @@ function DatasetsPageContent() {
 
   function closeSessionDetails() {
     setSelectedSessionId(null);
+  }
+
+  function closeDeleteDialog() {
+    if (actionBusy) return;
+    setDeleteTarget(null);
+    setDeletePreview(null);
+    setDeleteConfirmation("");
+    setDeleteError("");
   }
 
   function retrySessionDetails() {
@@ -469,10 +577,24 @@ function DatasetsPageContent() {
               <span className="datasets-toolbar-icon"><FolderKanban size={17} aria-hidden="true" /></span>
               <div><strong>Your dataset sessions</strong><span>Search and sort the sessions currently loaded from your account.</span></div>
             </div>
+            <SelectField
+              label="Dataset status"
+              value={archivedView ? "archived" : "active"}
+              onChange={(event) => {
+                const nextArchivedView = event.currentTarget.value === "archived";
+                if (nextArchivedView === archivedView) return;
+                setArchivedView(nextArchivedView);
+                requestPage(0);
+              }}
+              options={[
+                { label: "Active datasets", value: "active" },
+                { label: "Archived datasets", value: "archived" },
+              ]}
+            />
             <div className="datasets-search-wrap">
               <Search size={15} aria-hidden="true" />
               <TextInput
-                label="Search loaded sessions"
+                label={`Search loaded ${archivedView ? "archived" : "active"} sessions`}
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
@@ -495,7 +617,7 @@ function DatasetsPageContent() {
 
           <section className="datasets-list-section" aria-labelledby="datasets-list-heading">
             <div className="datasets-list-heading">
-              <div><span className="section-overline">YOUR DATA</span><h2 id="datasets-list-heading">Dataset library</h2></div>
+                  <div><span className="section-overline">YOUR DATA</span><h2 id="datasets-list-heading">{archivedView ? "Archived datasets" : "Active datasets"}</h2></div>
               {!initialLoading && <span>{sessions.length.toLocaleString()} loaded</span>}
             </div>
 
@@ -521,6 +643,9 @@ function DatasetsPageContent() {
                         <tr key={session.id}>
                           <th scope="row">
                             <span className="datasets-name" title={session.name}>{session.name}</span>
+                            <Badge tone={isArchivedDataset(session) ? "neutral" : "green"}>
+                              {isArchivedDataset(session) ? "Archived" : "Active"}
+                            </Badge>
                             <span className="datasets-session-id" title={session.id}>Session · {session.id}</span>
                           </th>
                           <td>{session.source_type ?? "unknown"}</td>
@@ -536,19 +661,25 @@ function DatasetsPageContent() {
                               <Button type="button" variant="ghost" leadingIcon={<Pencil size={13} aria-hidden="true" />} aria-label={`Rename ${session.name}`} disabled={actionBusy} onClick={() => beginRename(session)}>
                                 Rename
                               </Button>
+                              {isArchivedDataset(session) ? (
+                                <Button type="button" variant="ghost" leadingIcon={<RotateCcw size={13} aria-hidden="true" />} aria-label={`Restore ${session.name}`} disabled={actionBusy} onClick={() => beginLifecycleAction(session, "restore")}>
+                                  Restore
+                                </Button>
+                              ) : (
+                                <Button type="button" variant="ghost" leadingIcon={<Archive size={13} aria-hidden="true" />} aria-label={`Archive ${session.name}`} disabled={actionBusy} onClick={() => beginLifecycleAction(session, "archive")}>
+                                  Archive
+                                </Button>
+                              )}
                               <Button type="button" variant="ghost" leadingIcon={<Trash2 size={13} aria-hidden="true" />} aria-label={`Delete ${session.name}`} disabled={actionBusy} onClick={() => beginDelete(session)}>
-                                Delete
+                                Permanently delete
                               </Button>
-                              <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
-                                Open session
-                              </Link>
-                              {["trained", "reported"].includes(session.status.toLowerCase()) && (
-                                <Link className="button button-ghost" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
-                                  Results
+                              {!isArchivedDataset(session) && (
+                                <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
+                                  Open session
                                 </Link>
                               )}
-                              <Link className="button button-ghost" href={`/workspace/reports?session_id=${encodeURIComponent(session.id)}`}>
-                                Reports
+                              <Link className="button button-ghost" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
+                                Results
                               </Link>
                             </div>
                           </td>
@@ -561,7 +692,7 @@ function DatasetsPageContent() {
             ) : sessions.length > 0 ? (
               <Card className="datasets-empty-card">
                 <EmptyState
-                  title="No matching sessions"
+                  title={`No matching ${archivedView ? "archived" : "active"} datasets`}
                   description="Try a different name or load another server page to search older sessions."
                   action={<Button type="button" variant="outline" onClick={() => setSearch("")}>Clear search</Button>}
                 />
@@ -569,8 +700,10 @@ function DatasetsPageContent() {
             ) : !initialLoading && !listError ? (
               <Card className="datasets-empty-card datasets-no-sessions">
                 <EmptyState
-                  title="No dataset sessions yet"
-                  description="Upload a dataset to create a session. It will appear here without starting an analysis."
+                  title={archivedView ? "No archived datasets" : "No dataset sessions yet"}
+                  description={archivedView
+                    ? "Datasets you archive will appear here. Their runs, models, and files stay available."
+                    : "Upload a dataset to create a session. It will appear here without starting an analysis."}
                   action={<Button onClick={() => setImportDialogOpen(true)} leadingIcon={<Plus size={14} aria-hidden="true" />}>Import dataset</Button>}
                   illustration="/images/automl-agent-illustrations/02-datasets.webp"
                 />
@@ -651,16 +784,153 @@ function DatasetsPageContent() {
 
       <Modal
         open={Boolean(deleteTarget)}
-        onClose={() => { if (!actionBusy) setDeleteTarget(null); }}
-        title={`Delete ${deleteTarget?.name ?? "dataset"}?`}
+        onClose={closeDeleteDialog}
+        title={`Permanently delete ${deleteTarget?.name ?? "dataset"}?`}
       >
         <div className="dataset-management-form">
-          <p>This removes the dataset session and its stored input. Deletion is blocked if the session has runs, models, messages, operations, saved artifacts, or active work.</p>
+          <p>Review every associated run, model, artifact, and stored file below. Permanent deletion removes the session and its dependent records.</p>
+          {deletePreviewLoading && (
+            <div className="dataset-detail-loading" role="status" aria-label="Loading deletion dependencies">
+              <Skeleton /><Skeleton /><Skeleton />
+            </div>
+          )}
+          {deletePreview && (
+            <>
+              <dl className="dataset-detail-list">
+                <div><dt>Runs</dt><dd>{deletePreview.runs.length}</dd></div>
+                <div><dt>Experiments</dt><dd>{deletePreview.experiments.length}</dd></div>
+                <div><dt>Model versions</dt><dd>{deletePreview.model_versions.length}</dd></div>
+                <div><dt>Artifacts</dt><dd>{deletePreview.artifacts.length}</dd></div>
+                <div><dt>Stored files</dt><dd>{deletePreview.storage_files.length}</dd></div>
+                <div><dt>Messages / operations</dt><dd>{deletePreview.record_counts.messages} / {deletePreview.record_counts.operations}</dd></div>
+                <div><dt>Run events / plans</dt><dd>{deletePreview.record_counts.run_events} / {deletePreview.record_counts.analysis_plans}</dd></div>
+                <div><dt>Dataset source records</dt><dd>{deletePreview.record_counts.dataset_sources}</dd></div>
+                <div><dt>Recent usage entries</dt><dd>{deletePreview.record_counts.recent_usage_entries}</dd></div>
+              </dl>
+
+              {deletePreview.runs.length > 0 && (
+                <section aria-labelledby="delete-preview-runs">
+                  <h3 id="delete-preview-runs">Runs and states</h3>
+                  <ul>
+                    {deletePreview.runs.map((run) => (
+                      <li key={run.id}><code>{run.id}</code> · {run.status}{run.current_step ? ` · ${run.current_step}` : ""}</li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {deletePreview.experiments.length > 0 && (
+                <section aria-labelledby="delete-preview-experiments">
+                  <h3 id="delete-preview-experiments">Experiments</h3>
+                  <ul>
+                    {deletePreview.experiments.map((experiment) => (
+                      <li key={experiment.id}>{experiment.name} · Run <code>{experiment.run_id}</code></li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {deletePreview.model_versions.length > 0 && (
+                <section aria-labelledby="delete-preview-models">
+                  <h3 id="delete-preview-models">Model versions</h3>
+                  <ul>
+                    {deletePreview.model_versions.map((model) => (
+                      <li key={model.id}>{model.model_name} v{model.version} · {model.artifact_available ? "artifact stored" : "artifact unavailable"}</li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {deletePreview.artifacts.length > 0 && (
+                <section aria-labelledby="delete-preview-artifacts">
+                  <h3 id="delete-preview-artifacts">Reports and generated artifacts</h3>
+                  <ul>
+                    {deletePreview.artifacts.map((artifact) => (
+                      <li key={artifact.id}>
+                        {artifact.artifact_type}: <code>{artifact.name}</code>
+                        {artifact.size_bytes !== null ? ` · ${formatFileSize(artifact.size_bytes)}` : ""}
+                        {artifact.shared_with_other_sessions ? " · shared file retained" : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {deletePreview.storage_files.length > 0 && (
+                <section aria-labelledby="delete-preview-files">
+                  <h3 id="delete-preview-files">Stored dataset and generated files</h3>
+                  <ul>
+                    {deletePreview.storage_files.map((file) => (
+                      <li key={file.name}>
+                        <code>{file.name}</code> · {formatFileSize(file.size_bytes)}
+                        {file.shared_with_other_sessions ? " · shared file retained" : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {deletePreview.preserved_prediction_history_count > 0 && (
+                <Alert tone="info" title="Prediction history is preserved">
+                  {deletePreview.preserved_prediction_history_count} immutable prediction history snapshot(s) will remain in your account after the Dataset Session is deleted.
+                </Alert>
+              )}
+              {deletePreview.blocking_runs.length > 0 && (
+                <Alert tone="error" title="Active Runs block deletion">
+                  {deletePreview.blocking_runs.map((run) => `${run.id} (${run.status})`).join(", ")}. Use the existing safe cancellation flow, wait for a terminal state, then refresh this preview.
+                </Alert>
+              )}
+              {deletePreview.active_session_status && deletePreview.blocking_runs.length === 0 && (
+                <Alert tone="error" title="Dataset processing blocks deletion">
+                  Session state: {deletePreview.active_session_status}. Wait for processing to finish, then refresh the preview.
+                </Alert>
+              )}
+              {deletePreview.unsafe_storage_paths.length > 0 && (
+                <Alert tone="error" title="Storage ownership could not be verified">
+                  {deletePreview.unsafe_storage_paths.join("; ")}
+                </Alert>
+              )}
+              <TextInput
+                label={`Type ${deletePreview.confirmation_phrase} to confirm`}
+                value={deleteConfirmation}
+                disabled={actionBusy || !deletePreview.can_delete}
+                onChange={(event) => setDeleteConfirmation(event.currentTarget.value)}
+                autoComplete="off"
+              />
+            </>
+          )}
           {deleteError && <Alert tone="error" title="Deletion blocked or unavailable">{deleteError}</Alert>}
           <div className="dataset-management-actions">
-            <Button type="button" variant="ghost" disabled={actionBusy} onClick={() => setDeleteTarget(null)}>Keep dataset</Button>
-            <Button type="button" className="button-danger" loading={actionBusy} disabled={actionBusy} onClick={() => void confirmDelete()}>
-              Delete dataset
+            {deleteError && !deletePreviewLoading && deleteTarget && (
+              <Button type="button" variant="outline" disabled={actionBusy} onClick={() => void loadDeletePreview(deleteTarget)}>
+                Refresh preview
+              </Button>
+            )}
+            <Button type="button" variant="ghost" disabled={actionBusy} onClick={closeDeleteDialog}>Keep dataset</Button>
+            <Button
+              type="button"
+              variant="destructive"
+              loading={actionBusy && !deletePreviewLoading}
+              disabled={actionBusy || !canConfirmDatasetDelete(deletePreview, deleteConfirmation)}
+              onClick={() => void confirmDelete()}
+            >
+              Permanently delete
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(lifecycleTarget)}
+        onClose={() => { if (!actionBusy) setLifecycleTarget(null); }}
+        title={`${lifecycleTarget?.action === "archive" ? "Archive" : "Restore"} ${lifecycleTarget?.session.name ?? "dataset"}?`}
+      >
+        <div className="dataset-management-form">
+          {lifecycleTarget?.action === "archive" ? (
+            <p>Archiving removes this dataset from active selection and recent suggestions. Existing runs, results, models, reports, and files remain available.</p>
+          ) : (
+            <p>Restoring makes this existing dataset available for new analysis again. Its existing session and history are reused; restoration does not promote a model.</p>
+          )}
+          {lifecycleError && <Alert tone="error" title="Dataset status was not changed">{lifecycleError}</Alert>}
+          <div className="dataset-management-actions">
+            <Button type="button" variant="ghost" disabled={actionBusy} onClick={() => setLifecycleTarget(null)}>Cancel</Button>
+            <Button type="button" loading={actionBusy} disabled={actionBusy} onClick={() => void confirmLifecycleAction()}>
+              {lifecycleTarget?.action === "archive" ? "Archive dataset" : "Restore dataset"}
             </Button>
           </div>
         </div>

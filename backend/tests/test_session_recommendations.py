@@ -8,10 +8,10 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.routes.sessions import recommend_sessions
 from app.db.base import Base
-from app.db.models import AnalysisRun, Session, User
+from app.db.models import AnalysisRun, Session, SessionRecentUsage, User
 
 
-def test_recommendations_are_owned_capped_and_ranked_by_run_frequency():
+def test_recommendations_are_owned_capped_and_ranked_by_explicit_use_time():
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -53,15 +53,18 @@ def test_recommendations_are_owned_capped_and_ranked_by_run_frequency():
 
             base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
             for index, item in enumerate(sessions):
-                for run_index in range(6 - index):
-                    run_time = base_time + timedelta(days=index, minutes=run_index)
-                    db.add(AnalysisRun(
-                        session_id=item.id,
-                        requested_by=owner.id,
-                        status="succeeded",
-                        created_at=run_time,
-                        updated_at=run_time,
-                    ))
+                db.add(SessionRecentUsage(
+                    user_id=owner.id,
+                    session_id=item.id,
+                    last_used_at=base_time + timedelta(days=index),
+                ))
+                db.add(AnalysisRun(
+                    session_id=item.id,
+                    requested_by=owner.id,
+                    status="succeeded",
+                    created_at=base_time + timedelta(minutes=index),
+                    updated_at=base_time + timedelta(minutes=index),
+                ))
             for run_index in range(20):
                 db.add(AnalysisRun(
                     session_id=other_session.id,
@@ -77,7 +80,7 @@ def test_recommendations_are_owned_capped_and_ranked_by_run_frequency():
             assert len(recommendations) == 5
             assert len({item.id for item in recommendations}) == 5
             assert [item.id for item in recommendations] == [
-                item.id for item in sessions[:5]
+                item.id for item in sessions[-1:-6:-1]
             ]
             assert all(item.id != other_session.id for item in recommendations)
     finally:

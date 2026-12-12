@@ -1,5 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
-import type { SessionDeleteResult, SessionDetails } from "@/types/api";
+import type { SessionDeletePreview, SessionDeleteResult, SessionDetails } from "@/types/api";
 
 export interface SessionImportFields {
   name: string;
@@ -140,11 +140,48 @@ export function renameDatasetSession(
 export function deleteDatasetSession(
   token: string,
   sessionId: string,
+  confirmation: { confirmation_phrase: string; dependency_fingerprint: string },
   signal?: AbortSignal,
 ): Promise<SessionDeleteResult> {
-  return apiRequest<SessionDeleteResult>(`/sessions/${encodeURIComponent(sessionId)}`, {
+  return apiRequest<SessionDeleteResult, typeof confirmation>(`/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
+    token,
+    body: confirmation,
+    signal,
+  });
+}
+
+export function archiveDatasetSession(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionDetails> {
+  return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}/archive`, {
+    method: "POST",
     token,
     signal,
   });
+}
+
+export function restoreDatasetSession(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionDetails> {
+  return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}/restore`, {
+    method: "POST",
+    token,
+    signal,
+  });
+}
+
+export function previewDatasetSessionDeletion(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionDeletePreview> {
+  return apiRequest<SessionDeletePreview>(
+    `/sessions/${encodeURIComponent(sessionId)}/delete-preview`,
+    { token, signal },
+  );
 }

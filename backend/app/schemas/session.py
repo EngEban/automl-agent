@@ -90,6 +90,7 @@ class SessionRead(BaseModel):
     status: str
     dataset_meta: dict[str, Any] = Field(default_factory=dict)
     notes: Optional[str] = None
+    archived_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
@@ -104,6 +105,7 @@ class SessionListItem(BaseModel):
     status: str
     target_column: Optional[str] = None
     task_type: Optional[str] = None
+    archived_at: Optional[datetime] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -122,3 +124,86 @@ class SessionRename(BaseModel):
 class SessionDeleteResult(BaseModel):
     deleted: bool
     cleanup_pending: bool = False
+    preserved_prediction_history_count: int = 0
+
+
+class SessionDeleteRequest(BaseModel):
+    confirmation_phrase: str = Field(min_length=1, max_length=64)
+    dependency_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class SessionDeletePreviewSession(BaseModel):
+    id: str
+    name: str
+    source_type: str
+    status: str
+    archived_at: Optional[datetime] = None
+
+
+class SessionDeletePreviewRun(BaseModel):
+    id: str
+    status: str
+    current_step: Optional[str] = None
+    created_at: datetime
+
+
+class SessionDeletePreviewExperiment(BaseModel):
+    id: str
+    name: str
+    run_id: str
+    created_at: datetime
+
+
+class SessionDeletePreviewModelVersion(BaseModel):
+    id: str
+    model_name: str
+    version: int
+    artifact_available: bool
+
+
+class SessionDeletePreviewArtifact(BaseModel):
+    id: str
+    artifact_type: str
+    name: str
+    run_id: Optional[str] = None
+    size_bytes: Optional[int] = None
+    shared_with_other_sessions: bool = False
+
+
+class SessionDeletePreviewStorageFile(BaseModel):
+    name: str
+    size_bytes: int
+    shared_with_other_sessions: bool = False
+
+
+class SessionDeletePreviewRecordCounts(BaseModel):
+    dataset_sources: int = 0
+    recent_usage_entries: int = 0
+    messages: int = 0
+    operations: int = 0
+    run_events: int = 0
+    analysis_plans: int = 0
+
+
+class SessionDeletePreview(BaseModel):
+    session: SessionDeletePreviewSession
+    runs: list[SessionDeletePreviewRun] = Field(default_factory=list)
+    blocking_runs: list[SessionDeletePreviewRun] = Field(default_factory=list)
+    experiments: list[SessionDeletePreviewExperiment] = Field(default_factory=list)
+    model_versions: list[SessionDeletePreviewModelVersion] = Field(default_factory=list)
+    artifacts: list[SessionDeletePreviewArtifact] = Field(default_factory=list)
+    storage_files: list[SessionDeletePreviewStorageFile] = Field(default_factory=list)
+    record_counts: SessionDeletePreviewRecordCounts = Field(
+        default_factory=SessionDeletePreviewRecordCounts
+    )
+    preserved_prediction_history_count: int = 0
+    unsafe_storage_paths: list[str] = Field(default_factory=list)
+    active_session_status: Optional[str] = None
+    safe_to_delete: bool = True
+    can_delete: bool = True
+    dependency_fingerprint: str
+    confirmation_phrase: str
+
+
+class SessionRecentDismissalResult(BaseModel):
+    dismissed: bool

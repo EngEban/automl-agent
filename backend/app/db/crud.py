@@ -3,14 +3,25 @@ CRUD helpers. Keep thin; business logic belongs in services/agent.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import (
-    Artifact, Experiment, Message, Operation, Session, User, ModelVersion,
-    AnalysisRun, RunEvent, AnalysisPlan, DatasetSource
+    AnalysisRun,
+    AnalysisPlan,
+    Artifact,
+    DatasetSource,
+    Experiment,
+    Message,
+    ModelVersion,
+    Operation,
+    RunEvent,
+    Session,
+    SessionRecentUsage,
+    User,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, transition_run_status
 
@@ -66,7 +77,14 @@ def get_session_for_update(db: DBSession, session_id: str) -> Optional[Session]:
     stmt = select(Session).where(Session.id == session_id).with_for_update()
     return db.scalars(stmt).first()
 
-def list_sessions(db: DBSession, user_id: str, limit: int = 50, offset: int = 0) -> list[Session]:
+def list_sessions(
+    db: DBSession,
+    user_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    search: str | None = None,
+    archived_only: bool = False,
+) -> list[Session]:
     stmt = (
         select(Session)
         .where(Session.user_id == user_id)
@@ -74,36 +92,115 @@ def list_sessions(db: DBSession, user_id: str, limit: int = 50, offset: int = 0)
         .limit(limit)
         .offset(offset)
     )
+    stmt = stmt.where(
+        Session.archived_at.is_not(None)
+        if archived_only
+        else Session.archived_at.is_(None)
+    )
+    if search:
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        stmt = stmt.where(
+            or_(
+                Session.name.ilike(pattern, escape="\\"),
+                Session.source_type.ilike(pattern, escape="\\"),
+                cast(Session.id, String).ilike(pattern, escape="\\"),
+            )
+        )
     return list(db.scalars(stmt))
 
 
 def list_recommended_sessions(
     db: DBSession, user_id: str, limit: int = 5
 ) -> list[Session]:
-    run_activity = (
-        select(
-            AnalysisRun.session_id.label("session_id"),
-            func.count(AnalysisRun.id).label("run_count"),
-            func.max(AnalysisRun.updated_at).label("last_run_at"),
-        )
-        .where(AnalysisRun.requested_by == user_id)
-        .group_by(AnalysisRun.session_id)
-        .subquery()
-    )
     stmt = (
         select(Session)
-        .outerjoin(run_activity, run_activity.c.session_id == Session.id)
-        .where(Session.user_id == user_id)
+        .join(
+            SessionRecentUsage,
+            (SessionRecentUsage.session_id == Session.id)
+            & (SessionRecentUsage.user_id == Session.user_id),
+        )
+        .where(
+            Session.user_id == user_id,
+            SessionRecentUsage.user_id == user_id,
+            Session.archived_at.is_(None),
+            SessionRecentUsage.last_used_at.is_not(None),
+            or_(
+                SessionRecentUsage.dismissed_at.is_(None),
+                SessionRecentUsage.dismissed_at < SessionRecentUsage.last_used_at,
+            ),
+        )
         .order_by(
-            func.coalesce(run_activity.c.run_count, 0).desc(),
-            run_activity.c.last_run_at.desc().nullslast(),
-            Session.updated_at.desc(),
-            Session.created_at.desc(),
+            SessionRecentUsage.last_used_at.desc(),
             Session.id.asc(),
         )
         .limit(min(max(limit, 1), 5))
     )
     return list(db.scalars(stmt))
+
+
+def use_session(db: DBSession, user_id: str, session_id: str) -> Optional[Session]:
+    """Record an owner selecting a session and restore it to recent suggestions."""
+    owned = db.scalars(
+        select(Session)
+        .where(Session.id == session_id, Session.user_id == user_id)
+        .with_for_update()
+    ).first()
+    if owned is None:
+        return None
+    if owned.archived_at is not None:
+        db.rollback()
+        return None
+
+    usage = db.scalars(
+        select(SessionRecentUsage)
+        .where(
+            SessionRecentUsage.user_id == user_id,
+            SessionRecentUsage.session_id == session_id,
+        )
+        .with_for_update()
+    ).first()
+    now = datetime.now(timezone.utc)
+    if usage is None:
+        usage = SessionRecentUsage(
+            user_id=user_id,
+            session_id=session_id,
+            last_used_at=now,
+            dismissed_at=None,
+        )
+        db.add(usage)
+    else:
+        usage.last_used_at = now
+        usage.dismissed_at = None
+    db.commit()
+    db.refresh(owned)
+    return owned
+
+
+def dismiss_session_recent(
+    db: DBSession, user_id: str, session_id: str
+) -> Optional[bool]:
+    """Dismiss recent state for an owned session without deleting its data."""
+    owned = db.scalars(
+        select(Session)
+        .where(Session.id == session_id, Session.user_id == user_id)
+    ).first()
+    if owned is None:
+        return None
+
+    usage = db.scalars(
+        select(SessionRecentUsage)
+        .where(
+            SessionRecentUsage.user_id == user_id,
+            SessionRecentUsage.session_id == session_id,
+        )
+        .with_for_update()
+    ).first()
+    if usage is None:
+        return False
+    usage.dismissed_at = datetime.now(timezone.utc)
+    db.commit()
+    return True
 
 
 def update_session(db: DBSession, session_id: str, **updates) -> Optional[Session]:

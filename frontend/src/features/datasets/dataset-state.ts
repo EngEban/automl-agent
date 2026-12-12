@@ -1,4 +1,4 @@
-import type { SessionListItem } from "@/types/api";
+import type { SessionDeletePreview, SessionListItem } from "@/types/api";
 
 export type DatasetSortOrder = "newest" | "oldest" | "name_asc" | "name_desc";
 export type DatasetImportSource = "url" | "uci" | "kaggle";
@@ -99,9 +99,43 @@ export function datasetDeleteFailureMessage(error: unknown): string {
   if (failure.name === "ApiTimeoutError") return "The deletion result is uncertain. Refresh the library before trying again.";
   if (failure.name === "ApiNetworkError") return "The deletion result is uncertain. Refresh the library before trying again.";
   if (failure.name === "ApiError" && failure.status === 404) return "This dataset session is no longer available to your account.";
-  if (failure.name === "ApiError" && failure.status === 409) return "Deletion is blocked while work is active or when the session has runs, models, messages, operations, or saved artifacts.";
+  if (failure.name === "ApiError" && failure.status === 409) {
+    const body = (failure as { body?: unknown }).body;
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? (body as { detail?: unknown }).detail
+      : undefined;
+    const code = typeof detail === "object" && detail !== null && "code" in detail
+      ? (detail as { code?: unknown }).code
+      : undefined;
+    if (code === "active_runs") return "A Run became active after the preview. Wait for it to finish or cancel it safely, then refresh the deletion preview.";
+    if (code === "stale_preview") return "Dataset dependencies changed. Refresh the preview and review the updated details before deleting.";
+    if (code === "confirmation") return "The confirmation phrase did not match. Review the phrase and try again.";
+    return "Deletion is blocked by active work or storage that could not be verified safely.";
+  }
   if (failure.name === "ApiError" && failure.status === 503) return "The deletion could not be confirmed safely. Refresh the library and try again if the dataset remains.";
   return "The dataset could not be deleted. Refresh the library and try again.";
+}
+
+export function isArchivedDataset(session: SessionListItem): boolean {
+  return Boolean(session.archived_at);
+}
+
+export function datasetsForLifecycleView(
+  sessions: SessionListItem[],
+  archivedOnly: boolean,
+): SessionListItem[] {
+  return sessions.filter((session) => isArchivedDataset(session) === archivedOnly);
+}
+
+export function canConfirmDatasetDelete(
+  preview: SessionDeletePreview | null,
+  enteredPhrase: string,
+): boolean {
+  return Boolean(
+    preview
+    && preview.can_delete
+    && enteredPhrase === preview.confirmation_phrase,
+  );
 }
 
 export function datasetImportFailureMessage(error: unknown, source: DatasetImportSource): string {

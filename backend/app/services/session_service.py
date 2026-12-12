@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ from urllib.parse import unquote, urlsplit
 from typing import Any, Iterator
 
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
@@ -33,15 +34,21 @@ from app.core.data_loader import (
     preview_from_url,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
-from app.db.crud import create_session, get_active_run_for_session
+from app.db.crud import create_session
 from app.db.models import (
     AnalysisRun,
+    AnalysisPlan,
     Artifact,
+    DatasetSource,
     Experiment,
     Message,
     ModelVersion,
     Operation,
+    PredictionHistoryModelResult,
+    PredictionHistoryOperation,
+    RunEvent,
     Session as SessionModel,
+    SessionRecentUsage,
 )
 from app.core.connectors.kaggle import KaggleConnector, normalize_kaggle_reference
 from app.services.account_service import lock_active_user
@@ -77,6 +84,11 @@ class SessionNotFound(Exception):
 
 class SessionMutationConflict(Exception):
     """The session has active work or dependent history that must be preserved."""
+
+    def __init__(self, code: str, details: dict[str, Any] | None = None):
+        super().__init__(code)
+        self.code = code
+        self.details = details or {}
 
 
 class SessionStorageUnsafe(Exception):
@@ -128,20 +140,22 @@ def _safe_session_storage_paths(
     session: SessionModel,
 ) -> tuple[Path | None, Path | None, Path | None, Path | None]:
     """Return checked roots and dataset-owned paths; never follow child symlinks."""
+    if _is_link_like(Path(settings.STORAGE_DIR)):
+        raise SessionStorageUnsafe
     storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
     sessions_candidate = Path(settings.STORAGE_DIR) / "sessions"
     session_dir: Path | None = None
     sessions_root: Path | None = None
-    if sessions_candidate.is_symlink():
+    if _is_link_like(sessions_candidate):
         raise SessionStorageUnsafe
+    sessions_root = sessions_candidate.resolve(strict=False)
+    try:
+        sessions_root.relative_to(storage_root)
+    except ValueError as exc:
+        raise SessionStorageUnsafe from exc
+    session_dir = sessions_root / session.id
     if sessions_candidate.exists():
-        sessions_root = sessions_candidate.resolve(strict=True)
-        try:
-            sessions_root.relative_to(storage_root)
-        except ValueError as exc:
-            raise SessionStorageUnsafe from exc
-        session_dir = sessions_root / session.id
-        if session_dir.is_symlink():
+        if _is_link_like(session_dir):
             raise SessionStorageUnsafe
         if session_dir.exists():
             try:
@@ -156,27 +170,26 @@ def _safe_session_storage_paths(
     upload_source: Path | None = None
     if session.source_type == "upload":
         upload_candidate = Path(settings.UPLOAD_DIR)
-        if upload_candidate.is_symlink():
+        if _is_link_like(upload_candidate):
             raise SessionStorageUnsafe
-        if upload_candidate.exists():
-            upload_root = upload_candidate.resolve(strict=True)
-            try:
-                upload_root.relative_to(storage_root)
-            except ValueError as exc:
-                raise SessionStorageUnsafe from exc
-            suffix = Path(session.source_path).suffix.lower()
-            expected = upload_root / f"{session.id}{suffix}"
-            supplied = Path(session.source_path)
-            if (
-                suffix not in SUPPORTED_EXTENSIONS
-                or supplied.is_symlink()
-                or supplied.resolve(strict=False) != expected.resolve(strict=False)
-            ):
+        upload_root = upload_candidate.resolve(strict=False)
+        try:
+            upload_root.relative_to(storage_root)
+        except ValueError as exc:
+            raise SessionStorageUnsafe from exc
+        suffix = Path(session.source_path).suffix.lower()
+        expected = upload_root / f"{session.id}{suffix}"
+        supplied = Path(session.source_path)
+        if (
+            suffix not in SUPPORTED_EXTENSIONS
+            or _is_link_like(supplied)
+            or supplied.resolve(strict=False) != expected.resolve(strict=False)
+        ):
+            raise SessionStorageUnsafe
+        if supplied.exists():
+            if not supplied.is_file() or _component_is_symlink(supplied, storage_root):
                 raise SessionStorageUnsafe
-            if supplied.exists():
-                if not supplied.is_file():
-                    raise SessionStorageUnsafe
-                upload_source = expected
+            upload_source = expected
     return sessions_root, session_dir, upload_root, upload_source
 
 
@@ -205,9 +218,9 @@ def _cleanup_session_deletion_moves(moves: list[tuple[Path, Path]]) -> bool:
     pending = False
     for tombstone, original in moves:
         try:
-            if tombstone.is_dir() and not tombstone.is_symlink():
+            if tombstone.is_dir() and not _is_link_like(tombstone):
                 shutil.rmtree(tombstone)
-            elif tombstone.exists() and not tombstone.is_symlink():
+            elif tombstone.exists() and not _is_link_like(tombstone):
                 tombstone.unlink()
         except OSError as exc:
             logger.warning(
@@ -216,6 +229,454 @@ def _cleanup_session_deletion_moves(moves: list[tuple[Path, Path]]) -> bool:
             )
         pending = pending or tombstone.exists()
     return pending
+
+
+_ACTIVE_SESSION_STATUSES = {"pending", "processing", "running", "cancelling"}
+_ARTIFACT_PATH_META_KEYS = {
+    "pdf_path", "html_path", "metadata_path", "notebook_path", "cleaned_data_path",
+    "figure_path", "output_path",
+}
+
+
+def _is_link_like(path: Path) -> bool:
+    junction_check = getattr(os.path, "isjunction", None)
+    return path.is_symlink() or bool(junction_check and junction_check(path))
+
+
+def _configured_owned_roots(storage_root: Path) -> tuple[dict[str, Path], list[str]]:
+    roots: dict[str, Path] = {}
+    unsafe: list[str] = []
+    if _is_link_like(Path(settings.STORAGE_DIR)):
+        unsafe.append("Configured application storage root is a symbolic link")
+    for label, configured in (
+        ("sessions", Path(settings.STORAGE_DIR) / "sessions"),
+        ("uploads", Path(settings.UPLOAD_DIR)),
+        ("reports", Path(settings.REPORT_DIR)),
+        ("models", Path(settings.MODEL_DIR)),
+        ("figures", Path(settings.FIGURE_DIR)),
+    ):
+        if _is_link_like(configured):
+            unsafe.append(f"Configured {label} storage root is a symbolic link")
+            continue
+        resolved = configured.resolve(strict=False)
+        try:
+            resolved.relative_to(storage_root)
+        except ValueError:
+            # An external configured root is not considered owned storage for
+            # destructive cleanup, even if a database row points into it.
+            roots[label] = resolved
+            continue
+        roots[label] = resolved
+    return roots, unsafe
+
+
+def _path_inside(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _component_is_symlink(path: Path, root: Path) -> bool:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    if _is_link_like(current):
+        return True
+    for part in relative.parts:
+        current = current / part
+        if _is_link_like(current):
+            return True
+    return False
+
+
+def _artifact_path_values(artifact: Artifact) -> list[str]:
+    values = [artifact.file_path]
+    meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+    for key, value in meta.items():
+        if key not in _ARTIFACT_PATH_META_KEYS:
+            continue
+        if isinstance(value, str) and value:
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(item for item in value if isinstance(item, str) and item)
+    return list(dict.fromkeys(values))
+
+
+def _resolve_owned_file(
+    value: str,
+    *,
+    storage_root: Path,
+    roots: dict[str, Path],
+    session_dir: Path | None,
+) -> tuple[Path | None, str | None]:
+    try:
+        supplied = Path(value)
+        if not supplied.is_absolute():
+            return None, "is not an absolute storage reference"
+        resolved = supplied.resolve(strict=False)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None, "could not be resolved safely"
+
+    allowed = False
+    allowed_root: Path | None = None
+    if session_dir is not None and _path_inside(resolved, session_dir):
+        allowed = True
+        allowed_root = session_dir
+    else:
+        for label in ("reports", "models", "figures"):
+            root = roots.get(label)
+            if root is None or not _path_inside(root, storage_root):
+                continue
+            if _path_inside(resolved, root):
+                allowed = True
+                allowed_root = root
+                break
+    if not allowed or allowed_root is None:
+        return None, "is outside the session's approved storage roots"
+    if _component_is_symlink(supplied, allowed_root):
+        return None, "contains a symbolic link"
+    if resolved.exists() and not resolved.is_file():
+        return None, "does not refer to a regular file"
+    try:
+        resolved.relative_to(storage_root)
+    except ValueError:
+        return None, "is outside application storage"
+    return resolved, None
+
+
+def _session_directory_files(session_dir: Path | None) -> tuple[list[Path], list[str]]:
+    files: list[Path] = []
+    unsafe: list[str] = []
+    if session_dir is None or not session_dir.exists():
+        return files, unsafe
+    if _is_link_like(session_dir) or not session_dir.is_dir():
+        return files, ["Session storage directory is not a safe directory"]
+    for current, directories, filenames in os.walk(session_dir, followlinks=False):
+        current_path = Path(current)
+        for name in list(directories):
+            candidate = current_path / name
+            if _is_link_like(candidate):
+                unsafe.append(f"Session storage contains a symbolic link: {candidate.relative_to(session_dir).as_posix()}")
+                directories.remove(name)
+        for name in filenames:
+            candidate = current_path / name
+            if _is_link_like(candidate):
+                unsafe.append(f"Session storage contains a symbolic link: {candidate.relative_to(session_dir).as_posix()}")
+            elif candidate.is_file():
+                files.append(candidate.resolve(strict=True))
+    return files, unsafe
+
+
+def _path_reference_set(db: DBSession, session_id: str) -> set[Path]:
+    referenced: set[Path] = set()
+    for (value,) in db.execute(
+        select(SessionModel.source_path).where(SessionModel.id != session_id)
+    ):
+        try:
+            path = Path(value)
+            if path.is_absolute():
+                referenced.add(path.resolve(strict=False))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    for artifact in db.scalars(select(Artifact).where(Artifact.session_id != session_id)):
+        for value in _artifact_path_values(artifact):
+            try:
+                if Path(value).is_absolute():
+                    referenced.add(Path(value).resolve(strict=False))
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+    model_rows = db.execute(
+        select(ModelVersion.artifact_uri)
+        .join(Experiment, Experiment.id == ModelVersion.experiment_id)
+        .where(Experiment.session_id != session_id)
+    )
+    for (value,) in model_rows:
+        try:
+            if isinstance(value, str) and Path(value).is_absolute():
+                referenced.add(Path(value).resolve(strict=False))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return referenced
+
+
+def _build_session_deletion_preview(db: DBSession, session: SessionModel) -> dict[str, Any]:
+    storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
+    roots, unsafe = _configured_owned_roots(storage_root)
+    try:
+        sessions_root, session_dir, _upload_root, upload_source = _safe_session_storage_paths(session)
+    except SessionStorageUnsafe:
+        unsafe.append("A configured dataset storage path cannot be verified safely")
+        sessions_root = roots.get("sessions")
+        session_dir = sessions_root / session.id if sessions_root is not None else None
+        upload_source = None
+    if sessions_root is not None and session_dir is not None:
+        try:
+            session_dir.resolve(strict=False).relative_to(sessions_root)
+        except ValueError:
+            unsafe.append("Session storage directory is outside the sessions storage root")
+
+    session_files, directory_unsafe = _session_directory_files(session_dir)
+    unsafe.extend(directory_unsafe)
+    runs = list(db.scalars(
+        select(AnalysisRun)
+        .where(AnalysisRun.session_id == session.id, AnalysisRun.requested_by == session.user_id)
+        .order_by(AnalysisRun.created_at.desc(), AnalysisRun.id.asc())
+    ))
+    experiments = list(db.scalars(
+        select(Experiment).where(Experiment.session_id == session.id)
+        .order_by(Experiment.created_at.desc(), Experiment.id.asc())
+    ))
+    models = list(db.scalars(
+        select(ModelVersion)
+        .join(Experiment, ModelVersion.experiment_id == Experiment.id)
+        .where(Experiment.session_id == session.id)
+        .order_by(ModelVersion.created_at.desc(), ModelVersion.id.asc())
+    ))
+    artifacts = list(db.scalars(
+        select(Artifact).where(Artifact.session_id == session.id)
+        .order_by(Artifact.created_at.desc(), Artifact.id.asc())
+    ))
+    other_references = _path_reference_set(db, session.id)
+
+    model_paths: list[Path] = []
+    model_preview: list[dict[str, Any]] = []
+    for model in models:
+        path, path_error = _resolve_owned_file(
+            model.artifact_uri,
+            storage_root=storage_root,
+            roots=roots,
+            session_dir=session_dir,
+        )
+        if path_error:
+            unsafe.append(f"Model version {model.id} artifact {path_error}")
+        elif path is not None:
+            model_paths.append(path)
+        model_preview.append({
+            "id": model.id,
+            "model_name": model.model_name,
+            "version": model.version,
+            "artifact_available": bool(path is not None and path.is_file()),
+        })
+
+    external_paths: dict[Path, set[str]] = {}
+    artifact_preview: list[dict[str, Any]] = []
+    for artifact in artifacts:
+        resolved_paths: list[Path] = []
+        primary_path: Path | None = None
+        for index, value in enumerate(_artifact_path_values(artifact)):
+            path, path_error = _resolve_owned_file(
+                value,
+                storage_root=storage_root,
+                roots=roots,
+                session_dir=session_dir,
+            )
+            if path_error:
+                unsafe.append(f"Artifact {artifact.id} {path_error}")
+                continue
+            if path is None:
+                continue
+            resolved_paths.append(path)
+            if index == 0:
+                primary_path = path
+            if session_dir is None or not _path_inside(path, session_dir):
+                external_paths.setdefault(path, set()).add(artifact.id)
+        primary_path = primary_path or (resolved_paths[0] if resolved_paths else None)
+        shared = any(path in other_references for path in resolved_paths)
+        size = None
+        if primary_path is not None and primary_path.is_file():
+            try:
+                size = primary_path.stat().st_size
+            except OSError:
+                pass
+        meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+        artifact_preview.append({
+            "id": artifact.id,
+            "artifact_type": artifact.artifact_type,
+            "name": primary_path.relative_to(storage_root).as_posix() if primary_path else Path(artifact.file_path).name,
+            "run_id": meta.get("run_id") if isinstance(meta.get("run_id"), str) else None,
+            "size_bytes": size,
+            "shared_with_other_sessions": shared,
+        })
+
+    for path in other_references:
+        if session_dir is not None and _path_inside(path, session_dir):
+            unsafe.append("A file inside this session directory is also referenced by another session")
+
+    blocking_runs = [run for run in runs if str(run.status).casefold() in ACTIVE_RUN_STATUSES]
+    active_session_status = (
+        session.status if str(session.status).casefold() in _ACTIVE_SESSION_STATUSES else None
+    )
+    model_ids = [model.id for model in models]
+    preserved_history_count = 0
+    if model_ids:
+        preserved_history_count = int(db.scalar(
+            select(func.count(PredictionHistoryModelResult.id))
+            .join(
+                PredictionHistoryOperation,
+                PredictionHistoryOperation.id == PredictionHistoryModelResult.operation_id,
+            )
+            .where(
+                PredictionHistoryOperation.user_id == session.user_id,
+                PredictionHistoryModelResult.model_version_ref.in_(model_ids),
+            )
+        ) or 0)
+
+    direct_paths: dict[Path, bool] = {}
+    if upload_source is not None:
+        source_path = upload_source.resolve(strict=True)
+        direct_paths[source_path] = source_path in other_references
+    for path, _artifact_ids in external_paths.items():
+        direct_paths[path] = path in other_references
+    for path in model_paths:
+        if session_dir is None or not _path_inside(path, session_dir):
+            direct_paths[path] = path in other_references
+
+    file_details: dict[Path, bool] = {path: False for path in session_files}
+    file_details.update(direct_paths)
+    storage_files: list[dict[str, Any]] = []
+    for path, shared in sorted(file_details.items(), key=lambda row: row[0].as_posix()):
+        if not path.is_file():
+            continue
+        try:
+            relative = path.relative_to(storage_root).as_posix()
+            size = path.stat().st_size
+        except (OSError, ValueError):
+            unsafe.append("A registered file could not be inspected safely")
+            continue
+        storage_files.append({
+            "name": relative,
+            "size_bytes": size,
+            "shared_with_other_sessions": shared,
+        })
+
+    counts = {
+        "dataset_sources": int(db.scalar(select(func.count(DatasetSource.id)).where(DatasetSource.session_id == session.id)) or 0),
+        "recent_usage_entries": int(db.scalar(
+            select(func.count(SessionRecentUsage.session_id)).where(
+                SessionRecentUsage.session_id == session.id,
+                SessionRecentUsage.user_id == session.user_id,
+            )
+        ) or 0),
+        "messages": int(db.scalar(select(func.count(Message.id)).where(Message.session_id == session.id)) or 0),
+        "operations": int(db.scalar(select(func.count(Operation.id)).where(Operation.session_id == session.id)) or 0),
+        "run_events": int(db.scalar(
+            select(func.count(RunEvent.id)).join(AnalysisRun, AnalysisRun.id == RunEvent.run_id)
+            .where(AnalysisRun.session_id == session.id)
+        ) or 0),
+        "analysis_plans": int(db.scalar(
+            select(func.count(AnalysisPlan.id)).join(AnalysisRun, AnalysisRun.id == AnalysisPlan.run_id)
+            .where(AnalysisRun.session_id == session.id)
+        ) or 0),
+    }
+    safe_unsafe = sorted(set(unsafe))
+    preview: dict[str, Any] = {
+        "session": {
+            "id": session.id,
+            "name": session.name,
+            "source_type": session.source_type,
+            "status": session.status,
+            "archived_at": session.archived_at,
+        },
+        "runs": [
+            {"id": run.id, "status": run.status, "current_step": run.current_step, "created_at": run.created_at}
+            for run in runs
+        ],
+        "blocking_runs": [
+            {"id": run.id, "status": run.status, "current_step": run.current_step, "created_at": run.created_at}
+            for run in blocking_runs
+        ],
+        "experiments": [
+            {"id": item.id, "name": item.name, "run_id": item.run_id, "created_at": item.created_at}
+            for item in experiments
+        ],
+        "model_versions": model_preview,
+        "artifacts": artifact_preview,
+        "storage_files": storage_files,
+        "record_counts": counts,
+        "preserved_prediction_history_count": preserved_history_count,
+        "unsafe_storage_paths": safe_unsafe,
+        "active_session_status": active_session_status,
+        "safe_to_delete": not safe_unsafe,
+        "can_delete": not safe_unsafe and not blocking_runs and active_session_status is None,
+        "confirmation_phrase": f"DELETE {session.id}",
+    }
+    fingerprint_payload = json.dumps(
+        preview,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=lambda value: value.isoformat() if hasattr(value, "isoformat") else str(value),
+    )
+    preview["dependency_fingerprint"] = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()
+    move_paths: list[Path] = []
+    if session_dir is not None and session_dir.exists():
+        move_paths.append(session_dir)
+    move_paths.extend(
+        path for path, shared in direct_paths.items()
+        if not shared and (session_dir is None or not _path_inside(path, session_dir))
+    )
+    # A session directory move owns all its children, including its registered model files.
+    unique_paths = list(dict.fromkeys(move_paths))
+    return {"preview": preview, "move_paths": unique_paths}
+
+
+def preview_owned_session_deletion(
+    db: DBSession, *, session_id: str, user_id: str
+) -> dict[str, Any]:
+    canonical_id = _canonical_session_id(session_id)
+    session = db.scalars(
+        select(SessionModel).where(
+            SessionModel.id == canonical_id,
+            SessionModel.user_id == user_id,
+        )
+    ).first()
+    if session is None:
+        raise SessionNotFound
+    return _build_session_deletion_preview(db, session)["preview"]
+
+
+def archive_owned_session(db: DBSession, *, session_id: str, user_id: str) -> SessionModel:
+    canonical_id = _canonical_session_id(session_id)
+    session = db.scalars(
+        select(SessionModel)
+        .where(SessionModel.id == canonical_id, SessionModel.user_id == user_id)
+        .with_for_update()
+    ).first()
+    if session is None:
+        raise SessionNotFound
+    if session.archived_at is None:
+        from datetime import datetime, timezone
+
+        session.archived_at = datetime.now(timezone.utc)
+    try:
+        db.commit()
+        db.refresh(session)
+    except Exception as exc:
+        db.rollback()
+        raise SessionMutationUnavailable from exc
+    return session
+
+
+def restore_owned_session(db: DBSession, *, session_id: str, user_id: str) -> SessionModel:
+    canonical_id = _canonical_session_id(session_id)
+    session = db.scalars(
+        select(SessionModel)
+        .where(SessionModel.id == canonical_id, SessionModel.user_id == user_id)
+        .with_for_update()
+    ).first()
+    if session is None:
+        raise SessionNotFound
+    session.archived_at = None
+    try:
+        db.commit()
+        db.refresh(session)
+    except Exception as exc:
+        db.rollback()
+        raise SessionMutationUnavailable from exc
+    return session
 
 
 def rename_owned_session(
@@ -243,10 +704,193 @@ def rename_owned_session(
     return session
 
 
-def delete_owned_session(
-    db: DBSession, *, session_id: str, user_id: str
+def _deletion_manifest_directory(*, create: bool) -> Path:
+    storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
+    if _is_link_like(Path(settings.STORAGE_DIR)):
+        raise SessionStorageUnsafe
+    marker_dir = storage_root / ".session-deletions"
+    if _is_link_like(marker_dir):
+        raise SessionStorageUnsafe
+    if create:
+        marker_dir.mkdir(parents=True, exist_ok=True)
+    if marker_dir.exists():
+        try:
+            marker_dir.resolve(strict=True).relative_to(storage_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SessionStorageUnsafe from exc
+    return marker_dir
+
+
+def _write_session_deletion_manifest(
+    *, session_id: str, token: str, entries: list[dict[str, str]]
+) -> Path:
+    marker_dir = _deletion_manifest_directory(create=True)
+    manifest_path = marker_dir / f"{session_id}-{token}.json"
+    payload = {"version": 1, "session_id": session_id, "token": token, "entries": entries}
+    fd, temporary_name = tempfile.mkstemp(prefix=".deletion-manifest-", suffix=".part", dir=marker_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(payload, output, sort_keys=True, separators=(",", ":"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_name, manifest_path)
+    except Exception:
+        Path(temporary_name).unlink(missing_ok=True)
+        raise
+    return manifest_path
+
+
+def _relative_storage_path(storage_root: Path, value: object) -> Path:
+    if not isinstance(value, str) or not value:
+        raise SessionStorageUnsafe
+    relative = Path(value)
+    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+        raise SessionStorageUnsafe
+    candidate = storage_root.joinpath(*relative.parts)
+    try:
+        candidate.resolve(strict=False).relative_to(storage_root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SessionStorageUnsafe from exc
+    return candidate
+
+
+def _read_session_deletion_manifest(path: Path, storage_root: Path) -> tuple[str, list[tuple[Path, Path]]] | None:
+    try:
+        if _is_link_like(path) or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        session_id = data.get("session_id")
+        token = data.get("token")
+        if (
+            not isinstance(session_id, str)
+            or _canonical_session_id(session_id) != session_id
+            or not isinstance(token, str)
+            or len(token) != 32
+            or any(char not in "0123456789abcdef" for char in token)
+            or path.name != f"{session_id}-{token}.json"
+            or not isinstance(data.get("entries"), list)
+        ):
+            return None
+        entries: list[tuple[Path, Path]] = []
+        for entry in data["entries"]:
+            if not isinstance(entry, dict):
+                return None
+            original = _relative_storage_path(storage_root, entry.get("original"))
+            tombstone = _relative_storage_path(storage_root, entry.get("tombstone"))
+            if _is_link_like(tombstone):
+                return None
+            entries.append((tombstone, original))
+        return session_id, entries
+    except (
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+        SessionNotFound,
+        SessionStorageUnsafe,
+    ):
+        return None
+
+
+def _recover_session_deletion_manifest(
+    db: DBSession, manifest_path: Path, storage_root: Path
 ) -> bool:
-    """Delete only dependency-free sessions and preserve recoverable storage markers."""
+    parsed = _read_session_deletion_manifest(manifest_path, storage_root)
+    if parsed is None:
+        return False
+    session_id, moves = parsed
+    try:
+        owner_session = db.scalars(
+            select(SessionModel).where(SessionModel.id == session_id).with_for_update()
+        ).first()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Dataset deletion recovery deferred (error_type=%s)", type(exc).__name__)
+        return False
+
+    complete = True
+    for tombstone, original in moves:
+        try:
+            if not tombstone.exists():
+                continue
+            resolved = tombstone.resolve(strict=True)
+            resolved.relative_to(storage_root)
+            if _is_link_like(tombstone):
+                complete = False
+                continue
+            if owner_session is not None:
+                if original.exists() or _is_link_like(original):
+                    complete = False
+                    continue
+                original.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tombstone, original)
+            elif tombstone.is_dir():
+                shutil.rmtree(tombstone)
+            else:
+                tombstone.unlink()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Dataset deletion recovery remains pending (error_type=%s)", type(exc).__name__)
+            complete = False
+    if complete:
+        try:
+            manifest_path.unlink(missing_ok=True)
+        except OSError:
+            complete = False
+    return complete
+
+
+def _manifest_entries_for_moves(
+    paths: list[Path], *, storage_root: Path, session_id: str, token: str
+) -> tuple[list[dict[str, str]], list[tuple[Path, Path]]]:
+    entries: list[dict[str, str]] = []
+    moves: list[tuple[Path, Path]] = []
+    for index, original in enumerate(paths):
+        if _is_link_like(original):
+            raise SessionStorageUnsafe
+        if not original.exists():
+            continue
+        try:
+            resolved = original.resolve(strict=True)
+            resolved.relative_to(storage_root)
+            if _component_is_symlink(original, storage_root):
+                raise SessionStorageUnsafe
+            original_relative = resolved.relative_to(storage_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SessionStorageUnsafe from exc
+        tombstone = original.parent / f".dataset-delete-{session_id}-{token}-{index}"
+        if tombstone.exists() or _is_link_like(tombstone):
+            raise SessionStorageUnsafe
+        try:
+            tombstone_relative = tombstone.relative_to(storage_root)
+        except ValueError as exc:
+            raise SessionStorageUnsafe from exc
+        entries.append({
+            "original": original_relative.as_posix(),
+            "tombstone": tombstone_relative.as_posix(),
+        })
+        moves.append((tombstone, original))
+    return entries, moves
+
+
+def _remove_deletion_manifest(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Dataset deletion manifest cleanup is pending (error_type=%s)", type(exc).__name__)
+
+
+def delete_owned_session(
+    db: DBSession,
+    *,
+    session_id: str,
+    user_id: str,
+    confirmation_phrase: str,
+    dependency_fingerprint: str,
+) -> tuple[bool, int]:
+    """Delete an owner session after a locked, confirmed dependency recheck."""
     canonical_id = _canonical_session_id(session_id)
     session = db.scalars(
         select(SessionModel)
@@ -258,30 +902,43 @@ def delete_owned_session(
     ).first()
     if session is None:
         raise SessionNotFound
+    context = _build_session_deletion_preview(db, session)
+    preview = context["preview"]
+    if not hmac.compare_digest(str(dependency_fingerprint), preview["dependency_fingerprint"]):
+        raise SessionMutationConflict("stale_preview")
+    if not hmac.compare_digest(str(confirmation_phrase), preview["confirmation_phrase"]):
+        raise SessionMutationConflict("confirmation")
+    if preview["unsafe_storage_paths"]:
+        raise SessionStorageUnsafe
+    if preview["blocking_runs"]:
+        raise SessionMutationConflict(
+            "active_runs",
+            {"runs": preview["blocking_runs"]},
+        )
+    if preview["active_session_status"] is not None:
+        raise SessionMutationConflict(
+            "active_session",
+            {"status": preview["active_session_status"]},
+        )
 
-    active_session_states = {"pending", "processing", "running", "cancelling"}
-    if (
-        session.status.casefold() in active_session_states
-        or get_active_run_for_session(db, canonical_id, user_id) is not None
-    ):
-        raise SessionMutationConflict("active")
-    if _session_has_preserved_dependents(db, canonical_id):
-        raise SessionMutationConflict("dependencies")
-
-    sessions_root, session_dir, upload_root, upload_source = _safe_session_storage_paths(session)
+    storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
     token = uuid.uuid4().hex
     moves: list[tuple[Path, Path]] = []
+    manifest_path: Path | None = None
     try:
-        if upload_source is not None and upload_root is not None:
-            upload_tombstone = upload_root / (
-                _session_deletion_marker(canonical_id, token) + upload_source.suffix
-            )
-            os.replace(upload_source, upload_tombstone)
-            moves.append((upload_tombstone, upload_source))
-        if session_dir is not None and sessions_root is not None and session_dir.exists():
-            session_tombstone = sessions_root / _session_deletion_marker(canonical_id, token)
-            os.replace(session_dir, session_tombstone)
-            moves.append((session_tombstone, session_dir))
+        entries, moves = _manifest_entries_for_moves(
+            context["move_paths"],
+            storage_root=storage_root,
+            session_id=canonical_id,
+            token=token,
+        )
+        manifest_path = _write_session_deletion_manifest(
+            session_id=canonical_id,
+            token=token,
+            entries=entries,
+        )
+        for tombstone, original in moves:
+            os.replace(original, tombstone)
         db.delete(session)
         db.commit()
     except Exception as exc:
@@ -291,16 +948,30 @@ def delete_owned_session(
         except Exception as lookup_exc:
             raise SessionMutationUnavailable from lookup_exc
         if remaining is not None:
-            _restore_session_deletion_moves(moves)
+            restored = _restore_session_deletion_moves(moves)
+            if restored and manifest_path is not None:
+                _remove_deletion_manifest(manifest_path)
             raise SessionMutationUnavailable from exc
         # A commit acknowledgement may be lost after the row was removed.
         # In that case, keep the deletion outcome and finish cleanup safely.
-
-    return _cleanup_session_deletion_moves(moves)
+    pending = _cleanup_session_deletion_moves(moves)
+    if not pending and manifest_path is not None:
+        _remove_deletion_manifest(manifest_path)
+    return pending, int(preview["preserved_prediction_history_count"])
 
 
 def reconcile_session_deletion_storage(db: DBSession) -> None:
-    """Restore pre-commit moves or finish post-commit cleanup on a later list call."""
+    """Recover lifecycle tombstones and legacy deletion markers on a later library load."""
+    storage_candidate = Path(settings.STORAGE_DIR)
+    if not _is_link_like(storage_candidate) and storage_candidate.is_dir():
+        storage_root = storage_candidate.resolve(strict=True)
+        marker_dir = storage_root / ".session-deletions"
+        if marker_dir.is_dir() and not _is_link_like(marker_dir):
+            for manifest_path in marker_dir.glob("*.json"):
+                if _is_link_like(manifest_path):
+                    continue
+                _recover_session_deletion_manifest(db, manifest_path, storage_root)
+
     sessions_candidate = Path(settings.STORAGE_DIR) / "sessions"
     uploads_candidate = Path(settings.UPLOAD_DIR)
     for root_candidate, is_session_root in (
