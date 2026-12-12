@@ -7,6 +7,9 @@ import {
   hasRecordedMetadata,
   isCurrentModelRegistryRequest,
   modelArtifactLabel,
+  modelLifecycleActions,
+  modelLifecycleStatusLabel,
+  modelLifecycleStatusTone,
   modelMetricSummary,
   modelRegistryContentState,
   modelRegistryFailureMessage,
@@ -36,6 +39,7 @@ function model(overrides = {}) {
     target_column: "label",
     created_at: "2026-03-01T00:00:00Z",
     metrics: { best_score: 0.91, metric: "F1_Weighted" },
+    version_count: 2,
     artifact_available: true,
     bundle_format_version: null,
     ...overrides,
@@ -49,6 +53,7 @@ test("registry request builds server search, task filter, sort, and pagination p
     search: "  Random Forest & climate  ",
     taskType: "classification",
     runId: "run-123",
+    sessionId: "session-456",
     sortBy: "version",
     sortOrder: "desc",
   }));
@@ -57,8 +62,33 @@ test("registry request builds server search, task filter, sort, and pagination p
   assert.equal(params.get("search"), "Random Forest & climate");
   assert.equal(params.get("task_type"), "classification");
   assert.equal(params.get("run_id"), "run-123");
+  assert.equal(params.get("session_id"), "session-456");
   assert.equal(params.get("sort_by"), "version");
   assert.equal(params.get("sort_order"), "desc");
+});
+
+test("active-only registry queries are explicit for model selectors", () => {
+  const params = new URLSearchParams(buildModelRegistryQuery({
+    page: 1,
+    pageSize: 100,
+    search: "",
+    taskType: "",
+    activeOnly: true,
+    sortBy: "created_at",
+    sortOrder: "desc",
+  }));
+  assert.equal(params.get("active_only"), "true");
+});
+
+test("lifecycle labels, tones, and actions match persisted states", () => {
+  assert.equal(modelLifecycleStatusLabel("production"), "Promoted");
+  assert.equal(modelLifecycleStatusLabel("candidate"), "Candidate");
+  assert.equal(modelLifecycleStatusLabel("archived"), "Archived");
+  assert.equal(modelLifecycleStatusTone("production"), "green");
+  assert.equal(modelLifecycleStatusTone("archived"), "amber");
+  assert.deepEqual(modelLifecycleActions("candidate"), ["promote", "archive"]);
+  assert.deepEqual(modelLifecycleActions("production"), ["archive"]);
+  assert.deepEqual(modelLifecycleActions("archived"), ["restore"]);
 });
 
 test("versions group only by persisted experiment identity and sort by descending version", () => {

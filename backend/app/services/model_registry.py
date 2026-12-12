@@ -5,10 +5,12 @@ import math
 import re
 from typing import Any, Literal
 
+from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.model_feature_schema import unpack_stored_feature_schema
 from app.db.models import AnalysisRun, Experiment, ModelVersion, Session
 from app.schemas.model_registry import (
     ModelRegistryDetailRead,
@@ -39,7 +41,13 @@ _METRIC_FIELDS = (
         "final_test_metrics",
         "feature_selection",
 )
-_CONFIG_FIELDS = frozenset({"task_type", "target", "feature_selection"})
+_CONFIG_FIELDS = frozenset({
+    "task_type",
+    "target",
+    "feature_selection",
+    "preprocessing_config",
+    "training_controls",
+})
 
 
 def _safe_text(value: object, *, limit: int = 500) -> str | None:
@@ -108,19 +116,37 @@ def _safe_features(value: object) -> dict[str, str]:
     return result
 
 
+def _safe_feature_metadata(
+    value: object, feature_names: set[str]
+) -> dict[str, dict[str, str]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        name: {"logical_type": "date_like"}
+        for name, metadata in value.items()
+        if isinstance(name, str)
+        and name in feature_names
+        and isinstance(metadata, dict)
+        and metadata.get("logical_type") == "date_like"
+    }
+
+
 def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]:
     if not isinstance(value, dict):
         return None, None, {}
     task_type = value.get("task_type")
     task_type = task_type if isinstance(task_type, str) and task_type in {"classification", "regression"} else None
     target = _safe_text(value.get("target"), limit=255)
-    selection = _safe_json(value.get("feature_selection"))
-    config = {
-        key: sanitized
-        for key, raw in value.items()
-        if key in _CONFIG_FIELDS
-        and (sanitized := (task_type if key == "task_type" else target if key == "target" else selection)) is not None
-    }
+    config: dict[str, Any] = {}
+    for key in _CONFIG_FIELDS:
+        raw = value.get(key)
+        sanitized = (
+            task_type if key == "task_type"
+            else target if key == "target"
+            else _safe_json(raw)
+        )
+        if sanitized is not None:
+            config[key] = sanitized
     return task_type, target, config
 
 
@@ -133,7 +159,7 @@ def _artifact_available(artifact_uri: object, session_id: str) -> bool:
             artifact_label="Model artifact",
             permitted_root=settings.STORAGE_DIR / "sessions" / session_id,
         )
-    except Exception:
+    except HTTPException:
         return False
     return True
 
@@ -157,7 +183,14 @@ def _owner_scoped_query(owner_id: str):
     )
 
 
-def _serialize_item(model: ModelVersion, experiment: Experiment, session: Session, run: AnalysisRun) -> dict[str, Any]:
+def _serialize_item(
+    model: ModelVersion,
+    experiment: Experiment,
+    session: Session,
+    run: AnalysisRun,
+    *,
+    version_count: int = 1,
+) -> dict[str, Any]:
     task_type, target_column, _ = _safe_config(experiment.config_json)
     metrics_source = model.metrics_json if isinstance(model.metrics_json, dict) else {}
     metrics = {
@@ -180,11 +213,74 @@ def _serialize_item(model: ModelVersion, experiment: Experiment, session: Sessio
         "target_column": target_column,
         "created_at": model.created_at,
         "metrics": metrics,
+        "version_count": version_count,
         "artifact_available": _artifact_available(model.artifact_uri, str(session.id)),
         # Bundle format is not stored outside the serialized file. Do not load
         # a pickle merely to infer it for a metadata-only registry response.
         "bundle_format_version": None,
     }
+
+
+def _model_family_rows(
+    db: DBSession,
+    owner_id: str,
+    *,
+    session_id: str,
+    model_name: str | None,
+    task_type: str | None,
+    target_column: str | None,
+):
+    query = _owner_scoped_query(owner_id).where(Session.id == session_id)
+    query = query.where(
+        ModelVersion.model_name.is_(None)
+        if model_name is None
+        else ModelVersion.model_name == model_name
+    )
+    rows = db.execute(
+        query
+        .order_by(ModelVersion.version.desc(), ModelVersion.created_at.desc())
+        .execution_options(populate_existing=True)
+    ).all()
+    return [
+        row
+        for row in rows
+        if _safe_config(row[1].config_json)[:2] == (task_type, target_column)
+    ]
+
+
+def _version_counts_for_rows(
+    db: DBSession,
+    owner_id: str,
+    rows: list[tuple[ModelVersion, Experiment, Session, AnalysisRun]],
+) -> dict[tuple[str, str | None, str | None, str | None], int]:
+    family_keys = {
+        (
+            str(session.id),
+            model.model_name,
+            *_safe_config(experiment.config_json)[:2],
+        )
+        for model, experiment, session, _run in rows
+    }
+    if not family_keys:
+        return {}
+    session_ids = {key[0] for key in family_keys}
+    model_names = {key[1] for key in family_keys}
+    candidates = db.execute(
+        _owner_scoped_query(owner_id).where(
+            Session.id.in_(session_ids),
+            ModelVersion.model_name.in_(model_names),
+        )
+    ).all()
+    counts: dict[tuple[str, str | None, str | None, str | None], int] = {}
+    for model, experiment, session, _run in candidates:
+        key = (
+            str(session.id),
+            model.model_name,
+            *_safe_config(experiment.config_json)[:2],
+        )
+        if key in family_keys:
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def list_model_registry(
@@ -194,8 +290,10 @@ def list_model_registry(
     page: int = 1,
     page_size: int = 25,
     run_id: str | None = None,
+    session_id: str | None = None,
     search: str | None = None,
     task_type: str | None = None,
+    active_only: bool = False,
     sort_by: Literal["created_at", "model_name", "version"] = "created_at",
     sort_order: Literal["asc", "desc"] = "desc",
 ) -> ModelRegistryPageRead:
@@ -217,6 +315,9 @@ def list_model_registry(
     if run_id is not None:
         base_query = base_query.where(AnalysisRun.id == run_id)
         count_query = count_query.where(AnalysisRun.id == run_id)
+    if session_id is not None:
+        base_query = base_query.where(Session.id == session_id)
+        count_query = count_query.where(Session.id == session_id)
     normalized_search = search.strip()[:100] if isinstance(search, str) and search.strip() else None
     if normalized_search:
         predicate = or_(
@@ -230,6 +331,10 @@ def list_model_registry(
         predicate = Experiment.config_json["task_type"].as_string() == task_type
         base_query = base_query.where(predicate)
         count_query = count_query.where(predicate)
+    if active_only:
+        active_predicate = ModelVersion.lifecycle_status != "archived"
+        base_query = base_query.where(active_predicate)
+        count_query = count_query.where(active_predicate)
 
     total = int(db.scalar(count_query) or 0)
     if sort_by == "model_name":
@@ -244,8 +349,24 @@ def list_model_registry(
         base_query = base_query.order_by(created_order, id_order)
 
     rows = db.execute(base_query.offset((page - 1) * page_size).limit(page_size)).all()
+    version_counts = _version_counts_for_rows(db, owner_id, rows)
     items = [
-        ModelRegistryItemRead.model_validate(_serialize_item(model, experiment, session, run))
+        ModelRegistryItemRead.model_validate(
+            _serialize_item(
+                model,
+                experiment,
+                session,
+                run,
+                version_count=version_counts.get(
+                    (
+                        str(session.id),
+                        model.model_name,
+                        *_safe_config(experiment.config_json)[:2],
+                    ),
+                    1,
+                ),
+            )
+        )
         for model, experiment, session, run in rows
     ]
     total_pages = max(1, math.ceil(total / page_size))
@@ -270,18 +391,205 @@ def get_model_registry_detail(
     if row is None:
         return None
     model, experiment, session, run = row
-    item = _serialize_item(model, experiment, session, run)
+    family_rows = _model_family_rows(
+        db,
+        owner_id,
+        session_id=str(session.id),
+        model_name=model.model_name,
+        task_type=_safe_config(experiment.config_json)[0],
+        target_column=_safe_config(experiment.config_json)[1],
+    )
+    version_count = len(family_rows)
+    item = _serialize_item(
+        model, experiment, session, run, version_count=version_count or 1
+    )
     config_task, config_target, training_config = _safe_config(experiment.config_json)
+    raw_feature_schema, raw_feature_metadata = unpack_stored_feature_schema(
+        model.schema_json
+    )
+    feature_schema = _safe_features(raw_feature_schema)
     # The detail response uses the exact metadata persisted on this version.
     return ModelRegistryDetailRead.model_validate(
         {
             **item,
             "task_type": config_task,
             "target_column": config_target,
-            "feature_schema": _safe_features(model.schema_json),
+            "feature_schema": feature_schema,
+            "feature_metadata": _safe_feature_metadata(
+                raw_feature_metadata, set(feature_schema)
+            ),
             "training_configuration": training_config,
             "hyperparameters": _safe_json(model.parameters_json)
             if isinstance(_safe_json(model.parameters_json), dict)
             else {},
+            "versions": [
+                _serialize_item(
+                    version_model,
+                    version_experiment,
+                    version_session,
+                    version_run,
+                    version_count=version_count or 1,
+                )
+                for version_model, version_experiment, version_session, version_run
+                in family_rows
+            ],
         }
     )
+
+
+def get_model_registry_artifact_path(
+    db: DBSession,
+    owner_id: str,
+    model_version_id: str,
+):
+    row = db.execute(
+        _owner_scoped_query(owner_id).where(ModelVersion.id == model_version_id).limit(1)
+    ).first()
+    if row is None:
+        return None
+    model, _experiment, session, _run = row
+    try:
+        return resolve_artifact_path(
+            model.artifact_uri,
+            artifact_label="Model artifact",
+            permitted_root=settings.STORAGE_DIR / "sessions" / str(session.id),
+        )
+    except HTTPException:
+        return None
+
+
+class InvalidModelLifecycleTransition(ValueError):
+    """Raised when a requested ModelVersion lifecycle transition is invalid."""
+
+
+def _lock_model_family_session(db: DBSession, session_id: str) -> bool:
+    """Serialize lifecycle changes for all model families in one dataset session.
+
+    The family identity spans ModelVersion, Experiment, and JSON configuration,
+    so it cannot be represented by a single unique index without changing the
+    persisted schema. Every lifecycle transition locks this stable parent row
+    before reading or updating the family, which makes concurrent requests
+    serialize on PostgreSQL.
+    """
+    locked_session_id = db.execute(
+        select(Session.id)
+        .where(Session.id == session_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    return locked_session_id is not None
+
+
+def _owned_model_version_row(
+    db: DBSession, owner_id: str, model_version_id: str
+):
+    return db.execute(
+        _owner_scoped_query(owner_id)
+        .where(ModelVersion.id == model_version_id)
+        .execution_options(populate_existing=True)
+        .limit(1)
+    ).first()
+
+
+def _lifecycle_item(
+    model: ModelVersion,
+    experiment: Experiment,
+    session: Session,
+    run: AnalysisRun,
+    family_count: int,
+) -> ModelRegistryItemRead:
+    return ModelRegistryItemRead.model_validate(
+        _serialize_item(
+            model,
+            experiment,
+            session,
+            run,
+            version_count=max(1, family_count),
+        )
+    )
+
+
+def _prepare_lifecycle_transition(
+    db: DBSession, owner_id: str, model_version_id: str
+):
+    row = _owned_model_version_row(db, owner_id, model_version_id)
+    if row is None:
+        db.rollback()
+        return None
+
+    _model, _experiment, session, _run = row
+    if not _lock_model_family_session(db, str(session.id)):
+        db.rollback()
+        return None
+
+    row = _owned_model_version_row(db, owner_id, model_version_id)
+    if row is None:
+        db.rollback()
+        return None
+    model, experiment, session, run = row
+    family_rows = _model_family_rows(
+        db,
+        owner_id,
+        session_id=str(session.id),
+        model_name=model.model_name,
+        task_type=_safe_config(experiment.config_json)[0],
+        target_column=_safe_config(experiment.config_json)[1],
+    )
+    return model, experiment, session, run, family_rows
+
+
+def promote_model_version(
+    db: DBSession, owner_id: str, model_version_id: str
+) -> ModelRegistryItemRead | None:
+    context = _prepare_lifecycle_transition(db, owner_id, model_version_id)
+    if context is None:
+        return None
+    model, experiment, session, run, family_rows = context
+    if model.lifecycle_status == "archived":
+        db.rollback()
+        raise InvalidModelLifecycleTransition(
+            "Archived model versions must be restored before promotion."
+        )
+
+    for family_model, _family_experiment, _family_session, _family_run in family_rows:
+        if family_model.lifecycle_status == "production":
+            family_model.lifecycle_status = "candidate"
+    model.lifecycle_status = "production"
+    db.commit()
+    db.refresh(model)
+    return _lifecycle_item(model, experiment, session, run, len(family_rows))
+
+
+def archive_model_version(
+    db: DBSession, owner_id: str, model_version_id: str
+) -> ModelRegistryItemRead | None:
+    context = _prepare_lifecycle_transition(db, owner_id, model_version_id)
+    if context is None:
+        return None
+    model, experiment, session, run, family_rows = context
+    if model.lifecycle_status == "archived":
+        db.rollback()
+        raise InvalidModelLifecycleTransition("Model version is already archived.")
+
+    model.lifecycle_status = "archived"
+    db.commit()
+    db.refresh(model)
+    return _lifecycle_item(model, experiment, session, run, len(family_rows))
+
+
+def restore_model_version(
+    db: DBSession, owner_id: str, model_version_id: str
+) -> ModelRegistryItemRead | None:
+    context = _prepare_lifecycle_transition(db, owner_id, model_version_id)
+    if context is None:
+        return None
+    model, experiment, session, run, family_rows = context
+    if model.lifecycle_status != "archived":
+        db.rollback()
+        raise InvalidModelLifecycleTransition(
+            "Only archived model versions can be restored."
+        )
+
+    model.lifecycle_status = "candidate"
+    db.commit()
+    db.refresh(model)
+    return _lifecycle_item(model, experiment, session, run, len(family_rows))

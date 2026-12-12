@@ -4,6 +4,7 @@ export type ModelRegistrySortBy = "created_at" | "model_name" | "version";
 export type ModelRegistrySortOrder = "asc" | "desc";
 export type ModelRegistryLoadState = "loading" | "ready" | "error" | "cancelled";
 export type ModelRegistryContentState = "loading" | "ready" | "empty" | "error" | "cancelled";
+export type ModelLifecycleAction = "promote" | "archive" | "restore";
 
 export interface ModelRegistryQuery {
   page: number;
@@ -11,6 +12,8 @@ export interface ModelRegistryQuery {
   search: string;
   taskType: "" | "classification" | "regression";
   runId?: string;
+  sessionId?: string;
+  activeOnly?: boolean;
   sortBy: ModelRegistrySortBy;
   sortOrder: ModelRegistrySortOrder;
 }
@@ -31,6 +34,8 @@ export function buildModelRegistryQuery(query: ModelRegistryQuery): string {
   if (query.search.trim()) params.set("search", query.search.trim());
   if (query.taskType) params.set("task_type", query.taskType);
   if (query.runId) params.set("run_id", query.runId);
+  if (query.sessionId) params.set("session_id", query.sessionId);
+  if (query.activeOnly) params.set("active_only", "true");
   return params.toString();
 }
 
@@ -117,6 +122,24 @@ export function modelMetricSummary(metrics: Record<string, unknown>): string {
 
 export function modelArtifactLabel(available: boolean): string {
   return available ? "Artifact available" : "Artifact unavailable";
+}
+
+export function modelLifecycleStatusLabel(status: string): string {
+  if (status === "production") return "Promoted";
+  if (status === "archived") return "Archived";
+  return "Candidate";
+}
+
+export function modelLifecycleStatusTone(status: string): "green" | "amber" | "neutral" {
+  if (status === "production") return "green";
+  if (status === "archived") return "amber";
+  return "neutral";
+}
+
+export function modelLifecycleActions(status: string): ModelLifecycleAction[] {
+  if (status === "production") return ["archive"];
+  if (status === "archived") return ["restore"];
+  return ["promote", "archive"];
 }
 
 export function hasRecordedMetadata(values: Record<string, unknown> | null | undefined): boolean {

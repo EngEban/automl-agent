@@ -10,21 +10,37 @@ import { Button } from "@/components/ui/button";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
-import { listModelRegistry } from "@/features/models/model-registry-api";
+import { DatasetPicker } from "@/features/datasets/dataset-picker";
+import {
+  archiveModelVersion,
+  listModelRegistry,
+  promoteModelVersion,
+  restoreModelVersion,
+} from "@/features/models/model-registry-api";
+import { RegistryComparisonPanel } from "@/features/models/registry-comparison-panel";
+import {
+  removeRegistryComparisonSelection,
+  toggleRegistryComparisonSelection,
+} from "@/features/models/registry-comparison-state";
 import {
   groupModelVersionsByExperiment,
   isCurrentModelRegistryRequest,
   modelArtifactLabel,
+  modelLifecycleActions,
+  modelLifecycleStatusLabel,
+  modelLifecycleStatusTone,
   modelRegistryContentState,
   modelRegistryFailureMessage,
   modelMetricSummary,
+  modelResultsHref,
   modelVersionDetailHref,
   reconcileModelRegistryPage,
   type ModelRegistryLoadState,
   type ModelRegistryQuery,
+  type ModelLifecycleAction,
 } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
-import type { ModelRegistryItem, ModelRegistryPage } from "@/types/api";
+import type { ModelRegistryItem, ModelRegistryPage, SessionListItem } from "@/types/api";
 
 const PAGE_SIZE = 20;
 
@@ -35,6 +51,14 @@ interface RegistryResult {
   error?: string;
 }
 
+interface ModelVersionRowProps {
+  model: ModelRegistryItem;
+  selected: boolean;
+  onToggle: (model: ModelRegistryItem) => void;
+  pendingModelId: string | null;
+  onLifecycleAction: (model: ModelRegistryItem, action: ModelLifecycleAction) => void;
+}
+
 function formatDate(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
@@ -42,24 +66,56 @@ function formatDate(value: string): string {
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function ModelVersionRow({ model }: { model: ModelRegistryItem }) {
+function ModelVersionRow({
+  model,
+  selected,
+  onToggle,
+  pendingModelId,
+  onLifecycleAction,
+}: ModelVersionRowProps) {
   return (
     <tr>
+      <td>
+        <input
+          className="model-comparison-checkbox"
+          type="checkbox"
+          checked={selected}
+          aria-label={`Select ${model.model_name ?? "model"} version ${model.version} for comparison`}
+          onChange={() => onToggle(model)}
+        />
+      </td>
       <th scope="row">
         <Link href={modelVersionDetailHref(model.id)} className="model-registry-name">
           {model.model_name ?? "Model name unavailable"}
         </Link>
-        <span className="model-registry-subline">Version {model.version}</span>
+        <span className="model-registry-subline">Version {model.version} · {model.version_count} total</span>
       </th>
+      <td>{model.model_name ?? "Algorithm unavailable"}</td>
       <td>{model.task_type ?? "Task type unavailable"}</td>
       <td>{model.target_column ?? "Target unavailable"}</td>
+      <td><Link href={modelResultsHref(model)}>{model.run_id}</Link></td>
       <td>{modelMetricSummary(model.metrics)}</td>
-      <td><Badge tone="neutral">{model.lifecycle_status}</Badge></td>
+      <td><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></td>
       <td><time dateTime={model.created_at}>{formatDate(model.created_at)}</time></td>
       <td>
         <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
       </td>
       <td><Link className="button button-ghost" href={modelVersionDetailHref(model.id)}>View version</Link></td>
+      <td className="model-registry-lifecycle-actions">
+        {modelLifecycleActions(model.lifecycle_status).map((action) => (
+          <Button
+            key={action}
+            type="button"
+            variant="ghost"
+            disabled={pendingModelId !== null}
+            onClick={() => onLifecycleAction(model, action)}
+          >
+            {pendingModelId === model.id
+              ? "Updating..."
+              : action[0].toUpperCase() + action.slice(1)}
+          </Button>
+        ))}
+      </td>
     </tr>
   );
 }
@@ -83,9 +139,14 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
     sortBy: "created_at",
     sortOrder: "desc",
   });
+  const [selectedDataset, setSelectedDataset] = useState<SessionListItem | null>(null);
   const [searchDraft, setSearchDraft] = useState("");
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const [result, setResult] = useState<RegistryResult | null>(null);
+  const [selectedModels, setSelectedModels] = useState<ModelRegistryItem[]>([]);
+  const [pendingLifecycleId, setPendingLifecycleId] = useState<string | null>(null);
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [lifecycleNotice, setLifecycleNotice] = useState("");
   const requestGeneration = useRef(0);
   const query = useMemo(() => filters, [filters]);
   const requestKey = `${user?.id ?? ""}:${reloadGeneration}:${JSON.stringify(query)}`;
@@ -137,6 +198,57 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
   function applySearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     updateFilter("search", searchDraft.trim());
+  }
+
+  function clearDatasetFilter() {
+    setSelectedDataset(null);
+    updateFilter("sessionId", undefined);
+  }
+
+  function toggleModelSelection(model: ModelRegistryItem) {
+    setSelectedModels((current) => toggleRegistryComparisonSelection(current, model));
+  }
+
+  async function performLifecycleAction(
+    model: ModelRegistryItem,
+    action: ModelLifecycleAction,
+  ) {
+    const name = `${model.model_name ?? "Model"} version ${model.version}`;
+    const confirmation = action === "promote"
+      ? `Promote ${name}? This replaces the promoted version in this model family.`
+      : action === "archive"
+        ? `Archive ${name}? It will remain in history but will no longer be active.`
+        : `Restore ${name} to candidate status? It will not be promoted.`;
+    if (!window.confirm(confirmation) || !accessToken) return;
+
+    setPendingLifecycleId(model.id);
+    setLifecycleError("");
+    setLifecycleNotice("");
+    try {
+      if (action === "promote") await promoteModelVersion(accessToken, model.id);
+      else if (action === "archive") await archiveModelVersion(accessToken, model.id);
+      else await restoreModelVersion(accessToken, model.id);
+      setLifecycleNotice(
+        action === "promote"
+          ? `${name} is now promoted.`
+          : action === "archive"
+            ? `${name} was archived and remains available in history.`
+            : `${name} was restored as a candidate and was not promoted.`,
+      );
+      setReloadGeneration((value) => value + 1);
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        void logout();
+        return;
+      }
+      setLifecycleError(
+        error instanceof ApiError && error.status === 409
+          ? "The model version state changed before this action completed. Refresh and try again."
+          : modelRegistryFailureMessage(error),
+      );
+    } finally {
+      setPendingLifecycleId(null);
+    }
   }
 
   return (
@@ -199,6 +311,18 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
               }}
             />
           </div>
+          <DatasetPicker
+            accessToken={accessToken ?? ""}
+            value={filters.sessionId ?? null}
+            selectedSession={selectedDataset}
+            label="Filter models by dataset"
+            hint="Choose a Dataset Session to show model versions trained from it."
+            onChange={(session) => {
+              setSelectedDataset(session);
+              updateFilter("sessionId", session.id);
+            }}
+          />
+          {filters.sessionId && <Button type="button" variant="ghost" onClick={clearDatasetFilter}>Clear dataset filter</Button>}
         </Card>
 
         {currentResult?.state === "error" && (
@@ -213,15 +337,17 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
             <Button type="button" variant="outline" onClick={() => setReloadGeneration((value) => value + 1)}>Refresh models</Button>
           </div>
         )}
+        {lifecycleError && <Alert tone="error" title="Model lifecycle action failed">{lifecycleError}</Alert>}
+        {lifecycleNotice && <Alert tone="success" title="Model lifecycle updated">{lifecycleNotice}</Alert>}
 
         {contentState === "loading" && <RegistrySkeleton />}
         {contentState === "empty" && (
           <Card><EmptyState
-            title={filters.search || filters.taskType ? "No models match these filters" : "No registered models yet"}
-            description={filters.search || filters.taskType
-              ? "Try a different search or task type."
+            title={filters.search || filters.taskType || filters.sessionId ? "No models match these filters" : "No registered models yet"}
+            description={filters.search || filters.taskType || filters.sessionId
+              ? "Try a different search, task type, or dataset."
               : "Models appear here after a training run registers a version."}
-            action={(filters.search || filters.taskType) ? <Button type="button" variant="outline" onClick={() => { setSearchDraft(""); setFilters((current) => ({ ...current, page: 1, search: "", taskType: "" })); }}>Clear filters</Button> : undefined}
+            action={(filters.search || filters.taskType || filters.sessionId) ? <Button type="button" variant="outline" onClick={() => { setSearchDraft(""); setSelectedDataset(null); setFilters((current) => ({ ...current, page: 1, search: "", taskType: "", sessionId: undefined })); }}>Clear filters</Button> : undefined}
           /></Card>
         )}
         {contentState === "ready" && data && (
@@ -238,12 +364,21 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
                     <p>{group.models[0]?.dataset_name ?? "Dataset name unavailable"}</p>
                     <code>{group.experimentId}</code>
                   </div>
-                  <span>{group.models.length} version{group.models.length === 1 ? "" : "s"} on this page</span>
+                  <span>{group.models.length} model version{group.models.length === 1 ? "" : "s"} shown</span>
                 </div>
                 <div className="model-registry-table-scroll">
                   <table className="model-registry-table">
-                    <thead><tr><th scope="col">Model version</th><th scope="col">Task</th><th scope="col">Target</th><th scope="col">Evaluation</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Artifact</th><th scope="col"><span className="sr-only">Details</span></th></tr></thead>
-                    <tbody>{group.models.map((model) => <ModelVersionRow key={model.id} model={model} />)}</tbody>
+                    <thead><tr><th scope="col"><span className="sr-only">Compare</span></th><th scope="col">Model version</th><th scope="col">Algorithm</th><th scope="col">Task</th><th scope="col">Target</th><th scope="col">Source run</th><th scope="col">Evaluation</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Artifact</th><th scope="col"><span className="sr-only">Details</span></th><th scope="col">Actions</th></tr></thead>
+                    <tbody>{group.models.map((model) => (
+                      <ModelVersionRow
+                        key={model.id}
+                        model={model}
+                        selected={selectedModels.some((item) => item.id === model.id)}
+                        onToggle={toggleModelSelection}
+                        pendingModelId={pendingLifecycleId}
+                        onLifecycleAction={(version, action) => void performLifecycleAction(version, action)}
+                      />
+                    ))}</tbody>
                   </table>
                 </div>
               </Card>
@@ -257,6 +392,12 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
             </nav>
           </>
         )}
+        <RegistryComparisonPanel
+          accessToken={accessToken}
+          selectedModels={selectedModels}
+          onRemove={(id) => setSelectedModels((current) => removeRegistryComparisonSelection(current, id))}
+          onClear={() => setSelectedModels([])}
+        />
       </div>
     </AppShell>
   );

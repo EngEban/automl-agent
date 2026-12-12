@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ModelRegistryItemRead(BaseModel):
@@ -21,16 +21,23 @@ class ModelRegistryItemRead(BaseModel):
     target_column: str | None
     created_at: datetime
     metrics: dict[str, Any]
+    version_count: int = Field(default=1, ge=1)
     artifact_available: bool
     bundle_format_version: int | None
 
     model_config = ConfigDict(from_attributes=True)
 
 
+class ModelFeatureMetadataRead(BaseModel):
+    logical_type: Literal["date_like"]
+
+
 class ModelRegistryDetailRead(ModelRegistryItemRead):
     feature_schema: dict[str, str]
+    feature_metadata: dict[str, ModelFeatureMetadataRead] = Field(default_factory=dict)
     training_configuration: dict[str, Any]
     hyperparameters: dict[str, Any]
+    versions: list[ModelRegistryItemRead] = Field(default_factory=list)
 
 
 class ModelRegistryPageRead(BaseModel):

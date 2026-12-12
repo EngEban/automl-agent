@@ -2,14 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, ExternalLink, RefreshCw, WandSparkles } from "lucide-react";
+import { ArrowLeft, Download, ExternalLink, RefreshCw, WandSparkles } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
-import { getModelRegistryDetail } from "@/features/models/model-registry-api";
-import { hasRecordedMetadata, isCurrentModelRegistryRequest, modelArtifactLabel, modelRegistryFailureMessage, modelResultsHref } from "@/features/models/model-registry-state";
+import { downloadModelRegistryArtifact, getModelRegistryDetail } from "@/features/models/model-registry-api";
+import { hasRecordedMetadata, isCurrentModelRegistryRequest, modelArtifactLabel, modelLifecycleStatusLabel, modelLifecycleStatusTone, modelMetricSummary, modelRegistryFailureMessage, modelResultsHref } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail } from "@/types/api";
 
@@ -51,6 +51,8 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
   const { accessToken, user, logout } = useAuth();
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const [result, setResult] = useState<DetailResult | null>(null);
+  const [downloadState, setDownloadState] = useState<"idle" | "loading" | "error">("idle");
+  const [downloadError, setDownloadError] = useState("");
   const requestGeneration = useRef(0);
   const validId = UUID_PATTERN.test(modelVersionId);
   const requestKey = `${user?.id ?? ""}:${modelVersionId}:${reloadGeneration}`;
@@ -85,6 +87,29 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
   }, [accessToken, logout, modelVersionId, requestKey, validId]);
 
   const model = currentResult?.state === "ready" ? currentResult.model : undefined;
+
+  async function downloadArtifact() {
+    if (!accessToken || !model) return;
+    setDownloadState("loading");
+    setDownloadError("");
+    try {
+      const file = await downloadModelRegistryArtifact(accessToken, model.id);
+      const url = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = file.filename ?? `model_${model.id}.pkl`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      setDownloadState("idle");
+    } catch (downloadFailure) {
+      setDownloadState("error");
+      setDownloadError(
+        downloadFailure instanceof ApiError && downloadFailure.status === 404
+          ? "The registered model artifact is missing or unavailable."
+          : modelRegistryFailureMessage(downloadFailure, { detail: true }),
+      );
+    }
+  }
   const error = !validId
     ? "The model version link contains an invalid identifier."
     : currentResult?.state === "error"
@@ -128,14 +153,47 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
             </div>
             <dl className="model-detail-metadata">
               <div><dt>Model version ID</dt><dd><code>{model.id}</code></dd></div>
-              <div><dt>Lifecycle status</dt><dd>{model.lifecycle_status}</dd></div>
+              <div><dt>Algorithm</dt><dd>{model.model_name ?? "Not recorded"}</dd></div>
+              <div><dt>Lifecycle status</dt><dd><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></dd></div>
               <div><dt>Experiment ID</dt><dd><code>{model.experiment_id}</code></dd></div>
               <div><dt>Associated run</dt><dd><Link href={modelResultsHref(model)}>{model.run_id}<ExternalLink size={13} aria-hidden="true" /></Link></dd></div>
               <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
               <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
               <div><dt>Bundle format</dt><dd>{model.bundle_format_version === null ? "Not recorded in registry metadata" : `Version ${model.bundle_format_version}`}</dd></div>
             </dl>
+            <p className="model-detail-download">
+              {model.artifact_available && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  leadingIcon={<Download size={14} aria-hidden="true" />}
+                  disabled={downloadState === "loading"}
+                  onClick={() => void downloadArtifact()}
+                >
+                  {downloadState === "loading" ? "Preparing download..." : "Download model artifact"}
+                </Button>
+              )}
+              {downloadError && <span role="alert">{downloadError}</span>}
+            </p>
             {!model.artifact_available && <p className="model-detail-unavailable">The registered model artifact is missing or unavailable. Prediction and download behavior are unchanged.</p>}
+          </Card>
+          <Card className="model-detail-card">
+            <h2>Version history</h2>
+            {model.versions.length === 0
+              ? <p className="model-detail-unavailable">No related versions were recorded for this model family.</p>
+              : <div className="model-registry-table-scroll"><table className="model-registry-table">
+                <thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Source run</th><th scope="col">Dataset</th><th scope="col">Evaluation</th><th scope="col">Created</th></tr></thead>
+                <tbody>{model.versions.map((version) => (
+                  <tr key={version.id}>
+                    <th scope="row"><Link href={`/workspace/models/${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
+                    <td><Badge tone={modelLifecycleStatusTone(version.lifecycle_status)}>{modelLifecycleStatusLabel(version.lifecycle_status)}</Badge></td>
+                    <td><Link href={modelResultsHref(version)}>{version.run_id}</Link></td>
+                    <td>{version.dataset_name ?? "Dataset name unavailable"}</td>
+                    <td>{modelMetricSummary(version.metrics)}</td>
+                    <td><time dateTime={version.created_at}>{new Date(version.created_at).toLocaleString()}</time></td>
+                  </tr>
+                ))}</tbody>
+              </table></div>}
           </Card>
           <MetadataTable title="Evaluation metrics" values={model.metrics} />
           <MetadataTable title="Training configuration" values={model.training_configuration} />

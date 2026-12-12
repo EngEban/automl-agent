@@ -229,14 +229,17 @@ export interface ModelRegistryItem {
   target_column: string | null;
   created_at: string;
   metrics: Record<string, unknown>;
+  version_count: number;
   artifact_available: boolean;
   bundle_format_version: number | null;
 }
 
 export interface ModelRegistryDetail extends ModelRegistryItem {
   feature_schema: Record<string, string>;
+  feature_metadata?: Record<string, { logical_type: "date_like" }>;
   training_configuration: Record<string, unknown>;
   hyperparameters: Record<string, unknown>;
+  versions: ModelRegistryItem[];
 }
 
 export interface ModelRegistryPage {
