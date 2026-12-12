@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   emptyPlaygroundValues,
   formatPlaygroundResult,
+  formatRegressionPrediction,
   getFeatureInputFields,
   isCurrentPlaygroundRequest,
   modelSelectionLabel,
@@ -38,11 +39,22 @@ test("dynamic feature form supports schema-backed numeric, boolean, categorical,
     ["count", "number"],
     ["segment", "text"],
     ["active", "boolean"],
-    ["occurred_at", "text"],
+    ["occurred_at", "date_text"],
   ]);
   assert.match(form.fields.find(({ name }) => name === "segment").hint, /categories are not enumerated/);
   assert.equal(getFeatureInputFields({ code: "complex128" }).supported, false);
   assert.equal(getFeatureInputFields({}).supported, false);
+});
+
+test("fitted date-like object metadata selects a hinted date text input without changing ordinary text", () => {
+  const metadata = { event_date: { logical_type: "date_like" } };
+  const form = getFeatureInputFields({ event_date: "object", description: "object" }, metadata);
+  assert.equal(form.fields.find(({ name }) => name === "event_date").kind, "date_text");
+  assert.match(form.fields.find(({ name }) => name === "event_date").hint, /valid date or timestamp/);
+  assert.equal(form.fields.find(({ name }) => name === "description").kind, "text");
+
+  const legacy = getFeatureInputFields({ event_date: "object" });
+  assert.equal(legacy.fields[0].kind, "text");
 });
 
 test("input validation converts supported values and missing fields without inventing defaults", () => {
@@ -81,21 +93,73 @@ test("input validation rejects non-finite, underflowed, fractional integer, unsa
   assert.equal(validatePlaygroundInput(schema, { ...emptyPlaygroundValues(schema), segment: "x".repeat(4097) }).ok, false);
 });
 
-test("classification and regression results show only valid task-specific outputs", () => {
+test("classification maps every probability to its returned class label", () => {
   const classification = formatPlaygroundResult(
     { task_type: "classification" },
-    { predictions: ["approved"], confidences: [0.875] },
+    {
+      predictions: ["approved"],
+      class_labels: ["rejected", "approved"],
+      probabilities: [[0.125, 0.875]],
+      confidences: [0.875],
+    },
   );
-  assert.deepEqual(classification, { kind: "classification", label: "approved", confidence: 0.875 });
+  assert.deepEqual(classification, {
+    kind: "classification",
+    label: "approved",
+    classProbabilities: [
+      { label: "rejected", identity: "string:rejected", probability: 0.125, predicted: false },
+      { label: "approved", identity: "string:approved", probability: 0.875, predicted: true },
+    ],
+  });
+});
+
+test("classification does not invent confidence when probability labels or values are missing", () => {
   assert.deepEqual(formatPlaygroundResult(
     { task_type: "classification" },
-    { predictions: ["approved"], confidences: [1.2] },
-  ), { kind: "classification", label: "approved", confidence: null });
+    { predictions: ["approved"], confidences: [0.875] },
+  ), { kind: "classification", label: "approved", classProbabilities: null });
+  assert.deepEqual(formatPlaygroundResult(
+    { task_type: "classification" },
+    { predictions: ["approved"], probabilities: [[0.4, 0.6]] },
+  ), { kind: "classification", label: "approved", classProbabilities: null });
+  assert.deepEqual(formatPlaygroundResult(
+    { task_type: "classification" },
+    { predictions: ["approved"], class_labels: ["approved", "rejected"] },
+  ), { kind: "classification", label: "approved", classProbabilities: null });
+});
+
+test("classification preserves backend probability column ordering and rejects malformed rows", () => {
+  const result = formatPlaygroundResult(
+    { task_type: "classification" },
+    {
+      predictions: ["approved"],
+      class_labels: ["zebra", "approved", "amber"],
+      probabilities: [[0.2, 0.5, 0.3]],
+    },
+  );
+  assert.deepEqual(result.classProbabilities?.map(({ label, predicted }) => [label, predicted]), [
+    ["zebra", false], ["approved", true], ["amber", false],
+  ]);
+  assert.equal(formatPlaygroundResult(
+    { task_type: "classification" },
+    { predictions: ["yes"], class_labels: ["yes", "no"], probabilities: [[0.2]] },
+  ).kind, "classification");
+  assert.deepEqual(formatPlaygroundResult(
+    { task_type: "classification" },
+    { predictions: ["yes"], class_labels: ["yes", "no"], probabilities: [[0.2, 0.2]] },
+  ), { kind: "classification", label: "yes", classProbabilities: null });
+});
+
+test("regression preserves the returned numeric value and its display precision", () => {
+  const value = 0.12345678901234566;
   assert.deepEqual(formatPlaygroundResult(
     { task_type: "regression" },
-    { predictions: [6.25], confidences: [0.99] },
-  ), { kind: "regression", value: 6.25 });
+    { predictions: [value] },
+  ), { kind: "regression", value });
+  assert.equal(formatRegressionPrediction(value), value.toString());
+  assert.equal(formatRegressionPrediction(-0), "-0");
   assert.equal(formatPlaygroundResult({ task_type: "regression" }, { predictions: ["6.25"] }).kind, "invalid");
+  assert.equal(formatPlaygroundResult({ task_type: "classification" }, {}).kind, "invalid");
 });
 
 test("submission gate prevents duplicate requests and can be released for retry or reset", () => {
@@ -113,6 +177,8 @@ test("cancellation and stale responses are distinct from network, timeout, and u
   assert.match(playgroundFailureMessage(new ApiNetworkError()), /connection/);
   assert.match(playgroundFailureMessage(new ApiTimeoutError(30_000)), /too long/);
   assert.match(playgroundFailureMessage(new ApiError("safe", 409, {})), /artifact is unavailable/);
+  assert.match(playgroundFailureMessage(new ApiError("safe", 422, {})), /input does not match/);
+  assert.match(playgroundFailureMessage(new ApiError("safe", 500, {})), /service could not complete/);
   assert.equal(isCurrentPlaygroundRequest(true, 4, 4, "model-a", "model-a"), true);
   assert.equal(isCurrentPlaygroundRequest(true, 3, 4, "model-a", "model-a"), false);
   assert.equal(isCurrentPlaygroundRequest(true, 4, 4, "model-a", "model-b"), false);
