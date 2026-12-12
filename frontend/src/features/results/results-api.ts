@@ -68,11 +68,25 @@ export function downloadSessionArtifact(
   signal?: AbortSignal,
   runId?: string,
 ){
-  const query = artifactType === "notebook" && runId
+  const query = runId
     ? `?run_id=${encodeURIComponent(runId)}`
     : "";
   return apiDownloadFile(
     `/artifacts/${encodeURIComponent(sessionId)}/${artifactDownloadPaths[artifactType]}${query}`,
+    { token, signal, timeoutMs: 60_000 },
+  );
+}
+
+export function downloadSessionArtifactById(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  signal?: AbortSignal,
+  format?: "pdf" | "html",
+) {
+  const query = format ? `?format=${encodeURIComponent(format)}` : "";
+  return apiDownloadFile(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/download${query}`,
     { token, signal, timeoutMs: 60_000 },
   );
 }

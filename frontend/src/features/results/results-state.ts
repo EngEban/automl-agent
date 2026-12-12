@@ -30,16 +30,24 @@ export function latestArtifactsForRun<T extends SessionArtifactSummary>(
 ): T[] {
   const byType = new Map<string, T>();
   for (const artifact of artifacts) {
-    if (
-      runId
-      && artifact.artifact_type === "notebook"
-      && artifact.run_id !== runId
-    ) {
+    if (runId && artifact.run_id !== runId) {
       continue;
     }
     byType.set(artifact.artifact_type, artifact);
   }
   return [...byType.values()];
+}
+
+export function sessionLevelArtifactsForRun<T extends SessionArtifactSummary>(
+  artifacts: T[],
+  runId: string | null,
+): T[] {
+  if (!runId) return [];
+  return unassociatedSessionArtifacts(artifacts);
+}
+
+export function unassociatedSessionArtifacts<T extends SessionArtifactSummary>(artifacts: T[]): T[] {
+  return artifacts.filter((artifact) => artifact.run_id == null);
 }
 
 function finiteNumbers(value: unknown): Record<string, number> {

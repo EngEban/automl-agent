@@ -4,40 +4,31 @@ import test from "node:test";
 
 import {
   resultsReportsHref,
-  resultsReportsSection,
   validResultsReportsId,
 } from "../src/features/results/results-reports-routing.ts";
 
-test("legacy Results and Reports destinations select their corresponding unified section", () => {
-  assert.equal(resultsReportsSection(undefined), "results");
-  assert.equal(resultsReportsSection("results"), "results");
-  assert.equal(resultsReportsSection("reports"), "reports");
-  assert.equal(resultsReportsSection(["reports", "results"]), "reports");
-});
-
-test("legacy route migration retains session, run, and additional query context", () => {
+test("legacy route migration retains session, run, and additional query context without a view", () => {
   const href = resultsReportsHref({
     session_id: "session-123",
     run_id: "run-456",
     focus: ["evaluation", "artifacts"],
-  }, "reports");
+  });
   const url = new URL(href, "https://melyron.test");
 
   assert.equal(url.pathname, "/workspace/results");
-  assert.equal(url.searchParams.get("view"), "reports");
+  assert.equal(url.searchParams.has("view"), false);
   assert.equal(url.searchParams.get("session_id"), "session-123");
   assert.equal(url.searchParams.get("run_id"), "run-456");
   assert.deepEqual(url.searchParams.getAll("focus"), ["evaluation", "artifacts"]);
 });
 
-test("section navigation preserves the existing URL query and updates only the section", () => {
+test("canonical Results URL strips the legacy view while preserving dataset and run context", () => {
   const href = resultsReportsHref(
     new URLSearchParams("session_id=session-123&run_id=run-456&view=results"),
-    "reports",
   );
   const url = new URL(href, "https://melyron.test");
 
-  assert.equal(url.searchParams.get("view"), "reports");
+  assert.equal(url.searchParams.has("view"), false);
   assert.equal(url.searchParams.get("session_id"), "session-123");
   assert.equal(url.searchParams.get("run_id"), "run-456");
 });
@@ -48,16 +39,31 @@ test("shared session and run query values retain UUID validation", () => {
   assert.equal(validResultsReportsId(null), null);
 });
 
-test("the legacy Reports route redirects into the unified page with the Reports section selected", () => {
+test("the legacy Reports route redirects to the unified Results page", () => {
   const route = readFileSync(new URL("../src/app/workspace/reports/page.tsx", import.meta.url), "utf8");
-  assert.match(route, /redirect\(resultsReportsHref\(params, "reports"\)\)/);
+  assert.match(route, /redirect\(resultsReportsHref\(params\)\)/);
 });
 
-test("visited result and report sections remain mounted across tab switches", () => {
+test("the unified page always renders Results and Reports together with one context", () => {
   const page = readFileSync(new URL("../src/features/results/results-reports-page.tsx", import.meta.url), "utf8");
-  assert.match(page, /visitedSections\.results &&/);
-  assert.match(page, /visitedSections\.reports &&/);
-  assert.match(page, /hidden=\{section !== "results"\}/);
-  assert.match(page, /hidden=\{section !== "reports"\}/);
-  assert.match(page, /window\.addEventListener\("popstate"/);
+  assert.match(page, /<ResultsPage[\s\S]*initialRunId=\{runId\}/);
+  assert.match(page, /<ReportsPage[\s\S]*contextRunId=\{runId\}/);
+  assert.match(page, /onContextChange=\{updateContext\}/);
+  assert.doesNotMatch(page, /visitedSections|results-reports-switcher|Open Reports/);
+});
+
+test("report selection and report downloads retain the selected run ID", () => {
+  const api = readFileSync(new URL("../src/features/reports/reports-api.ts", import.meta.url), "utf8");
+  const page = readFileSync(new URL("../src/features/reports/reports-page.tsx", import.meta.url), "utf8");
+  const resultApi = readFileSync(new URL("../src/features/results/results-api.ts", import.meta.url), "utf8");
+  const resultsPage = readFileSync(new URL("../src/features/results/results-page.tsx", import.meta.url), "utf8");
+  assert.match(api, /artifact\.run_id === runId/);
+  assert.match(api, /run_id=\$\{encodeURIComponent\(runId\)\}/);
+  assert.match(page, /controller\.signal, report\.runId/);
+  assert.match(page, /className="reports-pdf-frame"/);
+  assert.match(resultApi, /const query = runId/);
+  assert.match(resultApi, /artifact\/\$\{encodeURIComponent\(artifactId\)\}\/download/);
+  assert.match(resultsPage, /selectedRunId \?\? undefined/);
+  assert.match(resultsPage, /Not associated with a specific Run/);
+  assert.match(resultsPage, /Unavailable for \$\{selectedRunId/);
 });

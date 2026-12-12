@@ -6,15 +6,18 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.db import crud
+from app.db.models import AnalysisRun
 from app.schemas.reports import (
     ReportGenerationRequest,
     ReportGenerationResponse,
@@ -42,6 +45,18 @@ def _owned_session(session_id: str, db: DB, current_user: CurrentUser):
         # Do not disclose whether another user's session exists.
         raise HTTPException(status_code=404, detail="Session not found")
     return session
+
+
+def _owned_run(session_id: str, session, run_id: str, db: DB, artifact_label: str):
+    """Return a run only when it belongs to this session and its owner."""
+    run = crud.get_run(db, run_id)
+    if (
+        run is None
+        or str(run.session_id) != str(session_id)
+        or str(run.requested_by) != str(session.user_id)
+    ):
+        raise HTTPException(status_code=404, detail=f"{artifact_label} not found")
+    return run
 
 
 def _stored_file_path(raw_path: str, artifact_label: str) -> Path:
@@ -112,14 +127,20 @@ def _latest_report_path(
     session_id: str,
     db: DB,
     report_format: Literal["pdf", "html"],
+    run_id: str | None = None,
 ) -> Path:
     rows = [
         artifact
         for artifact in crud.list_artifacts(db, session_id)
         if artifact.artifact_type == "report"
+        and (
+            run_id is None
+            or (isinstance(artifact.meta, dict) and artifact.meta.get("run_id") == run_id)
+        )
     ]
     if not rows:
-        raise HTTPException(status_code=404, detail="No report has been registered for this session")
+        scope = "run" if run_id is not None else "session"
+        raise HTTPException(status_code=404, detail=f"No report has been registered for this {scope}")
     path = _report_format_path(rows[-1], report_format)
     if path is None:
         raise HTTPException(
@@ -160,12 +181,46 @@ def list_artifacts(
 ) -> list[ArtifactOut]:
     session = _owned_session(session_id, db, current_user)
     rows = crud.list_artifacts(db, session_id)
+    artifact_run_ids: dict[str, str] = {}
+    for artifact in rows:
+        meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+        raw_run_id = meta.get("run_id")
+        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+            continue
+        try:
+            artifact_run_ids[str(artifact.id)] = str(UUID(raw_run_id))
+        except (TypeError, ValueError, AttributeError):
+            continue
+
+    valid_run_ids: set[str] = set()
+    if artifact_run_ids:
+        valid_run_ids = {
+            str(run_id)
+            for run_id in db.scalars(
+                select(AnalysisRun.id).where(
+                    AnalysisRun.id.in_(set(artifact_run_ids.values())),
+                    AnalysisRun.session_id == str(session.id),
+                    AnalysisRun.requested_by == str(session.user_id),
+                )
+            )
+        }
+
     result = []
     for artifact in rows:
         meta = artifact.meta if isinstance(artifact.meta, dict) else {}
         if artifact.artifact_type == "notebook":
             try:
                 _stored_file_path(artifact.file_path, "Notebook")
+            except HTTPException:
+                continue
+        if artifact.artifact_type == "cleaned_data":
+            try:
+                _stored_file_path(artifact.file_path, "Cleaned dataset")
+            except HTTPException:
+                continue
+        if artifact.artifact_type == "model":
+            try:
+                _stored_file_path(artifact.file_path, "Model")
             except HTTPException:
                 continue
         formats = (
@@ -190,8 +245,13 @@ def list_artifacts(
             download_filenames = {
                 "notebook": dataset_artifact_filename(session.name, "notebook")
             }
+        elif artifact.artifact_type == "cleaned_data":
+            download_filenames = {"cleaned_data": "cleaned_data.csv"}
+        elif artifact.artifact_type == "model":
+            download_filenames = {"model": "model.pkl"}
         else:
             download_filenames = {}
+        candidate_run_id = artifact_run_ids.get(str(artifact.id))
         result.append(ArtifactOut(
             id=artifact.id,
             session_id=artifact.session_id,
@@ -209,11 +269,59 @@ def list_artifacts(
                 if isinstance(meta.get("generation_status"), str)
                 else None
             ),
-            run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else None,
+            run_id=candidate_run_id if candidate_run_id in valid_run_ids else None,
             formats=formats,
             download_filenames=download_filenames,
         ))
     return result
+
+
+@router.get("/{session_id}/artifact/{artifact_id}/download")
+def download_artifact_by_id(
+    session_id: str,
+    artifact_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    format: Literal["pdf", "html"] | None = None,
+) -> FileResponse:
+    """Download one explicitly selected artifact after owner and path checks."""
+    session = _owned_session(session_id, db, current_user)
+    artifact = next(
+        (item for item in crud.list_artifacts(db, str(session.id)) if str(item.id) == artifact_id),
+        None,
+    )
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    if artifact.artifact_type == "report":
+        report_format = format or "pdf"
+        path = _report_format_path(artifact, report_format)
+        if path is None:
+            raise HTTPException(status_code=404, detail="The requested report file is unavailable")
+        return FileResponse(
+            path,
+            media_type="application/pdf" if report_format == "pdf" else "text/html; charset=utf-8",
+            filename=dataset_artifact_filename(session.name, "report", report_format),
+        )
+
+    if format is not None:
+        raise HTTPException(status_code=404, detail="The requested artifact format is unavailable")
+    if artifact.artifact_type == "notebook":
+        path = _stored_file_path(artifact.file_path, "Notebook")
+        filename = dataset_artifact_filename(session.name, "notebook")
+        media_type = "application/x-ipynb+json"
+    elif artifact.artifact_type == "cleaned_data":
+        path = _stored_file_path(artifact.file_path, "Cleaned dataset")
+        filename = "cleaned_data.csv"
+        media_type = "text/csv"
+    elif artifact.artifact_type == "model":
+        path = _stored_file_path(artifact.file_path, "Model")
+        filename = "model.pkl"
+        media_type = "application/octet-stream"
+    else:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    return FileResponse(path, media_type=media_type, filename=filename)
 
 
 @router.post(
@@ -314,7 +422,7 @@ def create_report(
         report_id=session_id,
         run_id=response_run_id,
         artifact_id=result.get("artifact_id"),
-        report_mode=payload.report_mode,
+        report_mode=result.get("report_mode", payload.report_mode),
         status=status_value,
         formats=formats,
         download_filenames=download_filenames,
@@ -329,10 +437,13 @@ def download_report(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    run_id: str | None = None,
 ) -> FileResponse:
     """Download the PDF report of a session."""
     session = _owned_session(session_id, db, current_user)
-    path = _latest_report_path(session_id, db, "pdf")
+    if run_id is not None:
+        _owned_run(session_id, session, run_id, db, "PDF report")
+    path = _latest_report_path(session_id, db, "pdf", run_id)
     return FileResponse(
         path,
         media_type="application/pdf",
@@ -345,10 +456,13 @@ def download_report_html(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    run_id: str | None = None,
 ) -> FileResponse:
     """Download the registered HTML report for an owned session."""
     session = _owned_session(session_id, db, current_user)
-    path = _latest_report_path(session_id, db, "html")
+    if run_id is not None:
+        _owned_run(session_id, session, run_id, db, "HTML report")
+    path = _latest_report_path(session_id, db, "html", run_id)
     return FileResponse(
         path,
         media_type="text/html; charset=utf-8",
@@ -366,13 +480,7 @@ def download_notebook(
     """Download the generated Jupyter notebook of a session."""
     session = _owned_session(session_id, db, current_user)
     if run_id is not None:
-        run = crud.get_run(db, run_id)
-        if (
-            run is None
-            or str(run.session_id) != session_id
-            or str(run.requested_by) != str(session.user_id)
-        ):
-            raise HTTPException(status_code=404, detail="Notebook not found")
+        _owned_run(session_id, session, run_id, db, "Notebook")
     path = _latest_artifact_path(
         session_id,
         db,
@@ -418,14 +526,18 @@ def download_cleaned_dataset(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    run_id: str | None = None,
 ) -> FileResponse:
-    """Download the imputed, unscaled dataset for an owned session."""
-    _owned_session(session_id, db, current_user)
+    """Download the cleaned, unscaled dataset for an owned session."""
+    session = _owned_session(session_id, db, current_user)
+    if run_id is not None:
+        _owned_run(session_id, session, run_id, db, "Cleaned dataset")
     path = _latest_artifact_path(
         session_id,
         db,
         artifact_type="cleaned_data",
         artifact_label="Cleaned dataset",
+        run_id=run_id,
     )
     return FileResponse(
         path,

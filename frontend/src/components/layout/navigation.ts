@@ -32,7 +32,7 @@ export const navigationGroups: NavigationGroupDefinition[] = [
   {
     label: "Intelligence",
     items: [
-      { key: "results-reports", label: "Results & Reports", href: "/workspace/results" },
+      { key: "results-reports", label: "Results", href: "/workspace/results" },
       { key: "models", label: "Models", href: "/workspace/models" },
     ],
   },

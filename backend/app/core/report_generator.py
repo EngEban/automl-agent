@@ -19,7 +19,9 @@ import logging
 import math
 import os
 import re
+import struct
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -63,46 +65,15 @@ FIGURE_LABELS = {
     "residuals": "Residual Distribution",
 }
 
-READINESS_LABELS = {
-    "needs_cleaning": "Data cleaning needed",
-    "missing_percentage": "Missing values (%)",
-    "needs_encoding": "Categorical encoding needed",
-    "date_columns_present": "Date columns detected",
-    "needs_scaling": "Feature scaling needed",
-}
-
-OPERATION_LABELS = {
-    "eda": "Exploratory data analysis",
-    "preprocessing_blueprint": "Preprocessing plan",
-    "numeric_scaling": "Numeric feature scaling",
-    "numeric_imputation": "Numeric missing-value imputation",
-    "categorical_imputation_encoding": "Categorical imputation and encoding",
-    "encoded_matrix_format": "Encoded feature representation",
-}
-
-OPERATION_DETAIL_LABELS = {
-    "target": "Target column",
-    "columns": "Columns affected",
-    "method": "Method",
-    "numeric_imputation": "Numeric imputation",
-    "numeric_missing_indicator": "Numeric missing-value indicator",
-    "categorical_imputation": "Categorical imputation",
-    "categorical_missing_indicator": "Categorical missing-value indicator",
-    "categorical_unknown_handling": "Unknown-category handling",
-    "unknown_handling": "Unknown-category handling",
-    "max_categories": "Maximum categories",
-    "rare_threshold": "Rare-category threshold",
-    "scaling": "Scaling strategy",
-    "date_features": "Derived date features",
-    "format": "Output format",
-    "reason": "Reason",
-    "strategy": "Strategy",
-    "fill_value": "Fallback fill value",
-    "missing_indicator": "Missing-value indicator",
-}
-
 # Avoid embedding accidentally oversized or malformed payloads into the HTML.
 MAX_FIGURE_BYTES = 12 * 1024 * 1024
+MAX_FIGURE_DIMENSION = 30_000
+REPORT_PAGE_WIDTH_MM = 178.0
+REPORT_PAGE_HEIGHT_MM = 257.0
+REPORT_FIGURE_MAX_HEIGHT_MM = 218.0
+CORRELATION_FIGURE_MAX_HEIGHT_MM = 210.0
+RASTER_TARGET_DPI = 165.0
+CORRELATION_TARGET_DPI = 180.0
 
 HTML_TEMPLATE = r"""
 <!DOCTYPE html>
@@ -124,7 +95,7 @@ HTML_TEMPLATE = r"""
       --success: #047857;
       --danger: #b91c1c;
     }
-    @page { size: A4; margin: 19mm 16mm 20mm; }
+    @page { size: A4; margin: 21mm 16mm 19mm; }
     * { box-sizing: border-box; }
     html, body { padding: 0; margin: 0; }
     body {
@@ -149,22 +120,50 @@ HTML_TEMPLATE = r"""
     }
     h3 { font-size: 11pt; color: var(--primary-dark); margin-bottom: 8px; }
     p { margin: 5px 0 10px; }
+    /* The printable A4 content box is 257mm high (297 - 21 - 19). */
     .cover {
-      min-height: 245mm;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
+      height: 257mm;
+      min-height: 257mm;
+      max-height: 257mm;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 12mm;
       page-break-after: always;
-      padding: 17mm 5mm 8mm;
+      break-after: page;
+      padding: 8mm 5mm 5mm;
+      overflow: hidden;
+    }
+    .brand-row { display: flex; align-items: center; gap: 10px; }
+    .brand-mark {
+      width: 10mm;
+      height: 10mm;
+      display: grid;
+      place-items: center;
+      border-radius: 3mm;
+      color: #fff;
+      background: var(--primary);
+      font-size: 16pt;
+      font-weight: 850;
+      letter-spacing: -1px;
     }
     .brand {
-      color: var(--primary);
-      font-size: 11pt;
-      font-weight: 800;
-      letter-spacing: 2px;
+      color: var(--primary-dark);
+      font-size: 13pt;
+      font-weight: 850;
+      letter-spacing: 2.4px;
       text-transform: uppercase;
     }
-    .cover-main { margin-top: 35mm; }
+    .brand-pill {
+      margin-left: auto;
+      padding: 5px 10px;
+      border: 1px solid var(--line);
+      border-radius: 99px;
+      color: var(--muted);
+      font-size: 7pt;
+      font-weight: 750;
+      letter-spacing: 1px;
+    }
+    .cover-main { align-self: start; margin: 12mm 0 0; padding: 0; max-width: 158mm; }
     .cover-kicker {
       color: var(--accent);
       font-weight: 700;
@@ -174,16 +173,17 @@ HTML_TEMPLATE = r"""
       margin-bottom: 16px;
     }
     .cover h1 { max-width: 145mm; color: var(--primary-dark); margin-bottom: 14px; }
-    .cover-subtitle { color: var(--muted); font-size: 12pt; max-width: 135mm; }
+    .cover-subtitle { color: var(--muted); font-size: 12pt; max-width: 145mm; margin-bottom: 8px; }
+    .cover-dataset { color: var(--primary); font-size: 15pt; font-weight: 750; overflow-wrap: anywhere; margin: 2mm 0 3mm; }
     .cover-rule { width: 42mm; height: 4px; background: var(--primary); margin: 24px 0; }
     .cover-meta {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px 24px;
-      max-width: 135mm;
-      margin-top: 30px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 11px 22px;
+      max-width: 150mm;
+      margin-top: 24px;
     }
-    .meta-item { border-top: 1px solid var(--line); padding-top: 8px; }
+    .meta-item { border-top: 1px solid var(--line); padding-top: 7px; min-width: 0; }
     .meta-label {
       display: block;
       color: var(--muted);
@@ -193,12 +193,12 @@ HTML_TEMPLATE = r"""
       margin-bottom: 3px;
     }
     .meta-value { font-size: 10pt; font-weight: 650; overflow-wrap: anywhere; }
-    .meta-value.mono { font-size: 8.5pt; letter-spacing: -.15px; }
     .cover-bottom {
       border-top: 1px solid var(--line);
-      padding-top: 12px;
+      padding-top: 10px;
       color: var(--muted);
       font-size: 8pt;
+      line-height: 1.45;
     }
     .section-intro { color: var(--muted); margin-top: -4px; margin-bottom: 12px; }
     .summary-grid {
@@ -273,20 +273,33 @@ HTML_TEMPLATE = r"""
       color: #475569;
     }
     .status-yes { color: var(--success); background: #ecfdf5; }
-    .status-no { color: var(--muted); background: #f1f5f9; }
-    .status-warning { color: var(--warning); background: #fffbeb; }
-    .status-info { color: var(--primary-dark); background: #eff6ff; }
-    .status-neutral { color: #475569; background: #f1f5f9; }
+    .status-no { color: var(--warning); background: #fffbeb; }
     .figure {
-      margin: 13px 0 18px;
+      width: 100%;
+      margin: 12px 0 16px;
       padding: 10px;
       border: 1px solid var(--line);
       border-radius: 7px;
       text-align: center;
       page-break-inside: avoid;
+      break-inside: avoid-page;
+      background: #fff;
     }
-    .figure img { display: block; max-width: 100%; max-height: 225mm; height: auto; margin: 0 auto; object-fit: contain; }
-    .figure figcaption { color: var(--muted); font-size: 8pt; font-weight: 650; text-align: left; margin-bottom: 8px; }
+    .figure img {
+      display: block;
+      max-width: 100%;
+      max-height: 218mm;
+      height: auto;
+      margin: 0 auto;
+      object-fit: contain;
+      image-rendering: auto;
+    }
+    .correlation-section { page-break-before: always; break-before: page; }
+    .eda-section { page-break-before: always; break-before: page; }
+    .figure-correlation { margin-top: 5mm; }
+    .figure-correlation img { max-height: 210mm; }
+    .figure figcaption { color: var(--primary-dark); font-size: 9pt; font-weight: 750; text-align: left; margin-bottom: 9px; }
+    .figure-quality-note { color: var(--muted); font-size: 7pt; text-align: left; margin: 7px 0 0; }
     .muted { color: var(--muted); font-size: 8pt; }
     .recommendation-list { padding-left: 19px; }
     .recommendation-list li { margin: 0 0 9px; padding-left: 3px; }
@@ -298,26 +311,40 @@ HTML_TEMPLATE = r"""
       font-size: 7.5pt;
     }
     .section-block { page-break-inside: auto; }
-    .section-block h2 { page-break-after: avoid; }
-    .section-intro { page-break-after: avoid; }
     .no-break { page-break-inside: avoid; }
     .small { font-size: 8pt; }
     .mono { font-family: Consolas, "Courier New", monospace; }
   </style>
 </head>
 <body>
+  {% macro report_figure(name, alt) -%}
+    {% set asset = figure_assets.get(name) %}
+    {% if asset %}
+      <figure class="figure{% if name == 'correlation' or name.startswith('correlation_tile_') %} figure-correlation{% endif %}">
+        <figcaption>{{ figure_labels.get(name, name|replace('_', ' ')|title) }}</figcaption>
+        <img src="{{ asset.src }}" alt="{{ alt }}" style="width: {{ asset.width_mm }}mm; max-width: 100%;">
+        {% if asset.quality_note %}<p class="figure-quality-note">{{ asset.quality_note }}</p>{% endif %}
+      </figure>
+    {% endif %}
+  {%- endmacro %}
   <section class="cover">
-    <div class="brand">MELYRON</div>
+    <div class="brand-row">
+      <div class="brand-mark">M</div>
+      <div class="brand">Melyron</div>
+      <div class="brand-pill">AUTOMATED ANALYSIS</div>
+    </div>
     <div class="cover-main">
       <div class="cover-kicker">Automated Machine Learning</div>
       <h1>Data Analysis<br>Report</h1>
-      <p class="cover-subtitle">A structured summary of dataset quality, exploratory analysis, model selection, and independent evaluation.</p>
+      <p class="cover-subtitle">A structured review of dataset quality, exploratory analysis, model selection, and independent evaluation.</p>
+      <div class="cover-dataset">{{ dataset_name|display }}</div>
       <div class="cover-rule"></div>
       <div class="cover-meta">
+        <div class="meta-item"><span class="meta-label">Dataset</span><span class="meta-value">{{ dataset_name|display }}</span></div>
         <div class="meta-item"><span class="meta-label">Target feature</span><span class="meta-value">{{ target_column|display }}</span></div>
         <div class="meta-item"><span class="meta-label">Task type</span><span class="meta-value">{{ task_type_label|display }}</span></div>
         <div class="meta-item"><span class="meta-label">Best model</span><span class="meta-value">{{ training.best_model_name|display }}</span></div>
-        <div class="meta-item"><span class="meta-label">Generated at (local time)</span><span class="meta-value">{{ timestamp }}</span></div>
+        <div class="meta-item"><span class="meta-label">Generated</span><span class="meta-value">{{ timestamp }}</span></div>
         <div class="meta-item"><span class="meta-label">Report reference</span><span class="meta-value mono">{{ report_reference }}</span></div>
         <div class="meta-item"><span class="meta-label">Dataset size</span><span class="meta-value">{{ data.n_rows|display }} rows · {{ data.n_columns|display }} columns</span></div>
       </div>
@@ -331,10 +358,10 @@ HTML_TEMPLATE = r"""
     <div class="summary-grid">
       <div class="summary-card"><span class="label">Dataset rows</span><span class="value">{{ data.n_rows|display }}</span></div>
       <div class="summary-card"><span class="label">Dataset columns</span><span class="value">{{ data.n_columns|display }}</span></div>
-      <div class="summary-card"><span class="label">Missing values</span><span class="value">{{ data.missing_total|display }}{% if data.missing_percentage is not none %} <span class="subvalue">({{ data.missing_percentage|percentage }}%)</span>{% endif %}</span></div>
+      <div class="summary-card"><span class="label">Missing values</span><span class="value">{{ data.missing_total|display }}</span></div>
       <div class="summary-card"><span class="label">Duplicate rows</span><span class="value">{{ data.duplicate_rows|display }}</span></div>
       <div class="summary-card"><span class="label">Selected model</span><span class="value">{{ training.best_model_name|display }}</span></div>
-      <div class="summary-card"><span class="label">CV selection score</span><span class="value">{{ training.cv_selection_score|score }}</span><span class="subvalue">{{ training.selection_metric|display }}</span></div>
+      <div class="summary-card"><span class="label">CV selection score</span><span class="value">{{ training.cv_selection_score|number }}</span><span class="subvalue">{{ training.selection_metric|display }}</span></div>
     </div>
     {% if training.evaluation.available is sameas true %}
       <div class="callout"><div class="callout-title">Independent holdout evaluation available</div><p>The report includes final metrics calculated on the recorded holdout partition. These results estimate performance for this run and do not guarantee performance on future data.</p></div>
@@ -352,13 +379,11 @@ HTML_TEMPLATE = r"""
       <tbody>
         <tr><td>Rows</td><td>{{ data.n_rows|display }}</td></tr>
         <tr><td>Columns</td><td>{{ data.n_columns|display }}</td></tr>
-        <tr><td>Target column</td><td>{{ target_column|display }}</td></tr>
-        <tr><td>Predictor feature count</td><td>{{ data.predictor_feature_count|display }}</td></tr>
-        <tr><td>Predictor feature names</td><td>{{ data.feature_columns_display|display }}</td></tr>
-        <tr><td>Numeric predictor features</td><td>{{ data.numeric_features_count|display }}</td></tr>
-        <tr><td>Categorical predictor features</td><td>{{ data.categorical_features_count|display }}</td></tr>
-        <tr><td>Missing values</td><td>{{ data.missing_total|display }}{% if data.missing_percentage is not none %} ({{ data.missing_percentage|percentage }}%){% endif %}</td></tr>
+        <tr><td>Feature names</td><td>{{ data.columns_display|display }}</td></tr>
+        <tr><td>Missing values</td><td>{{ data.missing_total|display }}</td></tr>
         <tr><td>Duplicate rows</td><td>{{ data.duplicate_rows|display }}</td></tr>
+        <tr><td>Numeric columns</td><td>{{ data.numeric_columns_count|display }}</td></tr>
+        <tr><td>Categorical columns</td><td>{{ data.categorical_columns_count|display }}</td></tr>
       </tbody>
     </table>
 
@@ -375,9 +400,7 @@ HTML_TEMPLATE = r"""
             <tr><td>Sampling limit</td><td>{{ data.loading_metadata.sampling_limit|display }}</td></tr>
             <tr><td>Sampling seed</td><td>{{ data.loading_metadata.sampling_seed|display }}</td></tr>
           {% endif %}
-          {% if data.loading_metadata.chunk_size and data.n_rows and data.n_rows > data.loading_metadata.chunk_size %}
-            <tr><td>CSV chunk size</td><td>{{ data.loading_metadata.chunk_size|display }}</td></tr>
-          {% endif %}
+          <tr><td>CSV chunk size</td><td>{{ data.loading_metadata.chunk_size|display }}</td></tr>
         </tbody>
       </table>
       {% if data.loading_metadata.sampling_applied is sameas true %}
@@ -394,10 +417,11 @@ HTML_TEMPLATE = r"""
     <table>
       <thead><tr><th>Check</th><th>Recorded status</th></tr></thead>
       <tbody>
-        {% for item in readiness_rows %}
-          <tr><td>{{ item.label }}</td><td>
-            {% if item.status_class %}<span class="status {{ item.status_class }}">{{ item.value }}</span>
-            {% else %}{{ item.value }}{% endif %}
+        {% for key, value in readiness.items() %}
+          <tr><td>{{ key }}</td><td>
+            {% if value is sameas true %}<span class="status status-yes">Yes</span>
+            {% elif value is sameas false %}<span class="status status-no">No</span>
+            {% else %}{{ value|display }}{% endif %}
           </td></tr>
         {% endfor %}
       </tbody>
@@ -415,13 +439,23 @@ HTML_TEMPLATE = r"""
   {% endif %}
 
   {% if eda_figures %}
-  <section class="section-block">
+  <section class="section-block eda-section">
     <h2>Exploratory Data Analysis</h2>
     <p class="section-intro">The following visualizations were supplied by the analysis pipeline.</p>
     {% for figure in eda_figures %}
-      <figure class="figure"><figcaption>{{ figure.label }}</figcaption><img src="data:image/png;base64,{{ figure.data }}" alt="{{ figure.label }}"></figure>
+      {{ report_figure(figure.name, figure.label) }}
     {% endfor %}
   </section>
+  {% endif %}
+
+  {% if correlation_figure_names %}
+    {% for correlation_name in correlation_figure_names %}
+    <section class="section-block correlation-section">
+      <h2>Feature Correlation Matrix{% if correlation_figure_names|length > 1 %} - Part {{ loop.index }} of {{ correlation_figure_names|length }}{% endif %}</h2>
+      <p class="section-intro">{% if correlation_figure_names|length > 1 %}The full matrix is divided into labeled vector tiles so feature names and values remain readable. Each tile shows a row-feature block against a column-feature block.{% else %}This matrix is presented on its own page to preserve label size and visual clarity.{% endif %}</p>
+      {{ report_figure(correlation_name, 'Feature correlation matrix') }}
+    </section>
+    {% endfor %}
   {% endif %}
 
   {% if target_profile %}
@@ -470,10 +504,10 @@ HTML_TEMPLATE = r"""
         <thead><tr><th style="width: 30%">Operation</th><th>Recorded details</th></tr></thead>
         <tbody>
           {% for operation in operations %}
-            <tr><td>{{ operation.label }}</td><td>
-              {% if operation.detail_items %}
-                {% for item in operation.detail_items %}
-                  <strong>{{ item.label }}:</strong> {{ item.value|display }}{% if not loop.last %}<br>{% endif %}
+            <tr><td>{{ operation.type }}</td><td>
+              {% if operation.details %}
+                {% for key, value in operation.details.items() %}
+                  <strong>{{ key }}:</strong> {{ value|display }}{% if not loop.last %}<br>{% endif %}
                 {% endfor %}
               {% else %}No additional details were supplied.{% endif %}
             </td></tr>
@@ -493,7 +527,7 @@ HTML_TEMPLATE = r"""
         <thead><tr><th>Model</th>{% for metric in training.metric_names %}<th>{{ metric }}</th>{% endfor %}</tr></thead>
         <tbody>
           {% for result in training.results %}
-            <tr><td>{{ result.model }}</td>{% for metric in training.metric_names %}<td>{{ result[metric]|score }}</td>{% endfor %}</tr>
+            <tr><td>{{ result.model }}</td>{% for metric in training.metric_names %}<td>{{ result[metric]|number }}</td>{% endfor %}</tr>
           {% endfor %}
         </tbody>
       </table>
@@ -503,12 +537,12 @@ HTML_TEMPLATE = r"""
       <p class="empty-state">No cross-validation comparison results were supplied for this run.</p>
     {% endif %}
     {% if 'model_comparison' in figures %}
-      <figure class="figure"><figcaption>{{ figure_labels.model_comparison }}</figcaption><img src="data:image/png;base64,{{ figures.model_comparison }}" alt="Cross-validation model comparison"></figure>
+      {{ report_figure('model_comparison', 'Cross-validation model comparison') }}
     {% endif %}
 
     <div class="callout">
       <div class="callout-title">Selected model: {{ training.best_model_name|display }}</div>
-      <p>Selection metric: {{ training.selection_metric|display }} · Mean CV score: {{ training.cv_selection_score|score }}</p>
+      <p>Selection metric: {{ training.selection_metric|display }} · Mean CV score: {{ training.cv_selection_score|number }}</p>
     </div>
   </section>
 
@@ -527,7 +561,7 @@ HTML_TEMPLATE = r"""
       {% if training.evaluation.metrics %}
         <table>
           <thead><tr><th>Holdout metric</th><th>Score</th></tr></thead>
-          <tbody>{% for metric, value in training.evaluation.metrics.items() %}<tr><td>{{ metric }}</td><td>{{ value|score }}</td></tr>{% endfor %}</tbody>
+          <tbody>{% for metric, value in training.evaluation.metrics.items() %}<tr><td>{{ metric }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody>
         </table>
       {% else %}
         <p class="empty-state">The evaluation is marked available, but no holdout metric values were supplied.</p>
@@ -540,20 +574,20 @@ HTML_TEMPLATE = r"""
     {% endif %}
 
     {% if 'confusion_matrix' in figures %}
-      <figure class="figure"><figcaption>{{ figure_labels.confusion_matrix }}</figcaption><img src="data:image/png;base64,{{ figures.confusion_matrix }}" alt="Confusion matrix"></figure>
+      {{ report_figure('confusion_matrix', 'Confusion matrix') }}
     {% endif %}
     {% if 'predicted_vs_actual' in figures %}
-      <figure class="figure"><figcaption>{{ figure_labels.predicted_vs_actual }}</figcaption><img src="data:image/png;base64,{{ figures.predicted_vs_actual }}" alt="Predicted versus actual values"></figure>
+      {{ report_figure('predicted_vs_actual', 'Predicted versus actual values') }}
     {% endif %}
     {% if 'residuals' in figures %}
-      <figure class="figure"><figcaption>{{ figure_labels.residuals }}</figcaption><img src="data:image/png;base64,{{ figures.residuals }}" alt="Residual distribution"></figure>
+      {{ report_figure('residuals', 'Residual distribution') }}
     {% endif %}
   </section>
 
   {% if 'feature_importance' in figures %}
   <section class="section-block">
     <h2>Model Explainability</h2>
-    <figure class="figure"><figcaption>{{ figure_labels.feature_importance }}</figcaption><img src="data:image/png;base64,{{ figures.feature_importance }}" alt="Feature importance"></figure>
+    {{ report_figure('feature_importance', 'Feature importance') }}
     <p class="muted">Feature importance describes how the fitted model uses the available features. It does not establish that a feature causes the target outcome. Interpret the chart according to the importance method used by the analysis pipeline.</p>
   </section>
   {% endif %}
@@ -619,7 +653,7 @@ def generate_report(
     The function signature and return type are kept compatible with the
     existing report service and Pipeline Agent integration.
     """
-    normalized_data = _normalize_data(data, target_column=target_column)
+    normalized_data = _normalize_data(data)
     normalized_training = _normalize_training(training)
     normalized_operations = _normalize_operations(operations)
 
@@ -628,7 +662,6 @@ def generate_report(
     summary = summary if isinstance(summary, dict) else {}
 
     readiness = _normalize_readiness(summary.get("readiness"))
-    readiness_rows = _readiness_rows(readiness)
     profile = summary.get("profile")
     if not isinstance(profile, dict) or not profile:
         profile = normalized_data.get("profile")
@@ -643,18 +676,47 @@ def generate_report(
     )
 
     raw_figures = eda_payload.get("figures")
-    figures = _normalize_figures(raw_figures)
+    raw_report_figures = eda_payload.get("report_figures")
+    merged_figures = {}
+    if isinstance(raw_figures, dict):
+        merged_figures.update(raw_figures)
+    if isinstance(raw_report_figures, dict):
+        merged_figures.update(raw_report_figures)
+    figures = _normalize_figures(merged_figures)
+
+    # Prefer report-only SVG tiles when the EDA producer supplies them. Keep
+    # the original PNG correlation figure for existing UI consumers; it is
+    # only hidden from this PDF when vector tiles are available.
+    correlation_tile_names = sorted(
+        name for name in figures if name.startswith("correlation_tile_")
+    )
+    if correlation_tile_names:
+        figures.pop("correlation", None)
+    correlation_figure_names = (
+        correlation_tile_names
+        if correlation_tile_names
+        else (["correlation"] if "correlation" in figures else [])
+    )
+
+    figure_assets = _build_figure_assets(figures)
     eda_figures = [
-        {"name": name, "label": FIGURE_LABELS.get(name, _humanize(name)), "data": figures[name]}
+        {"name": name, "label": FIGURE_LABELS.get(name, _humanize(name))}
         for name in figures
-        if name not in {"model_comparison", "feature_importance", "confusion_matrix", "predicted_vs_actual", "residuals"}
+        if not name.startswith("correlation")
+        and name not in {
+            "model_comparison",
+            "feature_importance",
+            "confusion_matrix",
+            "predicted_vs_actual",
+            "residuals",
+        }
     ]
+    dataset_name = _dataset_display_name(normalized_data)
 
     recommendations = _recommendations(
         normalized_data,
         normalized_training,
         str(task_type or "").strip().lower(),
-        normalized_operations,
     )
 
     environment = Environment(
@@ -663,20 +725,16 @@ def generate_report(
         lstrip_blocks=True,
     )
     environment.filters["number"] = _format_number
-    environment.filters["score"] = _format_score
     environment.filters["display"] = _display_value
     environment.filters["percentage"] = _format_percentage
     environment.filters["fraction_percent"] = _format_fraction_percent
 
-    now = datetime.now().astimezone()
-    timezone_offset = now.strftime("%z") or "+0000"
-    if len(timezone_offset) == 5:
-        timezone_offset = f"{timezone_offset[:3]}:{timezone_offset[3:]}"
-    timestamp = f"{now:%Y-%m-%d %H:%M} (UTC{timezone_offset})"
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     safe_reference = _safe_report_reference(task_id)
     html = environment.from_string(HTML_TEMPLATE).render(
         timestamp=timestamp,
         report_reference=safe_reference,
+        dataset_name=dataset_name,
         target_column=target_column,
         task_type_label=TASK_TYPE_LABELS.get(
             str(task_type or "").strip().lower(),
@@ -686,11 +744,12 @@ def generate_report(
         training=normalized_training,
         operations=normalized_operations,
         readiness=readiness,
-        readiness_rows=readiness_rows,
         important_findings=important_findings,
         target_profile=target_profile,
         eda_figures=eda_figures,
         figures=figures,
+        figure_assets=figure_assets,
+        correlation_figure_names=correlation_figure_names,
         figure_labels=FIGURE_LABELS,
         recommendations=recommendations,
     )
@@ -733,13 +792,15 @@ async def _render_pdf_async(html: str, output_path: Path) -> None:
             page = await browser.new_page()
             try:
                 await page.set_content(html, wait_until="load")
+                await page.evaluate("document.fonts.ready")
+                await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
                 await page.pdf(
                     path=str(output_path),
                     format="A4",
                     print_background=True,
                     prefer_css_page_size=True,
                     display_header_footer=True,
-                    margin={"top": "22mm", "bottom": "22mm", "left": "16mm", "right": "16mm"},
+                    margin={"top": "21mm", "bottom": "19mm", "left": "16mm", "right": "16mm"},
                     header_template=(
                         '<div style="width:100%;padding:0 16mm;font-size:8px;'
                         'color:#64748b;font-family:Arial,sans-serif;">'
@@ -779,10 +840,9 @@ def _render_pdf_in_worker(html: str, output_path: Path) -> None:
         worker.submit(run_with_subprocess_loop).result()
 
 
-def _normalize_data(data: Any, target_column: Any = None) -> dict[str, Any]:
-    """Normalize dataset metadata and distinguish predictors from the target."""
+def _normalize_data(data: Any) -> dict[str, Any]:
+    """Normalize dataset metadata without inventing numeric defaults."""
     result = dict(data) if isinstance(data, dict) else {}
-    target_name = _optional_text(target_column)
 
     for key in ("n_rows", "n_columns", "missing_total", "duplicate_rows"):
         result[key] = _optional_non_negative_int(result.get(key))
@@ -793,36 +853,13 @@ def _normalize_data(data: Any, target_column: Any = None) -> dict[str, Any]:
     if result["n_columns"] is None and result["columns"] is not None:
         result["n_columns"] = len(result["columns"])
 
-    if result["columns"] is not None:
-        predictor_columns = [column for column in result["columns"] if column != target_name]
-        result["predictor_feature_count"] = len(predictor_columns)
-        result["feature_columns_display"] = ", ".join(predictor_columns) or None
-    else:
-        result["predictor_feature_count"] = None
-        result["feature_columns_display"] = None
-
     for key in ("numeric_columns", "categorical_columns"):
         result[key] = _normalize_string_list(result.get(key))
-
-    numeric_features = (
-        [column for column in result["numeric_columns"] if column != target_name]
-        if result["numeric_columns"] is not None else None
+    result["numeric_columns_count"] = (
+        len(result["numeric_columns"]) if result["numeric_columns"] is not None else None
     )
-    categorical_features = (
-        [column for column in result["categorical_columns"] if column != target_name]
-        if result["categorical_columns"] is not None else None
-    )
-    result["numeric_features_count"] = len(numeric_features) if numeric_features is not None else None
-    result["categorical_features_count"] = len(categorical_features) if categorical_features is not None else None
-
-    total_cells = None
-    if result["n_rows"] is not None and result["n_columns"] is not None:
-        total_cells = result["n_rows"] * result["n_columns"]
-    missing_total = result["missing_total"]
-    result["missing_percentage"] = (
-        (missing_total / total_cells) * 100
-        if total_cells and missing_total is not None and missing_total <= total_cells
-        else None
+    result["categorical_columns_count"] = (
+        len(result["categorical_columns"]) if result["categorical_columns"] is not None else None
     )
 
     loading = result.get("loading_metadata")
@@ -947,78 +984,21 @@ def _normalize_operations(operations: Any) -> list[dict[str, Any]]:
     for operation in operations:
         if not isinstance(operation, dict):
             continue
-        raw_type = _optional_text(operation.get("type")) or "unspecified_operation"
         details = operation.get("details")
         details = details if isinstance(details, dict) else {}
         normalized_details = {
             str(key): _safe_detail_value(value)
             for key, value in details.items()
-            if str(key) != "type"
         }
-        detail_items = [
-            {
-                "label": OPERATION_DETAIL_LABELS.get(str(key), _humanize(str(key))),
-                "value": _humanize_detail_value(value),
-            }
-            for key, value in normalized_details.items()
-        ]
         normalized.append({
-            "type": raw_type,
-            "label": OPERATION_LABELS.get(raw_type, _humanize(raw_type)),
+            "type": _optional_text(operation.get("type")) or "Unspecified operation",
             "details": normalized_details,
-            "detail_items": detail_items,
         })
     return normalized
 
 
 def _normalize_readiness(readiness: Any) -> dict[str, Any]:
     return dict(readiness) if isinstance(readiness, dict) else {}
-
-
-def _readiness_rows(readiness: dict[str, Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for key, value in readiness.items():
-        label = READINESS_LABELS.get(str(key), _humanize(str(key)))
-        if key == "missing_percentage":
-            formatted = _format_percentage(value)
-            display = f"{formatted}%" if formatted != "N/A" else formatted
-            status_class = ""
-        elif isinstance(value, bool):
-            display = "Yes" if value else "No"
-            if key == "needs_cleaning":
-                status_class = "status-warning" if value else "status-yes"
-            elif key in {"needs_encoding", "needs_scaling"}:
-                status_class = "status-info" if value else "status-yes"
-            elif key == "date_columns_present":
-                status_class = "status-info" if value else "status-neutral"
-            else:
-                status_class = "status-neutral"
-        else:
-            display = _display_value(value)
-            status_class = ""
-        rows.append({"label": label, "value": display, "status_class": status_class})
-    return rows
-
-
-def _humanize_detail_value(value: Any) -> Any:
-    """Make common configuration tokens readable without rewriting sentences."""
-    if not isinstance(value, str):
-        return value
-    token_labels = {
-        "most_frequent": "Most frequent",
-        "infrequent_if_exist": "Infrequent category bucket when available",
-        "median": "Median",
-        "automatic": "Automatic",
-        "csr sparse": "CSR sparse matrix",
-    }
-    stripped = value.strip()
-    if stripped.lower() in token_labels:
-        return token_labels[stripped.lower()]
-    return re.sub(
-        r"(?<![A-Za-z])([a-z]+_[a-z_]+)(?![A-Za-z])",
-        lambda match: match.group(1).replace("_", " "),
-        value,
-    )
 
 
 def _normalize_target_profile(target_profile: Any) -> dict[str, Any] | None:
@@ -1058,31 +1038,263 @@ def _normalize_target_profile(target_profile: Any) -> dict[str, Any] | None:
 
 
 def _normalize_figures(figures: Any) -> dict[str, str]:
-    """Keep only reasonably sized, valid PNG images encoded as base64."""
+    """Normalize safe PNG/SVG figures to base64 without changing the caller contract.
+
+    Existing PNG base64 payloads remain unchanged. SVG support allows the EDA
+    producer to supply vector charts for labels and dense correlation matrices.
+    """
     if not isinstance(figures, dict):
         return {}
 
     valid: dict[str, str] = {}
     for name, value in figures.items():
-        if not isinstance(name, str) or not isinstance(value, str):
+        if not isinstance(name, str):
             continue
-        if _is_png_base64(value):
-            valid[name] = value
-        else:
-            logger.warning("Skipping invalid or oversized report figure: %s", name)
+        normalized = _normalize_figure_value(value)
+        if normalized is None:
+            logger.warning("Skipping invalid, unsafe, or oversized report figure: %s", name)
+            continue
+        valid[name] = normalized
 
-    # Stable, predictable ordering for known figures; retain unknown valid
-    # figures afterwards rather than silently dropping useful backend output.
     ordered_names = [name for name in FIGURE_ORDER if name in valid]
     ordered_names.extend(sorted(name for name in valid if name not in FIGURE_ORDER))
     return {name: valid[name] for name in ordered_names}
+
+
+def _normalize_figure_value(value: Any) -> str | None:
+    """Accept legacy PNG strings plus safe SVG/PNG data-URI or typed payloads."""
+    mime_hint = None
+    if isinstance(value, dict):
+        mime_hint = value.get("mime_type") or value.get("format")
+        value = value.get("data") or value.get("content")
+    if isinstance(value, bytes):
+        raw = value
+    elif isinstance(value, str):
+        candidate = value.strip()
+        if candidate.startswith("data:"):
+            header, separator, payload = candidate.partition(",")
+            if not separator or ";base64" not in header.lower():
+                return None
+            mime_hint = header[5:].split(";", 1)[0].lower()
+            candidate = payload.strip()
+        if candidate.startswith("<"):
+            raw = candidate.encode("utf-8")
+            mime_hint = "image/svg+xml"
+        else:
+            if len(candidate) > ((MAX_FIGURE_BYTES + 2) // 3) * 4:
+                return None
+            try:
+                raw = base64.b64decode(candidate, validate=True)
+            except (binascii.Error, ValueError):
+                return None
+    else:
+        return None
+
+    if not raw or len(raw) > MAX_FIGURE_BYTES:
+        return None
+
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(raw) < 24:
+            return None
+        width, height = struct.unpack(">II", raw[16:24])
+        if not _valid_figure_dimensions(width, height):
+            return None
+        return base64.b64encode(raw).decode("ascii")
+
+    if "svg" in str(mime_hint or "").lower() or raw.lstrip().startswith(b"<"):
+        sanitized = _sanitize_svg(raw)
+        if sanitized is None:
+            return None
+        return base64.b64encode(sanitized).decode("ascii")
+
+    return None
+
+
+def _valid_figure_dimensions(width: int, height: int) -> bool:
+    return (
+        isinstance(width, int)
+        and isinstance(height, int)
+        and 1 <= width <= MAX_FIGURE_DIMENSION
+        and 1 <= height <= MAX_FIGURE_DIMENSION
+    )
+
+
+def _sanitize_svg(raw: bytes) -> bytes | None:
+    """Parse and remove active/external SVG content before PDF embedding."""
+    if not raw or len(raw) > MAX_FIGURE_BYTES:
+        return None
+    upper = raw.upper()
+    # Matplotlib emits a harmless external SVG 1.1 DOCTYPE. Strip that exact
+    # declaration before parsing; reject entity declarations and every other
+    # DOCTYPE form so embedded XML cannot introduce entity expansion.
+    if b"<!ENTITY" in upper:
+        return None
+    sanitized_source = re.sub(
+        rb'<!DOCTYPE\s+svg\s+PUBLIC\s+["\'][^"\']*["\']\s+["\'][^"\']*["\']\s*>',
+        b"",
+        raw,
+        count=1,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if b"<!DOCTYPE" in sanitized_source.upper():
+        return None
+    try:
+        root = ET.fromstring(sanitized_source)
+    except (ET.ParseError, ValueError):
+        return None
+
+    local_root = root.tag.rsplit("}", 1)[-1].lower() if isinstance(root.tag, str) else ""
+    if local_root != "svg":
+        return None
+
+    blocked_tags = {"script", "foreignobject", "iframe", "object", "embed", "audio", "video"}
+    parent_map = {child: parent for parent in root.iter() for child in parent}
+    for element in list(root.iter()):
+        local_tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
+        if local_tag in blocked_tags:
+            parent = parent_map.get(element)
+            if parent is not None:
+                parent.remove(element)
+            elif element is root:
+                return None
+            continue
+        for attribute in list(element.attrib):
+            local_attribute = attribute.rsplit("}", 1)[-1].lower()
+            attribute_value = element.attrib.get(attribute, "")
+            lowered = attribute_value.strip().lower()
+            if local_attribute.startswith("on"):
+                element.attrib.pop(attribute, None)
+            elif local_attribute in {"href", "src"} and lowered and not lowered.startswith("#"):
+                element.attrib.pop(attribute, None)
+            elif "javascript:" in lowered or "expression(" in lowered:
+                element.attrib.pop(attribute, None)
+            elif "url(" in lowered and not re.search(r"url\(\s*['\"]?#", lowered):
+                element.attrib.pop(attribute, None)
+        if local_tag == "style" and element.text:
+            style_text = element.text.lower()
+            if "url(" in style_text and not re.search(r"url\(\s*['\"]?#", style_text):
+                element.text = ""
+
+    # Validate explicit size or viewBox so pathological dimensions are rejected.
+    width = _svg_dimension(root.attrib.get("width"))
+    height = _svg_dimension(root.attrib.get("height"))
+    view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+    if (width is None or height is None) and view_box:
+        try:
+            parts = [float(part) for part in re.split(r"[ ,]+", view_box.strip())]
+            if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+                width = width or parts[2]
+                height = height or parts[3]
+        except (TypeError, ValueError):
+            pass
+    width = width or 1200.0
+    height = height or 800.0
+    if not _valid_figure_dimensions(int(width), int(height)):
+        return None
+
+    sanitized = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return sanitized if len(sanitized) <= MAX_FIGURE_BYTES else None
+
+
+def _svg_dimension(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    match = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", value, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _figure_dimensions(name: str, encoded: str) -> tuple[str, int, int] | None:
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 24:
+        width, height = struct.unpack(">II", raw[16:24])
+        return ("image/png", width, height) if _valid_figure_dimensions(width, height) else None
+    if raw.lstrip().startswith(b"<?xml") or raw.lstrip().startswith(b"<svg") or b"<svg" in raw[:500]:
+        try:
+            root = ET.fromstring(raw)
+            width = _svg_dimension(root.attrib.get("width"))
+            height = _svg_dimension(root.attrib.get("height"))
+            view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+            if (width is None or height is None) and view_box:
+                parts = [float(part) for part in re.split(r"[ ,]+", view_box.strip())]
+                if len(parts) == 4:
+                    width = width or parts[2]
+                    height = height or parts[3]
+            width = int(width or 1200)
+            height = int(height or 800)
+            if _valid_figure_dimensions(width, height):
+                return "image/svg+xml", width, height
+        except (ET.ParseError, TypeError, ValueError):
+            return None
+    return None
+
+
+def _build_figure_assets(figures: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Prepare data URIs and DPI-aware physical dimensions for print output."""
+    assets: dict[str, dict[str, Any]] = {}
+    for name, encoded in figures.items():
+        details = _figure_dimensions(name, encoded)
+        if details is None:
+            continue
+        mime_type, pixel_width, pixel_height = details
+        is_vector = mime_type == "image/svg+xml"
+        is_correlation = name == "correlation" or name.startswith("correlation_tile_")
+        target_dpi = CORRELATION_TARGET_DPI if is_correlation else RASTER_TARGET_DPI
+        max_height = CORRELATION_FIGURE_MAX_HEIGHT_MM if is_correlation else REPORT_FIGURE_MAX_HEIGHT_MM
+
+        if is_vector:
+            natural_width_mm = REPORT_PAGE_WIDTH_MM
+            natural_height_mm = natural_width_mm * pixel_height / pixel_width
+        else:
+            natural_width_mm = pixel_width * 25.4 / target_dpi
+            natural_height_mm = pixel_height * 25.4 / target_dpi
+
+        scale = min(
+            1.0,
+            REPORT_PAGE_WIDTH_MM / max(natural_width_mm, 0.001),
+            max_height / max(natural_height_mm, 0.001),
+        )
+        display_width = max(20.0, natural_width_mm * scale)
+        display_height = max(10.0, natural_height_mm * scale)
+        quality_note = None
+        if is_correlation and not is_vector and pixel_width < 1100:
+            quality_note = (
+                f"The source correlation chart is a raster image ({pixel_width:,} × {pixel_height:,} px). "
+                "It is kept at a print-safe size to avoid additional blur; the analysis pipeline should emit SVG for the sharpest labels."
+            )
+
+        assets[name] = {
+            "src": f"data:{mime_type};base64,{encoded}",
+            "width_mm": round(display_width, 2),
+            "height_mm": round(display_height, 2),
+            "pixel_width": pixel_width,
+            "pixel_height": pixel_height,
+            "is_vector": is_vector,
+            "quality_note": quality_note,
+        }
+    return assets
+
+
+def _dataset_display_name(data: dict[str, Any]) -> str:
+    for key in ("dataset_name", "name", "original_filename", "filename", "source_name"):
+        value = _optional_text(data.get(key))
+        if value:
+            return Path(value).stem if Path(value).suffix else value
+    return "Dataset analysis"
 
 
 def _recommendations(
     data: dict[str, Any],
     training: dict[str, Any],
     task_type: str,
-    operations: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Create evidence-based recommendations without claiming unrecorded work."""
     recommendations: list[str] = []
@@ -1090,21 +1302,9 @@ def _recommendations(
     missing_total = data.get("missing_total")
     if isinstance(missing_total, int) and not isinstance(missing_total, bool):
         if missing_total > 0:
-            operation_types = {item.get("type") for item in (operations or []) if isinstance(item, dict)}
-            imputation_methods: list[str] = []
-            if "numeric_imputation" in operation_types:
-                imputation_methods.append("numeric imputation")
-            if "categorical_imputation_encoding" in operation_types:
-                imputation_methods.append("categorical imputation and encoding")
-            if imputation_methods:
-                method_text = " and ".join(imputation_methods)
-                recommendations.append(
-                    f"{missing_total:,} missing value(s) were detected. The recorded preprocessing steps include {method_text}; see Applied Data Operations for the fold-level configuration."
-                )
-            else:
-                recommendations.append(
-                    f"{missing_total:,} missing value(s) were detected, but no explicit imputation operation was recorded for this run. Review missing-value handling before deployment."
-                )
+            recommendations.append(
+                f"{missing_total:,} missing value(s) were detected. Review the recorded preprocessing operations before concluding how they were handled."
+            )
         elif missing_total == 0:
             recommendations.append("No missing values were recorded in the dataset profile for this run.")
 
@@ -1137,27 +1337,6 @@ def _recommendations(
             "An independent holdout result was not available for this run. Avoid presenting cross-validation scores as final holdout performance."
         )
 
-    if task_type == "classification" and evaluation.get("available") is True:
-        holdout_metrics = evaluation.get("metrics")
-        holdout_metrics = holdout_metrics if isinstance(holdout_metrics, dict) else {}
-        classification_metric_names = {
-            "accuracy", "balanced_accuracy", "precision", "recall", "f1", "f1_score",
-            "f1_weighted", "f1_macro", "precision_weighted", "precision_macro",
-            "recall_weighted", "recall_macro",
-        }
-        classification_scores = [
-            _optional_float(value)
-            for name, value in holdout_metrics.items()
-            if re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_") in classification_metric_names
-        ]
-        classification_scores = [value for value in classification_scores if value is not None]
-        if classification_scores and all(math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-9) for value in classification_scores):
-            holdout_rows = evaluation.get("test_rows")
-            row_note = f" across {holdout_rows:,} holdout rows" if isinstance(holdout_rows, int) and not isinstance(holdout_rows, bool) else ""
-            recommendations.append(
-                f"All reported classification holdout metrics are 1.0000{row_note}. Treat this as the result for the recorded split and confirm generalization on additional independent data before deployment."
-            )
-
     failures = training.get("failures")
     if isinstance(failures, list) and failures:
         failed_names = ", ".join(
@@ -1174,17 +1353,8 @@ def _recommendations(
 
 
 def _is_png_base64(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    # Base64 expands data by roughly 4/3. Reject oversized content before
-    # allocating the decoded byte buffer.
-    if len(value) > ((MAX_FIGURE_BYTES + 2) // 3) * 4:
-        return False
-    try:
-        decoded = base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    return len(decoded) <= MAX_FIGURE_BYTES and decoded.startswith(b"\x89PNG\r\n\x1a\n")
+    """Backward-compatible validator; accepts PNG and sanitized SVG figures."""
+    return _normalize_figure_value(value) is not None
 
 
 def _format_number(value: Any) -> str:
@@ -1200,12 +1370,6 @@ def _format_number(value: Any) -> str:
     if number.is_integer():
         return f"{int(number):,}"
     return f"{number:,.4f}"
-
-
-def _format_score(value: Any) -> str:
-    """Format model metrics consistently, including exact scores of 1.0 or 0.0."""
-    number = _optional_float(value)
-    return "N/A" if number is None else f"{number:,.4f}"
 
 
 def _display_value(value: Any) -> str:

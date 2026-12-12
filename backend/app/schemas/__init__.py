@@ -19,12 +19,13 @@ from app.schemas.session import (
     SessionCreateKaggle,
     SessionCreateURL,
     SessionListItem,
+    SessionRecentDismissalResult,
     SessionRead,
 )
 
 __all__ = [
     "AnalyzeURLRequest", "TaskResponse", "TaskStatus",
-    "SessionCreateURL", "SessionRead", "SessionListItem", "SessionCreateKaggle",
+    "SessionCreateURL", "SessionRead", "SessionListItem", "SessionRecentDismissalResult", "SessionCreateKaggle",
     "AnalysisOptions", "ChatRequest", "ChatResponse", "MessageRead", "ToolCallRecord",
     "AgentConfig", "ToolInfo",
     "Ok", "Err",

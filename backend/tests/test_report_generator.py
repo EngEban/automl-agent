@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,11 @@ def test_windows_report_generator_creates_valid_pdf_with_selector_global_policy(
     assert pdf_path.is_file()
     assert pdf_path.stat().st_size > 0
     assert pdf_path.read_bytes().startswith(b"%PDF-")
+    assert list(tmp_path.glob(".*.tmp.pdf")) == []
+    assert not any(
+        thread.name.startswith("report-playwright")
+        for thread in threading.enumerate()
+    )
 
 
 def test_playwright_resources_close_when_rendering_raises(tmp_path, monkeypatch):

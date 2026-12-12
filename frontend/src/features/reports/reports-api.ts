@@ -44,12 +44,16 @@ export async function getLatestSessionReport(
   token: string,
   session: SessionListItem | SessionDetails,
   signal?: AbortSignal,
+  runId?: string | null,
 ): Promise<ReportRecord | null> {
   const artifacts = await apiRequest<SessionArtifact[]>(
     `/artifacts/${encodeURIComponent(session.id)}`,
     { token, signal },
   );
-  const report = artifacts.filter((artifact) => artifact.artifact_type === "report").at(-1);
+  const report = artifacts
+    .filter((artifact) => artifact.artifact_type === "report")
+    .filter((artifact) => !runId || artifact.run_id === runId)
+    .at(-1);
   if (!report) return null;
 
   return {
@@ -91,9 +95,11 @@ export function downloadSessionReport(
   sessionId: string,
   format: ReportFormat,
   signal?: AbortSignal,
+  runId?: string | null,
 ) {
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
   return apiDownloadFile(
-    `/artifacts/${encodeURIComponent(sessionId)}/${format === "pdf" ? "report" : "report-html"}`,
+    `/artifacts/${encodeURIComponent(sessionId)}/${format === "pdf" ? "report" : "report-html"}${query}`,
     { token, signal, timeoutMs: 60_000 },
   );
 }

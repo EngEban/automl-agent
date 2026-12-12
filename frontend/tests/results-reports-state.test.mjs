@@ -4,6 +4,8 @@ import test from "node:test";
 import {
   evaluationMetricBars,
   latestArtifactsForRun,
+  sessionLevelArtifactsForRun,
+  unassociatedSessionArtifacts,
   metricPresentation,
   readEvaluation,
 } from "../src/features/results/results-state.ts";
@@ -77,25 +79,44 @@ test("regression metric bars show relative magnitude without inventing a directi
   assert.deepEqual(bars.map((bar) => bar.fraction), [0.5, 1, 0.0625]);
 });
 
-test("notebook artifacts remain available for the selected run", () => {
+test("all artifacts are isolated to the selected run and session mode keeps latest per type", () => {
   const artifacts = [
     { id: "notebook-old", artifact_type: "notebook", run_id: "run-old" },
-    { id: "report", artifact_type: "report" },
+    { id: "report-old", artifact_type: "report", run_id: "run-old" },
+    { id: "cleaned-old", artifact_type: "cleaned_data", run_id: "run-old" },
     { id: "notebook-new", artifact_type: "notebook", run_id: "run-new" },
+    { id: "report-new", artifact_type: "report", run_id: "run-new" },
+    { id: "legacy-cleaned", artifact_type: "cleaned_data" },
   ];
 
   assert.deepEqual(
     latestArtifactsForRun(artifacts, "run-old"),
-    [artifacts[0], artifacts[1]],
+    [artifacts[0], artifacts[1], artifacts[2]],
   );
   assert.deepEqual(
     latestArtifactsForRun(artifacts, null),
-    [artifacts[2], artifacts[1]],
+    [artifacts[3], artifacts[4], artifacts[5]],
   );
   assert.deepEqual(
-    latestArtifactsForRun([artifacts[1]], "run-old"),
-    [artifacts[1]],
+    latestArtifactsForRun([artifacts[5]], "run-old"),
+    [],
   );
+});
+
+test("unassociated artifacts stay separate from the selected run", () => {
+  const artifacts = [
+    { id: "run-report", artifact_type: "report", run_id: "run-one" },
+    { id: "legacy-report", artifact_type: "report", run_id: null },
+    { id: "legacy-cleaned", artifact_type: "cleaned_data" },
+    { id: "other-run-notebook", artifact_type: "notebook", run_id: "run-two" },
+  ];
+
+  assert.deepEqual(
+    sessionLevelArtifactsForRun(artifacts, "run-one"),
+    [artifacts[1], artifacts[2]],
+  );
+  assert.deepEqual(sessionLevelArtifactsForRun(artifacts, null), []);
+  assert.deepEqual(unassociatedSessionArtifacts(artifacts), [artifacts[1], artifacts[2]]);
 });
 
 test("report formats are allowlisted and report progress follows the latest persisted event", async () => {
