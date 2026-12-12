@@ -49,3 +49,7 @@ code_dump.txt
 report_agent_dump.txt
 _BackendBundles/
 _BundleOutput/
+
+# DSH Logistics generated reports
+.logistics/
+docs/logistics/
