@@ -1,0 +1,349 @@
+"""Build and sanitize the response shown to an Agent user."""
+from __future__ import annotations
+
+import re
+import json
+from typing import Any
+from urllib.parse import parse_qsl, quote, urlsplit
+
+from pydantic import ValidationError
+
+from app.schemas.agent_response import AgentResultLink, AgentUserResponse
+
+_STACK_TRACE = re.compile(
+    r"(?im)(?:^Traceback \(most recent call last\):|^\s*File \"[^\"]+\", line \d+|^Stack trace:)"
+)
+_SECRET_VALUE = re.compile(
+    r"(?i)[\"']?\b(?:api[_ -]?key|authorization|access[_ -]?token|refresh[_ -]?token|token|secret|password)\b[\"']?"
+    r"\s*[:=]\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\]]+)",
+)
+_BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_PROVIDER_TOKEN = re.compile(
+    r"\b(?:sk|rk)-[A-Za-z0-9_-]{12,}\b|\bAIza[A-Za-z0-9_-]{20,}\b|"
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bhf_[A-Za-z0-9]{20,}\b"
+)
+_INTERNAL_FIELD = re.compile(
+    r"(?i)[\"']?(?:tool_calls|tool_results|report_path|notebook_path|artifact_uri|"
+    r"training_controls|preprocessing_config|function_call)[\"']?\s*:"
+)
+_WINDOWS_PATH = re.compile(r"(?i)\b[A-Z]:\\[^\r\n<>\"']*?(?=[\"']|[.!?;]\s|$)")
+_UNIX_PATH = re.compile(
+    r"(?<![:\w])/(?:[^/\r\n<>\"']+/)*[^/\r\n<>\"']+?(?=[\"']|[.!?;]\s|$)"
+)
+_URL = re.compile(r"\bhttps?://[^\s<>\"]+", re.IGNORECASE)
+_INTERNAL_TOOL = re.compile(
+    r"\b(?:propose_plan|inspect_dataset|get_session_status|run_eda|run_preprocessing|"
+    r"train_models|generate_report|rerun_pipeline|load_from_kaggle|set_target_column|"
+    r"get_operations_log|apply_preprocessing|create_visualization|predict)\b",
+    re.IGNORECASE,
+)
+
+_TOOL_ACHIEVEMENTS = {
+    "run_eda": "Exploratory analysis completed.",
+    "run_preprocessing": "Data preprocessing completed.",
+}
+_PROVIDER_FAILURES = {
+    "provider_authentication_failed": "The selected AI provider could not authenticate the request. Check its saved setup and try again.",
+    "provider_model_not_found": "The selected AI model is unavailable. Check the provider model setting and try again.",
+    "provider_network_error": "The selected AI provider could not be reached. Check its connection settings and try again.",
+    "provider_timeout": "The selected AI provider did not respond in time. Try again shortly.",
+    "provider_rate_limited": "The selected AI provider is busy. Try again shortly.",
+    "provider_server_error": "The selected AI provider is temporarily unavailable. Try again shortly.",
+    "provider_unavailable": "The selected AI provider is unavailable. Check its setup and try again.",
+    "provider_request_failed": "The selected AI provider could not complete the request. Check its setup and try again.",
+}
+
+
+def sanitize_agent_text(text: str | None) -> str:
+    """Remove implementation details before returning assistant-authored text."""
+    value = str(text or "").strip()
+    if not value:
+        return "The request is ready for another attempt."
+    if _INTERNAL_FIELD.search(value):
+        return "The Agent response is unavailable. Review the run status for confirmed outcomes."
+    if value[:1] in "[{":
+        try:
+            decoded = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            decoded = None
+        if isinstance(decoded, (dict, list)):
+            return "The Agent response is unavailable. Review the run status for confirmed outcomes."
+    if _STACK_TRACE.search(value):
+        return "The request could not be completed. Check the run details and try again."
+    value = _BEARER_TOKEN.sub("[hidden]", value)
+    value = _SECRET_VALUE.sub("[hidden]", value)
+    value = _PROVIDER_TOKEN.sub("[hidden]", value)
+    value = _WINDOWS_PATH.sub("[hidden location]", value)
+    value = _UNIX_PATH.sub("[hidden location]", value)
+    value = _URL.sub("a configured service", value)
+    value = _INTERNAL_TOOL.sub("analysis step", value)
+    value = re.sub(r"\b(?:tool|function)\s+call\b", "analysis step", value, flags=re.IGNORECASE)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:497].rstrip() + "…" if len(value) > 500 else value
+
+
+def _confirmed(item: dict[str, Any]) -> bool:
+    return item.get("success") is True and isinstance(item.get("result"), dict)
+
+
+def _training_confirmed(tool_results: list[dict[str, Any]]) -> bool:
+    for item in tool_results:
+        if not _confirmed(item):
+            continue
+        name = item.get("name")
+        result = item["result"]
+        if name == "train_models" and isinstance(result.get("best_model"), str):
+            return True
+        if name in {"propose_plan", "rerun_pipeline"} and (
+            result.get("analysis_status") == "success"
+            or isinstance(result.get("best_model"), str)
+        ):
+            return True
+    return False
+
+
+def _report_requested(tool_results: list[dict[str, Any]]) -> bool:
+    for item in tool_results:
+        if item.get("name") not in {"generate_report", "propose_plan", "rerun_pipeline"}:
+            continue
+        result = item.get("result")
+        candidates = [result] if isinstance(result, dict) else []
+        if isinstance(result, dict):
+            candidates.extend(
+                value for key in ("report", "report_result")
+                if isinstance((value := result.get(key)), dict)
+            )
+        if any(
+            candidate.get("report_status") is not None
+            or candidate.get("status") in {"success", "html_only", "failed", "partial_success"}
+            for candidate in candidates
+        ) or item.get("name") == "generate_report" and item.get("attempted") is not False:
+            return True
+    return False
+
+
+def _report_registered(tool_results: list[dict[str, Any]]) -> bool:
+    for item in tool_results:
+        if not _confirmed(item) or item.get("name") not in {"generate_report", "propose_plan", "rerun_pipeline"}:
+            continue
+        result = item["result"]
+        candidates = [result]
+        candidates.extend(
+            value for key in ("report", "report_result")
+            if isinstance((value := result.get(key)), dict)
+        )
+        if any(
+            candidate.get("status") in {"success", "html_only"}
+            and candidate.get("artifact_registered") is True
+            for candidate in candidates
+        ):
+            return True
+    return False
+
+
+def _report_has_partial_artifact_failure(tool_results: list[dict[str, Any]]) -> bool:
+    for item in tool_results:
+        if not _confirmed(item) or item.get("name") not in {"generate_report", "propose_plan", "rerun_pipeline"}:
+            continue
+        result = item["result"]
+        candidates = [result]
+        candidates.extend(
+            value for key in ("report", "report_result")
+            if isinstance((value := result.get(key)), dict)
+        )
+        if any(
+            candidate.get("status") == "html_only"
+            or candidate.get("pdf_status") in {"failed", "error"}
+            for candidate in candidates
+        ):
+            return True
+    return False
+
+
+def _has_failed_operation(tool_results: list[dict[str, Any]]) -> bool:
+    return any(
+        item.get("success") is False
+        and not (
+            item.get("attempted") is False
+            and isinstance(item.get("result"), dict)
+            and item["result"].get("error_type") == "PrerequisiteRequired"
+        )
+        for item in tool_results
+    )
+
+
+def _failure_summary(code: str | None, tool_results: list[dict[str, Any]]) -> str:
+    if code in _PROVIDER_FAILURES:
+        return _PROVIDER_FAILURES[code]
+    if code == "operation_not_confirmed":
+        return "The analysis did not start because no requested work was confirmed. Try again or adjust the request."
+    if any(item.get("name") == "train_models" and item.get("success") is False for item in tool_results):
+        return "Model training could not be completed. Review the run details and try again."
+    if code in {"dataset_unavailable", "session_not_found", "dataset_archived"}:
+        return "This dataset is unavailable for analysis. Choose an active dataset and try again."
+    if code in {"ownership_error", "permission_denied"}:
+        return "This run is not available for the current account. Open a run that belongs to you."
+    if code in {"invalid_configuration", "configuration_missing"}:
+        return "The saved analysis settings are incomplete. Review the settings and start a new analysis."
+    if _report_requested(tool_results) and not _report_registered(tool_results):
+        return "The report could not be generated. Review the available analysis results and try again."
+    return "The requested analysis could not be completed. Review the run details and try again."
+
+
+def build_agent_user_response(
+    *,
+    run_status: str,
+    tool_results: list[dict[str, Any]],
+    session_id: str,
+    run_id: str,
+    failure_code: str | None = None,
+    natural_language: str | None = None,
+) -> AgentUserResponse:
+    """Create a deterministic response from confirmed backend tool outcomes."""
+    results: list[AgentResultLink] = []
+    achievements: list[str] = []
+    limitations: list[str] = []
+    training_ready = _training_confirmed(tool_results)
+    report_requested = _report_requested(tool_results)
+    report_ready = _report_registered(tool_results)
+
+    if training_ready:
+        achievements.append("Model training completed.")
+    if training_ready and session_id and run_id:
+        results.append(AgentResultLink(
+            label="View results",
+            href=(
+                f"/workspace/results?session_id={quote(session_id, safe='')}&"
+                f"run_id={quote(run_id, safe='')}"
+            ),
+        ))
+    for item in tool_results:
+        if not _confirmed(item):
+            continue
+        achievement = _TOOL_ACHIEVEMENTS.get(str(item.get("name")))
+        if achievement and achievement not in achievements:
+            achievements.append(achievement)
+    if report_ready:
+        results.append(AgentResultLink(
+            label="View report",
+            href=(
+                f"/workspace/reports?session_id={quote(session_id, safe='')}&"
+                f"run_id={quote(run_id, safe='')}"
+            ),
+        ))
+    partial_report = _report_has_partial_artifact_failure(tool_results)
+    report_failed = (report_requested and not report_ready) or partial_report
+    if report_failed:
+        if report_ready and partial_report:
+            limitations.append("The report is available in HTML, but its PDF export could not be generated.")
+        else:
+            limitations.append(
+                "The report could not be generated. Training results remain available."
+                if training_ready
+                else "The report could not be generated."
+            )
+    if _has_failed_operation(tool_results) and not report_failed:
+        limitations.append("Some requested work could not be completed.")
+
+    status = run_status.casefold()
+    if status in {"awaiting_input", "needs_input"}:
+        outcome = "awaiting_input"
+        clarification = sanitize_agent_text(natural_language)
+        summary = (
+            clarification
+            if natural_language and clarification != "The request is ready for another attempt."
+            else "More information is needed before the analysis can continue."
+        )
+        next_action = "Provide the requested details to continue."
+    elif status == "awaiting_approval":
+        outcome = "awaiting_approval"
+        summary = "The analysis plan is waiting for your approval."
+        next_action = "Review and approve the plan to continue."
+    elif status == "cancelled":
+        outcome = "cancelled"
+        summary = "The run was cancelled. Completed results remain available." if achievements else "The run was cancelled before it finished."
+        next_action = "Start another run when you are ready." if not results else "Review any completed results."
+    elif status in {"failed", "incomplete"} and not achievements:
+        outcome = "failed"
+        summary = _failure_summary(failure_code, tool_results)
+        next_action = "Check the saved settings and try again."
+    elif status in {"partial", "partial_success", "partially_completed"} or report_failed or (
+        _has_failed_operation(tool_results) and bool(achievements)
+    ):
+        outcome = "partial"
+        summary = (
+            "Analysis completed, but one or more requested outputs were unavailable."
+            if training_ready
+            else "Some requested work completed, but the request remains incomplete."
+        )
+        next_action = "Review the available results and retry the missing output if needed." if results else "Review the run details and try again."
+    elif status in {"failed", "incomplete"}:
+        outcome = "failed"
+        summary = _failure_summary(failure_code, tool_results)
+        next_action = "Check the saved settings and try again."
+    elif achievements or results:
+        outcome = "completed"
+        summary = "Analysis completed successfully."
+        next_action = "Review the available results." if results else None
+    else:
+        outcome = "answered"
+        summary = sanitize_agent_text(natural_language)
+        next_action = None
+
+    if status in {"failed", "incomplete"} and achievements:
+        outcome = "partial"
+        summary = "Some requested work completed, but the request remains incomplete."
+        next_action = "Review the available results and try again." if results else "Review the run details and try again."
+
+    return AgentUserResponse(
+        outcome=outcome,
+        summary=summary,
+        achievements=achievements,
+        results=results,
+        limitations=limitations,
+        next_action=next_action,
+    )
+
+
+def build_cancelled_agent_user_response(
+    *,
+    previous_response: Any,
+    session_id: str,
+    run_id: str,
+) -> AgentUserResponse:
+    """Keep confirmed waiting-run facts when cancellation stops further work."""
+    achievements: list[str] = []
+    results: list[AgentResultLink] = []
+    limitations: list[str] = []
+    try:
+        previous = AgentUserResponse.model_validate(previous_response)
+    except (ValidationError, TypeError):
+        previous = None
+
+    if previous and previous.outcome in {"awaiting_input", "awaiting_approval"}:
+        achievements = [sanitize_agent_text(item) for item in previous.achievements]
+        limitations = [sanitize_agent_text(item) for item in previous.limitations]
+        for result in previous.results:
+            query = parse_qsl(urlsplit(result.href).query, keep_blank_values=True)
+            if len(query) != 2 or dict(query) != {"session_id": session_id, "run_id": run_id}:
+                continue
+            label = sanitize_agent_text(result.label)[:80] or "View result"
+            results.append(AgentResultLink(label=label, href=result.href))
+
+    has_completed_work = bool(achievements or results)
+    return AgentUserResponse(
+        outcome="cancelled",
+        summary=(
+            "The run was cancelled. Completed results remain available."
+            if has_completed_work
+            else "The run was cancelled before it finished."
+        ),
+        achievements=achievements,
+        results=results,
+        limitations=limitations,
+        next_action=(
+            "Review any completed results."
+            if results
+            else "Start another run when you are ready."
+        ),
+    )

@@ -9,6 +9,9 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES
 from app.db.models import AnalysisRun, Session as SessionModel
+from app.services.run_public_view import public_agent_response, public_stage
+from app.services.run_replay import can_rerun_run
+from app.services.run_service import provider_attributions_from_config
 
 RunHistorySort = Literal["created_at", "updated_at"]
 RunHistoryOrder = Literal["asc", "desc"]
@@ -16,6 +19,24 @@ _ALLOWED_STATUSES = ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES
 _MAX_PAGE = 1_000_000
 _MAX_PAGE_SIZE = 100
 _MAX_SEARCH_LENGTH = 100
+
+
+def _safe_error_summary(status: str, raw_response: Any) -> str | None:
+    if status not in {"failed", "partially_completed"}:
+        return None
+    response = public_agent_response(raw_response, status)
+    if response is None:
+        return (
+            "The run could not be completed. Review the run details and try again."
+            if status == "failed"
+            else "The run partially completed. Review the available results."
+        )
+    return response.summary
+
+
+def _public_user_response(raw_response: Any, status: str) -> dict[str, Any] | None:
+    response = public_agent_response(raw_response, status)
+    return response.model_dump(mode="json") if response is not None else None
 
 
 def _search_pattern(value: str) -> str:
@@ -99,6 +120,12 @@ def list_run_history(
             SessionModel.target_column,
             AnalysisRun.created_at,
             AnalysisRun.updated_at,
+            AnalysisRun.started_at,
+            AnalysisRun.finished_at,
+            AnalysisRun.current_step,
+            AnalysisRun.config_json,
+            AnalysisRun.user_response_json,
+            SessionModel.archived_at,
         )
         .join(SessionModel, ownership_join)
         .where(*filters)
@@ -107,6 +134,21 @@ def list_run_history(
         .limit(page_size)
     )
     rows = db.execute(statement).all()
+    page_session_ids = {str(row.session_id) for row in rows}
+    active_session_ids = set()
+    if page_session_ids:
+        active_session_ids = {
+            str(session_id)
+            for session_id in db.scalars(
+                select(AnalysisRun.session_id)
+                .where(
+                    AnalysisRun.requested_by == owner,
+                    AnalysisRun.session_id.in_(page_session_ids),
+                    AnalysisRun.status.in_(ACTIVE_RUN_STATUSES),
+                )
+                .distinct()
+            ).all()
+        }
     total_pages = (total + page_size - 1) // page_size
     return {
         "items": [
@@ -120,6 +162,17 @@ def list_run_history(
                 "target_column": target_column,
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "current_step": public_stage(current_step),
+                "error_summary": _safe_error_summary(run_status, user_response_json),
+                "can_rerun": (
+                    can_rerun_run(str(run_status), config_json)
+                    and archived_at is None
+                    and str(session_id) not in active_session_ids
+                ),
+                "user_response": _public_user_response(user_response_json, str(run_status)),
+                "provider_attributions": provider_attributions_from_config(config_json),
             }
             for (
                 run_id,
@@ -131,6 +184,12 @@ def list_run_history(
                 target_column,
                 created_at,
                 updated_at,
+                started_at,
+                finished_at,
+                current_step,
+                config_json,
+                user_response_json,
+                archived_at,
             ) in rows
         ],
         "page": page,

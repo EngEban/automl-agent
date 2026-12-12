@@ -17,11 +17,14 @@ import {
 } from "@/features/agent-workspace/run-monitoring";
 import {
   ACTIVE_RUN_STATUSES,
+  isCancellableRunStatus,
   applyRunEventToSnapshot,
   isRunEvent,
   isTerminalRunStatus,
   mergeRunEvents,
   shouldAcceptRunSnapshot,
+  shouldFetchRunResponseForStatus,
+  shouldFetchRunResponseSnapshot,
 } from "@/features/agent-workspace/run-state";
 import { RunEventStreamError } from "@/features/agent-workspace/run-monitoring";
 import type { RunEventRead } from "@/types/api";
@@ -75,7 +78,6 @@ interface RunHistoryResult {
 const MAX_HISTORY_PAGES = 50;
 const MAX_RECONNECTS = 5;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
-const CANCELLABLE_STATUSES = new Set(["queued", "running", "awaiting_input", "awaiting_approval"]);
 
 function safeMonitorError(error: unknown, area: "status" | "history" | "cancel"): string {
   if (isApiCancelled(error)) return "";
@@ -308,6 +310,28 @@ export function useRunMonitor({
       return latest;
     };
 
+    const refreshRunResponseSnapshot = async () => {
+      try {
+        const snapshot = await getAgentRun(token, runId, lifecycle.signal);
+        updateRun(snapshot);
+        if (!snapshot.user_response) {
+          updateMonitor({
+            historyWarning: "The latest Agent response is not available yet. Refresh run activity to check again.",
+          });
+        }
+      } catch (error) {
+        if (isApiCancelled(error)) return;
+        if (isUnauthorized(error)) {
+          onUnauthorized();
+          updateMonitor({ historyWarning: safeMonitorError(error, "status") });
+          return;
+        }
+        updateMonitor({
+          historyWarning: "The latest Agent response could not be loaded. Refresh run activity to check again.",
+        });
+      }
+    };
+
     const handleEventFrame = async (frame: { id: string; event: string; data: string }) => {
       let parsed: unknown;
       try {
@@ -328,6 +352,9 @@ export function useRunMonitor({
         if (lifecycle.signal.aborted || streamController?.signal.aborted) return;
       }
       mergeEvents([parsed]);
+      if (shouldFetchRunResponseSnapshot(parsed.event_type, Boolean(runRef.current?.user_response))) {
+        await refreshRunResponseSnapshot();
+      }
     };
 
     const runStream = async (allowTerminalCatchup: boolean) => {
@@ -448,6 +475,10 @@ export function useRunMonitor({
           if (history.truncated) {
             updateMonitor({ historyWarning: "Run activity spans many pages. Remaining events will continue to load from the live stream." });
           }
+          const currentRun = runRef.current;
+          if (currentRun && shouldFetchRunResponseForStatus(currentRun.status, Boolean(currentRun.user_response))) {
+            await refreshRunResponseSnapshot();
+          }
         } catch (error) {
           if (stopped) return;
           if (isApiCancelled(error)) {
@@ -506,7 +537,7 @@ export function useRunMonitor({
   }, [onUnauthorized, ownerId, retryVersion, sessionId, token, trackedRun, updateMonitor]);
 
   const cancelRun = useCallback(async () => {
-    if (!token || !runRef.current || cancelLock.current || !CANCELLABLE_STATUSES.has(runRef.current.status)) return;
+    if (!token || !runRef.current || cancelLock.current || !isCancellableRunStatus(runRef.current.status)) return;
     const runId = runRef.current.id;
     cancelLock.current = true;
     updateMonitor({ isCancelling: true, cancelNotice: "" });
@@ -561,7 +592,7 @@ export function useRunMonitor({
   const currentEvents = isForCurrentSession ? visibleMonitorState.events : [];
   const hasTrackedRun = isForCurrentSession && Boolean(trackedRun);
   const blocksSubmission = Boolean(hasTrackedRun && (!currentRun || ACTIVE_RUN_STATUSES.has(currentRun.status)));
-  const canCancel = Boolean(currentRun && CANCELLABLE_STATUSES.has(currentRun.status));
+  const canCancel = Boolean(currentRun && isCancellableRunStatus(currentRun.status));
 
   return {
     run: currentRun,

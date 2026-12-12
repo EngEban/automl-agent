@@ -104,6 +104,38 @@ def _new_run(store, *, status: str = "queued", other_owner: bool = False) -> str
         db.close()
 
 
+def _new_rerunnable_run(store, *, owner_id=None, session_id=None, status="succeeded", config=None):
+    with store.factory() as db:
+        run = AnalysisRun(
+            session_id=session_id or store.session_id,
+            requested_by=owner_id or store.user_id,
+            status=status,
+            config_json=config or {
+                "message": "Train and prepare a report.",
+                "mode": "advanced",
+                "analysis_options": {
+                    "target_column": "label",
+                    "task_type": "classification",
+                },
+                "report_mode": "ai",
+                "_execution_attempt_id": "original-attempt",
+                "_provider_attributions": [
+                    {
+                        "agent_role": "pipeline_agent",
+                        "provider_id": "original-provider",
+                        "provider_name": "Original provider",
+                        "model_identifier": "original-model",
+                        "resolved_at": "2026-12-10T10:00:00Z",
+                        "execution_attempt_id": "original-attempt",
+                    }
+                ],
+            },
+        )
+        db.add(run)
+        db.commit()
+        return run.id
+
+
 def _run_immediate_mock(coroutine):
     """Resolve mocked async worker results without creating a Windows event loop."""
     try:
@@ -111,6 +143,17 @@ def _run_immediate_mock(coroutine):
     except StopIteration as completed:
         return completed.value
     raise AssertionError("The mocked Agent coroutine unexpectedly suspended")
+
+
+def _run_async_without_loop(coroutine):
+    """Drive async route fixtures whose awaited boundaries are mocked as immediate."""
+    while True:
+        try:
+            yielded = coroutine.send(None)
+        except StopIteration as completed:
+            return completed.value
+        if yielded is not None:
+            raise AssertionError("The mocked async route unexpectedly suspended")
 
 
 class _FakeRunLease:
@@ -249,6 +292,148 @@ def test_status_update_is_monotonic_and_failed_run_cannot_reopen(run_store):
         db.close()
 
 
+def test_rerun_creates_idempotent_new_run_without_changing_original_snapshot(
+    run_store, run_routes, monkeypatch
+):
+    original_id = _new_rerunnable_run(run_store)
+    monkeypatch.setattr(run_routes, "lock_active_user", lambda *_args: None)
+    dispatches = []
+    monkeypatch.setattr(
+        run_routes.run_agent_task,
+        "apply_async",
+        lambda **kwargs: dispatches.append(kwargs),
+    )
+    user = SimpleNamespace(id=run_store.user_id)
+
+    with run_store.factory() as db:
+        first = run_routes.rerun_run(original_id, db, user, idempotency_key="rerun-1")
+    with run_store.factory() as db:
+        repeated = run_routes.rerun_run(original_id, db, user, idempotency_key="rerun-1")
+
+    assert first.run_id == repeated.run_id
+    assert len(dispatches) == 1
+    assert dispatches[0]["args"] == [
+        first.run_id,
+        run_store.session_id,
+        "Train and prepare a report.",
+        "advanced",
+        {"target_column": "label", "task_type": "classification"},
+        "ai",
+    ]
+    with run_store.factory() as db:
+        original = crud.get_run(db, original_id)
+        repeated_run = crud.get_run(db, first.run_id)
+        assert original.status == "succeeded"
+        assert original.config_json["_provider_attributions"][0]["provider_id"] == "original-provider"
+        assert repeated_run.status == "queued"
+        assert repeated_run.config_json["_rerun_of"] == original_id
+        provenance = repeated_run.config_json["execution_provenance"]
+        assert provenance["origin"] == "agent"
+        assert provenance["execution_provider_required"] is True
+        assert provenance["rerun_of"] == original_id
+        assert provenance["effective_configurations"] == []
+        assert "_execution_attempt_id" not in repeated_run.config_json
+        assert "_provider_attributions" not in repeated_run.config_json
+        assert crud.list_events_for_run(db, repeated_run.id)[-1].event_type == "run.queued"
+
+
+def test_provider_attribution_appends_across_attempts(run_store):
+    run_id = _new_run(run_store, status="running")
+    first = {
+        "execution_attempt_id": "attempt-1",
+        "agent_role": "pipeline_agent",
+        "provider_id": "provider-one",
+        "provider_name": "Provider One",
+        "profile_id": None,
+        "profile_name": None,
+        "model_identifier": "model-one",
+        "resolved_at": "2026-12-10T10:00:00Z",
+    }
+    second = {**first, "execution_attempt_id": "attempt-2", "provider_id": "provider-two"}
+
+    with run_store.factory() as db:
+        run_service.record_provider_attribution(db, run_id, first)
+        run_service.record_provider_attribution(db, run_id, second)
+
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        assert [item["execution_attempt_id"] for item in run.config_json["_provider_attributions"]] == [
+            "attempt-1",
+            "attempt-2",
+        ]
+
+
+def test_rerun_rejects_an_ineligible_config_and_an_unowned_source(
+    run_store, run_routes, monkeypatch
+):
+    monkeypatch.setattr(run_routes, "lock_active_user", lambda *_args: None)
+    invalid_id = _new_rerunnable_run(
+        run_store,
+        status="failed",
+        config={"message": "", "mode": "simple", "analysis_options": {}},
+    )
+    other_id = _new_rerunnable_run(
+        run_store,
+        owner_id=run_store.other_user_id,
+        session_id=run_store.other_session_id,
+    )
+    user = SimpleNamespace(id=run_store.user_id)
+
+    with run_store.factory() as db:
+        with pytest.raises(HTTPException) as invalid:
+            run_routes.rerun_run(invalid_id, db, user, idempotency_key="rerun-invalid")
+        assert invalid.value.status_code == 409
+    with run_store.factory() as db:
+        with pytest.raises(HTTPException) as unowned:
+            run_routes.rerun_run(other_id, db, user, idempotency_key="rerun-other")
+        assert unowned.value.status_code == 404
+
+
+def test_rerun_rejects_archived_sessions_and_sessions_with_an_active_run(
+    run_store, run_routes, monkeypatch
+):
+    monkeypatch.setattr(run_routes, "lock_active_user", lambda *_args: None)
+    original_id = _new_rerunnable_run(run_store, status="failed")
+    user = SimpleNamespace(id=run_store.user_id)
+    with run_store.factory() as db:
+        session = crud.get_session(db, run_store.session_id)
+        session.archived_at = datetime.now(timezone.utc)
+        db.commit()
+    with run_store.factory() as db:
+        with pytest.raises(HTTPException) as archived:
+            run_routes.rerun_run(original_id, db, user, idempotency_key="rerun-archived")
+        assert archived.value.status_code == 409
+
+    with run_store.factory() as db:
+        session = crud.get_session(db, run_store.session_id)
+        session.archived_at = None
+        db.commit()
+    _new_run(run_store, status="running")
+    with run_store.factory() as db:
+        with pytest.raises(HTTPException) as active:
+            run_routes.rerun_run(original_id, db, user, idempotency_key="rerun-active")
+        assert active.value.status_code == 409
+
+
+def test_rerun_idempotency_key_cannot_be_reused_for_a_different_source(
+    run_store, run_routes, monkeypatch
+):
+    monkeypatch.setattr(run_routes, "lock_active_user", lambda *_args: None)
+    monkeypatch.setattr(run_routes.run_agent_task, "apply_async", lambda **_kwargs: None)
+    first_source = _new_rerunnable_run(run_store, status="failed")
+    second_source = _new_rerunnable_run(run_store, status="partially_completed")
+    user = SimpleNamespace(id=run_store.user_id)
+
+    with run_store.factory() as db:
+        accepted = run_routes.rerun_run(first_source, db, user, idempotency_key="same-key")
+    with run_store.factory() as db:
+        with pytest.raises(HTTPException) as reused:
+            run_routes.rerun_run(second_source, db, user, idempotency_key="same-key")
+
+    assert accepted.run_id != first_source
+    assert reused.value.status_code == 409
+
+
 def test_cancellation_waits_for_running_operation_and_cancels_queued_work(
     run_store, monkeypatch
 ):
@@ -266,8 +451,57 @@ def test_cancellation_waits_for_running_operation_and_cancels_queued_work(
         assert requested is True
         assert queued.status == "cancelled"
         assert queued.finished_at is not None
+        assert queued.user_response_json["outcome"] == "cancelled"
+        assert queued.user_response_json["achievements"] == []
+        assert queued.user_response_json["results"] == []
         assert crud.get_session(db, run_store.session_id).status == "cancelled"
         assert run_service.is_cancellation_requested(queued_id) is True
+    finally:
+        db.close()
+
+
+def test_cancelling_waiting_run_preserves_confirmed_response_facts(run_store):
+    from urllib.parse import quote
+
+    from app.services.run_public_view import public_agent_response
+
+    waiting_id = _new_run(run_store, status="awaiting_input")
+    prior_response = {
+        "outcome": "awaiting_input",
+        "summary": "Choose a target column to continue.",
+        "achievements": ["Model training completed."],
+        "results": [{
+            "label": "View results",
+            "href": (
+                f"/workspace/results?session_id={quote(run_store.session_id, safe='')}&"
+                f"run_id={quote(waiting_id, safe='')}"
+            ),
+        }],
+        "limitations": ["The report could not be generated."],
+        "next_action": "Provide the requested details to continue.",
+    }
+    db = run_store.factory()
+    try:
+        run = crud.get_run(db, waiting_id)
+        run.user_response_json = prior_response
+        db.commit()
+
+        cancelled, requested = run_service.request_cancellation(db, waiting_id)
+
+        assert requested is True
+        assert cancelled.status == "cancelled"
+        assert cancelled.user_response_json["outcome"] == "cancelled"
+        assert cancelled.user_response_json["summary"] == "The run was cancelled. Completed results remain available."
+        assert cancelled.user_response_json["achievements"] == prior_response["achievements"]
+        assert cancelled.user_response_json["results"] == prior_response["results"]
+        assert cancelled.user_response_json["limitations"] == prior_response["limitations"]
+        assert cancelled.user_response_json["next_action"] == "Review any completed results."
+        public_response = public_agent_response(cancelled.user_response_json, cancelled.status)
+        assert public_response is not None
+        assert public_response.achievements == prior_response["achievements"]
+        assert [result.href for result in public_response.results] == [
+            prior_response["results"][0]["href"]
+        ]
     finally:
         db.close()
 
@@ -593,7 +827,7 @@ def test_queued_retry_endpoint_dispatches_same_run_and_requires_missing_lease(
         assert stored.config_json["_dispatch_retry_count"] == 1
 
     dispatch.assert_called_once_with(
-        args=[run_id, run_store.session_id, "analyze this dataset", "simple", {}],
+        args=[run_id, run_store.session_id, "analyze this dataset", "simple", {}, "standard"],
         task_id=task_id,
     )
 
@@ -619,7 +853,14 @@ def test_agent_celery_retry_signal_is_not_persisted_as_run_failure(run_store, mo
     monkeypatch.setattr(agent_tasks, "SessionLocal", run_store.factory)
     monkeypatch.setattr(agent_tasks, "RunExecutionLease", _FakeRunLease)
     monkeypatch.setattr(agent_tasks.asyncio, "run", _run_immediate_mock)
-    monkeypatch.setattr(agent_tasks, "resolve_assigned_provider", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        agent_tasks,
+        "resolve_assigned_provider",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            attribution=lambda **_kwargs: {}
+        ),
+    )
+    monkeypatch.setattr(agent_tasks, "record_provider_attribution", lambda *_args: None)
     run_id = _new_run(run_store)
     with run_store.factory() as db:
         crud.update_run(db, run_id, task_id=run_id)
@@ -750,6 +991,9 @@ def test_history_api_paginates_and_hides_other_users_runs(run_store, run_routes)
 
     assert [item["sequence"] for item in pages] == [1, 2, 3, 4, 5]
     assert len({item["id"] for item in pages}) == 5
+    assert all(item["event_type"] == "stage.completed" for item in pages)
+    assert all(item["step"] == "working" for item in pages)
+    assert all(item["payload"] == {} for item in pages)
     db = run_store.factory()
     try:
         with pytest.raises(HTTPException) as error:
@@ -763,7 +1007,7 @@ def test_history_api_paginates_and_hides_other_users_runs(run_store, run_routes)
         db.close()
 
 
-def test_sse_formats_events_and_replays_after_last_event_id(run_store, run_routes):
+def test_sse_formats_events_and_replays_after_last_event_id(run_store, run_routes, monkeypatch):
     run_id = _new_run(run_store, status="running")
     db = run_store.factory()
     try:
@@ -793,6 +1037,11 @@ def test_sse_formats_events_and_replays_after_last_event_id(run_store, run_route
     async def not_disconnected():
         return False
 
+    async def immediate_to_thread(function, *args):
+        return function(*args)
+
+    monkeypatch.setattr(run_routes.asyncio, "to_thread", immediate_to_thread)
+
     request = SimpleNamespace(is_disconnected=not_disconnected)
 
     async def collect_sse(last_event_id=None):
@@ -813,13 +1062,14 @@ def test_sse_formats_events_and_replays_after_last_event_id(run_store, run_route
         finally:
             db.close()
 
-    initial = asyncio.run(asyncio.wait_for(collect_sse(), timeout=5))
+    initial = _run_async_without_loop(collect_sse())
     assert f"id: {events[0].id}" in initial
-    assert "event: step.completed" in initial
+    assert "event: stage.completed" in initial
+    assert "step.completed" not in initial
     assert '"sequence":1' in initial
     assert f"id: {events[2].id}" in initial
 
-    replay = asyncio.run(asyncio.wait_for(collect_sse(events[0].id), timeout=5))
+    replay = _run_async_without_loop(collect_sse(events[0].id))
     assert events[0].id not in replay
     assert f"id: {events[1].id}" in replay
     assert f"id: {events[2].id}" in replay
@@ -827,7 +1077,7 @@ def test_sse_formats_events_and_replays_after_last_event_id(run_store, run_route
     db = run_store.factory()
     try:
         with pytest.raises(HTTPException) as error:
-            asyncio.run(
+            _run_async_without_loop(
                 run_routes.stream_run_events(
                     run_id,
                     request,
@@ -865,7 +1115,7 @@ def test_sse_reads_later_events_and_rejects_cross_run_cursor(run_store, run_rout
         assert [item["id"] for item in initial] == [first.id]
         assert [item["id"] for item in tail] == [late.id]
         with pytest.raises(HTTPException) as error:
-            asyncio.run(
+            _run_async_without_loop(
                 run_routes.stream_run_events(
                     run_id,
                     SimpleNamespace(is_disconnected=lambda: None),
@@ -888,7 +1138,7 @@ def test_sse_closes_request_session_and_stops_after_disconnect(run_store, run_ro
     async def disconnected():
         return True
 
-    response = asyncio.run(
+    response = _run_async_without_loop(
         run_routes.stream_run_events(
             run_id,
             SimpleNamespace(is_disconnected=disconnected),
@@ -904,7 +1154,7 @@ def test_sse_closes_request_session_and_stops_after_disconnect(run_store, run_ro
     try:
         assert response.ping_interval == 15
         assert db.close.call_count == 1
-        assert asyncio.run(consume()) == []
+        assert _run_async_without_loop(consume()) == []
     finally:
         db.close()
 
@@ -936,8 +1186,11 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
     monkeypatch.setattr(
         agent_tasks,
         "resolve_assigned_provider",
-        lambda *_args, **_kwargs: SimpleNamespace(provider_id="test"),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            provider_id="test", attribution=lambda **_kwargs: {}
+        ),
     )
+    monkeypatch.setattr(agent_tasks, "record_provider_attribution", lambda *_args: None)
 
     monkeypatch.setattr(agent_tasks, "SessionLocal", run_store.factory)
     run_id = _new_run(run_store)
@@ -959,9 +1212,11 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
     try:
         assert result["analysis_status"] == "success"
         completed_run = crud.get_run(db, run_id)
-        assert completed_run.status == "succeeded"
+        assert completed_run.status == "partially_completed"
+        assert completed_run.user_response_json["outcome"] == "partial"
+        assert completed_run.user_response_json["results"] == []
         assert completed_run.config_json["_execution_attempt_id"] == _FakeRunLease.instances[-1].attempt_id
-        assert [event.event_type for event in crud.list_events_for_run(db, run_id)][-1] == "run.succeeded"
+        assert [event.event_type for event in crud.list_events_for_run(db, run_id)][-1] == "run.partially_completed"
     finally:
         db.close()
 
@@ -989,6 +1244,8 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
     db = run_store.factory()
     try:
         failed = crud.get_run(db, failed_id)
+        assert failed.user_response_json["outcome"] == "failed"
+        assert "private backend detail" not in failed.user_response_json["summary"]
         failure_events = [
             event for event in crud.list_events_for_run(db, failed_id)
             if event.event_type == "run.failed"
@@ -1002,6 +1259,48 @@ def test_worker_success_partial_report_failure_and_unexpected_failure(
         db.close()
     assert len({lease.attempt_id for lease in _FakeRunLease.instances}) == 3
     assert all(lease.started and lease.closed for lease in _FakeRunLease.instances)
+
+
+def test_provider_resolution_failure_persists_safe_response_without_provider_call(
+    run_store, monkeypatch
+):
+    from app.services.provider_runtime import ProviderRuntimeError
+    from app.tasks import agent_tasks
+
+    run_id = _new_run(run_store)
+    _FakeRunLease.instances.clear()
+    monkeypatch.setattr(agent_tasks.asyncio, "run", _run_immediate_mock)
+    monkeypatch.setattr(agent_tasks, "RunExecutionLease", _FakeRunLease)
+    monkeypatch.setattr(agent_tasks, "SessionLocal", run_store.factory)
+    monkeypatch.setattr(
+        agent_tasks,
+        "resolve_assigned_provider",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ProviderRuntimeError(
+                "provider leaked private-token sk-proj-12345678901234567890",
+                code="provider_authentication_failed",
+            )
+        ),
+    )
+    agent_call = Mock()
+    monkeypatch.setattr(agent_tasks, "run_agent", agent_call)
+
+    with pytest.raises(ProviderRuntimeError):
+        agent_tasks.run_agent_task.run(run_id, run_store.session_id, "Analyze")
+
+    with run_store.factory() as db:
+        run = crud.get_run(db, run_id)
+        messages = crud.list_messages(db, run_store.session_id)
+        assistant = [message for message in messages if message.role == "assistant"][-1]
+        events = crud.list_events_for_run(db, run_id)
+    assert run.status == "failed"
+    assert run.user_response_json["outcome"] == "failed"
+    assert "authenticate" in run.user_response_json["summary"].lower()
+    assert "private-token" not in run.user_response_json["summary"]
+    assert "sk-proj-" not in assistant.content
+    assert assistant.content == run.user_response_json["summary"]
+    agent_call.assert_not_called()
+    assert events[-1].event_type == "run.failed"
 
 
 def _age_run(store, run_id: str) -> None:
@@ -1365,8 +1664,8 @@ def _legacy_task_context(run_store, monkeypatch, tmp_path):
         crud.update_run(db, run_id, task_id=task_id)
 
     frame = pd.DataFrame({
-        "feature": [1.0, 2.0, 3.0, 4.0],
-        "target": ["a", "b", "a", "b"],
+        "feature": [float(value) for value in range(40)],
+        "target": ["a", "b"] * 20,
     })
     model_dir = tmp_path / "models"
     report_dir = tmp_path / "reports"
@@ -1526,6 +1825,10 @@ def test_legacy_normal_completion_still_registers_model_and_succeeds(
     assert result["status"] == "success"
     eda.assert_called_once()
     report.assert_called_once()
+    report_kwargs = report.call_args.kwargs
+    assert report_kwargs["storage_id"]
+    assert report_kwargs["run_id"] == run_id
+    assert report_kwargs["report_mode"] == "standard"
     model_path = model_dir / f"{task_id}.pkl"
     assert model_path.is_file()
     with run_store.factory() as db:
@@ -1620,8 +1923,8 @@ def test_legacy_eda_runs_after_training_with_resolved_task_type(
     run_id = "legacy-run"
     task_id = str(uuid.uuid4())
     frame = pd.DataFrame({
-        "feature": [1.0, 2.0, 3.0, 4.0],
-        "target": ["a", "b", "a", "b"],
+        "feature": [float(value) for value in range(40)],
+        "target": ["a", "b"] * 20,
     })
     session = SimpleNamespace(
         user_id=owner_id,
@@ -1738,3 +2041,5 @@ def test_run_status_api_returns_current_state_and_event_sequence(run_store, run_
         assert response.status == "running"
         assert response.progress_percent == 55
         assert response.event_sequence == 2
+        assert response.current_step == "training"
+        assert response.message == "The run is in progress."

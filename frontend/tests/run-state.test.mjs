@@ -3,13 +3,19 @@ import test from "node:test";
 
 import {
   ACTIVE_RUN_STATUSES,
+  CANCELLABLE_RUN_STATUSES,
   TERMINAL_RUN_STATUSES,
   applyRunEventToSnapshot,
+  formatRunDuration,
   isTerminalRunStatus,
+  isCancellableRunStatus,
   mergeRunEvents,
   observedRunStages,
   runStatusPresentation,
+  runDurationMilliseconds,
   shouldAcceptRunSnapshot,
+  shouldFetchRunResponseForStatus,
+  shouldFetchRunResponseSnapshot,
   statusFromRunEvent,
 } from "../src/features/agent-workspace/run-state.ts";
 
@@ -68,6 +74,19 @@ test("all lifecycle states have distinct status presentation and active semantic
   assert.equal(runStatusPresentation("cancelled").tone, "neutral");
   assert.equal(statusFromRunEvent("run.failed"), "failed");
   assert.equal(statusFromRunEvent("run.cancelled"), "cancelled");
+  assert.equal(shouldFetchRunResponseSnapshot("run.partially_completed", false), true);
+  assert.equal(shouldFetchRunResponseSnapshot("run.failed", true), false);
+  assert.equal(shouldFetchRunResponseSnapshot("run.started", false), false);
+  assert.equal(shouldFetchRunResponseSnapshot("run.awaiting_input", false), true);
+  assert.equal(shouldFetchRunResponseSnapshot("run.awaiting_approval", false), true);
+  assert.equal(shouldFetchRunResponseForStatus("awaiting_input", false), true);
+  assert.equal(shouldFetchRunResponseForStatus("awaiting_approval", false), true);
+  assert.equal(shouldFetchRunResponseForStatus("awaiting_input", true), false);
+  assert.deepEqual(
+    states.filter((status) => isCancellableRunStatus(status)),
+    ["queued", "running", "awaiting_input", "awaiting_approval"],
+  );
+  assert.equal(CANCELLABLE_RUN_STATUSES.has("cancelling"), false);
 });
 
 test("event history merges duplicates and out-of-order delivery by sequence", () => {
@@ -116,4 +135,16 @@ test("observed stages use only event steps and preserve pending, active, and ter
     ["training", "active"],
     ["queued-later", "pending"],
   ]);
+});
+
+test("run duration uses persisted timestamps and handles missing or invalid timing data", () => {
+  assert.equal(
+    runDurationMilliseconds("2026-01-01T00:00:00Z", "2026-01-01T00:02:05Z"),
+    125_000,
+  );
+  assert.equal(runDurationMilliseconds(null, "2026-01-01T00:02:05Z"), null);
+  assert.equal(runDurationMilliseconds("invalid", null, 1_000), null);
+  assert.equal(runDurationMilliseconds("2026-01-01T00:00:00Z", null), null);
+  assert.equal(formatRunDuration(125_000), "2m 5s");
+  assert.equal(formatRunDuration(null), "Unavailable");
 });

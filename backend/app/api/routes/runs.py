@@ -8,24 +8,63 @@ from datetime import date
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 from sse_starlette.sse import EventSourceResponse
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import CurrentUser, DB
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, InvalidRunTransition, TERMINAL_RUN_STATUSES
 from app.db import crud
+from app.db.models import Experiment
 from app.db.session import SessionLocal
-from app.schemas.run import AnalysisRunRead, RunEventRead, RunHistoryPageRead
+from app.schemas.run import (
+    AnalysisRunRead,
+    RunHistoryPageRead,
+)
+from app.schemas.execution_configuration import (
+    ExecutionConfiguration,
+    ExecutionNeedsInput,
+    ExecutionOptions,
+)
+from app.schemas.execution_planning import (
+    ExecutionPlanRequest,
+    ExecutionPlanResponse,
+)
+from app.services.account_service import AccountServiceError, lock_active_user
+from app.services.core_execution_service import load_dataset
+from app.services.execution_configuration import validate_execution_configuration
+from app.services.execution_planning_service import (
+    ExecutionPlanningError,
+    generate_execution_plan,
+)
+from app.services.execution_provenance import (
+    PlanningReceiptError,
+    new_execution_provenance,
+    public_execution_provenance,
+    verify_planning_approval_receipt,
+)
 from app.services.run_lease import LeaseStoreUnavailable, inspect_execution_lease
 from app.services.run_history import list_run_history as query_run_history
+from app.services.run_public_view import to_public_run_event, to_public_run_status
+from app.services.run_replay import RERUNNABLE_STATUSES, reusable_agent_request
 from app.services.run_service import (
     emit_event,
     reconcile_run_task_state,
     request_cancellation,
+    provider_attributions_from_config,
     schedule_queued_dispatch_retry,
 )
 from app.tasks.analyze import analyze_dataset
 from app.tasks.agent_tasks import run_agent_task
+from app.tasks.standard_tasks import run_standard_automl_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -46,6 +85,49 @@ class PlanApprovalRequest(BaseModel):
             raise ValueError("plan_id must be a valid UUID")
 
 
+class RerunAcceptedResponse(BaseModel):
+    run_id: str
+    status: str = "queued"
+    status_url: str
+
+
+class StandardRunAcceptedResponse(BaseModel):
+    run_id: str
+    status: str = "queued"
+    status_url: str
+
+
+class StandardRunRequest(BaseModel):
+    """User-selected controls resolved into a canonical config on the server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: StrictStr = Field(min_length=1, max_length=128)
+    options: ExecutionOptions | None = None
+    execution_configuration: ExecutionConfiguration | None = None
+    planning_approval_token: StrictStr | None = Field(default=None, max_length=8192)
+
+    @model_validator(mode="after")
+    def reject_conflicting_configuration_inputs(self):
+        if self.options is not None and self.execution_configuration is not None:
+            raise ValueError(
+                "Provide either manual options or an approved execution configuration, not both."
+            )
+        if self.execution_configuration is None and self.planning_approval_token is not None:
+            raise ValueError("A planning approval token requires an execution configuration.")
+        if self.execution_configuration is not None and self.planning_approval_token is None:
+            raise ValueError("An AI-approved execution configuration requires its planning approval token.")
+        return self
+
+    @field_validator("session_id")
+    @classmethod
+    def session_id_must_be_uuid(cls, value: str) -> str:
+        try:
+            return str(uuid.UUID(value))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("session_id must be a valid UUID") from None
+
+
 def _owned_run(run_id: str, db, current_user):
     run = crud.get_run(db, run_id)
     if run is None or str(run.requested_by) != str(current_user.id):
@@ -60,6 +142,262 @@ def _uuid_cursor(value: str | None) -> str | None:
         return str(uuid.UUID(value.strip()))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid event cursor") from None
+
+
+@router.post("/standard/plan", response_model=ExecutionPlanResponse)
+def plan_standard_execution(
+    payload: ExecutionPlanRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> ExecutionPlanResponse:
+    """Generate and validate a Standard AutoML proposal without creating a run."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+    # Keep planning behind the same owner/archive serialization guard as execution.
+    from app.api.routes.chat import lock_active_session_for_new_analysis
+
+    session = lock_active_session_for_new_analysis(
+        db, payload.session_id, str(current_user.id)
+    )
+    try:
+        frame = load_dataset(db, session.id)
+    except Exception as exc:
+        logger.warning(
+            "Execution planning dataset could not be loaded (error_type=%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "dataset_unavailable",
+                "message": "The saved dataset is unavailable for planning.",
+            },
+        ) from None
+
+    try:
+        return generate_execution_plan(
+            db,
+            session=session,
+            user_id=str(current_user.id),
+            request_text=payload.request,
+            frame=frame,
+        )
+    except ExecutionPlanningError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+
+@router.post(
+    "/standard",
+    response_model=StandardRunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_standard_run(
+    payload: StandardRunRequest,
+    db: DB,
+    current_user: CurrentUser,
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", max_length=255
+    ),
+) -> StandardRunAcceptedResponse:
+    """Queue provider-free Standard AutoML for an active owned Dataset Session."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+    # Reuse the same row lock and archive guard that serialize Agent run creation.
+    from app.api.routes.chat import lock_active_session_for_new_analysis
+
+    session = lock_active_session_for_new_analysis(
+        db, payload.session_id, str(current_user.id)
+    )
+
+    orphaned_runs = crud.reconcile_orphaned_queued_runs(
+        db, session.id, str(current_user.id)
+    )
+    for orphaned in orphaned_runs:
+        emit_event(
+            db,
+            orphaned.id,
+            "run.failed",
+            step="dispatch",
+            progress=int(orphaned.progress_percent or 0),
+            message="The run was never dispatched to Celery.",
+            payload={"error_code": "task_dispatch_failed"},
+        )
+        crud.update_session(db, session.id, status="failed")
+
+    if idempotency_key is not None:
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise HTTPException(400, "Idempotency-Key cannot be blank")
+        existing = crud.get_run_by_idempotency_key(
+            db, str(current_user.id), idempotency_key
+        )
+        if existing is not None:
+            existing_config = existing.config_json if isinstance(existing.config_json, dict) else {}
+            if (
+                existing_config.get("execution_kind") != "standard_automl"
+                or str(existing.session_id) != str(session.id)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This idempotency key was already used for a different run request.",
+                )
+            return StandardRunAcceptedResponse(
+                run_id=existing.id,
+                status=existing.status,
+                status_url=f"/api/runs/{existing.id}",
+            )
+
+    active_run = crud.get_active_run_for_session(
+        db, session.id, str(current_user.id)
+    )
+    if active_run is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "An analysis is already active for this dataset.",
+                "run_id": active_run.id,
+                "status_url": f"/api/runs/{active_run.id}",
+            },
+        )
+
+    try:
+        frame = load_dataset(db, session.id)
+    except Exception as exc:
+        logger.warning(
+            "Standard AutoML dataset could not be loaded (error_type=%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="The saved dataset is unavailable for Standard AutoML.",
+        ) from None
+
+    execution_options: ExecutionOptions | ExecutionConfiguration
+    planning_attribution = None
+    if payload.execution_configuration is not None:
+        if payload.execution_configuration.report_mode != "standard":
+            raise HTTPException(
+                status_code=422,
+                detail="Standard AutoML requires standard report mode.",
+            )
+        execution_options = payload.execution_configuration
+        try:
+            planning_attribution = verify_planning_approval_receipt(
+                payload.planning_approval_token or "",
+                user_id=str(current_user.id),
+                session_id=str(session.id),
+                configuration=payload.execution_configuration,
+            )
+        except PlanningReceiptError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_planning_approval", "message": str(exc)},
+            ) from None
+    else:
+        execution_options = payload.options or ExecutionOptions()
+
+    try:
+        configuration = validate_execution_configuration(
+            session.id,
+            execution_options,
+            frame,
+            stored_target=session.target_column,
+            report_mode="standard",
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if isinstance(configuration, ExecutionNeedsInput):
+        candidate_hint = (
+            f" Available target columns: {', '.join(configuration.target_candidates)}."
+            if configuration.target_candidates
+            else ""
+        )
+        raise HTTPException(
+            status_code=422,
+            detail=f"{configuration.error}{candidate_hint}",
+        )
+
+    run_id = str(uuid.uuid4())
+    origin = "standard_ai_assisted" if planning_attribution is not None else "standard_manual"
+    run_config = {
+        "execution_kind": "standard_automl",
+        "execution_configuration": configuration.model_dump(mode="json"),
+        "execution_provenance": new_execution_provenance(
+            run_id=run_id,
+            session_id=session.id,
+            origin=origin,
+            execution_provider_required=False,
+            effective_configuration=configuration,
+            planning=planning_attribution,
+        ),
+    }
+    try:
+        run = crud.create_run(
+            db,
+            id=run_id,
+            session_id=session.id,
+            requested_by=current_user.id,
+            status="queued",
+            idempotency_key=idempotency_key,
+            task_id=run_id,
+            config_json=run_config,
+        )
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key is not None:
+            existing = crud.get_run_by_idempotency_key(
+                db, str(current_user.id), idempotency_key
+            )
+            existing_config = existing.config_json if existing is not None and isinstance(existing.config_json, dict) else {}
+            if (
+                existing is not None
+                and existing_config.get("execution_kind") == "standard_automl"
+                and str(existing.session_id) == str(session.id)
+            ):
+                return StandardRunAcceptedResponse(
+                    run_id=existing.id,
+                    status=existing.status,
+                    status_url=f"/api/runs/{existing.id}",
+                )
+        raise HTTPException(status_code=409, detail="Duplicate run request") from None
+
+    try:
+        emit_event(
+            db,
+            run.id,
+            "run.created",
+            step="created",
+            progress=0,
+            message="Standard AutoML run created.",
+            payload={"execution_kind": "standard_automl"},
+        )
+        emit_event(
+            db,
+            run.id,
+            "run.queued",
+            step="queued",
+            progress=0,
+            message="Standard AutoML run queued.",
+            payload={"execution_kind": "standard_automl"},
+        )
+        run_standard_automl_task.apply_async(args=[run.id], task_id=run.id)
+    except Exception:
+        logger.exception("Standard AutoML could not be queued (run_id=%s)", run.id)
+        raise HTTPException(
+            status_code=503,
+            detail="The Standard AutoML run remains queued and can be safely dispatched again.",
+        ) from None
+
+    return StandardRunAcceptedResponse(
+        run_id=run.id,
+        status_url=f"/api/runs/{run.id}",
+    )
 
 
 @router.get("", response_model=RunHistoryPageRead)
@@ -101,9 +439,170 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
     run = _owned_run(run_id, db, current_user)
     run = reconcile_run_task_state(db, run.id) or run
     db.refresh(run)
-    response = AnalysisRunRead.model_validate(run)
-    response.event_sequence = crud.get_latest_event_sequence(db, run.id)
-    return response
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    experiment_ids = [
+        str(experiment_id)
+        for experiment_id in db.scalars(
+            select(Experiment.id)
+            .where(Experiment.run_id == run.id)
+            .order_by(Experiment.created_at, Experiment.id)
+        ).all()
+    ]
+    return to_public_run_status(
+        run,
+        event_sequence=crud.get_latest_event_sequence(db, run.id),
+        provider_attributions=provider_attributions_from_config(config),
+        execution_provenance=public_execution_provenance(
+            config.get("execution_provenance"),
+            run_id=str(run.id),
+            session_id=str(run.session_id),
+            experiment_ids=experiment_ids,
+        ),
+    )
+
+
+@router.post(
+    "/{run_id}/rerun",
+    response_model=RerunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def rerun_run(
+    run_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=255),
+) -> RerunAcceptedResponse:
+    """Replay a validated historical Agent request as a new AnalysisRun."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+    original = _owned_run(run_id, db, current_user)
+    if original.status not in RERUNNABLE_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="This run is not in a state that can be repeated.",
+        )
+    key = idempotency_key.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="Idempotency-Key cannot be blank")
+
+    existing = crud.get_run_by_idempotency_key(db, str(current_user.id), key)
+    if existing is not None:
+        existing_config = existing.config_json if isinstance(existing.config_json, dict) else {}
+        if existing_config.get("_rerun_of") != original.id:
+            raise HTTPException(
+                status_code=409,
+                detail="This idempotency key was already used for a different run request.",
+            )
+        return RerunAcceptedResponse(
+            run_id=existing.id,
+            status=existing.status,
+            status_url=f"/api/runs/{existing.id}",
+        )
+
+    replay = reusable_agent_request(original.config_json)
+    if replay is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This run's saved request cannot be repeated. Start a new analysis with the required settings.",
+        )
+
+    session = crud.get_session_for_update(db, original.session_id)
+    if session is None or str(session.user_id) != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    if session.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before repeating the analysis.",
+        )
+    active_run = crud.get_active_run_for_session(
+        db, original.session_id, str(current_user.id)
+    )
+    if active_run is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="An analysis is already active for this dataset.",
+        )
+
+    new_run_id = str(uuid.uuid4())
+    config = {
+        **replay,
+        "execution_kind": "agent",
+        "_rerun_of": original.id,
+        "execution_provenance": new_execution_provenance(
+            run_id=new_run_id,
+            session_id=original.session_id,
+            origin="agent",
+            execution_provider_required=True,
+            rerun_of=original.id,
+        ),
+    }
+    try:
+        new_run = crud.create_run(
+            db,
+            id=new_run_id,
+            session_id=original.session_id,
+            requested_by=current_user.id,
+            status="queued",
+            idempotency_key=key,
+            task_id=new_run_id,
+            config_json=config,
+        )
+    except IntegrityError:
+        db.rollback()
+        existing = crud.get_run_by_idempotency_key(db, str(current_user.id), key)
+        existing_config = existing.config_json if existing is not None and isinstance(existing.config_json, dict) else {}
+        if existing is not None and existing_config.get("_rerun_of") == original.id:
+            return RerunAcceptedResponse(
+                run_id=existing.id,
+                status=existing.status,
+                status_url=f"/api/runs/{existing.id}",
+            )
+        raise HTTPException(status_code=409, detail="Duplicate rerun request") from None
+
+    try:
+        emit_event(
+            db,
+            new_run.id,
+            "run.created",
+            step="created",
+            progress=0,
+            message="Analysis run created.",
+            payload={"mode": replay["mode"]},
+        )
+        emit_event(
+            db,
+            new_run.id,
+            "run.queued",
+            step="queued",
+            progress=0,
+            message="Analysis run queued.",
+            payload={"mode": replay["mode"]},
+        )
+        run_agent_task.apply_async(
+            args=[
+                new_run.id,
+                new_run.session_id,
+                replay["message"],
+                replay["mode"],
+                replay["analysis_options"],
+                replay["report_mode"],
+            ],
+            task_id=new_run.id,
+        )
+    except Exception:
+        logger.exception("Analysis rerun could not be queued (run_id=%s)", new_run.id)
+        raise HTTPException(
+            status_code=503,
+            detail="The rerun remains queued and can be safely dispatched again.",
+        ) from None
+
+    return RerunAcceptedResponse(
+        run_id=new_run.id,
+        status_url=f"/api/runs/{new_run.id}",
+    )
 
 
 @router.post("/{run_id}/retry")
@@ -122,7 +621,31 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
     if session is None or str(session.user_id) != str(current_user.id):
         raise HTTPException(status_code=404, detail="Run not found")
 
-    if config.get("legacy_analysis") is True:
+    if config.get("execution_kind") == "standard_automl":
+        canonical_config = config.get("execution_configuration")
+        if not isinstance(canonical_config, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="The queued Standard AutoML run does not contain a valid execution configuration.",
+            )
+        try:
+            validated_configuration = ExecutionConfiguration.model_validate(canonical_config)
+        except ValueError:
+            raise HTTPException(
+                status_code=409,
+                detail="The queued Standard AutoML execution configuration is invalid.",
+            ) from None
+        if (
+            validated_configuration.session_id != str(run.session_id)
+            or validated_configuration.report_mode != "standard"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The queued Standard AutoML execution configuration does not match its run.",
+            )
+        task = run_standard_automl_task
+        task_args = [run.id]
+    elif config.get("legacy_analysis") is True:
         if session.source_type not in {"upload", "url"} or not session.source_path:
             raise HTTPException(status_code=409, detail="The queued analysis source is unavailable.")
         task = analyze_dataset
@@ -137,7 +660,10 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
                 detail="The queued run does not contain a complete retry request.",
             )
         task = run_agent_task
-        task_args = [run.id, run.session_id, message, mode, options]
+        task_args = [
+            run.id, run.session_id, message, mode, options,
+            config.get("report_mode", "standard"),
+        ]
 
     try:
         lease_status = inspect_execution_lease(run.id, task_id)
@@ -208,7 +734,10 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
             run_updates={"task_id": task_id},
         )
         run_agent_task.apply_async(
-            args=[run_id, session_id, "Execute the approved analysis plan.", mode, options],
+            args=[
+                run_id, session_id, "Execute the approved analysis plan.", mode, options,
+                config.get("report_mode", "standard"),
+            ],
             task_id=task_id,
         )
     except Exception:
@@ -275,7 +804,7 @@ def get_run_event_history(
         raise HTTPException(status_code=400, detail="Invalid event cursor") from None
     has_more = len(rows) > limit
     rows = rows[:limit]
-    items = [RunEventRead.model_validate(row).model_dump(mode="json") for row in rows]
+    items = [to_public_run_event(row).model_dump(mode="json") for row in rows]
     return {
         "items": items,
         "next_cursor": items[-1]["id"] if has_more and items else None,
@@ -298,18 +827,15 @@ def _read_stream_batch(run_id: str, cursor: str | None) -> tuple[list[dict[str, 
             after_event_id=cursor,
             limit=_EVENT_PAGE_SIZE,
         )
-        serialized = [
-            {
-                "id": str(event.id),
-                "event": event.event_type,
-                "data": json.dumps(
-                    RunEventRead.model_validate(event).model_dump(mode="json"),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            }
-            for event in events
-        ]
+        serialized = []
+        for event in events:
+            public_event = to_public_run_event(event)
+            public_data = public_event.model_dump(mode="json")
+            serialized.append({
+                "id": public_data["id"],
+                "event": public_event.event_type,
+                "data": json.dumps(public_data, ensure_ascii=False, separators=(",", ":")),
+            })
         return serialized, run.status
     finally:
         db.close()

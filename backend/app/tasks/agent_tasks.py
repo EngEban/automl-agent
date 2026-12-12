@@ -8,11 +8,12 @@ from celery.exceptions import Retry
 
 from app.agents.pipeline_agent.agent import run_agent
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
-from app.db.crud import get_run, get_session
+from app.db.crud import create_message, get_run, get_session, update_run
 from app.db.session import SessionLocal
+from app.services.agent_response import build_agent_user_response
 from app.services.provider_runtime import ProviderRuntimeError, resolve_assigned_provider
 from app.services.run_lease import RunExecutionLease
-from app.services.run_service import claim_run, emit_event
+from app.services.run_service import claim_run, emit_event, record_provider_attribution
 from app.worker.worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ def run_agent_task(
     user_message: str,
     mode: str = "simple",
     analysis_options: dict | None = None,
+    report_mode: str = "standard",
 ):
     """Run one queued AnalysisRun; duplicate Celery deliveries do no work."""
     db = SessionLocal()
@@ -49,6 +51,8 @@ def run_agent_task(
     owner_id: str | None = None
     failure_event_emitted = False
     execution_claimed = False
+    user_message_persisted = False
+    agent_result: dict = {}
     lease: RunExecutionLease | None = None
 
     try:
@@ -118,6 +122,22 @@ def run_agent_task(
         session.status = "running"
         db.commit()
 
+        create_message(db, session_id=session_id, role="user", content=user_message)
+        user_message_persisted = True
+
+        provider = resolve_assigned_provider(
+            db,
+            session_id=session_id,
+            expected_user_id=owner_id,
+            agent_role="pipeline_agent",
+            run_id=run_id,
+        )
+        record_provider_attribution(
+            db,
+            run_id,
+            provider.attribution(execution_attempt_id=attempt_id),
+        )
+
         result = asyncio.run(
             run_agent(
                 session_id,
@@ -126,14 +146,10 @@ def run_agent_task(
                 run_id=run_id,
                 mode=mode,
                 analysis_options=analysis_options,
+                report_mode=report_mode,
                 user_id=owner_id,
-                provider=resolve_assigned_provider(
-                    db,
-                    session_id=session_id,
-                    expected_user_id=owner_id,
-                    agent_role="pipeline_agent",
-                    run_id=run_id,
-                ),
+                provider=provider,
+                user_message_persisted=True,
             )
         )
         if not lease.renew_once():
@@ -141,17 +157,52 @@ def run_agent_task(
 
         if not isinstance(result, dict):
             raise AgentExecutionFailed("The Pipeline Agent returned an invalid result.")
+        agent_result = result
 
         current_run = get_run(db, run_id)
+        tool_results = result.get("tool_results", [])
+        if not isinstance(tool_results, list):
+            tool_results = []
+        response_tool_results = [item for item in tool_results if isinstance(item, dict)]
+        if result.get("report_status") is not None and not any(
+            item.get("name") in {"generate_report", "propose_plan", "rerun_pipeline"}
+            for item in response_tool_results
+        ):
+            report_status = result.get("report_status")
+            report_registered = result.get("artifact_registered") is True
+            response_tool_results.append({
+                "name": "generate_report",
+                "attempted": True,
+                "success": report_status in {"success", "html_only"} and report_registered,
+                "result": {
+                    "status": report_status,
+                    "artifact_registered": report_registered,
+                },
+            })
+
+        agent_status = result.get("status")
+        if current_run is not None and current_run.status == "awaiting_approval":
+            response_status = "awaiting_approval"
+        else:
+            response_status = agent_status if isinstance(agent_status, str) else "failed"
+        user_response = build_agent_user_response(
+            run_status=response_status,
+            tool_results=response_tool_results,
+            session_id=session_id,
+            run_id=run_id,
+            failure_code=result.get("error_code"),
+            natural_language=result.get("content"),
+        )
+        if user_response.outcome == "partial" and agent_status in {"completed", "failed", "incomplete"}:
+            agent_status = "partial_success"
+        crud_response = user_response.model_dump(mode="json")
+        update_run(db, run_id, user_response_json=crud_response)
+
         if current_run is not None and current_run.status == "awaiting_approval":
             session = get_session(db, session_id)
             if session is not None and str(session.user_id) == owner_id:
                 session.status = "waiting"
                 db.commit()
-
-            tool_results = result.get("tool_results", [])
-            if not isinstance(tool_results, list):
-                tool_results = []
 
             plan_id = next(
                 (
@@ -165,11 +216,11 @@ def run_agent_task(
             )
             return {
                 "status": "awaiting_approval",
-                "content": result.get("content", ""),
+                "content": user_response.summary,
+                "user_response": crud_response,
                 "plan_id": plan_id,
             }
 
-        agent_status = result.get("status")
         allowed_statuses = {
             "completed",
             "partial_success",
@@ -192,10 +243,7 @@ def run_agent_task(
                 "run.failed",
                 step="agent",
                 progress=progress,
-                message=(
-                    "The Agent could not complete this request. "
-                    "Confirmed results remain available."
-                ),
+                message=user_response.summary,
                 payload={
                     "error_code": "agent_incomplete",
                     "agent_status": agent_status,
@@ -251,7 +299,8 @@ def run_agent_task(
         return {
             "status": agent_status,
             "analysis_status": result.get("analysis_status", "not_run"),
-            "content": result.get("content", ""),
+            "content": user_response.summary,
+            "user_response": crud_response,
             "tool_results": result.get("tool_results", []),
         }
 
@@ -295,15 +344,33 @@ def run_agent_task(
 
                 if run_is_owned and not failure_event_emitted:
                     if run.status not in TERMINAL_RUN_STATUSES:
-                        message = (
-                            str(exc)
-                            if isinstance(exc, ProviderRuntimeError)
-                            else "The Agent task failed. Check server logs for details."
+                        failure_response = build_agent_user_response(
+                            run_status="failed",
+                            tool_results=[
+                                item for item in agent_result.get("tool_results", [])
+                                if isinstance(item, dict)
+                            ] if isinstance(agent_result.get("tool_results"), list) else [],
+                            session_id=session_id,
+                            run_id=run_id,
+                            failure_code=(
+                                exc.code
+                                if isinstance(exc, ProviderRuntimeError)
+                                else "agent_task_failed"
+                            ),
+                            natural_language=agent_result.get("content"),
                         )
+                        message = failure_response.summary
+                        event_type = (
+                            "run.partially_completed"
+                            if failure_response.outcome == "partial"
+                            else "run.failed"
+                        )
+                        run.user_response_json = failure_response.model_dump(mode="json")
+                        db.commit()
                         emit_event(
                             db,
                             run_id,
-                            "run.failed",
+                            event_type,
                             step="error",
                             progress=int(run.progress_percent or 0),
                             message=message,
@@ -315,6 +382,13 @@ def run_agent_task(
                                 )
                             },
                         )
+                        if user_message_persisted:
+                            create_message(
+                                db,
+                                session_id=session_id,
+                                role="assistant",
+                                content=failure_response.summary,
+                            )
 
                 # Reload after emit_event because it may have changed run.status.
                 if session_is_owned:

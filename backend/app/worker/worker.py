@@ -12,6 +12,7 @@ celery_app = Celery(
     include=[
         "app.tasks.analyze",
         "app.tasks.agent_tasks",
+        "app.tasks.standard_tasks",
     ],
 )
 

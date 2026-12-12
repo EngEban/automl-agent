@@ -32,6 +32,7 @@ from app.db.crud import create_message, get_run, get_session
 from app.db.session import SessionLocal
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.provider_runtime import RuntimeProvider
+from app.services.agent_response import build_agent_user_response
 
 logger = logging.getLogger(__name__)
 execute_tool = executor.execute_tool
@@ -51,14 +52,22 @@ def _execute_tool_in_fresh_session(
     *,
     run_id: str | None,
     user_id: str | None,
+    report_mode: str = "standard",
 ) -> dict[str, Any]:
     """Keep SQLAlchemy sessions thread-confined for synchronous tool calls."""
     tool_db = SessionLocal()
     try:
         if run_id is None and user_id is None:
-            return execute_tool(session_id, tool_name, arguments, tool_db)
+            if report_mode == "standard":
+                return execute_tool(session_id, tool_name, arguments, tool_db)
+            return execute_tool(
+                session_id, tool_name, arguments, tool_db, report_mode=report_mode
+            )
+        context = {"run_id": run_id, "user_id": user_id}
+        if report_mode != "standard":
+            context["report_mode"] = report_mode
         return execute_tool(
-            session_id, tool_name, arguments, tool_db, run_id=run_id, user_id=user_id
+            session_id, tool_name, arguments, tool_db, **context
         )
     finally:
         tool_db.close()
@@ -252,8 +261,10 @@ async def run_agent(
     run_id: str | None = None,
     mode: str = "simple",
     analysis_options: dict[str, Any] | None = None,
+    report_mode: str = "standard",
     user_id: str | None = None,
     provider: RuntimeProvider | None = None,
+    user_message_persisted: bool = False,
 ) -> dict[str, Any]:
     """Run one bounded turn while keeping run and owner context server controlled."""
     options = _validate_mode_options(mode, analysis_options)
@@ -276,7 +287,8 @@ async def run_agent(
         if session is None or str(session.user_id) != str(trusted_user_id):
             raise PermissionError("The session is not available to the authenticated user.")
 
-    create_message(db, session_id=session_id, role="user", content=user_message)
+    if not user_message_persisted:
+        create_message(db, session_id=session_id, role="user", content=user_message)
     history = load_history(db, session_id)
     target = getattr(session, "target_column", None) if session is not None else None
     if run_id:
@@ -328,13 +340,13 @@ async def run_agent(
     tool_call_count = 0
     terminal_status = "completed"
     cancellation_observed = False
+    failure_code: str | None = None
 
     for iteration in range(1, settings.AGENT_MAX_ITERATIONS + 1):
         iterations = iteration
         if is_cancellation_requested(run_id):
             terminal_status = "cancelled"
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
             break
         if run_id:
             emit_event(
@@ -359,6 +371,7 @@ async def run_agent(
             ValueError,
             asyncio.TimeoutError,
         ) as exc:
+            failure_code = getattr(exc, "code", None)
             logger.warning(
                 "Pipeline Agent response failed (run_id=%s error_type=%s)",
                 run_id,
@@ -374,20 +387,25 @@ async def run_agent(
             else:
                 terminal_status = "failed"
                 final_content = str(exc)
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
             break
 
         if is_cancellation_requested(run_id):
             terminal_status = "cancelled"
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
             break
 
         content = model_message.get("content") or ""
         tool_calls = model_message.get("tool_calls") or []
         if not tool_calls:
-            final_content = content.strip() or "I could not produce a response. Please rephrase your request."
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
+            if plan.requires_expensive_execution and not any(
+                item.get("success") is True and item.get("name") in _EXPENSIVE_TOOLS
+                for item in completed
+            ):
+                terminal_status = "incomplete"
+                failure_code = "operation_not_confirmed"
+                final_content = "The analysis did not start because no requested work was confirmed. Try again or adjust the request."
+            else:
+                final_content = content.strip() or "I could not produce a response. Please rephrase your request."
             break
 
         all_tool_calls.extend(tool_calls)
@@ -500,6 +518,7 @@ async def run_agent(
                             arguments,
                             run_id=run_id,
                             user_id=trusted_user_id,
+                            report_mode=report_mode,
                         )
                     )
                     result = await asyncio.wait_for(
@@ -605,7 +624,6 @@ async def run_agent(
         if cancellation_observed:
             terminal_status = "cancelled"
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
             break
 
         if turn_failed:
@@ -630,7 +648,6 @@ async def run_agent(
             else:
                 terminal_status = "partial_success" if any(item.get("success") for item in completed) else "failed"
                 final_content = _safe_failure(failed_name, failed_result, completed[:-1])
-            create_message(db, session_id=session_id, role="assistant", content=final_content)
             break
         else:
             messages.append({
@@ -644,7 +661,31 @@ async def run_agent(
             "Confirmed earlier tool results were preserved: "
             + _confirmed_result_summary(completed)
         )
-        create_message(db, session_id=session_id, role="assistant", content=final_content)
+
+    if run_id:
+        latest_run = get_run(db, run_id)
+        if latest_run is not None and getattr(latest_run, "status", None) == "awaiting_approval":
+            terminal_status = "awaiting_approval"
+    user_response = build_agent_user_response(
+        run_status=terminal_status,
+        tool_results=completed,
+        session_id=session_id,
+        run_id=run_id or "",
+        failure_code=failure_code,
+        natural_language=final_content,
+    )
+    if user_response.outcome == "partial" and terminal_status == "completed":
+        terminal_status = "partial_success"
+        user_response = build_agent_user_response(
+            run_status=terminal_status,
+            tool_results=completed,
+            session_id=session_id,
+            run_id=run_id or "",
+            failure_code=failure_code,
+            natural_language=final_content,
+        )
+    final_content = user_response.summary
+    create_message(db, session_id=session_id, role="assistant", content=final_content)
 
     if run_id:
         emit_event(
@@ -677,6 +718,7 @@ async def run_agent(
             else "not_run"
         ),
         "content": final_content,
+        "user_response": user_response.model_dump(mode="json"),
         "tool_calls": all_tool_calls,
         "tool_results": completed,
         "iterations": iterations,

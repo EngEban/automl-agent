@@ -1,6 +1,7 @@
 """Transactional run lifecycle and append-only progress events."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ from app.core.run_lifecycle import (
 )
 from app.db.models import AnalysisRun, RunEvent, Session as SessionModel
 from app.db.session import SessionLocal
+from app.services.agent_response import build_cancelled_agent_user_response
 from app.services.run_lease import inspect_execution_lease
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,15 @@ _SENSITIVE_KEYS = re.compile(
 )
 _MAX_EVENT_BYTES = 16_384
 RUN_TASK_RECOVERY_MIN_AGE_SECONDS = 30
+
+
+def provider_attributions_from_config(config_json: Any) -> list[dict[str, Any]]:
+    if not isinstance(config_json, dict):
+        return []
+    attributions = config_json.get("_provider_attributions")
+    if not isinstance(attributions, list):
+        return []
+    return [item for item in attributions if isinstance(item, dict)]
 
 
 def _clean_value(value: Any, *, depth: int = 0) -> Any:
@@ -263,6 +274,98 @@ def claim_run(
         raise
 
 
+def record_provider_attribution(
+    db: DBSession,
+    run_id: str,
+    attribution: dict[str, Any],
+) -> None:
+    """Append one safe provider snapshot for a claimed execution attempt."""
+    try:
+        run = _lock_run(db, run_id)
+        if run is None:
+            raise ValueError("Analysis run not found while recording provider attribution.")
+        config = copy.deepcopy(run.config_json or {})
+        attributions = config.get("_provider_attributions", [])
+        if not isinstance(attributions, list):
+            raise ValueError("Analysis run provider attribution metadata is invalid.")
+        attempt_id = attribution.get("execution_attempt_id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("Provider attribution requires an execution attempt ID.")
+        if any(
+            isinstance(item, dict)
+            and item.get("execution_attempt_id") == attempt_id
+            for item in attributions
+        ):
+            db.rollback()
+            return
+        attributions.append(dict(attribution))
+        config["_provider_attributions"] = attributions
+        run.config_json = config
+        db.commit()
+        db.refresh(run)
+    except Exception:
+        db.rollback()
+        raise
+
+
+def append_execution_configuration_snapshot(
+    db: DBSession,
+    run_id: str,
+    *,
+    expected_owner_id: str,
+    expected_session_id: str,
+    snapshot: dict[str, Any],
+    provenance_if_missing: dict[str, Any] | None = None,
+) -> None:
+    """Append one immutable effective configuration to an Agent run snapshot."""
+    try:
+        run = _lock_run(db, run_id)
+        if (
+            run is None
+            or str(run.requested_by) != str(expected_owner_id)
+            or str(run.session_id) != str(expected_session_id)
+        ):
+            raise ValueError("Execution provenance run ownership is invalid.")
+
+        # JSON columns do not track nested mutations. A deep copy ensures this
+        # append is a new top-level value and is persisted by the ORM.
+        config = copy.deepcopy(run.config_json or {})
+        provenance = config.get("execution_provenance")
+        if not isinstance(provenance, dict):
+            if not isinstance(provenance_if_missing, dict):
+                raise ValueError("Execution provenance has not been initialized.")
+            provenance = dict(provenance_if_missing)
+        if (
+            provenance.get("origin") != "agent"
+            or str(provenance.get("run_id")) != str(run.id)
+            or str(provenance.get("session_id")) != str(run.session_id)
+        ):
+            raise ValueError("Only an owned Agent execution can append this snapshot.")
+
+        snapshots = provenance.get("effective_configurations", [])
+        if not isinstance(snapshots, list):
+            raise ValueError("Execution provenance snapshots are invalid.")
+        execution_id = snapshot.get("execution_id")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise ValueError("An effective configuration requires an execution ID.")
+        for existing in snapshots:
+            if isinstance(existing, dict) and existing.get("execution_id") == execution_id:
+                if existing != snapshot:
+                    raise ValueError("An immutable execution snapshot cannot be replaced.")
+                db.rollback()
+                return
+
+        snapshots.append(dict(snapshot))
+        provenance["effective_configurations"] = snapshots
+        config["execution_provenance"] = provenance
+        run.config_json = config
+        db.commit()
+        db.refresh(run)
+    except Exception:
+        db.rollback()
+        raise
+
+
 def schedule_run_retry(
     db: DBSession,
     run_id: str,
@@ -360,6 +463,11 @@ def request_cancellation(
             return None, False
         if run.status in {"succeeded", "partially_completed", "failed", "cancelled", "cancelling"}:
             return run, False
+        prior_response = (
+            run.user_response_json
+            if run.status in {"awaiting_input", "awaiting_approval"}
+            else None
+        )
         if run.status in {"queued", "awaiting_input", "awaiting_approval"}:
             event_type = "run.cancelled"
             message = "Run cancelled before another operation started."
@@ -375,6 +483,12 @@ def request_cancellation(
             message=message,
             payload={"requested": True},
         )
+        if event_type == "run.cancelled":
+            run.user_response_json = build_cancelled_agent_user_response(
+                previous_response=prior_response,
+                session_id=str(run.session_id),
+                run_id=str(run.id),
+            ).model_dump(mode="json")
         if run.status == "cancelled":
             session = db.scalars(
                 select(SessionModel)

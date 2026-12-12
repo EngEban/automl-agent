@@ -17,7 +17,6 @@ import {
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { SelectField } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { ProtectedRoute } from "@/features/auth/protected-route";
 import { useAuth } from "@/features/auth/auth-provider";
@@ -27,12 +26,22 @@ import {
   getAgentRun,
   getAgentSession,
   listAgentMessages,
-  listAgentSessionRecommendations,
   listAgentSessions,
+  requestStandardExecutionPlan,
   sendAgentMessage,
+  startStandardRun,
 } from "@/features/agent-workspace/agent-api";
 import { AgentMessageList } from "@/features/agent-workspace/agent-message-list";
 import { AnalysisStudioSettings } from "@/features/agent-workspace/analysis-studio-settings";
+import {
+  approveAIExecutionPlan,
+  executionPlanErrorMessage,
+  requestAIExecutionPlan,
+} from "@/features/agent-workspace/execution-planning-workflow";
+import {
+  standardRunErrorMessage,
+  submitStandardAutoML,
+} from "@/features/agent-workspace/standard-run-workflow";
 import {
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
@@ -56,9 +65,18 @@ import {
 } from "@/features/agent-workspace/workspace-state";
 import type { WorkspaceStateSnapshot } from "@/features/agent-workspace/workspace-state";
 import { GENERATE_REPORT_PROMPT } from "@/features/reports/report-state";
+import { DatasetPicker } from "@/features/datasets/dataset-picker";
+import { listProviderAssignments } from "@/features/settings/ai-providers/api";
+import type { ProviderAssignment } from "@/features/settings/ai-providers/types";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import { messageHistoryFailure } from "@/lib/api/cancellation-state";
-import type { AgentMessageRead, ModelSelection, SessionDetails, SessionListItem } from "@/types/api";
+import type {
+  AgentMessageRead,
+  ExecutionPlanResponse,
+  ModelSelection,
+  SessionDetails,
+  SessionListItem,
+} from "@/types/api";
 
 type LoadState = "loading" | "ready" | "error";
 const SESSION_PAGE_SIZE = 50;
@@ -88,26 +106,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat" | "run"): string {
+function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat" | "standard" | "planning" | "run"): string {
   if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) {
-    return area === "chat"
-      ? "We could not confirm whether the request was accepted. Check this conversation before trying again."
+    return area === "chat" || area === "standard"
+      ? "We could not confirm whether the run was accepted. Check run activity before trying again."
       : "The request took too long. Check your connection and try again.";
   }
   if (error instanceof ApiError) {
     if (error.status === 404) return area === "run"
       ? "This run is no longer available. Refresh the conversation to review saved messages."
       : "This dataset session is unavailable. Choose another session or import a dataset.";
-    if (error.status === 422) return area === "chat"
-      ? "The message or selected analysis options were not accepted. Review them and try again."
-      : "The request was not accepted. Please try again.";
+    if (error.status === 422) {
+      if (area === "chat") return "The message or selected analysis options were not accepted. Review them and try again.";
+      if (area === "planning" && isRecord(error.body)) {
+        return executionPlanErrorMessage(error.body.detail)
+          ?? "The AI proposal was not accepted. Revise the request and try again.";
+      }
+      if (area === "standard" && isRecord(error.body)) {
+        return standardRunErrorMessage(error.body.detail)
+          ?? "The execution settings were not accepted. Review them and try again.";
+      }
+      return "The request was not accepted. Please try again.";
+    }
+    if (area === "standard" && isRecord(error.body)) {
+      const detail = standardRunErrorMessage(error.body.detail);
+      if (detail) return detail;
+    }
+    if (area === "planning" && isRecord(error.body)) {
+      const detail = executionPlanErrorMessage(error.body.detail);
+      if (detail) return detail;
+    }
     if (error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
   }
   if (error instanceof ApiNetworkError) return error.message;
   if (area === "messages") return "Conversation history could not be loaded.";
   if (area === "run") return "Run status could not be refreshed.";
   if (area === "chat") return "Your request could not be sent. Please try again.";
+  if (area === "standard") return "The Standard AutoML request could not be completed. Please try again.";
+  if (area === "planning") return "An AI execution plan could not be generated. Manual Standard AutoML is still available.";
   return "Your dataset sessions could not be loaded. Please try again.";
 }
 
@@ -152,11 +189,6 @@ function AgentWorkspacePageContent() {
   const { accessToken, user, logout } = useAuth();
   const router = useRouter();
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
-  const [recommendations, setRecommendations] = useState<{
-    ownerId: string;
-    sessions: SessionListItem[];
-    error: string;
-  }>({ ownerId: "", sessions: [], error: "" });
   const [sessionsState, setSessionsState] = useState<LoadState>("loading");
   const [sessionsReload, setSessionsReload] = useState(0);
   const [sessionsError, setSessionsError] = useState("");
@@ -185,8 +217,12 @@ function AgentWorkspacePageContent() {
   const [tuningEnabled, setTuningEnabled] = useState<boolean | null>(null);
   const [tuningTrials, setTuningTrials] = useState("10");
   const [preprocessing, setPreprocessing] = useState<PreprocessingDraft>(DEFAULT_PREPROCESSING);
+  const [planningRequest, setPlanningRequest] = useState("");
+  const [planningError, setPlanningError] = useState("");
+  const [executionPlan, setExecutionPlan] = useState<ExecutionPlanResponse | null>(null);
   const [draft, setDraft] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isPlanning, setIsPlanning] = useState(false);
   const [requestError, setRequestError] = useState("");
   const [preprocessingError, setPreprocessingError] = useState("");
   const [requestNotice, setRequestNotice] = useState("");
@@ -195,6 +231,8 @@ function AgentWorkspacePageContent() {
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [workspaceStateOwner, setWorkspaceStateOwner] = useState("");
   const [workspacePersistenceError, setWorkspacePersistenceError] = useState("");
+  const [pipelineAssignment, setPipelineAssignment] = useState<ProviderAssignment | null>(null);
+  const [pipelineAssignmentState, setPipelineAssignmentState] = useState<LoadState>("loading");
   const messageEndRef = useRef<HTMLDivElement>(null);
   const selectedSessionRef = useRef("");
   const workspaceOwnerRef = useRef("");
@@ -210,6 +248,23 @@ function AgentWorkspacePageContent() {
     onUnauthorized: logout,
   });
   const startRun = runMonitor.startRun;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!accessToken) return () => controller.abort();
+    listProviderAssignments(accessToken, controller.signal)
+      .then((assignments) => {
+        setPipelineAssignment(assignments.find((item) => item.agent_role === "pipeline_agent") ?? null);
+        setPipelineAssignmentState("ready");
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || isApiCancelled(error)) return;
+        setPipelineAssignment(null);
+        setPipelineAssignmentState("error");
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      });
+    return () => controller.abort();
+  }, [accessToken, logout]);
 
   const refreshMessages = useCallback(async (sessionId: string) => {
     if (!accessToken) return;
@@ -254,6 +309,9 @@ function AgentWorkspacePageContent() {
     setDraft("");
     setTargetColumn("");
     setTaskType("");
+    setPlanningRequest("");
+    setPlanningError("");
+    setExecutionPlan(null);
     setFeatureSelectionEnabled(false);
     setFeatureSelectionMethod("mutual_information");
     setFeatureSelectionTopK("20");
@@ -348,23 +406,6 @@ function AgentWorkspacePageContent() {
     workspaceOwnerRef.current = ownerId;
     let active = true;
     const controller = new AbortController();
-    listAgentSessionRecommendations(accessToken, controller.signal)
-      .then((recommendations) => {
-        if (!active || controller.signal.aborted) return;
-        setRecommendations({ ownerId, sessions: recommendations, error: "" });
-      })
-      .catch((error: unknown) => {
-        if (!active || controller.signal.aborted || isApiCancelled(error)) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          logout();
-          return;
-        }
-        setRecommendations({
-          ownerId,
-          sessions: [],
-          error: "Dataset recommendations are unavailable; all sessions remain selectable.",
-        });
-      });
     listAgentSessions(accessToken, SESSION_PAGE_SIZE, 0, controller.signal)
       .then(async (result) => {
         if (!active || controller.signal.aborted) return;
@@ -611,6 +652,10 @@ function AgentWorkspacePageContent() {
 
   async function submitAnalysis(content: string) {
     const message = content.trim();
+    if (session?.archived_at) {
+      setRequestError("This dataset is archived. Restore it from Datasets before starting a new analysis.");
+      return;
+    }
     if (!message || !session || !accessToken || messagesState !== "ready" || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
 
     const featureSelection: FeatureSelectionDraft = {
@@ -685,6 +730,163 @@ function AgentWorkspacePageContent() {
     }
   }
 
+  async function submitStandard() {
+    if (session?.archived_at) {
+      setRequestError("This dataset is archived. Restore it from Datasets before starting a new analysis.");
+      return;
+    }
+    if (!session || !accessToken || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+
+    const featureSelection: FeatureSelectionDraft = {
+      enabled: featureSelectionEnabled,
+      method: featureSelectionMethod,
+      topK: featureSelectionTopK,
+      minimum: featureSelectionMinimum,
+      threshold: featureSelectionThreshold,
+      trees: featureSelectionTrees,
+    };
+    const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
+    if (featureSelectionError) {
+      setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
+      return;
+    }
+    const trainingControls: TrainingControlsDraft = {
+      modelSelection,
+      cvFolds,
+      cvScoring,
+      tuningEnabled,
+      tuningTrials,
+    };
+    const nextPreprocessingError = validatePreprocessingDraft(preprocessing);
+    if (nextPreprocessingError) {
+      setPreprocessingError(nextPreprocessingError);
+      setRequestError(`Review the preprocessing settings: ${nextPreprocessingError}`);
+      return;
+    }
+    setPreprocessingError("");
+    const trainingControlsError = validateTrainingControlsDraft(trainingControls);
+    if (trainingControlsError) {
+      setRequestError(`Review the training controls: ${trainingControlsError}`);
+      return;
+    }
+
+    const selectedOptions = buildAdvancedAnalysisOptions({
+      targetColumn,
+      taskType,
+      featureSelection,
+      trainingControls,
+      preprocessing,
+    });
+    sendLock.current = true;
+    setIsSubmitting(true);
+    setRequestError("");
+    setRequestNotice("");
+    try {
+      await submitStandardAutoML(
+        session.id,
+        selectedOptions,
+        (request) => startStandardRun(accessToken, request),
+        runMonitor.startRun,
+      );
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setRequestError("");
+        return;
+      }
+      const existingRunId = conflictRunId(error);
+      if (existingRunId) {
+        runMonitor.startRun(existingRunId, session.id);
+        setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
+      } else {
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        setRequestError(safeErrorMessage(error, "standard"));
+      }
+    } finally {
+      sendLock.current = false;
+      setIsSubmitting(false);
+    }
+  }
+
+  async function generateExecutionPlan() {
+    if (session?.archived_at) {
+      setPlanningError("This dataset is archived. Restore it from Datasets before requesting a plan.");
+      return;
+    }
+    const requestText = planningRequest.trim();
+    if (!session || !accessToken || !requestText || isPlanning || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+
+    sendLock.current = true;
+    setIsPlanning(true);
+    setPlanningError("");
+    setExecutionPlan(null);
+    try {
+      const plan = await requestAIExecutionPlan(
+        session.id,
+        requestText,
+        (request) => requestStandardExecutionPlan(accessToken, request),
+      );
+      if (selectedSessionRef.current === session.id) setExecutionPlan(plan);
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setPlanningError("");
+        return;
+      }
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      setPlanningError(safeErrorMessage(error, "planning"));
+    } finally {
+      sendLock.current = false;
+      setIsPlanning(false);
+    }
+  }
+
+  async function approveExecutionPlan() {
+    if (session?.archived_at) {
+      setRequestError("This dataset is archived. Restore it from Datasets before starting a new analysis.");
+      return;
+    }
+    const plan = executionPlan;
+    if (
+      !session
+      || !accessToken
+      || !plan
+      || plan.validated_configuration.session_id !== session.id
+      || isPlanning
+      || isSubmitting
+      || sendLock.current
+      || runMonitor.blocksSubmission
+    ) return;
+
+    sendLock.current = true;
+    setIsSubmitting(true);
+    setRequestError("");
+    setRequestNotice("");
+    try {
+      await approveAIExecutionPlan(
+        session.id,
+        plan,
+        (request) => startStandardRun(accessToken, request),
+        runMonitor.startRun,
+      );
+      setRequestNotice("The approved AI plan was submitted through Standard AutoML.");
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setRequestError("");
+        return;
+      }
+      const existingRunId = conflictRunId(error);
+      if (existingRunId) {
+        runMonitor.startRun(existingRunId, session.id);
+        setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
+      } else {
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        setRequestError(safeErrorMessage(error, "standard"));
+      }
+    } finally {
+      sendLock.current = false;
+      setIsSubmitting(false);
+    }
+  }
+
   async function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await submitAnalysis(draft);
@@ -716,21 +918,6 @@ function AgentWorkspacePageContent() {
   }
 
   const columns = metadataColumns(session);
-  const currentRecommendations = recommendations.ownerId === user?.id ? recommendations : null;
-  const recommendedSessions = currentRecommendations?.sessions ?? [];
-  const recommendedSessionIds = new Set(recommendedSessions.map((item) => item.id));
-  const selectedSessionOptions = [
-    { label: "Choose a dataset session", value: "" },
-    ...(selectedSessionId
-      && !sessions.some((item) => item.id === selectedSessionId)
-      && !recommendedSessionIds.has(selectedSessionId)
-      ? [{ label: "Selected session", value: selectedSessionId }]
-      : []),
-    ...recommendedSessions.map((item) => ({ label: `Suggested · ${item.name}`, value: item.id })),
-    ...sessions
-      .filter((item) => !recommendedSessionIds.has(item.id))
-      .map((item) => ({ label: item.name, value: item.id })),
-  ];
   const isRunActive = runMonitor.blocksSubmission;
 
   return (
@@ -746,30 +933,35 @@ function AgentWorkspacePageContent() {
       >
         <div className="agent-workspace">
           {sessionsError && <Alert tone="error" title="Sessions unavailable">{sessionsError}</Alert>}
-          {currentRecommendations?.error && <Alert tone="info" title="Recommendations unavailable">{currentRecommendations.error}</Alert>}
           {sessionsMoreError && <Alert tone="warning" title="Older sessions unavailable">{sessionsMoreError} You can retry loading them below.</Alert>}
           {workspacePersistenceError && <Alert tone="warning" title="Workspace draft not saved">{workspacePersistenceError}</Alert>}
           <div className="agent-session-toolbar">
             <div className="agent-session-picker">
-              <SelectField
-                label="Dataset session"
-                hint="Sessions with the most prior Pipeline runs appear first. Conversation and saved history belong to the selected session."
+              <DatasetPicker
+                accessToken={accessToken ?? ""}
                 value={selectedSessionId}
-                options={selectedSessionOptions}
-                disabled={sessionsState === "loading" || isSubmitting}
-                onChange={(event) => { void selectSession(event.currentTarget.value); }}
+                selectedSession={session}
+                disabled={!accessToken || isSubmitting}
+                onChange={(selected) => { void selectSession(selected.id); }}
+                hint="Recent suggestions are based on explicit dataset use. Conversation and saved history belong to the selected session."
               />
             </div>
             <div className="agent-session-actions">
               <Button type="button" variant="outline" leadingIcon={<Plus size={14} />} onClick={startNewWorkspace}>New Workspace</Button>
               {sessionsState === "error" && <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={retrySessions}>Retry sessions</Button>}
               {sessionsHasMore && <Button type="button" variant="ghost" loading={sessionsLoadingMore} disabled={sessionsLoadingMore} onClick={() => { void loadMoreSessions(); }}>{sessionsMoreError ? "Retry older sessions" : "Load older sessions"}</Button>}
-              {selectedSessionId && <Link className="button button-outline" href={`/workspace/reports?session_id=${encodeURIComponent(selectedSessionId)}${runMonitor.run?.session_id === selectedSessionId ? `&run_id=${encodeURIComponent(runMonitor.run.id)}` : ""}`}>Session Reports</Link>}
+              {selectedSessionId && <Link className="button button-outline" href={`/workspace/results?session_id=${encodeURIComponent(selectedSessionId)}${runMonitor.run?.session_id === selectedSessionId ? `&run_id=${encodeURIComponent(runMonitor.run.id)}` : ""}`}>View Results</Link>}
               <Button type="button" variant="outline" disabled={isSubmitting} leadingIcon={<Database size={14} />} onClick={() => setImportDialogOpen(true)}>Import dataset</Button>
             </div>
           </div>
 
           {requestNotice && <Alert tone="info" title="Existing run">{requestNotice}</Alert>}
+          {requestError && <Alert tone="error" title="Run request not accepted">{requestError}</Alert>}
+          {session?.archived_at && (
+            <Alert tone="warning" title="Archived dataset">
+              Historical messages and results remain available. Restore this dataset from Datasets before starting another analysis.
+            </Alert>
+          )}
 
           <div className="agent-workspace-grid">
             <aside className="agent-context-column" aria-label="Dataset context">
@@ -826,6 +1018,11 @@ function AgentWorkspacePageContent() {
                 preprocessing={preprocessing}
                 preprocessingError={preprocessingError}
                 isSubmitting={isSubmitting}
+                isPlanning={isPlanning}
+                isRunActive={isRunActive}
+                planningRequest={planningRequest}
+                planningError={planningError}
+                executionPlan={executionPlan}
                 onTargetChange={setTargetColumn}
                 onTaskTypeChange={setTaskType}
                 onFeatureSelectionChange={(change) => {
@@ -847,7 +1044,15 @@ function AgentWorkspacePageContent() {
                   setPreprocessing((current) => ({ ...current, ...change }));
                   setPreprocessingError("");
                 }}
+                onPlanningRequestChange={(value) => {
+                  setPlanningRequest(value);
+                  setPlanningError("");
+                  setExecutionPlan(null);
+                }}
+                onGeneratePlan={() => { void generateExecutionPlan(); }}
+                onApprovePlan={() => { void approveExecutionPlan(); }}
                 onStart={() => { void submitAnalysis(buildSimpleAnalysisPrompt({ targetColumn, taskType })); }}
+                onStartStandard={() => { void submitStandard(); }}
               />
 
               <div className="agent-context-note"><CheckCircle2 size={14} aria-hidden="true" /><span>Requests are sent securely through your authenticated workspace.</span></div>
@@ -856,10 +1061,24 @@ function AgentWorkspacePageContent() {
             <section className="agent-conversation card" aria-label="Agent conversation">
               <header className="agent-conversation-header">
                 <span className="agent-avatar"><Bot size={18} aria-hidden="true" /></span>
-                <div><strong>Pipeline Agent</strong><span>Dataset assistant</span></div>
+                <div>
+                  <strong>Pipeline Agent</strong><span>Dataset assistant</span>
+                  {pipelineAssignmentState === "loading" ? (
+                    <span>Loading assigned provider…</span>
+                  ) : pipelineAssignmentState === "error" ? (
+                    <span>Provider assignment could not be loaded</span>
+                  ) : pipelineAssignment ? (
+                    <span>
+                      Assigned provider · {pipelineAssignment.profile.display_name} · {pipelineAssignment.profile.model_identifier}
+                      {pipelineAssignment.profile.connection_status === "connected" ? " · Ready" : " · Test required"}
+                    </span>
+                  ) : (
+                    <span>No provider assigned</span>
+                  )}
+                </div>
+                <Link href="/workspace/settings/ai-providers">AI provider settings</Link>
               </header>
 
-              {requestError && <div className="agent-inline-alert"><Alert tone="error" title="Message not sent">{requestError}</Alert></div>}
               {sessionError && <div className="agent-inline-alert"><Alert tone="warning" title="Session unavailable">Choose another dataset session to continue.</Alert></div>}
               <div className="agent-conversation-scroll" aria-busy={sessionLoading || messagesState === "loading" || undefined}>
                 {sessionsState === "loading" && !selectedSessionId ? (
@@ -910,14 +1129,14 @@ function AgentWorkspacePageContent() {
                   maxLength={20_000}
                   rows={3}
                   placeholder={session ? "Ask about your dataset…" : "Select a dataset session first"}
-                  disabled={!session || sessionLoading || messagesState !== "ready" || isSubmitting || isRunActive}
+                  disabled={!session || Boolean(session.archived_at) || sessionLoading || messagesState !== "ready" || isSubmitting || isRunActive}
                   onChange={(event) => setDraft(event.currentTarget.value)}
                   onKeyDown={handleComposerKeyDown}
                 />
                 <div className="agent-composer-footer">
                   <span>Enter to send · Shift+Enter for a new line{draft.length > 18_000 ? ` · ${draft.length.toLocaleString()}/20,000` : ""}</span>
-                  <Button type="submit" loading={isSubmitting} disabled={!session || messagesState !== "ready" || !draft.trim() || isRunActive} leadingIcon={<Send size={14} />}>
-                    {isRunActive ? "Agent working" : "Send"}
+                  <Button type="submit" loading={isSubmitting} disabled={!session || Boolean(session.archived_at) || messagesState !== "ready" || !draft.trim() || isRunActive} leadingIcon={<Send size={14} />}>
+                    {isRunActive ? "Agent working" : session?.archived_at ? "Archived" : "Send"}
                   </Button>
                 </div>
               </form>

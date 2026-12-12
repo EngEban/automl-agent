@@ -30,7 +30,7 @@ from app.agents.pipeline_agent.tools import (
 from app.config.settings import settings
 from app.schemas.chat import ChatRequest
 from app.services import provider_runtime
-from app.services.provider_runtime import RuntimeProvider
+from app.services.provider_runtime import ProviderRuntimeError, RuntimeProvider
 
 
 def _response(*, content: str = "", tool_calls=None):
@@ -51,6 +51,15 @@ def _call(name: str, arguments=None, call_id: str = "call_1"):
     )
 
 
+def _run_immediate(coroutine):
+    """Resolve mocked Agent turns without creating a Windows socket event loop."""
+    try:
+        coroutine.send(None)
+    except StopIteration as completed:
+        return completed.value
+    raise AssertionError("The mocked Agent turn unexpectedly suspended")
+
+
 def _run_turn(
     monkeypatch,
     *,
@@ -59,6 +68,8 @@ def _run_turn(
     execute_results: list | None = None,
     mode: str = "simple",
     analysis_options: dict | None = None,
+    report_mode: str = "standard",
+    session_id: str = "session-1",
     run_id: str | None = None,
     user_id: str | None = None,
     cancellation_checker=None,
@@ -71,7 +82,10 @@ def _run_turn(
 
     async def fake_chat(*, messages, tools, provider=None):
         captured_calls.append({"messages": messages, "tools": tools})
-        return queued_responses.pop(0)
+        response = queued_responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
     def fake_execute(session_id, tool_name, arguments, db, **context):
         captured_calls.append({
@@ -92,6 +106,16 @@ def _run_turn(
     monkeypatch.setattr(agent_module, "load_history", lambda *_args: [])
     monkeypatch.setattr(agent_module, "emit_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(agent_module, "SessionLocal", _NoopToolSession)
+    async def immediate_wait_for(awaitable, timeout=None):
+        return await awaitable
+
+    async def immediate_threadpool(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(agent_module.asyncio, "wait_for", immediate_wait_for)
+    monkeypatch.setattr(agent_module.asyncio, "create_task", lambda awaitable: awaitable)
+    monkeypatch.setattr(agent_module.asyncio, "shield", lambda awaitable: awaitable)
+    monkeypatch.setattr(agent_module, "run_in_threadpool", immediate_threadpool)
     monkeypatch.setattr(
         agent_module,
         "is_cancellation_requested",
@@ -102,25 +126,26 @@ def _run_turn(
             agent_module,
             "get_run",
             lambda *_args: SimpleNamespace(
-                id=run_id, session_id="session-1", requested_by=user_id or "user-1"
+                id=run_id, session_id=session_id, requested_by=user_id or "user-1"
             ),
         )
         monkeypatch.setattr(
             agent_module,
             "get_session",
             lambda *_args: SimpleNamespace(
-                id="session-1", user_id=user_id or "user-1", target_column=None
+                id=session_id, user_id=user_id or "user-1", target_column=None
             ),
         )
 
-    result = asyncio.run(
+    result = _run_immediate(
         agent_module.run_agent(
-            "session-1",
+            session_id,
             user_message,
             object(),
             run_id=run_id,
             mode=mode,
             analysis_options=analysis_options,
+            report_mode=report_mode,
             user_id=user_id,
         )
     )
@@ -181,7 +206,11 @@ def test_malformed_tool_arguments_are_answered_without_crashing(monkeypatch):
     )
 
     assert result["status"] == "failed"
-    assert "JSON" in result["content"]
+    assert result["user_response"]["outcome"] == "failed"
+    assert result["content"] == (
+        "The requested analysis could not be completed. Review the run details and try again."
+    )
+    assert "JSON" not in result["content"]
     assert not any("execute" in item for item in captured)
     assistant_call = next(item for item in persisted if item.get("tool_calls"))
     tool_result = next(item for item in persisted if item.get("tool_results"))
@@ -427,6 +456,7 @@ def test_model_must_inspect_before_training_and_can_recover_once(monkeypatch):
     executions = [item["execute"] for item in captured if "execute" in item]
     assert result["status"] == "completed"
     assert executions == ["inspect_dataset", "train_models"]
+    assert result["user_response"]["outcome"] == "completed"
 
 
 def test_identical_successful_tool_call_cannot_be_repeated(monkeypatch):
@@ -441,7 +471,12 @@ def test_identical_successful_tool_call_cannot_be_repeated(monkeypatch):
 
     assert result["status"] == "partial_success"
     assert len([item for item in captured if "execute" in item]) == 1
-    assert "already ran" in result["content"]
+    assert result["user_response"]["outcome"] == "partial"
+    assert result["content"] == "Some requested work completed, but the request remains incomplete."
+    assert [
+        (item["name"], item["success"])
+        for item in result["tool_results"]
+    ] == [("inspect_dataset", True), ("inspect_dataset", False)]
 
 
 def test_tool_call_limit_counts_calls_inside_one_model_response(monkeypatch):
@@ -462,7 +497,12 @@ def test_tool_call_limit_counts_calls_inside_one_model_response(monkeypatch):
     assert [item["tool_results"]["tool_call_id"] for item in persisted if item.get("tool_results")] == [
         "inspect-1", "eda-1"
     ]
-    assert "maximum number of tool calls" in result["content"]
+    assert result["user_response"]["outcome"] == "partial"
+    assert result["content"] == "Some requested work completed, but the request remains incomplete."
+    assert [
+        (item["name"], item["success"])
+        for item in result["tool_results"]
+    ] == [("inspect_dataset", True), ("run_eda", False)]
 
 
 def test_iteration_limit_returns_incomplete_and_preserves_completed_result(monkeypatch):
@@ -478,7 +518,14 @@ def test_iteration_limit_returns_incomplete_and_preserves_completed_result(monke
 
     assert result["status"] == "incomplete"
     assert len([item for item in captured if "execute" in item]) == 1
-    assert '"get_session_status"' in result["content"]
+    assert result["content"] == (
+        "The requested analysis could not be completed. Review the run details and try again."
+    )
+    assert "get_session_status" not in result["content"]
+    assert [
+        (item["name"], item["success"])
+        for item in result["tool_results"]
+    ] == [("get_session_status", True)]
 
 
 def test_tool_observation_timeout_waits_for_reconciliation(monkeypatch):
@@ -550,9 +597,61 @@ def test_successful_earlier_operation_is_preserved_when_later_tool_fails(monkeyp
     )
 
     assert result["status"] == "partial_success"
+    assert result["user_response"]["outcome"] == "partial"
     assert len([item for item in captured if "execute" in item]) == 2
-    assert "Earlier confirmed steps completed: inspect_dataset." in result["content"]
-    assert "too few usable rows" in result["content"]
+    assert result["content"] == "Some requested work completed, but the request remains incomplete."
+    assert result["user_response"]["limitations"] == [
+        "Some requested work could not be completed."
+    ]
+    assert [
+        (item["name"], item["success"])
+        for item in result["tool_results"]
+    ] == [("inspect_dataset", True), ("run_eda", False)]
+    assert "inspect_dataset" not in result["content"]
+    assert "too few usable rows" not in result["content"]
+
+
+def test_provider_failure_after_training_keeps_confirmed_core_result(monkeypatch):
+    result, _persisted, captured = _run_turn(
+        monkeypatch,
+        user_message="Train a model.",
+        responses=[
+            _response(
+                tool_calls=[
+                    _call("inspect_dataset", {}, "inspect-1"),
+                    _call("train_models", {}, "train-1"),
+                ]
+            ),
+            ProviderRuntimeError(
+                "provider timed out after Core execution",
+                code="provider_timeout",
+            ),
+        ],
+        execute_results=[
+            {"ok": True, "status": "inspected"},
+            {
+                "ok": True,
+                "status": "success",
+                "best_model": "DecisionTree",
+                "best_score": 0.91,
+                "evaluation": {"method": "stratified_holdout"},
+            },
+        ],
+    )
+
+    assert result["status"] == "partial_success"
+    assert result["analysis_status"] == "success"
+    assert [item["execute"] for item in captured if "execute" in item] == [
+        "inspect_dataset",
+        "train_models",
+    ]
+    training_result = next(
+        item for item in result["tool_results"] if item["name"] == "train_models"
+    )
+    assert training_result["success"] is True
+    assert training_result["result"]["best_model"] == "DecisionTree"
+    assert result["user_response"]["outcome"] == "partial"
+    assert "Model training completed." in result["user_response"]["achievements"]
 
 
 def test_ambiguous_target_returns_needs_input_and_never_trains(monkeypatch):
@@ -592,22 +691,26 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     monkeypatch.setattr(
         chat_route.crud,
         "get_session_for_update",
-        lambda *_args: SimpleNamespace(id="session-1", user_id="user-1"),
+        lambda *_args: SimpleNamespace(
+            id="session-1", user_id="user-1", archived_at=None
+        ),
     )
     monkeypatch.setattr(chat_route.crud, "get_active_run_for_session", lambda *_args: None)
     monkeypatch.setattr(chat_route.crud, "update_run", lambda *_args, **_kwargs: run)
-    monkeypatch.setattr(chat_route.crud, "create_run", lambda *_args, **_kwargs: run)
+    create_run = Mock(return_value=run)
+    monkeypatch.setattr(chat_route.crud, "create_run", create_run)
     monkeypatch.setattr(chat_route, "emit_event", Mock())
     queued = Mock()
     monkeypatch.setattr(chat_route.run_agent_task, "apply_async", queued)
 
-    response = asyncio.run(
+    response = _run_immediate(
         chat_route.send_message(
             "session-1",
             ChatRequest(
                 message="Train a model.",
                 mode="advanced",
                 analysis_options={"target_column": "label", "task_type": "classification"},
+                report_mode="ai",
             ),
             db,
             SimpleNamespace(id="user-1"),
@@ -623,10 +726,17 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
             "Train a model.",
             "advanced",
             {"target_column": "label", "task_type": "classification"},
+            "ai",
         ],
         task_id="run-1",
     )
     assert response.run_id == "run-1"
+    run_config = create_run.call_args.kwargs["config_json"]
+    provenance = run_config["execution_provenance"]
+    assert provenance["origin"] == "agent"
+    assert provenance["execution_provider_required"] is True
+    assert provenance["session_id"] == "session-1"
+    assert provenance["effective_configurations"] == []
 
 
 def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkeypatch):
@@ -637,7 +747,7 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
 
     db = SimpleNamespace()
     owner = SimpleNamespace(id="user-1")
-    session = SimpleNamespace(id="session-1", user_id="user-1")
+    session = SimpleNamespace(id="session-1", user_id="user-1", archived_at=None)
     request = ChatRequest(message="Analyze the dataset.")
     monkeypatch.setattr(chat_route.crud, "get_session_for_update", lambda *_: session)
     create_run = Mock()
@@ -651,7 +761,7 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
         "get_run_by_idempotency_key",
         lambda *_args: existing,
     )
-    response = asyncio.run(
+    response = _run_immediate(
         chat_route.send_message(
             "session-1", request, db, owner, "request-key"
         )
@@ -673,7 +783,7 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
         lambda *_args: active,
     )
     with pytest.raises(HTTPException) as error:
-        asyncio.run(
+        _run_immediate(
             chat_route.send_message(
                 "session-1", request, db, owner, "another-key"
             )
@@ -690,7 +800,8 @@ def test_advanced_options_override_model_arguments_and_context_stays_internal(mo
         user_message="Train a model.",
         mode="advanced",
         analysis_options={"target_column": "label", "task_type": "classification"},
-        run_id="run-trusted",
+        session_id="11111111-1111-1111-1111-111111111111",
+        run_id="22222222-2222-2222-2222-222222222222",
         user_id="user-trusted",
         responses=[
             _response(tool_calls=[_call("inspect_dataset", {}, "inspect-1")]),
@@ -713,8 +824,98 @@ def test_advanced_options_override_model_arguments_and_context_stays_internal(mo
         "target_column": "label",
         "task_type": "classification",
     }
-    assert training_call["context"] == {"run_id": "run-trusted", "user_id": "user-trusted"}
+    assert training_call["context"] == {
+        "run_id": "22222222-2222-2222-2222-222222222222",
+        "user_id": "user-trusted",
+    }
     assert not {"run_id", "user_id", "session_id"} & set(training_call["arguments"])
+
+
+def test_agent_returns_a_backend_confirmed_user_response(monkeypatch):
+    result, persisted, _captured = _run_turn(
+        monkeypatch,
+        user_message="Train a model.",
+        session_id="11111111-1111-1111-1111-111111111111",
+        run_id="22222222-2222-2222-2222-222222222222",
+        user_id="user-response",
+        responses=[
+            _response(tool_calls=[_call("inspect_dataset", {}, "inspect-response")]),
+            _response(tool_calls=[_call("train_models", {}, "train-response")]),
+            _response(content="The model is ready at C:\\private\\model.pkl."),
+        ],
+        execute_results=[
+            {"ok": True, "status": "inspected"},
+            {"ok": True, "status": "success", "best_model": "RandomForest"},
+        ],
+    )
+
+    response = result["user_response"]
+    assert result["status"] == "completed"
+    assert response["outcome"] == "completed"
+    assert response["achievements"] == ["Model training completed."]
+    assert response["results"][0]["href"].endswith(
+        "session_id=11111111-1111-1111-1111-111111111111&run_id=22222222-2222-2222-2222-222222222222"
+    )
+    assert "C:\\private" not in result["content"]
+    assert "train_models" not in result["content"]
+    assert persisted[-1]["content"] == result["content"]
+
+
+def test_expensive_request_without_confirmed_backend_operation_is_not_successful(monkeypatch):
+    result, _persisted, _captured = _run_turn(
+        monkeypatch,
+        user_message="Train a model.",
+        run_id="22222222-2222-2222-2222-222222222222",
+        user_id="user-unconfirmed",
+        responses=[_response(content="Training completed successfully.")],
+    )
+
+    assert result["status"] == "incomplete"
+    assert result["user_response"]["outcome"] == "failed"
+    assert result["user_response"]["achievements"] == []
+    assert result["user_response"]["results"] == []
+    assert "training completed successfully" not in result["content"].lower()
+
+
+def test_saved_report_mode_reaches_the_report_tool(monkeypatch):
+    result, _persisted, captured = _run_turn(
+        monkeypatch,
+        user_message="Generate a report.",
+        report_mode="ai",
+        session_id="11111111-1111-1111-1111-111111111111",
+        run_id="22222222-2222-2222-2222-222222222222",
+        user_id="user-ai-report",
+        responses=[
+            _response(tool_calls=[_call("get_session_status", {}, "session-status-ai")]),
+            _response(tool_calls=[_call("generate_report", {}, "report-ai")]),
+            _response(content="The report is ready."),
+        ],
+        execute_results=[
+            {"ok": True, "status": "success"},
+            {"ok": True, "status": "success", "artifact_registered": True}
+        ],
+    )
+
+    report_call = next((item for item in captured if item.get("execute") == "generate_report"), None)
+    assert report_call is not None, (result, captured)
+    assert report_call["context"]["report_mode"] == "ai"
+    assert result["user_response"]["results"][0]["label"] == "View report"
+
+
+def test_executor_passes_only_saved_report_mode_to_report_tool(monkeypatch):
+    captured = {}
+
+    def fake_report(_session_id, _arguments, _db, **context):
+        captured.update(context)
+        return {"status": "success", "artifact_registered": True}
+
+    monkeypatch.setitem(executor._DISPATCH, "generate_report", fake_report)
+    result = executor.execute_tool(
+        "session-1", "generate_report", {}, object(), report_mode="ai"
+    )
+
+    assert result["ok"] is True
+    assert captured["report_mode"] == "ai"
 
 
 def test_cross_user_analysis_run_is_rejected_before_message_persistence(monkeypatch):
@@ -732,7 +933,7 @@ def test_cross_user_analysis_run_is_rejected_before_message_persistence(monkeypa
     monkeypatch.setattr(agent_module, "create_message", create_message)
 
     with pytest.raises(PermissionError):
-        asyncio.run(
+        _run_immediate(
             agent_module.run_agent(
                 "session-1",
                 "inspect",
@@ -757,7 +958,13 @@ def test_context_fields_from_model_are_rejected_as_extra_arguments(monkeypatch):
 
     assert result["status"] == "failed"
     assert not any("execute" in item for item in captured)
-    assert "Unsupported argument" in result["content"]
+    assert result["user_response"]["outcome"] == "failed"
+    assert result["content"] == (
+        "The requested analysis could not be completed. Review the run details and try again."
+    )
+    assert "Unsupported argument" not in result["content"]
+    assert result["tool_results"][0]["success"] is False
+    assert result["tool_results"][0]["result"]["error_type"] == "ToolValidationError"
 
 
 def test_chat_request_modes_are_backward_compatible_and_options_are_closed():
@@ -789,7 +996,7 @@ def test_missing_pipeline_provider_fails_before_provider_call(monkeypatch):
     complete = Mock()
     monkeypatch.setattr(llm_module, "complete_async", complete)
     with pytest.raises(llm_module.AgentConfigurationError, match="AI Provider Settings"):
-        asyncio.run(
+        _run_immediate(
             llm_module.chat(
                 messages=[{"role": "user", "content": "Inspect"}],
                 tools=[{}],
@@ -815,7 +1022,7 @@ def test_unsupported_ollama_tool_calling_capability_fails_before_provider_call(m
     monkeypatch.setattr(provider_runtime, "_direct_completion_async", provider_call)
 
     with pytest.raises(RuntimeError, match="capability required"):
-        asyncio.run(
+        _run_immediate(
             llm_module.chat(
                 messages=[{"role": "user", "content": "Inspect"}],
                 tools=[{}],

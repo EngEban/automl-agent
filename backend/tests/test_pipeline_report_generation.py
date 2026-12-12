@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.agents.pipeline_agent import executor
+from app.services import standard_report_service
 from app.services.report_training_state import (
     load_report_training_state,
     save_report_training_state,
@@ -195,6 +196,72 @@ def test_same_dataset_name_keeps_notebooks_and_report_storage_separate_per_run(
     assert first_notebook.read_text(encoding="utf-8") == '{"cells":[],"nbformat":4}'
     assert second_notebook.read_text(encoding="utf-8") == '{"cells":[],"nbformat":4}'
     assert report_requests[0]["storage_id"] != report_requests[1]["storage_id"]
+
+
+def test_report_files_and_artifact_rows_are_isolated_per_run_and_retry(
+    monkeypatch, tmp_path
+):
+    db, _timeline, registered, _status_updates, _report_requests, _run = _setup_report_tool(
+        monkeypatch, tmp_path,
+    )
+    monkeypatch.setattr(executor, "generate_report_safely", standard_report_service.generate_report_safely)
+    generated_ids = []
+
+    def render(*, task_id, **_kwargs):
+        generated_ids.append(task_id)
+        path = Path(executor.settings.REPORT_DIR) / f"{task_id}.pdf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"%PDF-1.7 {task_id}".encode("ascii"))
+        return path
+
+    monkeypatch.setattr(standard_report_service, "generate_report", render)
+    results = [
+        executor._tool_generate_report(
+            "session-1", {"report_mode": "standard"}, db,
+            run_id=run_id, user_id="owner-1",
+        )
+        for run_id in ("run-1", "run-2", "run-1")
+    ]
+    reports = [item for item in registered if item["artifact_type"] == "report"]
+    paths = [Path(result["pdf_path"]) for result in results]
+
+    assert all(result["status"] == "success" for result in results)
+    assert len(set(paths)) == 3
+    assert paths[0].read_bytes() == f"%PDF-1.7 {generated_ids[0]}".encode("ascii")
+    assert paths[1].read_bytes() == f"%PDF-1.7 {generated_ids[1]}".encode("ascii")
+    assert paths[2].read_bytes() == f"%PDF-1.7 {generated_ids[2]}".encode("ascii")
+    assert [item["meta"]["run_id"] for item in reports] == ["run-1", "run-2", "run-1"]
+    assert [item["meta"]["storage_id"] for item in reports] == generated_ids
+    assert [Path(item["file_path"]) for item in reports] == paths
+    assert all(item["meta"]["format"] == "pdf" for item in reports)
+    assert all(result["html_path"] is None for result in results)
+
+
+def test_invalid_standard_pdf_does_not_register_a_successful_report(
+    monkeypatch, tmp_path
+):
+    db, timeline, registered, _status_updates, _report_requests, _run = _setup_report_tool(
+        monkeypatch, tmp_path,
+    )
+    monkeypatch.setattr(executor, "generate_report_safely", standard_report_service.generate_report_safely)
+
+    def render_invalid(*, task_id, **_kwargs):
+        path = Path(executor.settings.REPORT_DIR) / f"{task_id}.pdf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"invalid")
+        return path
+
+    monkeypatch.setattr(standard_report_service, "generate_report", render_invalid)
+    result = executor._tool_generate_report(
+        "session-1", {"report_mode": "standard"}, db,
+        run_id="run-1", user_id="owner-1",
+    )
+
+    assert result["status"] == "failed"
+    assert result["artifact_registered"] is False
+    assert not any(item["artifact_type"] == "report" for item in registered)
+    assert ("event", "report.failed") in timeline
+    assert ("event", "report.completed") not in timeline
 
 
 @pytest.mark.parametrize("report_mode", ["standard", "ai"])

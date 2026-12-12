@@ -145,6 +145,6 @@ test("Simple guided prompt carries explicit choices without unsupported payload 
   const prompt = buildSimpleAnalysisPrompt({ targetColumn: "Churn", taskType: "classification" });
   assert.match(prompt, /target column is "Churn"/i);
   assert.match(prompt, /classification task/i);
-  assert.equal(analysisTargetLabel(""), "Automatic selection (the Agent will ask if ambiguous)");
+  assert.equal(analysisTargetLabel(""), "Automatic selection (must be unambiguous)");
   assert.equal(analysisTaskLabel(""), "Automatic Task 07 inference");
 });

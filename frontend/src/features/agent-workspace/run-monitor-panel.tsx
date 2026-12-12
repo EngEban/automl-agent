@@ -7,11 +7,51 @@ import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { Card, StatusIndicator } from "@/components/ui/surfaces";
 import { Modal } from "@/components/ui/modal";
-import { observedRunStages, runStatusPresentation, type RunStatusTone } from "@/features/agent-workspace/run-monitoring";
-import type { AnalysisRunStatus, RunEventRead } from "@/types/api";
+import { formatRunDuration, observedRunStages, runDurationMilliseconds, runStatusPresentation, type RunStatusTone } from "@/features/agent-workspace/run-monitoring";
+import type { AnalysisRunStatus, ExecutionProvenance, RunEventRead } from "@/types/api";
 import type { RunStreamState } from "@/features/agent-workspace/use-run-monitor";
+import { effectiveConfigurationRows, executionOriginLabel } from "@/features/agent-workspace/execution-provenance-view";
 
 type Tone = RunStatusTone;
+
+function ExecutionProvenanceDetails({ provenance }: { provenance: ExecutionProvenance }) {
+  const parentHref = provenance.rerun_of
+    ? `/workspace/results?session_id=${encodeURIComponent(provenance.session_id)}&run_id=${encodeURIComponent(provenance.rerun_of)}`
+    : null;
+  const resultsHref = `/workspace/results?session_id=${encodeURIComponent(provenance.session_id)}&run_id=${encodeURIComponent(provenance.run_id)}`;
+  const reportsHref = `/workspace/reports?session_id=${encodeURIComponent(provenance.session_id)}&run_id=${encodeURIComponent(provenance.run_id)}`;
+
+  return (
+    <section className="run-execution-provenance" aria-labelledby="run-execution-provenance-title">
+      <div className="run-provenance-heading">
+        <div><span className="section-overline">EXECUTION TRACEABILITY</span><h3 id="run-execution-provenance-title">Execution provenance</h3></div>
+        <span>Schema v{provenance.schema_version}</span>
+      </div>
+      <dl className="run-provenance-summary">
+        <div><dt>Origin</dt><dd>{executionOriginLabel(provenance.origin)}</dd></div>
+        <div><dt>Training provider</dt><dd>{provenance.execution_provider_required ? "Required for Agent execution" : "Not required for training"}</dd></div>
+        <div><dt>Run</dt><dd><Link href={resultsHref}>View run results</Link></dd></div>
+        {provenance.experiment_ids.length > 0 && <div><dt>Experiments</dt><dd>{provenance.experiment_ids.map((id) => <span key={id}><Link href={resultsHref}>Open results</Link> · <code>{id}</code></span>)}</dd></div>}
+        {parentHref && <div><dt>Rerun parent</dt><dd><Link href={parentHref}>{provenance.rerun_of}</Link></dd></div>}
+        {provenance.planning && <div><dt>Planning provider</dt><dd>{provenance.planning.provider.provider_name} · {provenance.planning.provider.model_identifier} · Plan <code>{provenance.planning.plan_id}</code></dd></div>}
+      </dl>
+      {provenance.effective_configurations.map((snapshot, index) => (
+        <article className="run-provenance-snapshot" key={snapshot.execution_id}>
+          <div className="run-provenance-snapshot-heading">
+            <strong>{provenance.effective_configurations.length > 1 ? `Effective configuration ${index + 1}` : "Effective configuration"}</strong>
+            <span>Validated {formatTimestamp(snapshot.validated_at)} · <code>{snapshot.execution_id}</code></span>
+          </div>
+          <dl className="run-provenance-settings">
+            {effectiveConfigurationRows(snapshot.configuration).map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+          </dl>
+          {snapshot.execution_provider && <p className="run-provenance-provider">Execution provider · {snapshot.execution_provider.provider_name} · {snapshot.execution_provider.model_identifier}</p>}
+        </article>
+      ))}
+      <div className="run-provenance-links"><Link href={resultsHref}>Results and models</Link><Link href={reportsHref}>Reports</Link></div>
+      <p className="run-provenance-limit">These records describe the validated execution settings and provider attribution. They support traceability and do not guarantee bit-for-bit reproduction across environments.</p>
+    </section>
+  );
+}
 
 function connectionLabel(state: RunStreamState, terminal: boolean): { label: string; tone: Tone } {
   if (terminal || state === "closed") return { label: "Activity complete", tone: "neutral" };
@@ -173,16 +213,30 @@ export function RunMonitorPanel({
   onCancel: () => void;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [clockNow, setClockNow] = useState(0);
   const status = run ? runStatusPresentation(run.status) : null;
   const terminal = run ? ["succeeded", "partially_completed", "failed", "cancelled"].includes(run.status) : false;
   const connection = connectionLabel(streamState, terminal);
-  const hasCompletedTraining = Boolean(
-    run
-    && ["succeeded", "partially_completed"].includes(run.status)
-    && events.some((event) => event.event_type === "training.completed"),
-  );
   const progress = run && Number.isFinite(run.progress_percent) && run.progress_percent >= 0 && run.progress_percent <= 100
     ? run.progress_percent
+    : null;
+  const userResponse = run?.user_response ?? null;
+  const visibleResults = userResponse?.results.filter((result) =>
+    (result.href.startsWith("/workspace/results?") || result.href.startsWith("/workspace/reports?"))
+    && !result.href.startsWith("//")
+    && !result.href.includes("\\"),
+  ) ?? [];
+  const isActive = run !== null && ["queued", "running", "cancelling", "awaiting_input", "awaiting_approval"].includes(run.status);
+
+  useEffect(() => {
+    if (!isActive || !run?.started_at) return;
+    setClockNow(Date.now());
+    const interval = window.setInterval(() => setClockNow(Date.now()), 1_000);
+    return () => window.clearInterval(interval);
+  }, [isActive, run?.started_at]);
+
+  const duration = run
+    ? runDurationMilliseconds(run.started_at, run.finished_at, isActive && clockNow > 0 ? clockNow : undefined)
     : null;
 
   return (
@@ -197,7 +251,18 @@ export function RunMonitorPanel({
           {status && <StatusIndicator label={status.label} tone={status.tone} />}
           <span>Dataset · {sessionName}</span>
           <span>Run ID · <code>{run?.id ?? runId}</code></span>
+          {run?.provider_attributions?.map((attribution) => (
+            <span key={`${attribution.resolved_at}-${attribution.profile_id ?? attribution.provider_id}`}>
+              Provider · {attribution.profile_name || attribution.provider_name} · {attribution.model_identifier}
+            </span>
+          ))}
         </div>
+        {run && <div className="run-monitor-runline run-monitor-timing">
+          <span>Started · {run.started_at ? formatTimestamp(run.started_at) : "Not recorded"}</span>
+          <span>Finished · {run.finished_at ? formatTimestamp(run.finished_at) : terminal ? "Not recorded" : "In progress"}</span>
+          <span>Duration · {formatRunDuration(duration)}</span>
+          {run.current_step && <span>Current stage · {stageLabel(run.current_step)}</span>}
+        </div>}
         {run && status && <p className="run-monitor-description">{status.description}</p>}
         {progress !== null && (
           <div className="run-progress-block">
@@ -206,13 +271,11 @@ export function RunMonitorPanel({
           </div>
         )}
         <div className="run-monitor-actions">
-          {hasCompletedTraining && run && (
-            <Link
-              className="button button-outline"
-              href={`/workspace/results?session_id=${encodeURIComponent(run.session_id)}&run_id=${encodeURIComponent(run.id)}`}
-            >
-              View results
-            </Link>
+          {visibleResults.map((result) => <Link className="button button-outline" href={result.href} key={result.href}>{result.label}</Link>)}
+          {run && !userResponse && (terminal || run.status === "awaiting_input" || run.status === "awaiting_approval") && (
+            <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={onReconnect}>
+              Refresh run outcome
+            </Button>
           )}
           {(streamState === "disconnected" || streamState === "error") && !terminal && (
             <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={onReconnect}>Reconnect</Button>
@@ -228,6 +291,18 @@ export function RunMonitorPanel({
       {error && <div className="run-monitor-alert"><Alert tone="error" title="Run monitoring issue">{error}</Alert></div>}
       {historyWarning && <div className="run-monitor-alert"><Alert tone="warning" title="Activity history notice">{historyWarning}</Alert></div>}
       {cancelNotice && <div className="run-monitor-alert"><Alert tone="info" title="Cancellation response">{cancelNotice}</Alert></div>}
+
+      {userResponse && <section className="run-user-response" aria-labelledby="run-user-response-title">
+        <div><span className="section-overline">RUN OUTCOME</span><h3 id="run-user-response-title">{userResponse.outcome === "partial" ? "Partially completed" : userResponse.outcome === "failed" ? "Run outcome" : userResponse.outcome === "awaiting_input" ? "More information needed" : userResponse.outcome === "awaiting_approval" ? "Approval needed" : userResponse.outcome === "cancelled" ? "Run cancelled" : userResponse.outcome === "answered" ? "Response" : "Completed work"}</h3></div>
+        <p>{userResponse.summary}</p>
+        {userResponse.achievements.length > 0 && <ul>{userResponse.achievements.map((item) => <li key={item}>{item}</li>)}</ul>}
+        {userResponse.limitations.length > 0 && <div className="run-user-response-limitations"><strong>Limitations</strong><ul>{userResponse.limitations.map((item) => <li key={item}>{item}</li>)}</ul></div>}
+        {userResponse.next_action && <p className="run-user-response-next"><strong>Next step:</strong> {userResponse.next_action}</p>}
+        {visibleResults.length > 0 && <div className="run-user-response-links">{visibleResults.map((result) => <Link href={result.href} key={result.href}>{result.label}</Link>)}</div>}
+      </section>}
+      {!userResponse && run?.error_message && <div className="run-monitor-alert"><Alert tone="error" title="Run outcome">{run.error_message}</Alert></div>}
+
+      {run?.execution_provenance && <ExecutionProvenanceDetails provenance={run.execution_provenance} />}
 
       <div className="run-monitor-body">
         <RunStageSummary run={run} events={events} />

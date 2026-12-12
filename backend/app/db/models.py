@@ -54,6 +54,9 @@ class User(Base):
     analysis_runs: Mapped[list["AnalysisRun"]] = relationship(
         "AnalysisRun", back_populates="user", cascade="all, delete-orphan"
     )
+    prediction_history: Mapped[list["PredictionHistoryOperation"]] = relationship(
+        "PredictionHistoryOperation", back_populates="user", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<User email={self.email!r}>"
@@ -302,6 +305,7 @@ class AnalysisRun(Base):
     current_step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     progress_percent: Mapped[int] = mapped_column(default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    user_response_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -437,6 +441,101 @@ class ModelVersion(Base):
     )
 
     experiment: Mapped["Experiment"] = relationship("Experiment", back_populates="model_versions")
+
+
+class PredictionHistoryOperation(Base):
+    """A privacy-safe, user-owned Playground prediction operation snapshot."""
+
+    __tablename__ = "prediction_history_operations"
+    __table_args__ = (
+        CheckConstraint(
+            "operation_type IN ('single', 'comparison', 'batch')",
+            name="ck_prediction_history_operation_type",
+        ),
+        CheckConstraint(
+            "status IN ('success', 'partial', 'failed')",
+            name="ck_prediction_history_status",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0",
+            name="ck_prediction_history_duration_nonnegative",
+        ),
+        Index(
+            "ix_prediction_history_owner_created",
+            "user_id",
+            "created_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    operation_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    summary_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User", back_populates="prediction_history")
+    models: Mapped[list["PredictionHistoryModelResult"]] = relationship(
+        "PredictionHistoryModelResult",
+        back_populates="operation",
+        cascade="all, delete-orphan",
+        order_by="PredictionHistoryModelResult.position",
+    )
+
+
+class PredictionHistoryModelResult(Base):
+    """Model identity and result snapshot; deliberately independent of ModelVersion FK."""
+
+    __tablename__ = "prediction_history_model_results"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('success', 'failed', 'cancelled')",
+            name="ck_prediction_history_model_status",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0",
+            name="ck_prediction_history_model_duration_nonnegative",
+        ),
+        UniqueConstraint(
+            "operation_id",
+            "position",
+            name="uq_prediction_history_model_position",
+        ),
+        Index(
+            "ix_prediction_history_model_ref_operation",
+            "model_version_ref",
+            "operation_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    operation_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("prediction_history_operations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Keep the identifier as a historical snapshot. Deleting or archiving a model
+    # must not delete its prediction history.
+    model_version_ref: Mapped[str] = mapped_column(String(36), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    model_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    result_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    operation: Mapped["PredictionHistoryOperation"] = relationship(
+        "PredictionHistoryOperation", back_populates="models"
+    )
 
 
 class AnalysisPlan(Base):

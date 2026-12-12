@@ -524,6 +524,31 @@ def create_model_version(db: DBSession, *, commit: bool = True, **kwargs) -> Mod
         db.flush()
     return obj
 
+def next_model_version(
+    db: DBSession,
+    *,
+    session_id: str,
+    model_name: str,
+    task_type: str,
+    target_column: str,
+) -> int:
+    # Serialize registrations for a dataset so concurrent runs cannot assign
+    # the same family version number.
+    db.execute(
+        select(Session.id).where(Session.id == session_id).with_for_update()
+    ).scalar_one()
+    latest = db.scalar(
+        select(func.max(ModelVersion.version))
+        .join(Experiment, ModelVersion.experiment_id == Experiment.id)
+        .where(
+            Experiment.session_id == session_id,
+            ModelVersion.model_name == model_name,
+            Experiment.config_json["task_type"].as_string() == task_type,
+            Experiment.config_json["target"].as_string() == target_column,
+        )
+    )
+    return int(latest or 0) + 1
+
 def get_model_version(db: DBSession, model_version_id: str) -> Optional[ModelVersion]:
     return db.get(ModelVersion, model_version_id)
 

@@ -23,6 +23,7 @@ from app.core.code_generator import generate_notebook
 from app.core.data_loader import describe, load_from_path, load_from_url
 from app.core.data_profiler import profile_dataset
 from app.core.memory import estimate_dataframe_memory
+from app.core.model_feature_schema import make_stored_feature_schema
 from app.core.model_selector import (
     auto_detect_target,
     is_categorical_target_schema,
@@ -30,11 +31,18 @@ from app.core.model_selector import (
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.agents.pipeline_agent.tools import ToolValidationError, validate_tool_arguments
-from app.agents.report_agent.service import generate_report_safely
+from app.services import core_execution_service
+from app.services.core_execution_service import (
+    CoreExecutionContext,
+    ModelRegistryPersistenceError,
+    OperationCancelled,
+)
+from app.services.standard_report_service import generate_report_safely
 from app.db.crud import (
     create_artifact, create_operation, get_run, get_session, list_artifacts, list_operations,
     update_session, create_experiment, create_model_version, create_plan,
     get_latest_run_for_session, list_model_versions, create_dataset_source,
+    next_model_version,
 )
 from app.db.session import SessionLocal
 from app.services.notification_service import send_completion_email
@@ -44,10 +52,6 @@ from app.services.provider_runtime import ProviderRuntimeError
 from app.workflows.tabular_workflow import TabularWorkflow
 
 logger = logging.getLogger(__name__)
-
-
-class OperationCancelled(RuntimeError):
-    """A run cancellation was observed before starting another pipeline stage."""
 
 
 class ReportPrerequisiteError(ValueError):
@@ -60,10 +64,6 @@ def _check_run_cancellation(run_id: str | None) -> None:
 
 SESSIONS_DIR = settings.STORAGE_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-
-
-class ModelRegistryPersistenceError(RuntimeError):
-    """Raised when a trained model cannot be registered atomically."""
 
 
 def _require_training_run(
@@ -284,7 +284,12 @@ def _tool_run_eda(session_id: str, args: dict, db: DBSession) -> dict:
     }
 
 
-def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
+def _tool_run_preprocessing(
+    session_id: str,
+    args: dict,
+    db: DBSession,
+    run_id: str | None = None,
+) -> dict:
     df = _load_raw(db, session_id)
     target = args.get("target_column")
     if not target:
@@ -292,7 +297,13 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
 
     # Export rows with nonlearning cleanup only. Missing-value statistics are
     # fitted later inside each training/CV pipeline, never on this full dataset.
-    cleaned_path = _session_dir(session_id) / "cleaned_data.csv"
+    session_dir = _session_dir(session_id)
+    if run_id:
+        run_key = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+        cleaned_path = session_dir / "training_runs" / run_key / "cleaned_data.csv"
+        cleaned_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        cleaned_path = session_dir / "cleaned_data.csv"
 
     def write_cleaned_data(X: pd.DataFrame, y: pd.Series) -> None:
         cleaned_features = X.copy()
@@ -315,7 +326,6 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     preprocessing_config = prepared.preprocessing_config
     preprocessor = prepared.preprocessor
     prep_ops = prepared.preprocessing_operations
-    session_dir = _session_dir(session_id)
     y.to_frame(name="__target__").to_pickle(session_dir / "target.pkl")
     # Keep only the schema blueprint here. The model trainer creates fresh
     # copies and fits them inside each CV fold and the final training split.
@@ -331,7 +341,20 @@ def _tool_run_preprocessing(session_id: str, args: dict, db: DBSession) -> dict:
     for operation in all_ops:
         create_operation(db, session_id=session_id, op_type=operation.get("type", "unknown"), details=operation)
 
-    create_artifact(db, session_id=session_id, artifact_type="cleaned_data", file_path=str(cleaned_path), meta={"target_column": target, "imputed": False, "imputation_fit": "inside training folds and production training only"})
+    artifact_meta = {
+        "target_column": target,
+        "imputed": False,
+        "imputation_fit": "inside training folds and production training only",
+    }
+    if run_id:
+        artifact_meta["run_id"] = run_id
+    create_artifact(
+        db,
+        session_id=session_id,
+        artifact_type="cleaned_data",
+        file_path=str(cleaned_path),
+        meta=artifact_meta,
+    )
     update_session(db, session_id, target_column=target, task_type=None, status="preprocessed")
     return {
         "operations": all_ops,
@@ -347,372 +370,31 @@ def _tool_train_models(
     args: dict,
     db: DBSession,
     run_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
-    session = get_session(db, session_id)
-    if session is None:
-        raise ValueError(f"Session '{session_id}' not found.")
-    run = _require_training_run(db, session_id, run_id)
-    _check_run_cancellation(run_id)
-
-    feature_selection_config = trainer_mod.selector_config_dict(
-        args.get("feature_selection")
+    """Adapt the Agent tool call to the provider-free Core service."""
+    context = CoreExecutionContext(
+        dataset_loader=_load_raw,
+        session_dir=_session_dir,
+        load_state=_load_state,
+        save_state=_save_state,
+        get_session=get_session,
+        get_run=get_run,
+        require_training_run=_require_training_run,
+        check_cancellation=_check_run_cancellation,
+        cancellation_requested=is_cancellation_requested,
+        emit_event=emit_event,
+        session_factory=SessionLocal,
+        workflow_factory=TabularWorkflow,
+        update_session=update_session,
+        create_operation=create_operation,
+        create_experiment=create_experiment,
+        create_model_version=create_model_version,
+        next_model_version=next_model_version,
     )
-    preprocessing_config = prep_mod.normalize_preprocessing_config(
-        args.get("preprocessing")
+    return core_execution_service.execute_training(
+        session_id, args, db, run_id=run_id, user_id=user_id, context=context
     )
-    training_controls = {
-        key: args.get(key)
-        for key in (
-            "model_selection", "cv_folds", "cv_scoring",
-            "tuning_enabled", "tuning_trials",
-        )
-        if args.get(key) is not None
-    }
-
-    session_dir = _session_dir(session_id)
-    df = _load_raw(db, session_id)
-    target = args.get("target_column") or session.target_column
-    if not target:
-        target_result = TabularWorkflow().detect_target_column(df)
-        target = target_result.get("selected")
-        if not target:
-            return {
-                "status": "needs_input",
-                "error": target_result.get("message", "Choose a target column before training."),
-                "error_type": "TargetSelectionRequired",
-                "target_candidates": [
-                    item.get("column")
-                    for item in target_result.get("candidates", [])
-                    if isinstance(item, dict) and item.get("column")
-                ],
-            }
-    validate_target_column(df, target)
-    if target != session.target_column:
-        _tool_set_target_column(session_id, {"column": target}, db)
-
-    prepared = TabularWorkflow().prepare_training_data(
-        df, target, preprocessing_config
-    )
-    X = prepared.X
-    y = prepared.y
-    preprocessor = prepared.preprocessor
-    preprocessing_config = prepared.preprocessing_config
-    state = _load_state(session_id)
-    task_type = args.get("task_type", "auto") if isinstance(args, dict) else "auto"
-    if task_type is None:
-        task_type = "auto"
-    target_is_categorical = is_categorical_target_schema(df[target])
-    _check_run_cancellation(run_id)
-    if run_id:
-        emit_event(
-            db,
-            run_id,
-            "training.started",
-            step="training",
-            progress=0,
-            message="Candidate model evaluation started.",
-        )
-    db.close()
-    try:
-        training_kwargs = {
-            "target_is_categorical": target_is_categorical,
-            "target_name": target,
-        }
-        if feature_selection_config is not None:
-            training_kwargs["feature_selection_config"] = feature_selection_config
-        training_kwargs["preprocessing_config"] = preprocessing_config
-        training_kwargs.update(training_controls)
-        if run_id is not None:
-            training_kwargs["cancel_check"] = lambda: is_cancellation_requested(run_id)
-            def progress_callback(event_type: str, details: dict[str, Any]) -> None:
-                event_db = SessionLocal()
-                try:
-                    model_name = str(details.get("model", "candidate"))[:100]
-                    emit_event(
-                        event_db,
-                        run_id,
-                        event_type,
-                        step="training",
-                        progress=0,
-                        message=f"Candidate model {model_name} was evaluated.",
-                        payload=details,
-                    )
-                finally:
-                    event_db.close()
-            training_kwargs["progress_callback"] = progress_callback
-        training = trainer_mod.train_and_evaluate(
-            X,
-            y,
-            preprocessor,
-            task_type,
-            **training_kwargs,
-        )
-    except trainer_mod.TrainingCancelled:
-        if run_id:
-            emit_event(
-                db,
-                run_id,
-                "training.cancelled",
-                step="training",
-                progress=0,
-                message="Training stopped at a safe cancellation checkpoint.",
-            )
-        return {
-            "status": "cancelled",
-            "error": "Training stopped at a safe cancellation checkpoint.",
-            "error_type": "CancellationRequested",
-        }
-    if run_id:
-        emit_event(
-            db,
-            run_id,
-            "training.completed",
-            step="training",
-            progress=0,
-            message="Candidate evaluation and production model fitting completed.",
-            payload={"best_model": training.get("best_model_name")},
-        )
-    task_type = training.get("task_type", task_type)
-    target_encoder = training.get("target_encoder")
-    preprocessing_operations = training.get("preprocessing_operations", [])
-    feature_selection = training.get("feature_selection", {"enabled": False})
-
-    state["preprocessing_operations"] = preprocessing_operations
-    state["feature_selection"] = feature_selection
-    for operation in preprocessing_operations:
-        create_operation(
-            db,
-            session_id=session_id,
-            op_type=operation.get("type", "preprocessing_decision"),
-            details=operation,
-        )
-
-    profile = profile_dataset(df, target=target, task_type=task_type)
-    source_memory_bytes = (
-        int(profile.memory_usage_bytes)
-        if profile.memory_usage_bytes is not None
-        else int(estimate_dataframe_memory(df)["bytes"])
-    )
-    source_memory = {
-        "rows": int(len(df)),
-        "columns": int(df.shape[1]),
-        "bytes": source_memory_bytes,
-        "megabytes": round(source_memory_bytes / (1024 * 1024), 3),
-    }
-    memory_summary = dict(training.get("memory_summary") or {})
-    memory_summary.update({
-        "source_dataset": source_memory,
-        "dataset_warning_threshold_mb": int(settings.DATASET_MEMORY_WARNING_MB),
-        "dataset_warning": (
-            source_memory_bytes > settings.DATASET_MEMORY_WARNING_MB * 1024 * 1024
-        ),
-        "full_memory_loading": True,
-    })
-    training["memory_summary"] = memory_summary
-    loading_metadata = (
-        dict(df.attrs.get("loading_metadata", {}))
-        if isinstance(df.attrs.get("loading_metadata"), dict)
-        else {}
-    )
-    if not loading_metadata:
-        session_metadata = getattr(session, "dataset_meta", None)
-        stored_metadata = session_metadata if isinstance(session_metadata, dict) else {}
-        loading_metadata = dict(stored_metadata.get("loading_metadata", {}))
-    profile_path = session_dir / "dataset_profile.json"
-    profile_path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
-    eda_summary_path = session_dir / "eda_summary.json"
-    if eda_summary_path.exists():
-        eda_summary = json.loads(eda_summary_path.read_text(encoding="utf-8"))
-        eda_summary.update({
-            "profile": profile.model_dump(mode="json"),
-            "important_findings": profile.warnings[:12],
-            "target": target,
-            "task_type": task_type,
-        })
-        eda_summary_path.write_text(
-            json.dumps(eda_summary, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-
-    state["task_type"] = task_type
-    state["best_model"] = training["best_model_name"]
-    state["best_score"] = training["best_score"]
-    state["metric"] = training["metric"]
-    state["metric_names"] = training["metric_names"]
-    state["results"] = training["results"]
-    state["cv_selection_score"] = training.get("cv_selection_score", training["best_score"])
-    state["selection_metric"] = training.get("selection_metric", training["metric"])
-    state["evaluation"] = training.get("evaluation")
-    state["final_test_metrics"] = training.get("final_test_metrics")
-    state["memory_summary"] = memory_summary
-    state["training_failures"] = training.get("failures", [])
-    state["training_controls"] = training.get("training_controls", training_controls)
-    state["preprocessing_config"] = training.get(
-        "preprocessing_config", preprocessing_config
-    )
-    state["loading_metadata"] = loading_metadata
-    state["tuning_params"] = training.get("tuning_params", {})
-    state["run_id"] = run_id
-    state["training_completed"] = bool(training.get("results"))
-    report_figures = {}
-    if training.get("comparison_chart"):
-        report_figures["model_comparison"] = training["comparison_chart"]
-    if training.get("importance_chart"):
-        report_figures["feature_importance"] = training["importance_chart"]
-    if isinstance(training.get("extra_charts"), dict):
-        report_figures.update(training["extra_charts"])
-    _save_state(session_id, state)
-    if run_id:
-        save_report_training_state(
-            session_id,
-            run_id,
-            {**state, "report_figures": report_figures},
-        )
-
-    if training.get("comparison_chart"):
-        (session_dir / "training_chart.json").write_text(json.dumps(training["comparison_chart"], ensure_ascii=False), encoding="utf-8")
-    if training.get("importance_chart"):
-        (session_dir / "importance_chart.json").write_text(json.dumps(training["importance_chart"], ensure_ascii=False), encoding="utf-8")
-    if training.get("extra_charts"):
-        (session_dir / "extra_charts.json").write_text(json.dumps(training["extra_charts"], ensure_ascii=False), encoding="utf-8")
-
-    model_artifact_path = session_dir / "best_model.pkl"
-    joblib.dump(
-        {
-            "artifact_format_version": 1,
-            "pipeline": training["best_model"],
-            "target_encoder": target_encoder,
-            "task_type": task_type,
-            "input_columns": list(X.columns),
-            "feature_selection": feature_selection,
-            "preprocessing_config": training.get(
-                "preprocessing_config", preprocessing_config
-            ),
-        },
-        model_artifact_path,
-    )
-    (session_dir / "training_results.json").write_text(
-        json.dumps(
-            {
-                "results": training["results"],
-                "best": training["best_model_name"],
-                "score": training["best_score"],
-                "cv_selection_score": training.get(
-                    "cv_selection_score", training["best_score"]
-                ),
-                "selection_metric": training.get(
-                    "selection_metric", training["metric"]
-                ),
-                "metric": training["metric"],
-                "evaluation": training.get("evaluation"),
-                "final_test_metrics": training.get("final_test_metrics"),
-                "preprocessing_operations": preprocessing_operations,
-                "memory_summary": memory_summary,
-                "failures": training.get("failures", []),
-                "loading_metadata": loading_metadata,
-                "feature_selection": feature_selection,
-                "training_controls": training.get("training_controls", training_controls),
-                "preprocessing_config": training.get(
-                    "preprocessing_config", preprocessing_config
-                ),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    update_session(db, session_id, task_type=task_type, status="trained")
-
-    # Register in Model Registry as one atomic unit. The explicit run context
-    # is validated above; never infer it from the session's latest run.
-    try:
-        artifact_uri = str(model_artifact_path)
-        input_schema = {col: str(dtype) for col, dtype in X.dtypes.items()}
-        metrics = {
-            "best_score": training["best_score"],
-            "metric": training["metric"],
-            "metric_names": training.get("metric_names", []),
-            "results": training.get("results", []),
-            "cv_selection_score": training.get(
-                "cv_selection_score", training["best_score"]
-            ),
-            "selection_metric": training.get(
-                "selection_metric", training["metric"]
-            ),
-            "evaluation": training.get("evaluation"),
-            "final_test_metrics": training.get("final_test_metrics"),
-            "memory_summary": memory_summary,
-            "failures": training.get("failures", []),
-            "loading_metadata": loading_metadata,
-            "feature_selection": feature_selection,
-            "training_controls": state.get("training_controls", {}),
-            "preprocessing_config": state.get("preprocessing_config", {}),
-        }
-        experiment = create_experiment(
-            db,
-            run_id=run.id,
-            session_id=session.id,
-            name=f"Experiment_{training['best_model_name']}",
-            config_json={
-                "target": target,
-                "task_type": task_type,
-                "feature_selection": feature_selection_config,
-                "training_controls": training.get("training_controls", training_controls),
-                "preprocessing_config": training.get(
-                    "preprocessing_config", preprocessing_config
-                ),
-            },
-            commit=False,
-        )
-        create_model_version(
-            db,
-            experiment_id=experiment.id,
-            model_name=training["best_model_name"],
-            artifact_uri=artifact_uri,
-            schema_json=input_schema,
-            metrics_json=metrics,
-            parameters_json=training.get("tuning_params", {}),
-            lifecycle_status="candidate",
-            commit=False,
-        )
-        db.commit()
-        logger.info("Registered model version in DB.")
-    except Exception as exc:
-        db.rollback()
-        logger.exception(
-            "Failed to register model version for run %s and session %s",
-            run.id,
-            session.id,
-        )
-        raise ModelRegistryPersistenceError(
-            f"Model Registry persistence failed for AnalysisRun '{run.id}' "
-            f"and session '{session.id}'."
-        ) from exc
-        
-    return {
-        "best_model": training["best_model_name"],
-        "task_type": task_type,
-        "best_score": round(training["best_score"], 4),
-        "metric": training["metric"],
-        "results": training["results"],
-        "cv_selection_score": training.get(
-            "cv_selection_score", training["best_score"]
-        ),
-        "selection_metric": training.get(
-            "selection_metric", training["metric"]
-        ),
-        "evaluation": training.get("evaluation"),
-        "final_test_metrics": training.get("final_test_metrics"),
-        "preprocessing_operations": preprocessing_operations,
-        "feature_selection": feature_selection,
-        "training_controls": training.get("training_controls", training_controls),
-        "preprocessing_config": training.get(
-            "preprocessing_config", preprocessing_config
-        ),
-        "memory_summary": memory_summary,
-        "failures": training.get("failures", []),
-        "loading_metadata": loading_metadata,
-    }
-
 
 def _tool_generate_report(
     session_id: str,
@@ -720,10 +402,12 @@ def _tool_generate_report(
     db: DBSession,
     run_id: str | None = None,
     user_id: str | None = None,
+    report_mode: str = "standard",
     allow_eda_only: bool = False,
 ) -> dict:
     _check_run_cancellation(run_id)
-    report_mode = "standard"
+    if report_mode not in {"standard", "ai"}:
+        raise ValueError("A report mode must be standard or ai.")
     session = get_session(db, session_id)
     if session is None or (user_id is not None and str(session.user_id) != str(user_id)):
         raise PermissionError("Session is not available to its authenticated owner.")
@@ -842,120 +526,39 @@ def _tool_generate_report(
     except Exception as exc:
         logger.warning("Optional Model Registry report facts unavailable (error_type=%s)", type(exc).__name__)
 
-    if run_id and emit_report_events:
-        emit_event(
-            db,
-            run_id,
-            "report.started",
-            step="report",
-            progress=0,
-            message="Report generation started.",
-        )
-    db.close()
-    report_result = generate_report_safely(
-        report_id=session_id,
-        storage_id=uuid.uuid4().hex,
-        analysis_id=run_id or session_id,
-        report_mode=report_mode,
-        report_type=str(args.get("report_type", "machine_learning_analysis")),
-        language=str(args.get("language", "English")),
-        data=data_desc,
-        eda=eda_summary,
-        operations=operations,
-        training=training_payload,
-        task_type=state.get("task_type") or getattr(session, "task_type", None) or "unknown",
-        target_column=state.get("target_column") or getattr(session, "target_column", None) or "",
-        experiment=experiment_info,
-        model_registry=registry_info,
+    storage_id = uuid.uuid4().hex
+    report_result = core_execution_service.generate_and_register_report(
+        db,
         session_id=session_id,
-        expected_user_id=owner_id,
         run_id=run_id,
+        report_mode=report_mode,
+        storage_id=storage_id,
+        user_id=user_id,
+        report_inputs={
+            "report_type": str(args.get("report_type", "machine_learning_analysis")),
+            "language": str(args.get("language", "English")),
+            "data": data_desc,
+            "eda": eda_summary,
+            "operations": operations,
+            "training": training_payload,
+            "task_type": state.get("task_type") or getattr(session, "task_type", None) or "unknown",
+            "target_column": state.get("target_column") or getattr(session, "target_column", None) or "",
+            "experiment": experiment_info,
+            "model_registry": registry_info,
+            "expected_user_id": owner_id,
+        },
+        emit_events=emit_report_events,
+        report_generator=generate_report_safely,
+        artifact_creator=create_artifact,
+        event_emitter=emit_event,
+        session_getter=get_session,
+        run_getter=get_run,
+        report_dir=settings.REPORT_DIR,
+        cancellation_check=_check_run_cancellation,
     )
-    report_artifact_exists = False
-    for candidate in (report_result.get("pdf_path"), report_result.get("html_path")):
-        if not candidate:
-            continue
-        try:
-            artifact_path = Path(str(candidate)).resolve()
-            artifact_path.relative_to(settings.REPORT_DIR.resolve())
-        except (OSError, ValueError):
-            continue
-        if artifact_path.is_file():
-            report_artifact_exists = True
-            break
-    if report_result.get("status") in {"success", "html_only"} and not report_artifact_exists:
-        report_result = {
-            **report_result,
-            "status": "failed",
-            "error_code": "report_artifact_missing",
-            "message": "The analysis completed, but no report artifact was found.",
-            "pdf_path": None,
-            "html_path": None,
-        }
     pdf_path = report_result.get("pdf_path")
     html_path = report_result.get("html_path")
     report_status = report_result.get("status")
-
-    if report_status in {"success", "html_only"} and report_artifact_exists:
-        try:
-            artifact = create_artifact(
-                db,
-                session_id=session_id,
-                artifact_type="report",
-                file_path=str(pdf_path or html_path),
-                meta={
-                    "format": "pdf" if pdf_path else "html",
-                    "pdf_available": bool(pdf_path),
-                    "provider": report_result.get("provider"),
-                    "model": report_result.get("model"),
-                    "report_type": report_result.get("report_type"),
-                    "language": report_result.get("language"),
-                    "report_mode": report_result.get("report_mode", report_mode),
-                    "generator": report_result.get("generator"),
-                    "generation_status": report_status,
-                    "validation_status": report_result.get("validation_status"),
-                    "generated_at": report_result.get("generated_at"),
-                    "run_id": run_id,
-                    "html_path": html_path,
-                    "metadata_path": report_result.get("metadata_path"),
-                },
-            )
-            report_result["artifact_id"] = getattr(artifact, "id", None)
-        except Exception as exc:
-            logger.warning("Generated report artifact could not be registered (error_type=%s)", type(exc).__name__)
-            report_result = {
-                **report_result,
-                "status": "failed",
-                "error_code": "report_artifact_registration_failed",
-                "message": "The report was generated but could not be registered for this session.",
-                "pdf_path": None,
-                "html_path": None,
-                "artifact_registered": False,
-            }
-        else:
-            report_result["artifact_registered"] = True
-    else:
-        report_result["artifact_registered"] = False
-
-    if run_id and emit_report_events:
-        report_completed = (
-            report_result.get("status") in {"success", "html_only"}
-            and report_result.get("artifact_registered") is True
-        )
-        emit_event(
-            db,
-            run_id,
-            "report.completed" if report_completed else "report.failed",
-            step="report",
-            progress=0,
-            message=(
-                "A report artifact was generated and registered for this session."
-                if report_completed
-                else "Report generation or registration failed; completed analysis results remain available."
-            ),
-            payload={"report_status": report_result.get("status", "failed")},
-        )
-
     session = get_session(db, session_id)
     notebook_path = None
     if session:
@@ -1159,6 +762,7 @@ def _tool_rerun_pipeline(
     db: DBSession,
     run_id: str | None = None,
     user_id: str | None = None,
+    report_mode: str = "standard",
 ) -> dict:
     _check_run_cancellation(run_id)
     requested_task_type = args.get("task_type")
@@ -1275,6 +879,7 @@ def _tool_rerun_pipeline(
         session_id,
         {"target_column": target, "preprocessing": preprocessing_for_rerun},
         db,
+        run_id=run_id,
     )
     if "error" in prep_result:
         if run_id:
@@ -1314,6 +919,7 @@ def _tool_rerun_pipeline(
         training_arguments,
         db,
         run_id=run_id,
+        user_id=user_id,
     )
     if train_result.get("status") == "cancelled":
         return train_result
@@ -1324,11 +930,12 @@ def _tool_rerun_pipeline(
         {
             "report_type": args.get("report_type", "machine_learning_analysis"),
             "language": args.get("language", "English"),
-            "report_mode": "standard",
+            "report_mode": report_mode,
         },
         db,
         run_id=run_id,
         user_id=user_id,
+        report_mode=report_mode,
     )
     state = _load_state(session_id)
     state["report_status"] = report_result.get("status", "failed")
@@ -1383,6 +990,7 @@ def execute_tool(
     db: DBSession,
     run_id: str | None = None,
     user_id: str | None = None,
+    report_mode: str = "standard",
 ) -> dict[str, Any]:
     try:
         arguments = validate_tool_arguments(tool_name, arguments)
@@ -1406,12 +1014,18 @@ def execute_tool(
                     or str(run.requested_by) != str(user_id)
                 ):
                     raise PermissionError("AnalysisRun not found for the authenticated session.")
-        if tool_name in {"train_models", "rerun_pipeline", "propose_plan", "generate_report"}:
+        if tool_name in {"train_models", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
             if tool_name == "train_models":
                 arguments = dict(arguments)
-            if tool_name in {"rerun_pipeline", "generate_report"}:
+            if tool_name == "generate_report":
                 result = function(
                     session_id, arguments, db, run_id=run_id, user_id=user_id,
+                    report_mode=report_mode,
+                )
+            elif tool_name == "rerun_pipeline":
+                result = function(
+                    session_id, arguments, db, run_id=run_id, user_id=user_id,
+                    report_mode=report_mode,
                 )
             else:
                 result = function(session_id, arguments, db, run_id=run_id)

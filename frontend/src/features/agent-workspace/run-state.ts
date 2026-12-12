@@ -4,6 +4,13 @@ export const TERMINAL_RUN_STATUSES = new Set(["succeeded", "partially_completed"
 export const ACTIVE_RUN_STATUSES = new Set([
   "queued", "running", "cancelling", "awaiting_input", "awaiting_approval",
 ]);
+export const CANCELLABLE_RUN_STATUSES = new Set([
+  "queued", "running", "awaiting_input", "awaiting_approval",
+]);
+
+export function isCancellableRunStatus(status: string): boolean {
+  return CANCELLABLE_RUN_STATUSES.has(status);
+}
 
 export type RunStatusTone = "success" | "warning" | "error" | "info" | "neutral";
 
@@ -21,6 +28,30 @@ export interface ObservedRunStage {
   eventCount: number;
   latestSequence: number;
   progressPercent: number | null;
+}
+
+export function runDurationMilliseconds(
+  startedAt: string | null | undefined,
+  finishedAt: string | null | undefined,
+  nowMs?: number,
+): number | null {
+  if (!startedAt) return null;
+  const start = new Date(startedAt).getTime();
+  const end = finishedAt ? new Date(finishedAt).getTime() : nowMs;
+  if (!Number.isFinite(start) || end === undefined || !Number.isFinite(end) || end < start) return null;
+  return end - start;
+}
+
+export function formatRunDuration(durationMs: number | null): string {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs < 0) return "Unavailable";
+  const totalSeconds = Math.floor(durationMs / 1_000);
+  if (totalSeconds === 0) return "Less than 1 second";
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
 }
 
 /** Derive only stages explicitly present in persisted run events. */
@@ -81,6 +112,19 @@ export function statusFromRunEvent(eventType: string): string | null {
     case "run.cancelled": return "cancelled";
     default: return null;
   }
+}
+
+export function shouldFetchRunResponseSnapshot(eventType: string, hasUserResponse: boolean): boolean {
+  const status = statusFromRunEvent(eventType);
+  return status !== null && shouldFetchRunResponseForStatus(status, hasUserResponse);
+}
+
+export function shouldFetchRunResponseForStatus(status: string, hasUserResponse: boolean): boolean {
+  return !hasUserResponse && (
+    isTerminalRunStatus(status)
+    || status === "awaiting_input"
+    || status === "awaiting_approval"
+  );
 }
 
 export function isTerminalRunStatus(status: string): boolean {

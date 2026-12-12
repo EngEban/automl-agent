@@ -9,11 +9,26 @@ from app.api.deps import DB, CurrentUser
 from app.db import crud
 from app.schemas.chat import ChatRequest, MessageRead
 from app.services.run_service import emit_event
+from app.services.run_public_view import to_public_chat_messages
+from app.services.execution_provenance import new_execution_provenance
 from app.services.account_service import AccountServiceError, lock_active_user
 from app.tasks.agent_tasks import run_agent_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def lock_active_session_for_new_analysis(db, session_id: str, user_id: str):
+    """Serialize new run creation with Dataset archive and permanent deletion."""
+    session = crud.get_session_for_update(db, session_id)
+    if session is None or str(session.user_id) != str(user_id):
+        raise HTTPException(404, "Session not found")
+    if session.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before starting a new analysis.",
+        )
+    return session
 
 class TaskAcceptedResponse(BaseModel):
     run_id: str
@@ -33,9 +48,7 @@ async def send_message(
         lock_active_user(db, str(current_user.id))
     except AccountServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
-    session = crud.get_session_for_update(db, session_id)
-    if session is None or session.user_id != current_user.id:
-        raise HTTPException(404, "Session not found")
+    session = lock_active_session_for_new_analysis(db, session_id, str(current_user.id))
 
     orphaned_runs = crud.reconcile_orphaned_queued_runs(
         db,
@@ -96,6 +109,7 @@ async def send_message(
             idempotency_key=idempotency_key,
             task_id=run_id,
             config_json={
+                "execution_kind": "agent",
                 "message": payload.message,
                 "mode": payload.mode,
                 "analysis_options": (
@@ -104,6 +118,12 @@ async def send_message(
                     else {}
                 ),
                 "report_mode": payload.report_mode or "standard",
+                "execution_provenance": new_execution_provenance(
+                    run_id=run_id,
+                    session_id=session.id,
+                    origin="agent",
+                    execution_provider_required=True,
+                ),
             },
         )
     except IntegrityError:
@@ -150,6 +170,7 @@ async def send_message(
                 payload.analysis_options.model_dump(exclude_none=True)
                 if payload.analysis_options
                 else {},
+                payload.report_mode or "standard",
             ],
             task_id=run.id,
         )
@@ -171,4 +192,4 @@ def list_messages(session_id: str, db: DB, current_user: CurrentUser, limit: int
     if session is None or session.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
     rows = crud.list_messages(db, session_id, limit=limit)
-    return [MessageRead.model_validate(m) for m in rows]
+    return to_public_chat_messages(rows)

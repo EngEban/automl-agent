@@ -1,13 +1,18 @@
 import { apiRequest } from "@/lib/api/client";
+import { EXECUTION_PLAN_ENDPOINT } from "@/features/agent-workspace/execution-planning-workflow";
+import { STANDARD_RUN_ENDPOINT } from "@/features/agent-workspace/standard-run-workflow";
 import type {
   AgentMessageRead,
   AnalysisRunStatus,
   ChatAcceptedResponse,
   ChatRequest,
+  ExecutionPlanRequest,
+  ExecutionPlanResponse,
   RunCancellationResponse,
   RunEventHistoryPage,
   SessionDetails,
   SessionListItem,
+  StandardRunRequest,
 } from "@/types/api";
 
 export function listAgentSessions(
@@ -15,16 +20,11 @@ export function listAgentSessions(
   limit = 50,
   offset = 0,
   signal?: AbortSignal,
+  archivedOnly = false,
 ): Promise<SessionListItem[]> {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (archivedOnly) query.set("archived_only", "true");
   return apiRequest<SessionListItem[]>(`/sessions?${query.toString()}`, { token, signal });
-}
-
-export function listAgentSessionRecommendations(
-  token: string,
-  signal?: AbortSignal,
-): Promise<SessionListItem[]> {
-  return apiRequest<SessionListItem[]>("/sessions/recommendations", { token, signal });
 }
 
 export function getAgentSession(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionDetails> {
@@ -48,6 +48,29 @@ export function sendAgentMessage(
     token,
     body: request,
     headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
+  });
+}
+
+export function startStandardRun(
+  token: string,
+  request: StandardRunRequest,
+): Promise<ChatAcceptedResponse> {
+  return apiRequest<ChatAcceptedResponse, StandardRunRequest>(STANDARD_RUN_ENDPOINT, {
+    method: "POST",
+    token,
+    body: request,
+    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
+  });
+}
+
+export function requestStandardExecutionPlan(
+  token: string,
+  request: ExecutionPlanRequest,
+): Promise<ExecutionPlanResponse> {
+  return apiRequest<ExecutionPlanResponse, ExecutionPlanRequest>(EXECUTION_PLAN_ENDPOINT, {
+    method: "POST",
+    token,
+    body: request,
   });
 }
 
