@@ -10,7 +10,6 @@ from celery.exceptions import Retry
 from sqlalchemy import select
 
 from app.config.settings import settings
-from app.agents.report_agent.service import generate_report_safely
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
 from app.core.model_selector import is_categorical_target_schema
 from app.core.memory import estimate_dataframe_memory
@@ -19,7 +18,16 @@ from app.db import crud
 from app.db.models import AnalysisRun, Artifact
 from app.db.session import SessionLocal
 from app.schemas.reports import ReportMode
+from app.schemas.execution_configuration import ExecutionNeedsInput
 from app.services.report_training_state import save_report_training_state
+from app.services.core_execution_service import (
+    generate_standard_report as generate_report_safely,
+    run_training_evaluation,
+)
+from app.services.execution_configuration import (
+    adapt_legacy_analysis_options,
+    validate_execution_configuration,
+)
 from app.services.session_service import persist_legacy_analysis_dataset
 from app.services.run_lease import RunExecutionLease
 from app.services.run_service import (
@@ -365,13 +373,18 @@ def analyze_dataset(
             meta={"step": "detecting_target", "progress": 12},
         )
         _update_legacy_progress(task_id, "detecting_target", 12)
-        target_result = TabularWorkflow().detect_target_column(
-            df,
-            explicit_target=target_column,
+        legacy_options = adapt_legacy_analysis_options(
+            {"target_column": target_column, "report_mode": report_mode}
         )
-        if target_result["status"] != "selected":
-            raise ValueError(target_result["message"])
-        target = target_result["selected"]
+        execution_configuration = validate_execution_configuration(
+            session_id,
+            legacy_options,
+            df,
+        )
+        if isinstance(execution_configuration, ExecutionNeedsInput):
+            raise ValueError(execution_configuration.error)
+        target = execution_configuration.target_column
+        report_mode = execution_configuration.report_mode
 
         with SessionLocal() as db:
             session = crud.get_session(db, session_id)
@@ -399,18 +412,24 @@ def analyze_dataset(
         )
         _update_legacy_progress(task_id, "task_detection", 45)
         target_is_categorical = is_categorical_target_schema(df[target])
-
         self.update_state(state="PROGRESS", meta={"step": "training", "progress": 55})
         _update_legacy_progress(task_id, "training", 55)
         _check_legacy_cancellation(run_id)
-        training = train_and_evaluate(
+        # Share the deterministic Core boundary while retaining this worker's
+        # task-ID artifact, lease, retry, and legacy Artifact persistence rules.
+        training = run_training_evaluation(
             X,
             y,
             preprocessor,
-            "auto",
+            (
+                "auto"
+                if execution_configuration.task_type_source == "inferred"
+                else execution_configuration.task_type
+            ),
             target_is_categorical=target_is_categorical,
             target_name=target,
             cancel_check=lambda: is_cancellation_requested(run_id),
+            trainer=train_and_evaluate,
         )
         _check_legacy_cancellation(run_id)
         task_type = training["task_type"]
@@ -539,8 +558,10 @@ def analyze_dataset(
             meta={"step": "generating_report", "progress": 92},
         )
         _update_legacy_progress(task_id, "generating_report", 92)
+        storage_id = uuid.uuid4().hex
         report_result = generate_report_safely(
             report_id=task_id,
+            storage_id=storage_id,
             analysis_id=task_id,
             report_mode=report_mode,
             session_id=session_id,
@@ -595,6 +616,7 @@ def analyze_dataset(
                     "generator": report_result.get("generator"),
                     "generation_status": report_status,
                     "report_type": report_result.get("report_type"),
+                    "storage_id": report_result.get("storage_id") or storage_id,
                     "run_id": run_id,
                     "generated_at": report_result.get("generated_at"),
                 },
