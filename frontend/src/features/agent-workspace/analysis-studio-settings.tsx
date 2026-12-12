@@ -4,9 +4,9 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { ChevronDown, Database, Gauge, Layers3, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Badge, Card } from "@/components/ui/surfaces";
 import { CheckboxField, SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
-import { Card } from "@/components/ui/surfaces";
-import type { SessionDetails } from "@/types/api";
+import type { ExecutionPlanResponse, SessionDetails } from "@/types/api";
 import {
   analysisTaskLabel,
   analysisTargetLabel,
@@ -28,12 +28,21 @@ interface AnalysisStudioSettingsProps {
   preprocessing: PreprocessingDraft;
   preprocessingError?: string;
   isSubmitting: boolean;
+  isPlanning: boolean;
+  isRunActive?: boolean;
+  planningRequest: string;
+  planningError: string;
+  executionPlan: ExecutionPlanResponse | null;
   onTargetChange: (value: string) => void;
   onTaskTypeChange: (value: AnalysisTaskType) => void;
   onFeatureSelectionChange: (value: Partial<FeatureSelectionDraft>) => void;
   onTrainingControlsChange: (value: Partial<TrainingControlsDraft>) => void;
   onPreprocessingChange: (value: Partial<PreprocessingDraft>) => void;
+  onPlanningRequestChange: (value: string) => void;
+  onGeneratePlan: () => void;
+  onApprovePlan: () => void;
   onStart: () => void;
+  onStartStandard: () => void;
 }
 
 const modelCandidates = {
@@ -64,12 +73,21 @@ export function AnalysisStudioSettings({
   preprocessing,
   preprocessingError,
   isSubmitting,
+  isPlanning,
+  isRunActive = false,
+  planningRequest,
+  planningError,
+  executionPlan,
   onTargetChange,
   onTaskTypeChange,
   onFeatureSelectionChange,
   onTrainingControlsChange,
   onPreprocessingChange,
+  onPlanningRequestChange,
+  onGeneratePlan,
+  onApprovePlan,
   onStart,
+  onStartStandard,
 }: AnalysisStudioSettingsProps) {
   const selectedTask = taskType || (session?.task_type === "classification" || session?.task_type === "regression" ? session.task_type : "");
   const candidates = selectedTask ? modelCandidates[selectedTask] : [...new Set([...modelCandidates.classification, ...modelCandidates.regression])];
@@ -115,9 +133,86 @@ export function AnalysisStudioSettings({
           <span>Current plan</span>
           <strong>{analysisTargetLabel(targetColumn)} · {analysisTaskLabel(taskType)} · {preprocessingSummaryLabel(preprocessing)}</strong>
         </div>
-        <Button type="button" disabled={!session || isSubmitting} onClick={onStart}>
-          Start analysis
-        </Button>
+        <div className="analysis-studio-actions">
+          <Button type="button" disabled={!session || isSubmitting || isRunActive} onClick={onStartStandard}>
+            Start Standard AutoML
+          </Button>
+          <Button type="button" variant="outline" disabled={!session || isSubmitting || isRunActive} onClick={onStart}>
+            Start with Agent
+          </Button>
+        </div>
+        <section className="execution-planning" aria-label="AI-assisted execution planning">
+          <div>
+            <h3>Plan with AI (optional)</h3>
+            <p className="analysis-studio-note">The assigned Pipeline Agent receives your request and dataset column names and types. Planning does not start training.</p>
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="execution-planning-request">Describe the analysis or training goal</label>
+            <textarea
+              id="execution-planning-request"
+              className="input execution-planning-input"
+              rows={3}
+              maxLength={2000}
+              value={planningRequest}
+              disabled={!session || isPlanning || isSubmitting || isRunActive}
+              onChange={(event) => onPlanningRequestChange(event.currentTarget.value)}
+              placeholder="For example: predict customer churn and compare a few interpretable classification models."
+            />
+            <span className="field-hint">Up to 2,000 characters. Review the backend-validated plan before approving it.</span>
+          </div>
+          <div className="analysis-studio-actions">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!session || !planningRequest.trim() || isPlanning || isSubmitting || isRunActive}
+              onClick={onGeneratePlan}
+            >
+              {isPlanning ? "Generating plan…" : "Generate AI plan"}
+            </Button>
+          </div>
+          {planningError && <p className="execution-planning-error" role="alert">{planningError}</p>}
+          {executionPlan && (
+            <div className="execution-plan-review" aria-live="polite">
+              <div className="execution-plan-suggestion">
+                <Badge tone="info">AI suggestion</Badge>
+                <p>{executionPlan.summary}</p>
+                <small>
+                  Suggested target: {executionPlan.suggested_options.target_column ?? "automatic"}
+                  {" · "}suggested task: {executionPlan.suggested_options.task_type ?? "automatic"}
+                </small>
+                {executionPlan.setting_explanations.length > 0 && (
+                  <ul className="execution-plan-explanations">
+                    {executionPlan.setting_explanations.map((item, index) => (
+                      <li key={`${item.setting}-${index}`}>
+                        <strong>{item.setting.replaceAll("_", " ")}:</strong> {item.explanation}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div>
+                <h4>Backend-validated settings</h4>
+                <dl className="execution-plan-settings">
+                  <div><dt>Target</dt><dd>{executionPlan.validated_configuration.target_column}</dd></div>
+                  <div><dt>Task</dt><dd>{executionPlan.validated_configuration.task_type} ({executionPlan.validated_configuration.task_type_source})</dd></div>
+                  <div><dt>Preprocessing</dt><dd>{executionPlan.validated_configuration.preprocessing ? JSON.stringify(executionPlan.validated_configuration.preprocessing) : "Automatic defaults"}</dd></div>
+                  <div><dt>Feature selection</dt><dd>{executionPlan.validated_configuration.feature_selection ? JSON.stringify(executionPlan.validated_configuration.feature_selection) : "Disabled"}</dd></div>
+                  <div><dt>Candidate models</dt><dd>{executionPlan.validated_configuration.effective_training.model_candidates.join(", ")}</dd></div>
+                  <div><dt>Evaluation</dt><dd>{executionPlan.validated_configuration.effective_training.cv_folds} folds · {executionPlan.validated_configuration.effective_training.cv_scoring} · {Math.round(executionPlan.validated_configuration.effective_training.test_size * 100)}% holdout</dd></div>
+                  <div><dt>Hyperparameter tuning</dt><dd>{executionPlan.validated_configuration.effective_training.tuning_enabled ? `Enabled · ${executionPlan.validated_configuration.effective_training.tuning_trials} trials` : "Disabled"}</dd></div>
+                  <div><dt>Report</dt><dd>Standard report</dd></div>
+                </dl>
+              </div>
+              <Button
+                type="button"
+                disabled={!session || isPlanning || isSubmitting || isRunActive}
+                onClick={onApprovePlan}
+              >
+                Approve plan and start Standard AutoML
+              </Button>
+            </div>
+          )}
+        </section>
       </Section>
 
       <>

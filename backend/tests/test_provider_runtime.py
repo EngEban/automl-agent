@@ -417,11 +417,21 @@ def test_celery_execution_resolves_provider_from_the_database_owner(provider_sto
         "max_tokens": 333,
     }
     assert captured["provider"].credential == SECRET_A
-    assert captured["celery_task_id"] == task_id
     persisted_run = db.get(AnalysisRun, run.id)
+    attribution = persisted_run.config_json["_provider_attributions"][0]
+    assert attribution["agent_role"] == "pipeline_agent"
+    assert attribution["provider_id"] == "openai"
+    assert attribution["provider_name"] == "OpenAI"
+    assert attribution["profile_id"] == profile.id
+    assert attribution["profile_name"] == "openai profile"
+    assert attribution["model_identifier"] == "assigned-model"
+    assert SECRET_A not in json.dumps(attribution)
+    assert "credential" not in attribution
+    assert captured["celery_task_id"] == task_id
     assert persisted_run.status == "succeeded"
     attempt_id = persisted_run.config_json["_execution_attempt_id"]
     assert attempt_id
+    assert attribution["execution_attempt_id"] == attempt_id
     assert isolated_redis.operations == [
         ("run-lease-register-v1", f"automl:run-execution-lease:{run.id}", attempt_id, task_id),
         ("run-lease-renew-v1", f"automl:run-execution-lease:{run.id}", attempt_id, task_id),

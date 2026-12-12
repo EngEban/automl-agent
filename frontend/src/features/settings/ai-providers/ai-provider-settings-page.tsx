@@ -24,6 +24,7 @@ import {
   listProviderProfiles,
   removeProviderCredential,
   replaceProviderCredential,
+  setProviderAssignment,
   testProviderConnection,
   updateProviderProfile,
 } from "./api";
@@ -286,14 +287,36 @@ export function AIProviderSettingsPage() {
           title: result.status !== "connected"
             ? "Connection test failed"
             : pipelineCompatible
-              ? "Provider is active"
+              ? "Connection test passed"
               : "Provider is not compatible",
           message: result.status !== "connected"
             ? result.message
             : pipelineCompatible
-              ? "Connection test passed. This provider is now active for analysis."
+              ? "The test did not change the Pipeline provider assignment. Activate this profile explicitly if you want to use it."
               : "The connection works, but this model does not support all capabilities required for analysis.",
         });
+    } catch (error) {
+      await refreshProviderState(accessToken);
+      setNotice(noticeForError(error));
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function activateProviderProfile(profile: ProviderProfile) {
+    if (!accessToken) return;
+    setPendingAction("activate:" + profile.id);
+    setNotice(null);
+    try {
+      await setProviderAssignment(accessToken, "pipeline_agent", profile.id);
+      const refreshed = await refreshProviderState(accessToken);
+      setNotice(refreshed
+        ? {
+          tone: "success",
+          title: "Pipeline provider activated",
+          message: `${profile.display_name} · ${profile.model_identifier} is assigned to Pipeline runs.`,
+        }
+        : providerSyncNotice());
     } catch (error) {
       await refreshProviderState(accessToken);
       setNotice(noticeForError(error));
@@ -392,7 +415,7 @@ export function AIProviderSettingsPage() {
                 <div>
                   <p className="section-overline">YOUR CONFIGURATION</p>
                   <h2 id="provider-profiles-title">Provider profiles</h2>
-                  <p>Credentials stay private. A successful connection test activates a compatible provider for analysis.</p>
+                  <p>Connection tests verify profiles without changing the Pipeline assignment. Activate a tested compatible profile to switch providers.</p>
                 </div>
                 <span className="provider-count">{data.profiles.length} {data.profiles.length === 1 ? "profile" : "profiles"}</span>
               </div>
@@ -401,7 +424,7 @@ export function AIProviderSettingsPage() {
                   <div className="provider-empty-icon"><KeyRound size={21} /></div>
                   <div>
                     <h3>Connect an AI provider to get started</h3>
-                    <p>Add a cloud, local, or compatible endpoint profile, then test its connection to activate it for analysis.</p>
+                    <p>Add your first profile to establish the default assignment, then test it. Testing another profile will not change the active Pipeline provider.</p>
                     <Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={15} />}>Add your first provider</Button>
                   </div>
                 </Card>
@@ -413,6 +436,9 @@ export function AIProviderSettingsPage() {
                     const testResult = testResults[profile.id];
                     const testing = pendingAction === "test:" + profile.id;
                     const isDefault = !providerStateStale && activeProfileId === profile.id;
+                    const pipelineCompatible = ["chat_completion", "tool_calling"].every(
+                      (capability) => profile.capability_status[capability] !== "unsupported",
+                    );
                     return (
                       <Card className="provider-profile-card" key={profile.id}>
                         <div className="provider-profile-head">
@@ -428,7 +454,7 @@ export function AIProviderSettingsPage() {
                               {provider && <Badge tone="neutral">{provider.category.replace("_", " ")}</Badge>}
                               {isDefault && (
                                 <Badge tone={profile.connection_status === "connected" ? "green" : "amber"}>
-                                  {profile.connection_status === "connected" ? "Active" : "Default · test required"}
+                                  {profile.connection_status === "connected" ? "Active for Pipeline" : "Assigned · test required"}
                                 </Badge>
                               )}
                             </div>
@@ -474,6 +500,16 @@ export function AIProviderSettingsPage() {
                         <div className="provider-profile-actions">
                           <Button variant="outline" onClick={() => { setNotice(null); setEditor(profile); }} leadingIcon={<Pencil size={14} />} disabled={pendingAction !== null}>Edit</Button>
                           <Button variant="outline" onClick={() => void runConnectionTest(profile)} leadingIcon={<RefreshCw size={14} />} loading={testing} disabled={pendingAction !== null && !testing}>Test connection</Button>
+                          {!isDefault && (
+                            <Button
+                              variant="outline"
+                              onClick={() => void activateProviderProfile(profile)}
+                              loading={pendingAction === "activate:" + profile.id}
+                              disabled={pendingAction !== null || profile.connection_status !== "connected" || !pipelineCompatible}
+                            >
+                              Activate for Pipeline
+                            </Button>
+                          )}
                           {profile.credential_configured && <Button variant="ghost" onClick={() => setConfirmation({ kind: "remove-credential", profile })} leadingIcon={<Unplug size={14} />} disabled={pendingAction !== null}>Remove credential</Button>}
                           <Button variant="destructive" onClick={() => setConfirmation({ kind: "delete-profile", profile })} leadingIcon={<Trash2 size={14} />} disabled={pendingAction !== null}>Remove profile</Button>
                         </div>
@@ -621,7 +657,7 @@ function ProviderProfileForm({
       <form className="provider-form" onSubmit={submit}>
         {formNotice && <SessionNotice notice={formNotice} />}
         <div className="provider-form-intro">
-          <p>{profile ? "Update the model settings or enter a new credential to replace the saved one." : "Add a provider profile. After a successful connection test, it becomes active for analysis. Model IDs are entered manually because available models vary by account."}</p>
+          <p>{profile ? "Update the model settings or enter a new credential to replace the saved one." : "Add a provider profile, then test its connection. Testing does not change the Pipeline assignment; activate a different compatible profile explicitly. Model IDs are entered manually because available models vary by account."}</p>
         </div>
         {!profile && (
           <label className="field">

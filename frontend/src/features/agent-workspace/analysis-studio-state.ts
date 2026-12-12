@@ -186,7 +186,7 @@ export function buildSimpleAnalysisPrompt(draft: Pick<AnalysisStudioDraft, "targ
 }
 
 export function analysisTargetLabel(targetColumn: string): string {
-  return targetColumn.trim() || "Automatic selection (the Agent will ask if ambiguous)";
+  return targetColumn.trim() || "Automatic selection (must be unambiguous)";
 }
 
 export function analysisTaskLabel(taskType: AnalysisTaskType): string {

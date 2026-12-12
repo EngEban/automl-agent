@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -73,11 +74,26 @@ class RuntimeProvider:
     capabilities: Mapping[str, str]
     unknown_required_capabilities: tuple[str, ...]
     credential: str | None = field(default=None, repr=False, compare=False)
+    profile_id: str | None = None
+    profile_display_name: str | None = None
 
     @property
     def display_name(self) -> str:
         definition = get_provider(self.provider_id)
         return definition.display_name if definition else "selected provider"
+
+    def attribution(self, *, execution_attempt_id: str) -> dict[str, str | None]:
+        """Return the safe, run-scoped identity of this resolved provider."""
+        return {
+            "execution_attempt_id": execution_attempt_id,
+            "agent_role": self.agent_role,
+            "provider_id": self.provider_id,
+            "provider_name": self.display_name,
+            "profile_id": self.profile_id,
+            "profile_name": self.profile_display_name,
+            "model_identifier": self.model_identifier,
+            "resolved_at": datetime.now(timezone.utc).isoformat(),
+        }
 
 
 def _required_configuration_message(agent_role: str) -> str:
@@ -222,6 +238,8 @@ def resolve_assigned_provider(
         capabilities=MappingProxyType(capabilities),
         unknown_required_capabilities=unknown,
         credential=credential,
+        profile_id=str(profile.id),
+        profile_display_name=profile.display_name,
     )
 
 

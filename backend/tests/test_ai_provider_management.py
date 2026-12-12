@@ -315,7 +315,7 @@ def test_create_profile_without_agent_role_defaults_to_pipeline(provider_context
     ) == SECRET
 
 
-def test_successful_test_activates_legacy_report_profile_without_replacing_its_record(
+def test_successful_test_preserves_provider_assignments_without_replacing_profile(
     provider_context, monkeypatch,
 ):
     _enable_mock_cloud_probes(monkeypatch)
@@ -351,7 +351,7 @@ def test_successful_test_activates_legacy_report_profile_without_replacing_its_r
     ).profile_id == profile.id
     assert provider_routes.get_provider_assignment(
         "pipeline_agent", db, user,
-    ).profile_id == profile.id
+    ) is None
     assert db.get(AIProviderProfile, profile.id).credential_ciphertext == ciphertext
     assert decrypt_provider_credential(ciphertext, "v1") == SECRET
 
@@ -818,7 +818,7 @@ def test_assignment_switching_roles_clearing_and_constraints(
         assert outcome.status == "connected"
     assert provider_routes.get_provider_assignment(
         "pipeline_agent", db, user,
-    ).profile_id == second.id
+    ).profile_id == first.id
 
     pipeline = provider_routes.set_provider_assignment(
         "pipeline_agent", ProviderAssignmentSet(profile_id=first.id), db, user,

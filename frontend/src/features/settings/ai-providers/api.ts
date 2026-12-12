@@ -1,5 +1,6 @@
 import { apiRequest } from "@/lib/api/client";
 import type {
+  AgentRole,
   ProviderAssignment,
   ProviderCatalogResponse,
   ProviderConnectionTest,
@@ -79,4 +80,16 @@ export function listProviderAssignments(
   signal?: AbortSignal,
 ): Promise<ProviderAssignment[]> {
   return apiRequest(`${providerPath}/assignments`, { token, signal });
+}
+
+export function setProviderAssignment(
+  token: string,
+  agentRole: AgentRole,
+  profileId: string,
+): Promise<ProviderAssignment> {
+  return apiRequest(`${providerPath}/assignments/${encodeURIComponent(agentRole)}`, {
+    token,
+    method: "PUT",
+    body: { profile_id: profileId },
+  });
 }
