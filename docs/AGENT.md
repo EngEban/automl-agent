@@ -1,28 +1,68 @@
-# Agent workflows
+# Melyron Pipeline Agent
 
-## Pipeline Agent
+This document describes the in-product Pipeline Agent. It is not a coding-agent guide. Repository contributor instructions are in the root [AGENTS.md](../AGENTS.md).
 
-The Pipeline Agent lives in `app.agents.pipeline_agent` and uses LiteLLM with the independent `LLM_*` settings. Backend imports use the canonical `app.*` namespace. It is invoked asynchronously through the chat and run APIs: the request creates an AnalysisRun, Celery executes it through `app.worker.worker:celery_app`, and persisted events are available through SSE and event history.
+## Architecture
 
-Simple mode accepts a user message without analysis options. Advanced mode also accepts a target column and task type. Tool schemas are allowlisted, arguments are validated before execution, and per-run iteration and tool-call limits bound the loop. Approval-required plans are not run until the owner approves them.
+The Pipeline Agent is implemented in `backend/app/agents/pipeline_agent`. The chat API creates an owner-scoped `AnalysisRun` and queues `run_agent_task`. A Celery worker resolves the user's Pipeline Agent provider assignment, runs a bounded tool-calling loop, persists messages and ordered run events, and records a terminal or waiting state.
 
-The registered tools are:
+The Agent coordinates a workflow; it is not the machine-learning implementation. Its fixed tools call backend services. Training, evaluation, model persistence, and report generation use the shared deterministic Core Execution Service also used by Standard AutoML.
 
-- Read state: get_session_status, inspect_dataset, get_operations_log.
-- Analyze and prepare: run_eda, run_preprocessing, set_target_column.
-- Train and retrieve results: train_models.
-- Orchestrate: propose_plan, rerun_pipeline, generate_report, load_from_kaggle.
+## Simple and Advanced modes
 
-The executor calls the shared ML services and Model Registry. Dataset sampling, training-only task inference, train-fold preprocessing, independent holdout evaluation, memory limits, target encoding, prediction artifact compatibility, and ownership checks remain enforced in their respective services.
+- **Simple** accepts a natural-language message without `analysis_options`. The Agent chooses among its tools based on the request and available state.
+- **Advanced** accepts the same message plus validated `analysis_options` such as target/task, feature selection, preprocessing, model candidates, cross-validation, and bounded tuning. Options are validated against the dataset and cannot be supplied in Simple mode.
+- Both modes use the same authenticated run lifecycle, provider resolution, tool allowlist, and deterministic execution services.
 
-Tool failures are returned as structured results. A completed tool result is preserved if a later model response or operation fails; run status and events distinguish success, partial completion, failure, cancellation, and approval/input waits.
+An Agent provider is required to run the orchestration loop. Agent execution is recorded with provenance origin `agent` and `execution_provider_required: true`. Provider identity is recorded as safe attribution; secret values are not included. See [API.md](API.md) for request and response contracts.
 
-## Report Agent
+## Tool registry and boundaries
 
-The Report Agent lives in `app.agents.report_agent` and remains independent from the Pipeline Agent. It builds a compact fact payload from completed results, runs a bounded LangGraph generation and validation workflow, and renders HTML/PDF artifacts. It reads `REPORT_LLM_*` settings; changing Pipeline Agent settings does not select its provider or model.
+Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The executor rejects unknown tools and malformed arguments, and rechecks the owned session and run before operations.
 
-When `REPORT_AGENT_ENABLED` is false, `app.agents.report_agent.service` retains the legacy `app.core.report_generator` fallback. Keep this fallback and compatible artifact loading paths until downstream consumers have been checked.
+| Tool | Boundary |
+| --- | --- |
+| `get_session_status` | Read saved pipeline state, target/task information, model metrics, and artifact types. |
+| `inspect_dataset` | Read profile, shape, types, missingness, cardinality, quality warnings, and target suggestions. Up to five sample rows are returned only when explicitly requested. |
+| `run_eda` | Compute descriptive exploratory analysis and save its summary/figures; does not train models. |
+| `run_preprocessing` | Validate and save a preprocessing blueprint for an existing target; learned preprocessing values are fit in training folds during training. |
+| `set_target_column` | Set an existing dataset column as the selected prediction target. |
+| `train_models` | Call the shared Core Execution Service for validated model training and evaluation; requires trusted run context. |
+| `propose_plan` | Create a bounded plan that can wait for explicit owner approval before execution. |
+| `rerun_pipeline` | Repeat the supported training workflow using validated options and run context. |
+| `generate_report` | Generate and register a report using the standard report service and saved pipeline facts. |
+| `get_operations_log` | Read recorded preprocessing/analysis operations. |
+| `load_from_kaggle` | Load a dataset through the configured Kaggle connector for an owned session. |
 
-## Verification
+Tool parameter schemas disallow additional properties and bound user-selectable values. Dataset paths and artifacts are validated by their owning services; the Agent does not execute model-produced Python or shell commands.
 
-Automated Report Agent and Pipeline Agent tests mock provider calls. The scripts scripts/smoke_test_ollama_pipeline.py and scripts/smoke_test_report_agent.py make live requests when intentionally run and must not be called from pytest. The Report Agent script can contact Groq; the Pipeline script uses the configured Ollama endpoint. Do not infer live provider success from mocked tests.
+## Provider resolution
+
+Provider profiles and role assignments are managed through the authenticated AI Provider Settings API. Each run resolves the current user's assignment and checks connection status and required model capabilities before making the provider call. The Pipeline Agent requires chat completion and tool-calling capability. Credentials are decrypted only for the provider request and are not exposed in API responses or provenance.
+
+Optional Standard AutoML planning also uses the user's Pipeline Agent assignment, but it is a separate workflow: it receives a user request and bounded dataset metadata, returns validated settings and an approval receipt, and does not create a run. Standard execution after approval does not require an execution provider. Details are in [Architecture](ARCHITECTURE.md).
+
+The provider schema still includes the legacy role value `report_agent`. It is not an active report-generation component; current reports use the standard report service.
+
+## Run lifecycle, cancellation, and retries
+
+The API creates a run and initial events before dispatching to Celery. The worker obtains an attempt-scoped Redis lease, claims the run, and renews its heartbeat. Run status and event history are durable in PostgreSQL; the frontend can page history or resume the SSE stream with `Last-Event-ID`.
+
+Cancellation is cooperative. A request is recorded and checked at safe execution checkpoints. The worker does not forcibly terminate an in-progress model operation. Completed outputs may remain available when a later stage fails; run state can therefore report partial completion.
+
+The public queued-run retry endpoint only redelivers an unclaimed queued task when no execution lease exists. It is bounded and does not restart a run that has started or reached a terminal state. Agent side effects are not automatically replayed as a failed worker retry.
+
+## Shared Core Execution Service and reports
+
+`app.services.core_execution_service` owns dataset loading, configuration validation/adaptation, deterministic training/evaluation, persistence of operations/experiments/model versions/artifacts, and standard report generation. The Pipeline Agent executor is an adapter around those services; Standard AutoML calls them directly.
+
+There is no active separate Report Agent or LangGraph report workflow. The standard report service builds a report from recorded dataset, EDA, preprocessing, and training facts. The report generator does not claim an operation occurred unless that fact is represented in the saved workflow results.
+
+## Validation and safety constraints
+
+- Every tool execution is tied to an authenticated owner, their dataset session, and (for run operations) the matching AnalysisRun.
+- Target columns must exist in the dataset; task type, model choices, preprocessing, feature selection, and training controls are validated against the actual schema and task.
+- Training uses existing leakage-aware splits and preprocessing; dataset sampling and memory safeguards remain enforced in the core services.
+- Tool names and arguments are allowlisted; tool and iteration limits bound the orchestration loop.
+- Cancellation is observed between operations; run events are persisted before they are streamed.
+- Standard AutoML can execute without an LLM provider. AI planning is optional and requires explicit user approval before execution.

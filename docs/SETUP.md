@@ -1,207 +1,143 @@
-# Local setup and verification
+# Melyron Local Setup
+
+This guide covers local development and checks. The root [README](../README.md) is the product overview; [Architecture](ARCHITECTURE.md) documents runtime and migrations.
 
 ## Requirements
 
-- Python 3.11 or later.
-- PostgreSQL and Redis for the full API and worker runtime.
-- An Ollama endpoint or another supported LiteLLM provider for live Pipeline Agent requests.
-- Groq credentials only if live Report Agent generation is enabled.
+- Python 3.11 is the backend Ruff target in `backend/pyproject.toml`. The requirements files do not declare a separate `requires-python` range.
+- Node.js 24 or later and npm 11.12.1, as declared in `frontend/package.json`.
+- PostgreSQL and Redis for the full API and Celery worker workflow.
+- Optional: Docker Compose for the repository's PostgreSQL 16 and Redis 7 services.
+- Optional: an assigned AI provider only for Pipeline Agent runs or AI-assisted planning. Manual Standard AutoML does not require one.
 
-The backend can be imported and its automated tests can run without PostgreSQL, Redis, Kaggle credentials, or live LLM requests. Runtime dependencies are pinned in `backend/requirements.txt`; test and development dependencies are in `backend/requirements-dev.txt`, which includes the runtime file.
+## Configure the environment
 
-## Environment
+The backend and Compose read the repository-root `.env`. Start from `.env.example` only when `.env` does not already exist; preserve an existing configuration. Never copy real credentials into either example file.
 
-Create .env from .env.example only if .env does not already exist. Preserve existing .env files and never put real credentials in .env.example.
+~~~powershell
+# From the repository root
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+~~~
 
-PowerShell:
+The main settings to configure are:
 
-    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+| Purpose | Variables |
+| --- | --- |
+| Local API and browser origins | `API_HOST`, `API_PORT`, `APP_BASE_URL`, `FRONTEND_URL`, `CORS_ORIGINS` |
+| Host database and Compose database | `DATABASE_URL`; for Compose, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `DATABASE_URL_DOCKER` |
+| Celery/Redis | `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` |
+| Authentication and cookies | `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_MINUTES`; optional `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, `AUTH_COOKIE_DOMAIN`, and `REFRESH_RESPONSE_ENCRYPTION_KEY` |
+| User-managed provider credentials | Backend-only `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`. Provider credential create/replace requires usable encryption configuration; production startup validates a strong key. |
+| Optional Google sign-in | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`. The redirect URI must match the Google OAuth client configuration. |
+| Email verification | `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`, `EMAIL_VERIFY_SUBJECT`. |
+| Data and worker bounds | `MAX_FILE_SIZE_MB`, `UPLOAD_RECONCILIATION_GRACE_SECONDS`, `MAX_ROWS_SAMPLE`, `CSV_CHUNK_SIZE`, `DATASET_MEMORY_WARNING_MB`, `RUN_WORKER_HEARTBEAT_SECONDS`, and `RUN_WORKER_LEASE_SECONDS`. |
+| ML defaults and Agent limits | `RANDOM_STATE`, `TEST_SIZE`, `VALIDATION_SIZE`, `MAX_CANDIDATE_MODELS`, `MAX_DENSE_CONVERSION_MB`, `PREDICTION_BATCH_SIZE`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_TIMEOUT_SECONDS`, `AGENT_TOOL_TIMEOUT_SECONDS`, `LLM_TEMPERATURE`, and `LLM_MAX_TOKENS`. |
 
-Configure the host-side DATABASE_URL, optional Compose DATABASE_URL_DOCKER, POSTGRES_* values, Redis URLs, CORS origins, and the two separate agent configurations. REPORT_AGENT_ENABLED defaults to false; provide a valid Report Agent key before enabling live Groq generation. The Next.js frontend has its own non-secret NEXT_PUBLIC_API_BASE_URL setting in frontend/.env.example.
+The backend loads its settings from the environment or root `.env`. The checked-in root example still contains `VITE_API_URL`, but the current Next.js app does not use it. Configure the frontend with `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`; the API client appends `/api`. Use `frontend/.env.example` as the template. This variable is public configuration, not a secret.
 
-Percent-encode URL-reserved characters in database passwords inside both database URLs; for example, encode @ as %40.
+For production, replace example credentials, set `ENVIRONMENT=production`, use an access-token signing key of at least 32 characters, and supply the required provider-credential encryption key. Set exact frontend origins in `CORS_ORIGINS`/`FRONTEND_URL` and use HTTPS with cookie settings appropriate to the deployment. Do not put backend credentials in any `NEXT_PUBLIC_*` variable.
 
-## Windows PowerShell local review (without Docker)
+Registration creates an inactive account until email verification. Configure the email sender for verification delivery. Google sign-in is optional and uses the server-side OAuth redirect/callback; Google secrets belong only in the backend environment. Access tokens are held in frontend memory, while the backend uses server-tracked cookies for session restore/refresh/logout and CSRF checks on modifying cookie-backed requests.
 
-This workflow uses the existing `backend/.venv` and `frontend/node_modules`. It does not install packages. The API requires PostgreSQL at `localhost:5433` and Redis at `localhost:6479`; both must be running before migrations, Celery, or background runs can work. Use PostgreSQL 16 and Redis 7 (or a compatible Redis service) with the existing host-side URLs in the root `.env`.
+## Start PostgreSQL and Redis with Compose
 
-Open an elevated PowerShell window if Windows requires administrator rights to start services. Find the installed service names, start services that are stopped, and keep this window open so you can stop only services started in this session:
+From the repository root, start only the infrastructure services:
 
-    $pgService = Get-Service | Where-Object { $_.Name -match '^postgresql' -or $_.DisplayName -match 'PostgreSQL' } | Select-Object -First 1
-    $redisService = Get-Service | Where-Object { $_.Name -match 'redis|memurai' -or $_.DisplayName -match 'redis|memurai' } | Select-Object -First 1
-    if (-not $pgService) { throw 'A local PostgreSQL Windows service was not found.' }
-    if (-not $redisService) { throw 'A local Redis-compatible Windows service was not found.' }
-    $startedForReview = @()
-    foreach ($service in @($pgService, $redisService)) {
-        if ($service.Status -ne 'Running') {
-            Start-Service -Name $service.Name
-            $startedForReview += $service.Name
-        }
-    }
-    if (-not (Test-NetConnection 127.0.0.1 -Port 5433 -InformationLevel Quiet)) { throw 'PostgreSQL is not listening on localhost:5433.' }
-    if (-not (Test-NetConnection 127.0.0.1 -Port 6479 -InformationLevel Quiet)) { throw 'Redis is not listening on localhost:6479.' }
+~~~powershell
+docker compose --env-file .env -f docker/docker-compose.yml up -d postgres redis
+~~~
 
-If either service is not installed as a Windows service, start it using the service manager or installation that owns it, then confirm the configured port is listening. Do not initialize or reset a database to work around a connection error.
+The Compose mapping binds PostgreSQL to localhost port 5433 and Redis to localhost port 6479, matching the example host URLs. This command starts only those two services; it does not run migrations or start the API, worker, or frontend.
 
-From the repository root, apply pending migrations. This command requires the existing local database and does not reset it:
+Stop those services without removing their named data volumes:
 
-    Set-Location C:\Eban_projects\autodata-tool
-    .\backend\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head
+~~~powershell
+docker compose --env-file .env -f docker/docker-compose.yml stop postgres redis
+~~~
 
-Start the API in its own PowerShell window, from the repository root:
+## Backend installation and startup
 
-    Set-Location C:\Eban_projects\autodata-tool
-    .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8100 --reload
+From the repository root in PowerShell:
 
-Start the Celery worker in another window, from the backend directory. Windows uses the `solo` pool:
+~~~powershell
+Set-Location backend
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+~~~
 
-    Set-Location C:\Eban_projects\autodata-tool\backend
-    .\.venv\Scripts\python.exe -m celery -A app.worker.worker:celery_app worker --pool=solo --loglevel=info
+`requirements-dev.txt` includes the pinned runtime dependencies and adds pytest and Ruff. Production/runtime installation uses `python -m pip install -r requirements.txt`.
 
-Start the frontend in another window. Copy its example environment only when `.env.local` is absent; the example contains the local API origin and no credentials:
+### Apply database migrations
 
-    Set-Location C:\Eban_projects\autodata-tool\frontend
-    if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
-    npm.cmd run dev -- --hostname 127.0.0.1 --port 3000
+Alembic is the schema upgrade path. For a new development database, inspect its connection target, then from the repository root run:
 
-Open the frontend at http://localhost:3000, API documentation at http://localhost:8100/docs, and the liveness endpoint at http://localhost:8100/health. Stop the API, worker, and frontend with Ctrl+C in their own windows. In the service window, stop only services this session started:
+~~~powershell
+python -m alembic -c backend/alembic.ini upgrade head
+~~~
 
-    foreach ($serviceName in $startedForReview) { Stop-Service -Name $serviceName }
+For an existing database, take and verify a restorable backup, confirm its current Alembic revision, and review the upgrade scripts before running this command. Do not point it at a database whose owner, contents, or schema history are unknown.
 
-The backend defaults and `.env.example` use port 3000 for the frontend. If an existing root `.env` has a different `FRONTEND_URL`, set that non-secret URL to `http://localhost:3000`; ensure `CORS_ORIGINS` includes `http://localhost:3000` and `http://127.0.0.1:3000`. The frontend API client uses `NEXT_PUBLIC_API_BASE_URL` from `frontend/.env.local`, which defaults to `http://localhost:8100` for development and is required in production.
+A pre-Alembic database may be stamped at `0001_initial_schema` only after comparing its existing five tables with that revision's columns, constraints, indexes, and data assumptions. Back up first. Do not stamp, drop, reset, or manually edit database rows to bypass migration checks. The current head is `d7e0f1a2b3c4`; the full chain is listed in [Architecture](ARCHITECTURE.md).
 
-User-managed AI provider credentials require a valid `PROVIDER_CREDENTIAL_ENCRYPTION_KEY` in the root `.env`. The application starts without it, but provider credential create/replace operations fail closed. Generate a new key only when no existing provider credentials depend on another key; retain the key securely and never print it in logs or include it in frontend configuration. Check `REPORT_AGENT_ENABLED` before generating reports: when enabled, report generation may make a live request to the configured Report Agent provider.
+### Run the API and worker
 
-## Authentication sessions
+Apply the migration as described above, then from `backend/` with the virtual environment active:
 
-The backend issues short-lived access JWTs and longer-lived refresh JWTs for persistent browser sessions. Access and refresh tokens are stored in HttpOnly cookies; the JavaScript-readable CSRF cookie is used only for matching `X-CSRF-Token` headers on refresh and logout. No authentication token is stored in localStorage or sessionStorage.
+~~~powershell
+python -m uvicorn app.main:app --reload --port 8100
+~~~
 
-`ACCESS_TOKEN_EXPIRE_MINUTES` defaults to 15 and `REFRESH_TOKEN_EXPIRE_MINUTES` defaults to 10080 (7 days). Existing access-lifetime values are capped at 1440 minutes during migration compatibility; update `.env` explicitly to 15. Refresh sessions are persisted in `refresh_sessions` and require the migration `e2a7c91d4f65_add_refresh_sessions.py`.
+Open `http://localhost:8100/docs` for the live OpenAPI schema. The application logs that migrations must be applied; it does not apply them on startup.
 
-Use `POST /api/auth/refresh` with a valid CSRF cookie/header and `X-Refresh-Idempotency-Key` for renewal. Reusing an old refresh token with a different idempotency key revokes the affected server-side session. Logout revokes that session before cookie clearing succeeds.
+In a second terminal, from `backend/`, start the Windows-compatible Celery worker:
 
-The browser persists only an in-memory/non-secret refresh idempotency UUID in `sessionStorage` while a refresh result is uncertain. It reuses that UUID across timeout or lost-response retries and removes it after a definitive success or invalid-session response. The UUID never authenticates a user and is bound on the server to the presented refresh JTI hash and CSRF context.
+~~~powershell
+celery -A app.worker.worker:celery_app worker --pool=solo --loglevel=info
+~~~
 
-Refresh-response ciphertext uses authenticated Fernet encryption with an HKDF-SHA256-derived key separated from JWT signing through explicit salt and context. Set `REFRESH_RESPONSE_ENCRYPTION_KEY` in production for stable encrypted-response key derivation. The key is not a JWT secret and should be retained across deployments. Rotating it invalidates the ability to decrypt previously stored refresh idempotency responses; active refresh sessions can be reauthenticated normally. Never log or expose this key.
+The Compose worker uses concurrency 2 on its Linux container. The local API and worker both need the same database, Redis URLs, and storage configuration.
 
-For development, cookies use `SameSite=Lax` and can use non-Secure HTTP on localhost. For cross-origin production deployments, use HTTPS, configure exact frontend origins in `FRONTEND_URL` and `CORS_ORIGINS`, and use credential-enabled CORS. `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, and `AUTH_COOKIE_DOMAIN` can be set only when the deployment topology requires overrides.
+## Frontend installation and startup
 
-## Google sign-in
+From `frontend/`:
 
-Google sign-in is optional. Create an OAuth client of type **Web application** in Google Cloud, then set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend environment only. The client secret and Google tokens remain server-side; do not add them to frontend environment variables.
+~~~powershell
+if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
+npm ci
+npm.cmd run dev -- --hostname 127.0.0.1 --port 3000
+~~~
 
-For local development, the example callback is `http://localhost:8100/api/auth/google/callback`; register that exact URI as an authorized redirect URI. For production, set `GOOGLE_REDIRECT_URI=https://<public-api-host>/api/auth/google/callback` and register the same HTTPS URI in Google Cloud. Set `FRONTEND_URL` to the public frontend origin and `NEXT_PUBLIC_API_BASE_URL` to the public API origin. This repository does not provide production domains or Google credentials.
+Open `http://localhost:3000`. Configure `NEXT_PUBLIC_API_BASE_URL` to the backend origin when the API is not at its development default. The backend's `CORS_ORIGINS` must allow the frontend origin.
 
-The backend uses a short-lived signed state cookie, a one-time database state digest, PKCE, an OIDC nonce, and server-side ID-token signature and claim verification. All callbacks use `response_mode=form_post`, so authorization codes are not placed in callback URLs or access logs. For plain-HTTP local development, use the configured `localhost` callback; it requires a Secure, cross-site state cookie. Safari does not apply the Secure-cookie localhost exception, so use an HTTPS local callback when testing there. Apply the current Alembic head through the normal deployment process before enabling Google sign-in; the OAuth state table is required to reject callback replays. Automatic account linking is disabled: if a Google email already belongs to an email/password account, sign in with that account. Deactivated accounts cannot authenticate through Google.
+## Docker Compose application workflow
 
-Before deploying P0.3 on an existing database, back up the database and apply the migration through the normal approved deployment process:
+From the repository root, `docker/docker-compose.yml` can build and start the backend and worker with PostgreSQL and Redis dependencies:
 
-    cd backend
-    # .venv/Scripts/python.exe -m alembic upgrade head
+~~~powershell
+docker compose --env-file .env -f docker/docker-compose.yml up --build backend autodata-worker
+~~~
 
-Do not run migration commands against the user's existing database unless the user explicitly performs and approves the deployment step. The migration adds a foreign key to `users`, cascade deletion, JTI hashes, rotation/idempotency fields, and indexes.
+This full workflow also starts the `autodata-migrate` service, which runs `alembic upgrade head` before the API/worker start. It changes the configured database schema. Review the target database and migration procedure above before using it. The frontend remains a separate local Next.js process unless you provide another deployment layer.
 
-## User-managed provider credentials
+## Tests and quality checks
 
-Provider profiles store credentials only as Fernet authenticated ciphertext. Set PROVIDER_CREDENTIAL_ENCRYPTION_KEY in the backend-only root .env; never put it in a frontend environment file, commit it, reuse SECRET_KEY, or store it in the database. The application does not require this key at startup. Credential create/replace operations fail closed until a valid key is configured.
+These commands inspect or build the checked-out code; they do not start live AI providers. From `backend/`:
 
-Generate a Fernet key in a trusted local shell and copy it directly into the backend .env:
+~~~powershell
+python -m pytest -q
+python -m compileall -q app tests scripts
+python -m pip check
+python -m ruff check .
+~~~
 
-    python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+From `frontend/`:
 
-The example value in .env.example is deliberately not a valid key. The API exposes only whether a credential is configured; it never returns saved secrets or ciphertext. Provider connection checks are explicit user-triggered requests and use short synthetic prompts without datasets or chat history.
+~~~powershell
+node --test
+npm run lint
+npm run typecheck
+npm run build
+~~~
 
-Credential ciphertext is versioned (enc:v1:). Do not replace the active key while v1 credentials exist: they would become unreadable. A future rotation must add a key ring that can decrypt the old version and encrypt a new version, re-encrypt each row in a controlled transaction or resumable batch, verify all rows, and only then retire the old key. Back up the encrypted database and old key securely before rotation; never log or expose either key.
-
-## Docker Compose development
-
-The existing Compose file also defines application, worker, and migration services. For local infrastructure checks, select only PostgreSQL and Redis so no application containers or migrations start. From the repository root, create .env only when it is absent, then run:
-
-    docker compose --env-file .env -f docker/docker-compose.yml up -d postgres redis
-
-Stop only those services without removing their named data volumes with:
-
-    docker compose --env-file .env -f docker/docker-compose.yml stop postgres redis
-
-Do not use `down -v`; it deletes the persistent PostgreSQL and Redis volumes. The service ports are bound to localhost only.
-
-## Python environment
-
-From the repository root:
-
-    cd backend
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install -r requirements-dev.txt
-    Set-Location ..
-
-Production/runtime installations use `python -m pip install -r requirements.txt` instead. Docker runtime images also install only `requirements.txt`.
-
-Start the local API after configuring PostgreSQL and Redis:
-
-    alembic -c backend/alembic.ini upgrade head
-    uvicorn app.main:app --app-dir backend --reload --port 8100
-
-Open /docs for interactive OpenAPI documentation. The Celery application object is `app.worker.worker:celery_app`. Start a local worker from the backend directory with `celery -A app.worker.worker:celery_app worker --pool=solo --loglevel=info` on Windows.
-
-## Migration history
-
-Fresh databases are migrated through alembic upgrade head. The current model set contains 13 tables. The revision chain is:
-
-1. 0001_initial_schema: original users, sessions, messages, operations, and artifacts.
-2. 0002_analysis_runs: analysis runs and run events.
-3. b3ee8c7dbb01_add_model_registry_tables: experiments and model versions.
-4. 18cd42a0a3f0_add_dataset_sources_table: dataset sources and analysis plans.
-5. f7a4c12d8e90_run_event_order_and_idempotency: stable event pagination and run idempotency changes.
-6. c8b1e4a9d632_ai_provider_profiles: encrypted provider profiles and per-Agent assignments.
-
-For a database created by the pre-Alembic application:
-
-1. Back it up and confirm the backup can be restored.
-2. Compare the original five tables against 0001_initial_schema, including column types, nullability, indexes, foreign keys, and unique constraints.
-3. Only after that verification, run the stamp and upgrade commands from the repository root:
-
-       alembic -c backend/alembic.ini stamp 0001_initial_schema
-       alembic -c backend/alembic.ini upgrade head
-
-The upgrade applies the remaining eight tables and later indexes/columns. Never stamp, drop, or reset an unverified database.
-
-## P0.6 worker lease rollout and retry behavior
-
-Execution-attempt IDs are stored when a P0.6 worker first claims a queued run. A run that was already `STARTED` before this deployment has no attempt ID or matching heartbeat lease. Its age alone cannot prove that the old worker stopped, so automatic recovery leaves that legacy run unchanged.
-
-Before deploying the lease-aware worker:
-
-1. Pause new run submissions using the deployment's normal traffic controls.
-2. Let in-flight runs finish and confirm their terminal run events. Check the Celery queue and worker status, then gracefully drain and stop every old worker process. Do not force-revoke active work as a rollout shortcut.
-3. Record any unresolved legacy `STARTED` runs and their task IDs. Deploy the API and worker code together, confirm that no old worker remains, and start the new workers.
-4. Resume run submissions after the new workers are healthy.
-
-If a legacy `STARTED` run remains unresolved, compare its Celery result, worker logs, run events, session status, and existing artifacts. Do not fail it because it is old. Keep it unchanged and escalate for an operator-reviewed resolution after confirming that no old worker can still act. Use an application-level lifecycle operation or an approved operational runbook; do not edit run rows directly or delete Redis lease keys to force recovery.
-
-New executions register a fresh attempt ID and Redis lease before the database claim. Each later execution attempt gets a new ID; recovery only treats a lease as expired when its heartbeat is valid and older than the configured lease interval. Missing or malformed lease data remains unknown and does not authorize recovery.
-
-The legacy dataset task performs at most two Celery retries for the explicitly classified `DataSourceTimeout` condition. Other failures are not retried automatically. The Agent task does not automatically replay a started request because its tool side effects are not generally idempotent. `POST /api/runs/{run_id}/retry` is limited to a still-queued run with no claimed execution attempt and a missing Redis lease; it redispatches the same `AnalysisRun` and is capped at three dispatch retries. Started or terminal runs cannot be reopened through this entry point.
-
-On the local Windows Proactor event loop, FastAPI `TestClient` can stall while AnyIO starts its asyncio portal: the captured stack remains in `asyncio.windows_events` creating the self-pipe through `socketpair`/`accept`. The API `TestClient` error-envelope checks are deferred to Docker/Linux verification; provider error-detail behavior is covered locally by direct unit tests that do not start the portal.
-
-The following P0.6 checks remain deferred until Docker verification and have not been confirmed successful:
-
-- Real Redis Lua integration tests.
-- Windows-stalled Pipeline cancellation tests.
-- Windows-stalled SSE replay tests.
-
-## Automated tests and checks
-
-Run these from the backend directory. The tests use mocks and local test databases; they do not make live Ollama or Groq requests.
-
-    $env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'
-    .\.venv\Scripts\python.exe -m pytest -q
-    .\.venv\Scripts\python.exe -m compileall -q app tests scripts
-    .\.venv\Scripts\python.exe -m pip check
-
-The live diagnostics in scripts/smoke_test_ollama_pipeline.py and scripts/smoke_test_report_agent.py are separate from pytest. Run them only when a live provider check is intended; the Report Agent script can make Groq requests.
-
-## Runtime data
-
-Do not remove or reset backend/storage, PostgreSQL volumes, user datasets, reports, figures, session caches, or model artifacts as part of routine setup or verification.
+Frontend tests are Node.js built-in test files under `frontend/tests`; `package.json` does not define an npm `test` script. The declared npm scripts are `dev`, `build`, `start`, `lint`, and `typecheck`. See [frontend/README.md](../frontend/README.md) for details.

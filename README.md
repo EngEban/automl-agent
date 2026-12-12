@@ -1,60 +1,70 @@
-# AutoML Agent
+# Melyron
 
-AutoML Agent is a session-based data analysis backend. It profiles datasets, prepares and evaluates models, records analysis runs, and produces reports and reusable model artifacts.
+> **From Data to Intelligence**
 
-## Backend capabilities
+Melyron is an **AI-Powered Machine Learning Platform for Automated Tabular Data Analysis.** It helps users prepare datasets, run classification or regression workflows, review model results, manage reusable models, and make predictions.
 
-- FastAPI endpoints for authentication, datasets, chat, runs, SSE events, artifacts, and predictions.
-- Separate Simple and Advanced Pipeline Agent modes, with bounded tools and run lifecycle controls.
-- Dataset profiling, target/task inference, leakage-aware preprocessing and evaluation, sampling, and memory safeguards.
-- Independent LangGraph Report Agent with separate Groq configuration and a retained legacy report fallback.
-- PostgreSQL persistence, Alembic migrations, and Celery/Redis background execution.
+## Capabilities
+
+- Import tabular datasets from uploads, URLs, Kaggle, and the UCI repository; preview and manage saved datasets.
+- Run provider-free Standard AutoML with validated settings, reproducible execution provenance, model evaluation, and standard reports.
+- Optionally ask an AI planning assistant to suggest Standard AutoML settings. Review and approve the suggestion before execution.
+- Use the Pipeline Agent in Simple or Advanced mode to orchestrate bounded analysis and training tools.
+- Track runs, progress events, cancellation, and run history.
+- Browse the Model Registry, compare compatible model versions, make single-record or batch CSV predictions, and review prediction history.
+- Explore results in the Advanced Visualization Lab, including distributions, relationships, missingness, and holdout evaluation charts.
+- Manage accounts, sign-in sessions, and per-user AI provider profiles.
+
+## Architecture
+
+The web client is a Next.js App Router application. FastAPI serves authenticated APIs; PostgreSQL stores account, dataset-session, run, model, and history records; Redis backs Celery task dispatch, task results, and worker leases. Celery workers run Agent, Standard AutoML, and retained legacy analysis tasks. The Pipeline Agent and Standard AutoML share the deterministic Core Execution Service for training and model persistence.
+
+See [Architecture](docs/ARCHITECTURE.md) for the execution flows, data model, and migration history. The endpoint contracts are in the [API reference](docs/API.md).
 
 ## Technology
 
-- Backend: FastAPI, Pydantic, SQLAlchemy, PostgreSQL, Celery, and Redis.
-- Pipeline Agent: LiteLLM and the configured provider.
-- Report Agent: LangGraph, LiteLLM, and its separate provider settings.
-- Data and ML: pandas, NumPy, SciPy, scikit-learn, and Optuna.
-- PDF and notebook artifacts: Jinja2 and Playwright for PDF rendering; the core code generator creates notebook source.
-- Authentication and notifications: JWT, Google OAuth code exchange, Passlib, Python-Jose, and Resend.
+- Frontend: Next.js, React, TypeScript, Tailwind CSS.
+- Backend: FastAPI, Pydantic, SQLAlchemy, and Alembic.
+- Runtime: PostgreSQL, Redis, and Celery.
+- AI orchestration: LiteLLM with user-managed provider profiles for Pipeline Agent turns and optional planning.
+- Tabular ML: pandas, NumPy, SciPy, scikit-learn, and Optuna.
+- Reports and artifacts: standard report generation, Jinja2, local storage, and generated model/notebook artifacts.
 
-The backend uses the canonical `app.*` Python namespace. Configuration is in `app.config.settings`, the Pipeline Agent is in `app.agents.pipeline_agent`, and the Celery entry point is `app.worker.worker:celery_app`.
+## Screenshots
 
-The Next.js frontend includes authentication, dashboard, dataset exploration, AI workspace, run monitoring, results, reports, and AI provider settings. See [frontend setup](frontend/README.md), [Architecture](docs/ARCHITECTURE.md), [API reference](docs/API.md), [Agent workflows](docs/AGENT.md), and [local setup](docs/SETUP.md).
+Screenshots are not included yet. Add current product screenshots here before publication.
 
-## Docker Compose
+## Get started
 
-The Compose file defines PostgreSQL and Redis alongside application, worker, and migration services. To start only local infrastructure, create .env only if it is absent, then run from the repository root:
+Read [Local setup](docs/SETUP.md) for requirements, environment configuration, database migrations, API and worker startup, frontend development, tests, and Docker Compose workflows.
 
-    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-    docker compose --env-file .env -f docker/docker-compose.yml up -d postgres redis
+The frontend has its own [development guide](frontend/README.md). For Pipeline Agent behavior, see [Agent documentation](docs/AGENT.md).
 
-Stop only the infrastructure services while preserving their data with:
+## API and contributor documentation
 
-    docker compose --env-file .env -f docker/docker-compose.yml stop postgres redis
+- [API reference](docs/API.md) — routes, authentication, inputs, outputs, and errors.
+- [Architecture](docs/ARCHITECTURE.md) — runtime components, execution flows, persistence, and migrations.
+- [Pipeline Agent](docs/AGENT.md) — modes, tools, provider boundary, and safety checks.
+- [Setup](docs/SETUP.md) — environment, commands, migrations, and local checks.
+- [Contributing](docs/CONTRIBUTING.md) — development and review expectations.
+- [Security policy](SECURITY.md) — private vulnerability reporting and responsible disclosure.
 
-Do not use `down -v`; it removes the named database and Redis volumes. These commands do not start the API, worker, migrations, or frontend.
+## Testing
 
-## Local backend setup
+Backend tests use pytest. Frontend tests use Node.js's built-in test runner; the frontend package does not define an npm test script.
 
-Use Python 3.11 or later. From the repository root, create .env only if one does not already exist:
+~~~powershell
+# From backend/
+python -m pytest -q
 
-    # PowerShell
-    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# From frontend/
+node --test
+npm run lint
+npm run typecheck
+~~~
 
-Configure PostgreSQL and Redis URLs, CORS, and the separate Pipeline and Report Agent settings. Keep real credentials in .env; never copy example placeholders over an existing configuration.
+See [Setup](docs/SETUP.md) for the complete commands and working directories.
 
-    cd backend
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install -r requirements-dev.txt
-    cd ..
-    alembic -c backend/alembic.ini upgrade head
-    uvicorn app.main:app --app-dir backend --reload --port 8100
+## Project scope and status
 
-The API is available at http://localhost:8100/docs. Local runtime requires PostgreSQL and Redis. The automated test suite does not require live LLM endpoints.
-
-Production/runtime deployments install `requirements.txt`; local development and testing use `requirements-dev.txt`, which includes the runtime pins. Backend and Compose values belong in the repository-root `.env` (create it from `.env.example` only when absent). The frontend reads only `NEXT_PUBLIC_API_BASE_URL` from `frontend/.env.local`, documented by `frontend/.env.example`.
-
-For tests, checks, and migration adoption safety, follow [Setup](docs/SETUP.md).
+This repository implements automated analysis for tabular classification and regression, including dataset lifecycle, model registry, inference, run monitoring, and visual analysis. Standard AutoML is deterministic and does not require an AI provider. AI-assisted planning and Pipeline Agent orchestration are optional provider-backed workflows. The root and feature documentation describe the implementation present in this repository, including Execution Provenance and the shared Core Execution Service.

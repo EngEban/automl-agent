@@ -1,26 +1,47 @@
-# AutoML Agent frontend
+# Melyron Frontend
 
-The frontend is a Next.js App Router application using React, TypeScript, Tailwind CSS, and Lucide React. It includes authentication, the dashboard, dataset exploration, the AI workspace, run monitoring, results, reports, and AI provider settings. The design-system preview is available during development.
+The frontend is a Next.js App Router application built with React, TypeScript, Tailwind CSS, and Lucide React. Pages and layouts live under `src/app`; feature workflows live under `src/features`. The package pins Next.js 16.4.6, React 19.3.1, Tailwind CSS 4.3.5, and TypeScript 5.9.3. The manifest requires Node.js 24 or later and declares npm 11.12.1.
 
-## Requirements
+## Configure the API
 
-- Node.js 24 or later.
-- npm 11.12.1. Exact direct dependency versions are pinned in package.json; keep the generated package-lock.json with the manifest after installation.
+Copy `.env.example` to `.env.local` only if the destination does not already exist. Set:
 
-After dependencies are installed, start the development server from this directory:
+- `NEXT_PUBLIC_API_BASE_URL` to the backend origin. Local development defaults to `http://localhost:8100`.
+- In production, set this value to the public backend origin; the API client rejects a missing or invalid production URL.
 
-    npm.cmd run dev -- --hostname 127.0.0.1 --port 3000
+The typed API client in `src/lib/api/client.ts` adds `/api` if it is not already present, sends JSON or multipart requests, supports cancellation/timeouts and upload progress, and normalizes API errors. Authenticated downloads use the same API base.
 
-Open http://localhost:3000 to use the app. Open http://localhost:3000/design-preview to inspect the design system; that route returns not found outside development.
+## Authentication behavior
 
-Copy .env.example to .env.local to configure the API client. NEXT_PUBLIC_API_BASE_URL is the single frontend backend-origin variable (the development default is http://localhost:8100); the API client adds the existing /api prefix. It is not a secret and is required in production. The client accepts a bearer token per request because the backend returns Authorization bearer tokens and does not set an authentication cookie. It does not persist tokens.
+The frontend's `AuthProvider` keeps the short-lived access token in memory and passes it to protected API calls as a bearer token. It does not persist the access token in browser storage. Fetch requests include credentials so the backend can restore and refresh the server-tracked session cookies; modifying requests forward the CSRF cookie value in the request header. On an eligible `401`, the API client coordinates a refresh and retries the request once. A confirmed invalid session clears local auth state.
 
-For the current API contracts, use docs/API.md and the Pydantic schemas under backend/app/schemas. Cross-origin browser requests also require the backend CORS_ORIGINS setting to allow http://localhost:3000.
+Registration requires email verification before sign-in. Optional Google sign-in uses the backend redirect/callback flow. Cross-origin deployments must configure backend CORS origins and cookie/HTTPS settings to match the frontend/API topology. See [API reference](../docs/API.md) and [Setup](../docs/SETUP.md).
 
-## Checks
+## Development
 
-    npm run typecheck
-    npm run lint
-    npm run build
+~~~powershell
+# From frontend/
+npm ci
+npm.cmd run dev -- --hostname 127.0.0.1 --port 3000
+~~~
 
-There is no frontend test framework in this repository yet, so no component test dependency was added.
+The design preview route is available only in development at `/design-preview`.
+
+## Tests and checks
+
+Frontend tests use Node.js's built-in test runner. Run all discovered test files from this directory:
+
+~~~powershell
+node --test
+~~~
+
+There is no `test` npm script in the current manifest. Available npm checks and build commands are:
+
+~~~powershell
+npm run lint
+npm run typecheck
+npm run build
+npm run start
+~~~
+
+`npm run build` creates a production Next.js build; `npm run start` serves that build. These commands are defined in `package.json`.
