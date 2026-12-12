@@ -15,7 +15,7 @@ test("primary product navigation puts Overview first and preserves the requested
     "Overview",
     "Datasets",
     "Agent Workspace",
-    "Results & Reports",
+    "Results",
     "Models",
   ]);
   assert.equal(navigationGroups[2].label, "Settings");
