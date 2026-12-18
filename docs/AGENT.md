@@ -28,6 +28,8 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | `run_preprocessing` | Validate and save a preprocessing blueprint for an existing target; learned preprocessing values are fit in training folds during training. |
 | `set_target_column` | Set an existing dataset column as the selected prediction target. |
 | `train_models` | Call the shared Core Execution Service for validated model training and evaluation; requires trusted run context. |
+| `run_clustering` | Run only for an explicit clustering/grouping request. Accepts a stable ID from the five implemented clustering estimators, selected features, an optional evaluation-only label, and allowlisted parameters; validates and executes through the targetless Core service in the Agent run context. |
+| `run_anomaly_detection` | Run only for an explicit anomaly/outlier request. Accepts one of the four anomaly catalog IDs, selected features, optional evaluation-only label with an explicit anomaly-value mapping, and allowlisted parameters; validates and executes through the same targetless service. LOF novelty mode is respected. |
 | `propose_plan` | Create a bounded plan that can wait for explicit owner approval before execution. |
 | `rerun_pipeline` | Repeat the supported training workflow using validated options and run context. |
 | `generate_report` | Generate and register a report using the standard report service and saved pipeline facts. |
@@ -58,10 +60,19 @@ The public queued-run retry endpoint only redelivers an unclaimed queued task wh
 
 There is no active separate Report Agent or LangGraph report workflow. The standard report service builds a report from recorded dataset, EDA, preprocessing, and training facts. The report generator does not claim an operation occurred unless that fact is represented in the saved workflow results.
 
+## Dimensionality reduction
+
+The Pipeline Agent exposes `run_dimensionality_reduction` for explicit requests and `propose_dimensionality_reduction_plan` for requests that require review first. Both use catalog estimator IDs, selected features, supported parameters, and targetless preprocessing. Server resource limits remain authoritative.
+
+For an explicit request to reduce dimensions and then cluster, the Agent proposes a composition with `propose_composition_plan`. After approval, `run_composition` executes the saved configuration through the existing targetless service. Independent reduction and clustering requests retain their own tools.
+
+The proposal uses the existing run plan and approval workflow. Execution compares the validated configuration with the approved configuration. Missing targets and failed supervised operations never select reduction. The Agent returns bounded dimensions, diagnostics, warnings, resource information, artifact references, and links to Results and Visualization Lab. Reduction produces continuous coordinates and may lose information. It never automatically starts clustering.
+
 ## Validation and safety constraints
 
 - Every tool execution is tied to an authenticated owner, their dataset session, and (for run operations) the matching AnalysisRun.
 - Target columns must exist in the dataset; task type, model choices, preprocessing, feature selection, and training controls are validated against the actual schema and task.
+- A missing target does not authorize clustering or anomaly detection. Both use the explicit feature-only targetless contract, exclude any evaluation label from fitting, and preserve source-row mapping. Anomaly evaluation requires an explicit value that means anomaly; the Agent must not guess it.
 - Training uses existing leakage-aware splits and preprocessing; dataset sampling and memory safeguards remain enforced in the core services.
 - Tool names and arguments are allowlisted; tool and iteration limits bound the orchestration loop.
 - Cancellation is observed between operations; run events are persisted before they are streamed.

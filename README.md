@@ -6,8 +6,10 @@ Melyron is an **AI-Powered Machine Learning Platform for Automated Tabular Data 
 
 ## Capabilities
 
+Dimensionality reduction is available through Analysis Studio and the Pipeline Agent. Its fitted artifacts appear in Registry and Run History with links to Results, Visualization Lab, and supported Playground operations.
+
 - Import tabular datasets from uploads, URLs, Kaggle, and the UCI repository; preview and manage saved datasets.
-- Run provider-free Standard AutoML with validated settings, reproducible execution provenance, model evaluation, and standard reports.
+- Run provider-free Standard AutoML for classification and regression, plus explicit targetless clustering and anomaly detection through the backend and Pipeline Agent.
 - Optionally ask an AI planning assistant to suggest Standard AutoML settings. Review and approve the suggestion before execution.
 - Use the Pipeline Agent in Simple or Advanced mode to orchestrate bounded analysis and training tools.
 - Track runs, progress events, cancellation, and run history.
@@ -17,7 +19,7 @@ Melyron is an **AI-Powered Machine Learning Platform for Automated Tabular Data 
 
 ## Architecture
 
-The web client is a Next.js App Router application. FastAPI serves authenticated APIs; PostgreSQL stores account, dataset-session, run, model, and history records; Redis backs Celery task dispatch, task results, and worker leases. Celery workers run Agent, Standard AutoML, and retained legacy analysis tasks. The Pipeline Agent and Standard AutoML share the deterministic Core Execution Service for training and model persistence.
+The web client is a Next.js App Router application. FastAPI serves authenticated APIs; PostgreSQL stores account, dataset-session, run, model, and history records; Redis backs Celery task dispatch, task results, and worker leases. Celery workers run Agent, Standard AutoML, explicit targetless clustering and anomaly detection, and retained legacy analysis tasks. The Pipeline Agent and Standard AutoML share the deterministic Core Execution Service for supervised training and model persistence; targetless tasks reuse the feature-only execution service.
 
 See [Architecture](docs/ARCHITECTURE.md) for the execution flows, data model, and migration history. The endpoint contracts are in the [API reference](docs/API.md).
 
@@ -67,4 +69,4 @@ See [Setup](docs/SETUP.md) for the complete commands and working directories.
 
 ## Project scope and status
 
-This repository implements automated analysis for tabular classification and regression, including dataset lifecycle, model registry, inference, run monitoring, and visual analysis. Standard AutoML is deterministic and does not require an AI provider. AI-assisted planning and Pipeline Agent orchestration are optional provider-backed workflows. The root and feature documentation describe the implementation present in this repository, including Execution Provenance and the shared Core Execution Service.
+This repository implements supervised tabular classification and regression, five targetless clustering estimators, and four targetless anomaly detectors: Isolation Forest, Local Outlier Factor, One-Class SVM, and Elliptic Envelope. Anomaly detection uses the targetless worker, versioned manifest schema 2 inside format-1 artifacts, bounded fitted-row results, and manifest-verified new-row scoring where the selected mode allows it. LOF novelty mode scores unseen rows only. The Pipeline Agent exposes explicit anomaly detection through the same targetless execution service. Analysis Studio, dedicated Results and Visualization views, generated reports and reproduction notebooks, Registry metadata, and Playground scoring are integrated. Targetless artifacts remain separate from supervised ModelVersions. Standard AutoML and direct targetless runs do not require an AI provider; Agent orchestration remains provider-backed.
