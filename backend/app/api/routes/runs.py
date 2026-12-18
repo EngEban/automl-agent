@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
@@ -33,20 +33,28 @@ from app.schemas.execution_configuration import (
     ExecutionConfiguration,
     ExecutionNeedsInput,
     ExecutionOptions,
+    TargetlessExecutionConfiguration,
+    TargetlessExecutionOptions,
+    TargetlessExecutionResultRead,
 )
 from app.schemas.execution_planning import (
     ExecutionPlanRequest,
     ExecutionPlanResponse,
 )
+from app.schemas.targetless_composition import CompositionProvenance, TargetlessCompositionConfiguration
 from app.services.account_service import AccountServiceError, lock_active_user
 from app.services.core_execution_service import load_dataset
-from app.services.execution_configuration import validate_execution_configuration
+from app.services.execution_configuration import (
+    validate_execution_configuration,
+    validate_targetless_execution_configuration,
+)
 from app.services.execution_planning_service import (
     ExecutionPlanningError,
     generate_execution_plan,
 )
 from app.services.execution_provenance import (
     PlanningReceiptError,
+    canonical_configuration_digest,
     new_execution_provenance,
     public_execution_provenance,
     verify_planning_approval_receipt,
@@ -65,6 +73,7 @@ from app.services.run_service import (
 from app.tasks.analyze import analyze_dataset
 from app.tasks.agent_tasks import run_agent_task
 from app.tasks.standard_tasks import run_standard_automl_task
+from app.tasks.targetless_tasks import run_targetless_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -97,6 +106,12 @@ class StandardRunAcceptedResponse(BaseModel):
     status_url: str
 
 
+class TargetlessRunAcceptedResponse(BaseModel):
+    run_id: str
+    status: str = "queued"
+    status_url: str
+
+
 class StandardRunRequest(BaseModel):
     """User-selected controls resolved into a canonical config on the server."""
 
@@ -119,6 +134,24 @@ class StandardRunRequest(BaseModel):
             raise ValueError("An AI-approved execution configuration requires its planning approval token.")
         return self
 
+
+class TargetlessRunRequest(BaseModel):
+    """Explicit targetless request; never inferred from a missing target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: StrictStr = Field(min_length=1, max_length=128)
+    execution_configuration: TargetlessExecutionOptions | TargetlessCompositionConfiguration
+
+    @field_validator("execution_configuration", mode="before")
+    @classmethod
+    def fill_composition_limits(cls, value):
+        if isinstance(value, dict) and value.get("operation_kind") == "targetless_composition" and "resource_limits" not in value:
+            from app.services.execution_configuration import _targetless_resource_limits
+
+            return {**value, "resource_limits": _targetless_resource_limits().model_dump(mode="json")}
+        return value
+
     @field_validator("session_id")
     @classmethod
     def session_id_must_be_uuid(cls, value: str) -> str:
@@ -126,6 +159,17 @@ class StandardRunRequest(BaseModel):
             return str(uuid.UUID(value))
         except (ValueError, TypeError, AttributeError):
             raise ValueError("session_id must be a valid UUID") from None
+
+
+def _public_composition_provenance(config, run):
+    raw = config.get("composition_provenance")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        result = CompositionProvenance.model_validate(raw)
+    except (TypeError, ValueError):
+        return None
+    return result if result.run_id == str(run.id) and result.session_id == str(run.session_id) else None
 
 
 def _owned_run(run_id: str, db, current_user):
@@ -400,6 +444,203 @@ def start_standard_run(
     )
 
 
+@router.post(
+    "/targetless",
+    response_model=TargetlessRunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_targetless_run(
+    payload: TargetlessRunRequest,
+    db: DB,
+    current_user: CurrentUser,
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", max_length=255
+    ),
+) -> TargetlessRunAcceptedResponse:
+    """Queue one explicitly configured targetless execution."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+    from app.api.routes.chat import lock_active_session_for_new_analysis
+
+    session = lock_active_session_for_new_analysis(
+        db, payload.session_id, str(current_user.id)
+    )
+    orphaned_runs = crud.reconcile_orphaned_queued_runs(
+        db, session.id, str(current_user.id)
+    )
+    for orphaned in orphaned_runs:
+        emit_event(
+            db,
+            orphaned.id,
+            "run.failed",
+            step="dispatch",
+            progress=int(orphaned.progress_percent or 0),
+            message="The run was never dispatched to Celery.",
+            payload={"error_code": "task_dispatch_failed"},
+        )
+        crud.update_session(db, session.id, status="failed")
+
+    try:
+        frame = load_dataset(db, session.id)
+    except Exception as exc:
+        logger.warning(
+            "Targetless dataset could not be loaded (error_type=%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "dataset_unavailable",
+                "message": "The saved dataset is unavailable for targetless execution.",
+            },
+        ) from None
+
+    try:
+        if isinstance(payload.execution_configuration, TargetlessCompositionConfiguration):
+            from app.services.targetless_composition_execution import resolve_composition
+
+            resolve_composition(payload.execution_configuration, str(session.id), frame)
+            configuration = payload.execution_configuration
+        else:
+            configuration = validate_targetless_execution_configuration(
+                str(session.id), payload.execution_configuration, frame
+            )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    configuration_digest = canonical_configuration_digest(configuration)
+
+    if idempotency_key is not None:
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise HTTPException(400, "Idempotency-Key cannot be blank")
+        existing = crud.get_run_by_idempotency_key(
+            db, str(current_user.id), idempotency_key
+        )
+        if existing is not None:
+            existing_config = existing.config_json if isinstance(existing.config_json, dict) else {}
+            identity = existing_config.get("targetless_execution_identity")
+            if (
+                existing_config.get("execution_kind") != "targetless"
+                or str(existing.session_id) != str(session.id)
+                or not isinstance(identity, dict)
+                or identity.get("configuration_digest") != configuration_digest
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This idempotency key was already used for a different run request.",
+                )
+            return TargetlessRunAcceptedResponse(
+                run_id=existing.id,
+                status=existing.status,
+                status_url=f"/api/runs/{existing.id}",
+            )
+
+    active_run = crud.get_active_run_for_session(
+        db, session.id, str(current_user.id)
+    )
+    if active_run is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "An analysis is already active for this dataset.",
+                "run_id": active_run.id,
+                "status_url": f"/api/runs/{active_run.id}",
+            },
+        )
+
+    run_id = str(uuid.uuid4())
+    if isinstance(configuration, TargetlessCompositionConfiguration):
+        from app.schemas.targetless_composition import CompositionProvenance
+
+        run_config = {
+            "execution_kind": "targetless", "execution_configuration": configuration.model_dump(mode="json"),
+            "targetless_execution_identity": {"execution_id": str(uuid.uuid4()),
+                "configuration_digest": configuration_digest, "origin": "targetless_manual",
+                "created_at": datetime.now(timezone.utc).isoformat()},
+            "composition_provenance": CompositionProvenance.from_configuration(configuration, run_id).model_dump(mode="json"),
+        }
+    else:
+        provenance = new_execution_provenance(
+            run_id=run_id, session_id=str(session.id), origin="targetless_manual",
+            execution_provider_required=False, effective_configuration=configuration,
+        )
+        snapshot = provenance["effective_configurations"][0]
+        run_config = {
+            "execution_kind": "targetless", "execution_configuration": configuration.model_dump(mode="json"),
+            "targetless_execution_identity": {"execution_id": snapshot["execution_id"],
+                "configuration_digest": configuration_digest, "origin": "targetless_manual",
+                "created_at": snapshot["validated_at"]},
+            "execution_provenance": provenance,
+        }
+    try:
+        run = crud.create_run(
+            db,
+            id=run_id,
+            session_id=session.id,
+            requested_by=current_user.id,
+            status="queued",
+            idempotency_key=idempotency_key,
+            task_id=run_id,
+            config_json=run_config,
+        )
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key is not None:
+            existing = crud.get_run_by_idempotency_key(
+                db, str(current_user.id), idempotency_key
+            )
+            existing_config = existing.config_json if existing is not None and isinstance(existing.config_json, dict) else {}
+            identity = existing_config.get("targetless_execution_identity")
+            if (
+                existing is not None
+                and existing_config.get("execution_kind") == "targetless"
+                and str(existing.session_id) == str(session.id)
+                and isinstance(identity, dict)
+                and identity.get("configuration_digest") == configuration_digest
+            ):
+                return TargetlessRunAcceptedResponse(
+                    run_id=existing.id,
+                    status=existing.status,
+                    status_url=f"/api/runs/{existing.id}",
+                )
+        raise HTTPException(status_code=409, detail="Duplicate run request") from None
+
+    try:
+        emit_event(
+            db,
+            run.id,
+            "run.created",
+            step="created",
+            progress=0,
+            message="Targetless run created.",
+            payload={"execution_kind": "targetless"},
+        )
+        emit_event(
+            db,
+            run.id,
+            "run.queued",
+            step="queued",
+            progress=0,
+            message="Targetless run queued.",
+            payload={"execution_kind": "targetless"},
+        )
+        run_targetless_task.apply_async(args=[run.id], task_id=run.id)
+    except Exception:
+        logger.exception("Targetless run could not be queued (run_id=%s)", run.id)
+        raise HTTPException(
+            status_code=503,
+            detail="The targetless run remains queued and can be safely dispatched again.",
+        ) from None
+
+    return TargetlessRunAcceptedResponse(
+        run_id=run.id,
+        status_url=f"/api/runs/{run.id}",
+    )
+
+
 @router.get("", response_model=RunHistoryPageRead)
 def get_run_history(
     db: DB,
@@ -407,6 +648,10 @@ def get_run_history(
     page: int = Query(default=1, ge=1, le=1_000_000),
     page_size: int = Query(default=25, ge=1, le=100),
     status: str | None = Query(default=None, max_length=50),
+    task_type: Literal["classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition"] | None = None,
+    has_targetless_model: bool = False,
+    run_id: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     search: str | None = Query(default=None, max_length=100),
@@ -423,6 +668,10 @@ def get_run_history(
             page=page,
             page_size=page_size,
             status=status,
+            task_type=task_type,
+            has_targetless_model=has_targetless_model,
+            run_id=str(run_id) if run_id is not None else None,
+            session_id=str(session_id) if session_id is not None else None,
             date_from=date_from,
             date_to=date_to,
             search=search,
@@ -448,6 +697,41 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
             .order_by(Experiment.created_at, Experiment.id)
         ).all()
     ]
+    targetless_result = None
+    pending_dr_plan = None
+    pending_composition_plan = None
+    if run.status == "awaiting_approval":
+        plan = crud.get_latest_plan_for_run(db, run.id)
+        if plan is not None and plan.approval_status == "pending" and isinstance(plan.plan_json, dict):
+            if plan.plan_json.get("task_type") == "dimensionality_reduction":
+                from app.schemas.run import PendingDimensionalityReductionPlan
+
+                try:
+                    pending_dr_plan = PendingDimensionalityReductionPlan(
+                        plan_id=str(plan.id), options=plan.plan_json.get("options"),
+                    )
+                except (TypeError, ValueError):
+                    pending_dr_plan = None
+            elif plan.plan_json.get("task_type") == "targetless_composition":
+                from app.schemas.run import PendingCompositionPlan
+
+                try:
+                    pending_composition_plan = PendingCompositionPlan(
+                        plan_id=str(plan.id), configuration=plan.plan_json.get("execution_configuration"),
+                    )
+                except (TypeError, ValueError):
+                    pending_composition_plan = None
+    raw_result = config.get("targetless_result")
+    if (
+        config.get("execution_kind") == "targetless"
+        or isinstance(config.get("agent_targetless_execution"), dict)
+    ) and isinstance(raw_result, dict):
+        try:
+            targetless_result = TargetlessExecutionResultRead.model_validate(
+                raw_result
+            ).model_dump(mode="json")
+        except (TypeError, ValueError):
+            targetless_result = None
     return to_public_run_status(
         run,
         event_sequence=crud.get_latest_event_sequence(db, run.id),
@@ -458,6 +742,10 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
             session_id=str(run.session_id),
             experiment_ids=experiment_ids,
         ),
+        targetless_result=targetless_result,
+        composition_provenance=_public_composition_provenance(config, run),
+        pending_dimensionality_reduction_plan=pending_dr_plan,
+        pending_composition_plan=pending_composition_plan,
     )
 
 
@@ -644,6 +932,33 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
                 detail="The queued Standard AutoML execution configuration does not match its run.",
             )
         task = run_standard_automl_task
+        task_args = [run.id]
+    elif config.get("execution_kind") == "targetless":
+        raw_configuration = config.get("execution_configuration")
+        identity = config.get("targetless_execution_identity")
+        try:
+            configuration = (
+                TargetlessCompositionConfiguration.model_validate(raw_configuration)
+                if isinstance(raw_configuration, dict) and raw_configuration.get("operation_kind") == "targetless_composition"
+                else TargetlessExecutionConfiguration.model_validate(raw_configuration)
+            )
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail="The queued targetless run does not contain a valid execution configuration.",
+            ) from None
+        if (
+            configuration.session_id != str(run.session_id)
+            or not isinstance(identity, dict)
+            or identity.get("configuration_digest")
+            != canonical_configuration_digest(configuration)
+            or session.archived_at is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The queued targetless execution identity is invalid or its dataset is archived.",
+            )
+        task = run_targetless_task
         task_args = [run.id]
     elif config.get("legacy_analysis") is True:
         if session.source_type not in {"upload", "url"} or not session.source_path:

@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.model_catalog import list_estimators
+
 
 _FULL_RUN = re.compile(
     # English
@@ -29,6 +31,42 @@ _TRAIN = re.compile(
     r"|(?:درب|درّب|تدريب)\s+(?:classification|regression|تصنيف|انحدار)",
     re.IGNORECASE,
 )
+_CLUSTERING_REQUEST = re.compile(
+    r"\b(?:run|perform|apply|start|execute|cluster|group|find|discover)\b.{0,60}\b(?:clustering|clusters?|groups?|dataset|data|records|rows|customers|users|products)\b"
+    r"|\b(?:cluster|group)\b.{0,45}\b(?:customers|users|products|records|rows|data|dataset)\b"
+    r"|(?:عنقد|عنقدة|تجميع|جمّع|جمع)\s.{0,60}(?:البيانات|الداتا|الصفوف|السجلات|العملاء|المستخدمين|المنتجات|مجموعات)"
+    r"|(?:شغل|شغّل|نفذ|نفّذ|اعمل|أجر|طبق|طبّق)\s.{0,50}(?:التجميع|العنقدة|clustering|clusters?)",
+    re.IGNORECASE,
+)
+_ANOMALY_REQUEST = re.compile(
+    r"\b(?:detect|find|identify|flag|score|run|perform|apply|start|execute)\b.{0,60}\b(?:anomal(?:y|ies|ous)|outliers?)\b"
+    r"|\b(?:anomaly|outlier)\s+detection\b.{0,35}\b(?:dataset|data|records|rows)\b"
+    r"|(?:اكتشف|اكتشاف|كشف|اكشف|حدد|حدّد|نفذ|نفّذ|شغل|شغّل|طبق|طبّق).{0,60}(?:الشذوذ|القيم\s+الشاذة|الحالات\s+الشاذة|outliers?|anomal(?:y|ies))",
+    re.IGNORECASE,
+)
+_DR_TERMS = re.compile(
+    r"\b(?:dimensionality\s+reduction|dimension\s+reduction|reduce\s+(?:the\s+)?dimensions|"
+    + "|".join(re.escape(name) for name in sorted({
+        name for spec in list_estimators("dimensionality_reduction")
+        for name in (spec.display_name, spec.legacy_name, spec.id.split(".")[-1].replace("_", " "))
+    }, key=len, reverse=True))
+    + r")\b|(?:تقليل\s+الأبعاد|خفض\s+الأبعاد)", re.IGNORECASE,
+)
+_DR_ACTION = re.compile(
+    r"(?:\b(?:run|perform|apply|start|execute|fit|use|transform)\s+(?:(?:the|a|an)\s+)?|"
+    r"(?:نفذ|نفّذ|شغل|شغّل|طبق|طبّق|قلل|خفّض)\s*)$",
+    re.IGNORECASE,
+)
+
+
+def _explicit_dr_execution(text: str) -> bool:
+    for term in _DR_TERMS.finditer(text):
+        if term.group().casefold().startswith("reduce "):
+            return True
+        if _DR_ACTION.search(text[:term.start()]):
+            if not re.match(r"\s+(?:results?|outputs?|coordinates|components)\b", text[term.end():], re.IGNORECASE):
+                return True
+    return False
 _EXPLANATION = re.compile(
     # English — anchored to start
     r"^\s*(what|why|how|explain|describe|tell me|can you explain|could you explain|"
@@ -133,9 +171,11 @@ class RequestPlan:
     execution_order: tuple[str, ...]
     missing_information: tuple[str, ...]
     requires_expensive_execution: bool
+    approved_dimensionality_reduction: dict[str, Any] | None = None
+    approved_composition: dict[str, Any] | None = None
 
     def to_prompt_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "intent": self.intent,
             "mode": self.mode,
             "selected_session": self.session_id,
@@ -146,6 +186,11 @@ class RequestPlan:
             "missing_information": list(self.missing_information),
             "requires_expensive_execution": self.requires_expensive_execution,
         }
+        if self.approved_dimensionality_reduction is not None:
+            result["approved_dimensionality_reduction"] = self.approved_dimensionality_reduction
+        if self.approved_composition is not None:
+            result["approved_composition"] = self.approved_composition
+        return result
 
 
 def prepare_request_plan(
@@ -155,6 +200,8 @@ def prepare_request_plan(
     mode: str = "simple",
     analysis_options: dict[str, Any] | None = None,
     current_target: str | None = None,
+    approved_dimensionality_reduction: dict[str, Any] | None = None,
+    approved_composition: dict[str, Any] | None = None,
 ) -> RequestPlan:
     """Restrict model tool access using the user's actual request and trusted options."""
     text = user_message.strip()
@@ -165,6 +212,12 @@ def prepare_request_plan(
     explicit_report = bool(_REPORT.search(text))
     explicit_kaggle = bool(_KAGGLE.search(text))
     explicit_plan = bool(_PLAN.search(text))
+    explicit_clustering = not asks_for_explanation and bool(_CLUSTERING_REQUEST.search(text))
+    explicit_anomaly = not asks_for_explanation and bool(_ANOMALY_REQUEST.search(text))
+    explicit_dr = not asks_for_explanation and any(
+        not re.match(r"\s+(?:results?|outputs?|coordinates|components)\b", text[term.end():], re.IGNORECASE)
+        for term in _DR_TERMS.finditer(text)
+    )
     explicit_target = None
     for pattern in _TARGET_VALUE_PATTERNS:
         match = pattern.search(text)
@@ -178,7 +231,40 @@ def prepare_request_plan(
 
     run_requested = not asks_for_explanation and bool(_FULL_RUN.search(text))
     train_requested = not asks_for_explanation and bool(_TRAIN.search(text))
-    if explicit_target_change:
+    cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", text, re.IGNORECASE)
+    dr_term = _DR_TERMS.search(text)
+    explicit_composition = bool(
+        not asks_for_explanation and dr_term and cluster_term and dr_term.end() <= cluster_term.start()
+        and re.search(r"\b(?:then|followed by|afterwards|and then|before)\b|(?:ثم|بعدها|ومن ثم)",
+                      text[dr_term.end():cluster_term.start()], re.IGNORECASE)
+        and (_explicit_dr_execution(text) or explicit_plan)
+    )
+    if approved_composition:
+        intent = "run_composition"
+        allowed = set(BASE_TOOLS | {"run_composition"})
+        order = ("inspect_dataset", "run_composition")
+        expensive = True
+    elif explicit_composition:
+        intent = "plan_composition"
+        allowed = set(BASE_TOOLS | {"propose_composition_plan"})
+        order = ("inspect_dataset", "propose_composition_plan")
+        expensive = False
+    elif approved_dimensionality_reduction:
+        intent = "run_dimensionality_reduction"
+        allowed = set(BASE_TOOLS | {"run_dimensionality_reduction"})
+        order = ("inspect_dataset", "run_dimensionality_reduction")
+        expensive = True
+    elif explicit_dr and explicit_plan:
+        intent = "plan_dimensionality_reduction"
+        allowed = set(BASE_TOOLS | {"propose_dimensionality_reduction_plan"})
+        order = ("inspect_dataset", "propose_dimensionality_reduction_plan")
+        expensive = False
+    elif explicit_dr and _explicit_dr_execution(text):
+        intent = "run_dimensionality_reduction"
+        allowed = set(BASE_TOOLS | {"run_dimensionality_reduction"})
+        order = ("inspect_dataset", "run_dimensionality_reduction")
+        expensive = True
+    elif explicit_target_change:
         intent = "change_target"
         if explicit_target:
             allowed = set(BASE_TOOLS | {"set_target_column"})
@@ -191,6 +277,16 @@ def prepare_request_plan(
         intent = "load_kaggle_dataset"
         allowed = set(BASE_TOOLS | {"load_from_kaggle"})
         order = ("load_from_kaggle", "inspect_dataset")
+        expensive = True
+    elif explicit_clustering:
+        intent = "run_clustering"
+        allowed = set(BASE_TOOLS | {"run_clustering"})
+        order = ("inspect_dataset", "run_clustering")
+        expensive = True
+    elif explicit_anomaly:
+        intent = "run_anomaly_detection"
+        allowed = set(BASE_TOOLS | {"run_anomaly_detection"})
+        order = ("inspect_dataset", "run_anomaly_detection")
         expensive = True
     elif run_requested and explicit_report:
         intent = "run_full_analysis_and_report"
@@ -239,7 +335,11 @@ def prepare_request_plan(
         expensive = False
 
     requested_target = explicit_target or None
-    requested_task = options.get("task_type") or _explicit_task_type(text)
+    requested_task = (
+        "targetless_composition" if intent in {"run_composition", "plan_composition"}
+        else "dimensionality_reduction" if intent in {"run_dimensionality_reduction", "plan_dimensionality_reduction"}
+        else "clustering" if intent == "run_clustering" else options.get("task_type") or _explicit_task_type(text)
+    )
     target = requested_target or current_target
     missing: list[str] = []
     if intent == "prepare_plan" and not target:
@@ -262,4 +362,6 @@ def prepare_request_plan(
         execution_order=order,
         missing_information=tuple(missing),
         requires_expensive_execution=expensive,
+        approved_dimensionality_reduction=approved_dimensionality_reduction,
+        approved_composition=approved_composition,
     )

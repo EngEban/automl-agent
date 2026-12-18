@@ -7,6 +7,9 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from app.core.model_catalog import get_estimator_spec, list_estimators, validate_estimator_parameters
+from app.schemas.execution_configuration import TargetlessExecutionOptions
+
 
 class ToolValidationError(ValueError):
     """A tool call does not match the registered tool contract."""
@@ -33,10 +36,95 @@ _FEATURE_SELECTION_SCHEMA = {
     "additionalProperties": False,
 }
 
-_MODEL_SELECTION_ITEMS = [
-    "LogisticRegression", "LinearRegression", "Ridge", "DecisionTree",
-    "RandomForest", "HistGradientBoosting", "GradientBoosting",
-]
+_MODEL_SELECTION_ITEMS = list(dict.fromkeys(
+    identifier
+    for entry in list_estimators()
+    if entry.task_type in {"classification", "regression"}
+    for identifier in (entry.id, entry.legacy_name, *entry.aliases)
+))
+_CLUSTERING_SPECS = list_estimators("clustering")
+_ANOMALY_SPECS = list_estimators("anomaly_detection")
+_DR_SPECS = list_estimators("dimensionality_reduction")
+
+
+def _clustering_parameter_schema() -> dict[str, Any]:
+    parameters: dict[str, dict[str, Any]] = {}
+    for entry in _CLUSTERING_SPECS:
+        for parameter in entry.parameter_schemas:
+            current = parameters.get(parameter.name)
+            candidate: dict[str, Any] = {"type": parameter.value_type}
+            if parameter.minimum is not None:
+                candidate["minimum"] = parameter.minimum
+            if parameter.maximum is not None:
+                candidate["maximum"] = parameter.maximum
+            if parameter.allowed_values:
+                candidate["enum"] = list(parameter.allowed_values)
+            if current is None:
+                parameters[parameter.name] = candidate
+            else:
+                if "minimum" in candidate:
+                    current["minimum"] = min(current.get("minimum", candidate["minimum"]), candidate["minimum"])
+                if "maximum" in candidate:
+                    current["maximum"] = max(current.get("maximum", candidate["maximum"]), candidate["maximum"])
+                if "enum" in current and "enum" in candidate:
+                    current["enum"] = list(dict.fromkeys([*current["enum"], *candidate["enum"]]))
+                elif "enum" in candidate:
+                    current["enum"] = list(candidate["enum"])
+    return {"type": "object", "properties": parameters, "required": [], "additionalProperties": False}
+
+
+_CLUSTERING_PARAMETERS_SCHEMA = _clustering_parameter_schema()
+
+
+def _catalog_parameter_schema(specs) -> dict[str, Any]:
+    parameters: dict[str, list[dict[str, Any]]] = {}
+    for entry in specs:
+        for parameter in entry.parameter_schemas:
+            value_type = parameter.value_type
+            numeric = {"type": "number"}
+            integer = {"type": "integer", "minimum": 1}
+            if value_type == "integer":
+                candidate = {"type": "integer"}
+            elif value_type == "number":
+                candidate = numeric.copy()
+            elif value_type == "boolean":
+                candidate = {"type": "boolean"}
+            elif value_type == "string":
+                candidate = {"type": "string"}
+            elif value_type == "number_or_auto":
+                candidate = {"anyOf": [numeric.copy(), {"type": "string", "enum": ["auto"]}]}
+            elif value_type == "number_or_mode":
+                candidate = {"anyOf": [numeric.copy(), {"type": "string", "enum": list(parameter.allowed_values)}]}
+            elif value_type in {"integer_or_fraction", "integer_fraction_or_auto"}:
+                options = [integer.copy(), {"type": "number", "exclusiveMinimum": 0, "maximum": 1}]
+                if value_type == "integer_fraction_or_auto":
+                    options.append({"type": "string", "enum": list(parameter.allowed_values)})
+                candidate = {"anyOf": options}
+            else:
+                continue
+            if parameter.allow_none:
+                candidate = {"anyOf": [candidate, {"type": "null"}]}
+            if parameter.minimum is not None:
+                if candidate.get("type") in {"integer", "number"}:
+                    candidate["minimum"] = parameter.minimum
+                else:
+                    candidate["description"] = f"Minimum numeric value: {parameter.minimum}."
+            if parameter.maximum is not None and candidate.get("type") in {"integer", "number"}:
+                candidate["maximum"] = parameter.maximum
+            parameters.setdefault(parameter.name, []).append(candidate)
+    return {
+        "type": "object",
+        "properties": {
+            name: options[0] if len(options) == 1 else {"anyOf": options}
+            for name, options in parameters.items()
+        },
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+_ANOMALY_PARAMETERS_SCHEMA = _catalog_parameter_schema(_ANOMALY_SPECS)
+_DR_PARAMETERS_SCHEMA = _catalog_parameter_schema(_DR_SPECS)
 _CV_SCORING_ITEMS = ["Accuracy", "F1_Weighted", "F1_Macro", "R2", "RMSE", "MAE"]
 _PREPROCESSING_SCHEMA = {
     "type": "object",
@@ -71,9 +159,8 @@ def _TRAINING_CONTROLS_SCHEMA() -> dict[str, object]:
             "type": "array",
             "items": {"type": "string", "enum": _MODEL_SELECTION_ITEMS},
             "minItems": 1,
-            "maxItems": 5,
             "uniqueItems": True,
-            "description": "Optional ordered list of compatible registered model candidates.",
+            "description": "Optional ordered list of compatible registered model candidates. Explicit combinations are checked against task, dataset-size, and resource limits.",
         },
         "cv_folds": {
             "type": "integer", "minimum": 2, "maximum": 5,
@@ -214,6 +301,94 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     **_TRAINING_CONTROLS_SCHEMA(),
                 },
                 "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_clustering",
+            "description": (
+                "Fit one explicitly requested, implemented clustering estimator "
+                "on selected feature columns with no target. Use only when the "
+                "user explicitly asks to cluster or group the dataset. The "
+                "backend validates parameters, resource limits, and feature-only "
+                "preprocessing; results describe fitted rows."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "estimator_id": {
+                        "type": "string",
+                        "enum": [entry.id for entry in _CLUSTERING_SPECS],
+                        "description": "Stable ID of an implemented clustering model from the backend catalog.",
+                    },
+                    "feature_columns": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "description": "Exact dataset columns used as clustering features, in the desired fit order.",
+                    },
+                    "evaluation_target_column": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional external evaluation label. It is excluded from preprocessing and fitting.",
+                    },
+                    "estimator_parameters": {
+                        **copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
+                        "description": "Optional catalog-supported parameters; values are checked against the selected estimator's schema.",
+                    },
+                },
+                "required": ["estimator_id", "feature_columns"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_anomaly_detection",
+            "description": (
+                "Fit one explicitly requested anomaly detector on selected feature columns with no training target. "
+                "Use only when the user clearly asks to detect anomalies or outliers. Evaluation labels are optional, "
+                "excluded from fitting, and require an explicit value that means anomaly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "estimator_id": {
+                        "type": "string",
+                        "enum": [entry.id for entry in _ANOMALY_SPECS],
+                        "description": "Stable ID of an implemented anomaly estimator from the backend catalog.",
+                    },
+                    "feature_columns": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "description": "Exact feature columns, in fit order.",
+                    },
+                    "evaluation_target_column": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional evaluation-only label column, excluded from preprocessing and fitting.",
+                    },
+                    "anomaly_label_value": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "number"},
+                            {"type": "boolean"},
+                        ],
+                        "description": "Explicit value in the evaluation label column that denotes an anomaly. Do not guess this mapping.",
+                    },
+                    "estimator_parameters": {
+                        **copy.deepcopy(_ANOMALY_PARAMETERS_SCHEMA),
+                        "description": "Optional catalog-supported parameters; the backend validates them for the selected estimator.",
+                    },
+                },
+                "required": ["estimator_id", "feature_columns"],
                 "additionalProperties": False,
             },
         },
@@ -379,6 +554,77 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_DR_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "task_type": {"type": "string", "enum": ["dimensionality_reduction"]},
+        "estimator_id": {"type": "string", "enum": [entry.id for entry in _DR_SPECS]},
+        "feature_columns": {
+            "type": "array", "items": {"type": "string", "minLength": 1},
+            "minItems": 1, "uniqueItems": True,
+            "description": "Exact input columns in the desired fit order.",
+        },
+        "estimator_parameters": {
+            **copy.deepcopy(_DR_PARAMETERS_SCHEMA),
+            "description": "Parameters supported by the selected catalog estimator.",
+        },
+        "preprocessing": {
+            **copy.deepcopy(_PREPROCESSING_SCHEMA),
+            "properties": {
+                **copy.deepcopy(_PREPROCESSING_SCHEMA["properties"]),
+                "nonnegative_transform": {"type": "string", "enum": ["minmax"]},
+            },
+            "description": "Explicit feature preprocessing. NMF requires nonnegative prepared values.",
+        },
+    },
+    "required": ["task_type", "estimator_id", "feature_columns"],
+    "additionalProperties": False,
+}
+TOOL_SCHEMAS = (*TOOL_SCHEMAS,
+    {"type": "function", "function": {
+        "name": "run_dimensionality_reduction",
+        "description": (
+            "Fit an explicitly requested dimensionality reduction estimator and transform fitted rows "
+            "to continuous component coordinates. This creates no labels, predictions, clusters, "
+            "or anomaly scores. Reduction may lose information. Use the selected catalog estimator."
+        ),
+        "parameters": copy.deepcopy(_DR_TOOL_PARAMETERS),
+    }},
+    {"type": "function", "function": {
+        "name": "propose_dimensionality_reduction_plan",
+        "description": "Save a dimensionality reduction configuration for user approval. This does not fit an estimator.",
+        "parameters": copy.deepcopy(_DR_TOOL_PARAMETERS),
+    }},
+)
+
+_COMPOSITION_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "feature_columns": copy.deepcopy(_DR_TOOL_PARAMETERS["properties"]["feature_columns"]),
+        "preprocessing": copy.deepcopy(_DR_TOOL_PARAMETERS["properties"]["preprocessing"]),
+        "dr_estimator_id": {"type": "string", "enum": [entry.id for entry in _DR_SPECS]},
+        "dr_parameters": copy.deepcopy(_DR_PARAMETERS_SCHEMA),
+        "output_component_count": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "clustering_estimator_id": {"type": "string", "enum": [entry.id for entry in _CLUSTERING_SPECS]},
+        "clustering_parameters": copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
+        "max_metric_rows": {"type": "integer", "minimum": 2, "maximum": 2000},
+    },
+    "required": ["feature_columns", "preprocessing", "dr_estimator_id", "output_component_count", "clustering_estimator_id"],
+    "additionalProperties": False,
+}
+TOOL_SCHEMAS = (*TOOL_SCHEMAS,
+    {"type": "function", "function": {
+        "name": "propose_composition_plan",
+        "description": "Propose ordered dimensionality reduction followed by clustering for user approval. Uses the selected session.",
+        "parameters": _COMPOSITION_PARAMETERS,
+    }},
+    {"type": "function", "function": {
+        "name": "run_composition",
+        "description": "Execute the already approved composite configuration without changes.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+)
+
 _TOOLS_BY_NAME = {
     item["function"]["name"]: item
     for item in TOOL_SCHEMAS
@@ -433,6 +679,33 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
             "object": lambda item: isinstance(item, Mapping),
             "array": lambda item: isinstance(item, list),
         }.get(expected)
+        if valid_type is None and isinstance(definition.get("anyOf"), list):
+            alternatives = definition["anyOf"]
+
+            def matches_any_of(item: Any, candidate: dict[str, Any]) -> bool:
+                if isinstance(candidate.get("anyOf"), list):
+                    return any(matches_any_of(item, nested) for nested in candidate["anyOf"])
+                candidate_type = candidate.get("type")
+                checker = {
+                    "string": lambda value: isinstance(value, str),
+                    "boolean": lambda value: isinstance(value, bool),
+                    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+                    "number": lambda value: (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and math.isfinite(float(value))
+                    ),
+                    "null": lambda value: value is None,
+                }.get(candidate_type)
+                if checker is None or not checker(item):
+                    return False
+                return "enum" not in candidate or item in candidate["enum"]
+
+            valid_type = lambda item: any(
+                matches_any_of(item, candidate)
+                for candidate in alternatives
+                if isinstance(candidate, dict)
+            )
         if valid_type is None or not valid_type(value):
             raise ToolValidationError(
                 f"Argument '{name}' for '{tool_name}' must be {expected or 'valid'}."
@@ -445,6 +718,13 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
                 f"Argument '{name}' for '{tool_name}' must be one of: {choices}."
             )
 
+    if tool_name in {"run_dimensionality_reduction", "propose_dimensionality_reduction_plan"}:
+        try:
+            options = TargetlessExecutionOptions.model_validate({"operation_kind": "targetless", **arguments})
+            spec = get_estimator_spec(options.estimator_id, task_type="dimensionality_reduction")
+            validate_estimator_parameters(spec, options.estimator_parameters)
+        except ValueError as exc:
+            raise ToolValidationError(str(exc)) from exc
     return dict(arguments)
 
 

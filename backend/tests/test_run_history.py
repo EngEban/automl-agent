@@ -372,3 +372,61 @@ def test_provider_attribution_is_returned_in_run_status_and_history(history_stor
     assert "credential" not in status.provider_attributions[0].model_dump()
     assert history.items[0].provider_attributions[0].provider_name == "OpenAI"
     assert "must-not-be-returned" not in history.model_dump_json()
+
+
+def test_run_history_exposes_targetless_task_and_stable_estimator_identity(history_store):
+    run_id = _run_id("a")
+    _add_run(
+        history_store,
+        run_id=run_id,
+        status="succeeded",
+        config_json={
+            "execution_kind": "targetless",
+            "execution_configuration": {
+                "operation_kind": "targetless",
+                "task_type": "clustering",
+                "estimator_id": "clustering.kmeans",
+            },
+            "targetless_result": {"result_artifact_id": "artifact-a"},
+        },
+    )
+
+    with history_store.factory() as db:
+        page = list_run_history(db, owner_id=history_store.owner_id, page=1, page_size=10)
+    item = next(row for row in page["items"] if row["id"] == run_id)
+    assert item["operation_kind"] == "targetless"
+    assert item["task_type"] == "clustering"
+    assert item["estimator_id"] == "clustering.kmeans"
+
+
+def test_run_history_exposes_only_bounded_anomaly_summary_fields(history_store):
+    run_id = _run_id("b")
+    _add_run(
+        history_store,
+        run_id=run_id,
+        status="succeeded",
+        config_json={
+            "execution_kind": "targetless",
+            "execution_configuration": {"operation_kind": "targetless", "task_type": "anomaly_detection", "estimator_id": "anomaly_detection.isolation_forest"},
+            "targetless_result": {
+                "task_type": "anomaly_detection",
+                "anomaly_summary": {
+                    "processed_rows": 100,
+                    "detected_anomaly_count": 8,
+                    "inlier_count": 92,
+                    "anomaly_percentage": 8.0,
+                    "normal_anomalous_distribution": {"inlier": 92, "anomaly": 8, "private": "drop"},
+                    "raw_score_method": "score_samples",
+                    "threshold": {"available": True, "raw_threshold": -0.4, "anomaly_score_threshold": 0.4, "private_path": "drop"},
+                    "private_path": "C:\\private\\data.csv",
+                },
+            },
+        },
+    )
+    with history_store.factory() as db:
+        page = list_run_history(db, owner_id=history_store.owner_id, page=1, page_size=10)
+    item = next(row for row in page["items"] if row["id"] == run_id)
+    assert item["task_type"] == "anomaly_detection"
+    assert item["anomaly_summary"]["detected_anomaly_count"] == 8
+    assert item["anomaly_summary"]["normal_anomalous_distribution"] == {"inlier": 92, "anomaly": 8}
+    assert "private_path" not in str(item["anomaly_summary"])

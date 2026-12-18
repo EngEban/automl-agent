@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 from pydantic import ValidationError
 
-from app.schemas.agent_response import AgentResultLink, AgentUserResponse
+from app.schemas.agent_response import AgentResultLink, AgentUserResponse, DimensionalityReductionAgentSummary
 
 _STACK_TRACE = re.compile(
     r"(?im)(?:^Traceback \(most recent call last\):|^\s*File \"[^\"]+\", line \d+|^Stack trace:)"
@@ -33,7 +33,7 @@ _UNIX_PATH = re.compile(
 _URL = re.compile(r"\bhttps?://[^\s<>\"]+", re.IGNORECASE)
 _INTERNAL_TOOL = re.compile(
     r"\b(?:propose_plan|inspect_dataset|get_session_status|run_eda|run_preprocessing|"
-    r"train_models|generate_report|rerun_pipeline|load_from_kaggle|set_target_column|"
+    r"train_models|run_clustering|run_anomaly_detection|generate_report|rerun_pipeline|load_from_kaggle|set_target_column|"
     r"get_operations_log|apply_preprocessing|create_visualization|predict)\b",
     re.IGNORECASE,
 )
@@ -100,6 +100,26 @@ def _training_confirmed(tool_results: list[dict[str, Any]]) -> bool:
         ):
             return True
     return False
+
+
+def _clustering_confirmed(tool_results: list[dict[str, Any]]) -> bool:
+    return any(
+        _confirmed(item)
+        and item.get("name") == "run_clustering"
+        and item["result"].get("task_type") == "clustering"
+        and isinstance(item["result"].get("estimator_id"), str)
+        for item in tool_results
+    )
+
+
+def _anomaly_detection_confirmed(tool_results: list[dict[str, Any]]) -> bool:
+    return any(
+        _confirmed(item)
+        and item.get("name") == "run_anomaly_detection"
+        and item["result"].get("task_type") == "anomaly_detection"
+        and isinstance(item["result"].get("estimator_id"), str)
+        for item in tool_results
+    )
 
 
 def _report_requested(tool_results: list[dict[str, Any]]) -> bool:
@@ -179,6 +199,10 @@ def _failure_summary(code: str | None, tool_results: list[dict[str, Any]]) -> st
         return "The analysis did not start because no requested work was confirmed. Try again or adjust the request."
     if any(item.get("name") == "train_models" and item.get("success") is False for item in tool_results):
         return "Model training could not be completed. Review the run details and try again."
+    if any(item.get("name") == "run_clustering" and item.get("success") is False for item in tool_results):
+        return "Clustering could not be completed. Review the validated feature and resource limits, then try again."
+    if any(item.get("name") == "run_anomaly_detection" and item.get("success") is False for item in tool_results):
+        return "Anomaly detection could not be completed. Review the feature selection and resource limits, then try again."
     if code in {"dataset_unavailable", "session_not_found", "dataset_archived"}:
         return "This dataset is unavailable for analysis. Choose an active dataset and try again."
     if code in {"ownership_error", "permission_denied"}:
@@ -204,14 +228,84 @@ def build_agent_user_response(
     achievements: list[str] = []
     limitations: list[str] = []
     training_ready = _training_confirmed(tool_results)
+    clustering_ready = _clustering_confirmed(tool_results)
+    anomaly_ready = _anomaly_detection_confirmed(tool_results)
+    dr_summary = None
+    composition = None
+    from app.schemas.agent_response import CompositionAgentSummary
+
+    for item in tool_results:
+        if not _confirmed(item) or item.get("name") != "run_composition":
+            continue
+        result = item["result"]
+        if result.get("run_id") != run_id or result.get("session_id") != session_id or result.get("status") != "completed":
+            continue
+        try:
+            composition = CompositionAgentSummary.model_validate({
+                key: result[key] for key in CompositionAgentSummary.model_fields if key in result
+            })
+        except (TypeError, ValueError):
+            continue
+        break
+    for item in tool_results:
+        if not _confirmed(item) or item.get("name") != "run_dimensionality_reduction":
+            continue
+        result = item["result"]
+        if result.get("task_type") != "dimensionality_reduction" or result.get("run_id") != run_id or not run_id:
+            continue
+        fields = DimensionalityReductionAgentSummary.model_fields
+        try:
+            dr_summary = DimensionalityReductionAgentSummary.model_validate({
+                **{key: result[key] for key in fields if key in result},
+                "session_id": session_id,
+                "status": {"completed": "succeeded", "partial_success": "partially_completed"}.get(run_status, run_status),
+            })
+        except (TypeError, ValueError):
+            continue
+        break
     report_requested = _report_requested(tool_results)
     report_ready = _report_registered(tool_results)
 
     if training_ready:
         achievements.append("Model training completed.")
+    if clustering_ready:
+        achievements.append("Clustering completed on the fitted dataset.")
+    if anomaly_ready:
+        achievements.append("Anomaly detection completed on the fitted dataset.")
+    if composition:
+        achievements.append(f"Reduction and clustering completed with {composition.dr_estimator_id} and {composition.clustering_estimator_id}.")
+        results.append(AgentResultLink(
+            label="View composite results and visualization",
+            href=f"/workspace/results?session_id={quote(session_id, safe='')}&run_id={quote(run_id, safe='')}",
+        ))
+    if dr_summary:
+        achievements.append(
+            f"Dimensionality reduction completed with {dr_summary.estimator_name} on "
+            f"{dr_summary.fitted_row_count:,} rows and {dr_summary.output_component_count:,} components."
+        )
+        results.append(AgentResultLink(
+            label="View dimensionality reduction results",
+            href=f"/workspace/results?session_id={quote(session_id, safe='')}&run_id={quote(run_id, safe='')}",
+        ))
     if training_ready and session_id and run_id:
         results.append(AgentResultLink(
             label="View results",
+            href=(
+                f"/workspace/results?session_id={quote(session_id, safe='')}&"
+                f"run_id={quote(run_id, safe='')}"
+            ),
+        ))
+    if clustering_ready and session_id and run_id:
+        results.append(AgentResultLink(
+            label="View clustering results",
+            href=(
+                f"/workspace/results?session_id={quote(session_id, safe='')}&"
+                f"run_id={quote(run_id, safe='')}"
+            ),
+        ))
+    if anomaly_ready and session_id and run_id:
+        results.append(AgentResultLink(
+            label="View anomaly detection results",
             href=(
                 f"/workspace/results?session_id={quote(session_id, safe='')}&"
                 f"run_id={quote(run_id, safe='')}"
@@ -302,6 +396,8 @@ def build_agent_user_response(
         results=results,
         limitations=limitations,
         next_action=next_action,
+        dimensionality_reduction=dr_summary,
+        composition=composition,
     )
 
 

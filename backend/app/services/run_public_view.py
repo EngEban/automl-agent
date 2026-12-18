@@ -185,6 +185,10 @@ def to_public_run_status(
     event_sequence: int,
     provider_attributions: list[dict[str, Any]],
     execution_provenance: ExecutionProvenanceRead | None = None,
+    targetless_result: dict[str, Any] | None = None,
+    composition_provenance=None,
+    pending_dimensionality_reduction_plan=None,
+    pending_composition_plan=None,
 ) -> AnalysisRunRead:
     status = str(run.status)
     response = public_agent_response(getattr(run, "user_response_json", None), status)
@@ -208,6 +212,10 @@ def to_public_run_status(
         event_sequence=event_sequence,
         provider_attributions=safe_attributions,
         execution_provenance=execution_provenance,
+        targetless_result=targetless_result,
+        composition_provenance=composition_provenance,
+        pending_dimensionality_reduction_plan=pending_dimensionality_reduction_plan,
+        pending_composition_plan=pending_composition_plan,
     )
 
 

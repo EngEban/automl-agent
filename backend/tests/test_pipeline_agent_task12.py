@@ -281,6 +281,85 @@ def test_explicit_train_request_gets_a_plan_and_backend_prerequisite():
     assert plan.requires_expensive_execution is True
 
 
+def test_agent_clustering_is_explicit_catalog_scoped_and_explanation_safe():
+    from app.core.model_catalog import list_estimators
+
+    plan = prepare_request_plan(
+        session_id="session-1",
+        user_message="Cluster these customers into groups using age and income.",
+    )
+    assert plan.intent == "run_clustering"
+    assert plan.task_type == "clustering"
+    assert plan.requires_expensive_execution is True
+    assert plan.execution_order == ("inspect_dataset", "run_clustering")
+
+    tools = get_tool_schemas(set(plan.allowed_tools))
+    clustering_tool = next(item for item in tools if item["function"]["name"] == "run_clustering")
+    assert clustering_tool["function"]["parameters"]["additionalProperties"] is False
+    assert clustering_tool["function"]["parameters"]["properties"]["estimator_id"]["enum"] == [
+        entry.id for entry in list_estimators("clustering")
+    ]
+    with pytest.raises(ToolValidationError, match="must be one of"):
+        validate_tool_arguments(
+            "run_clustering",
+            {"estimator_id": "clustering.optics", "feature_columns": ["age"]},
+        )
+
+    for message in ("Analyze this dataset without a target", "Can you explain clustering?"):
+        non_execution = prepare_request_plan(session_id="session-1", user_message=message)
+        assert non_execution.intent != "run_clustering"
+        assert "run_clustering" not in non_execution.allowed_tools
+
+
+def test_agent_anomaly_detection_is_explicit_catalog_scoped_and_mapping_aware():
+    from app.core.model_catalog import list_estimators
+
+    plan = prepare_request_plan(
+        session_id="session-1",
+        user_message="Detect anomalies in these customer records.",
+    )
+    assert plan.intent == "run_anomaly_detection"
+    assert plan.task_type is None
+    assert plan.requires_expensive_execution is True
+    assert plan.execution_order == ("inspect_dataset", "run_anomaly_detection")
+
+    tools = get_tool_schemas(set(plan.allowed_tools))
+    anomaly_tool = next(
+        item for item in tools if item["function"]["name"] == "run_anomaly_detection"
+    )
+    properties = anomaly_tool["function"]["parameters"]["properties"]
+    assert anomaly_tool["function"]["parameters"]["additionalProperties"] is False
+    assert properties["estimator_id"]["enum"] == [
+        entry.id for entry in list_estimators("anomaly_detection")
+    ]
+    assert properties["anomaly_label_value"]["anyOf"]
+    validated = validate_tool_arguments(
+        "run_anomaly_detection",
+        {
+            "estimator_id": "anomaly_detection.isolation_forest",
+            "feature_columns": ["signal"],
+            "evaluation_target_column": "label",
+            "anomaly_label_value": "outlier",
+            "estimator_parameters": {"contamination": 0.1},
+        },
+    )
+    assert validated["anomaly_label_value"] == "outlier"
+    with pytest.raises(ToolValidationError, match="must be one of"):
+        validate_tool_arguments(
+            "run_anomaly_detection",
+            {"estimator_id": "anomaly_detection.optics", "feature_columns": ["signal"]},
+        )
+
+    for message in (
+        "Analyze this dataset without a target",
+        "How does anomaly detection work?",
+        "Can you explain outliers?",
+    ):
+        non_execution = prepare_request_plan(session_id="session-1", user_message=message)
+        assert non_execution.intent != "run_anomaly_detection"
+        assert "run_anomaly_detection" not in non_execution.allowed_tools
+
+
 def test_multiple_tool_calls_execute_sequentially_and_keep_protocol_order(monkeypatch):
     result, persisted, captured = _run_turn(
         monkeypatch,

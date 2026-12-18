@@ -37,12 +37,17 @@ from app.services.core_execution_service import (
     ModelRegistryPersistenceError,
     OperationCancelled,
 )
+from app.schemas.execution_configuration import TargetlessExecutionConfiguration, TargetlessExecutionOptions
+from app.services.execution_configuration import validate_targetless_execution_configuration
+from app.services.execution_provenance import canonical_configuration_digest, record_effective_configuration
 from app.services.standard_report_service import generate_report_safely
+from app.services.targetless_execution_service import execute_targetless_configuration
 from app.db.crud import (
     create_artifact, create_operation, get_run, get_session, list_artifacts, list_operations,
     update_session, create_experiment, create_model_version, create_plan,
     get_latest_run_for_session, list_model_versions, create_dataset_source,
     next_model_version,
+    get_latest_plan_for_run,
 )
 from app.db.session import SessionLocal
 from app.services.notification_service import send_completion_email
@@ -395,6 +400,405 @@ def _tool_train_models(
     return core_execution_service.execute_training(
         session_id, args, db, run_id=run_id, user_id=user_id, context=context
     )
+
+
+def _tool_run_clustering(
+    session_id: str,
+    args: dict,
+    db: DBSession,
+    *,
+    run_id: str | None,
+    user_id: str | None,
+) -> dict[str, Any]:
+    """Execute explicit Agent clustering through the targetless core service."""
+    if not run_id or not user_id:
+        raise ValueError("Clustering requires an authenticated Agent AnalysisRun.")
+    _check_run_cancellation(run_id)
+    run = get_run(db, run_id)
+    session = get_session(db, session_id)
+    if (
+        run is None
+        or session is None
+        or str(run.session_id) != str(session_id)
+        or str(run.requested_by) != str(user_id)
+        or str(session.user_id) != str(user_id)
+    ):
+        raise PermissionError("Clustering run and dataset ownership do not match.")
+    if session.archived_at is not None:
+        raise ValueError("The dataset is archived. Restore it before clustering.")
+    config_root = run.config_json if isinstance(run.config_json, dict) else {}
+    if isinstance(config_root.get("agent_targetless_execution"), dict):
+        raise ValueError("This Agent run already completed one targetless operation. Start a new explicit targetless request.")
+
+    frame = core_execution_service.load_dataset(db, session_id)
+    request = {
+        "operation_kind": "targetless",
+        "task_type": "clustering",
+        "estimator_id": args["estimator_id"],
+        "feature_columns": args["feature_columns"],
+        "estimator_parameters": args.get("estimator_parameters", {}),
+        **({"evaluation_target_column": args["evaluation_target_column"]} if args.get("evaluation_target_column") else {}),
+    }
+    configuration: TargetlessExecutionConfiguration = validate_targetless_execution_configuration(
+        session_id, request, frame
+    )
+    execution_id = record_effective_configuration(
+        db,
+        run=get_run(db, run_id),
+        configuration=configuration,
+        origin_if_missing="agent",
+    )
+
+    def progress(step: str, percent: int, message: str) -> None:
+        _check_run_cancellation(run_id)
+        emit_event(
+            db,
+            run_id,
+            "run.progress",
+            step=f"clustering_{step}",
+            progress=percent,
+            message=message,
+            payload={"operation_kind": "targetless", "task_type": "clustering", "origin": "agent"},
+        )
+
+    result = execute_targetless_configuration(
+        configuration,
+        db,
+        run_id=run_id,
+        user_id=user_id,
+        cancellation_requested=lambda: is_cancellation_requested(run_id),
+        progress=progress,
+    )
+    persisted_run = get_run(db, run_id)
+    if persisted_run is None:
+        raise ValueError("The clustering run could not be finalized.")
+    updated_config = dict(persisted_run.config_json or {})
+    updated_config["agent_targetless_execution"] = {
+        "operation_kind": "targetless",
+        "task_type": "clustering",
+        "estimator_id": configuration.estimator_id,
+        "configuration_digest": canonical_configuration_digest(configuration),
+        "execution_id": execution_id,
+        "execution_configuration": configuration.model_dump(mode="json"),
+    }
+    updated_config["targetless_result"] = result
+    persisted_run.config_json = updated_config
+    db.commit()
+    return {
+        "operation_kind": "targetless",
+        "task_type": "clustering",
+        "estimator_id": result["estimator_id"],
+        "estimator_name": result["estimator_name"],
+        "processed_row_count": result["processed_row_count"],
+        "input_feature_count": result["input_feature_count"],
+        "clustering_summary": result.get("clustering_summary", {}),
+        "warnings": result.get("warnings", []),
+        "result_artifact_id": result.get("result_artifact_id"),
+        "model_artifact_id": result.get("model_artifact_id"),
+    }
+
+def _tool_run_anomaly_detection(
+    session_id: str,
+    args: dict,
+    db: DBSession,
+    *,
+    run_id: str | None,
+    user_id: str | None,
+) -> dict[str, Any]:
+    """Execute explicit Agent anomaly detection through the targetless core service."""
+    if not run_id or not user_id:
+        raise ValueError("Anomaly detection requires an authenticated Agent AnalysisRun.")
+    _check_run_cancellation(run_id)
+    run = get_run(db, run_id)
+    session = get_session(db, session_id)
+    if (
+        run is None
+        or session is None
+        or str(run.session_id) != str(session_id)
+        or str(run.requested_by) != str(user_id)
+        or str(session.user_id) != str(user_id)
+    ):
+        raise PermissionError("Anomaly detection run and dataset ownership do not match.")
+    if session.archived_at is not None:
+        raise ValueError("The dataset is archived. Restore it before anomaly detection.")
+    config_root = run.config_json if isinstance(run.config_json, dict) else {}
+    if isinstance(config_root.get("agent_targetless_execution"), dict):
+        raise ValueError("This Agent run already completed one targetless operation. Start a new explicit targetless request.")
+
+    frame = core_execution_service.load_dataset(db, session_id)
+    request = {
+        "operation_kind": "targetless",
+        "task_type": "anomaly_detection",
+        "estimator_id": args["estimator_id"],
+        "feature_columns": args["feature_columns"],
+        "estimator_parameters": args.get("estimator_parameters", {}),
+        **(
+            {"evaluation_target_column": args["evaluation_target_column"]}
+            if args.get("evaluation_target_column")
+            else {}
+        ),
+        **(
+            {"evaluation_anomaly_label_value": args["anomaly_label_value"]}
+            if "anomaly_label_value" in args
+            else {}
+        ),
+    }
+    configuration: TargetlessExecutionConfiguration = validate_targetless_execution_configuration(
+        session_id, request, frame
+    )
+    execution_id = record_effective_configuration(
+        db,
+        run=get_run(db, run_id),
+        configuration=configuration,
+        origin_if_missing="agent",
+    )
+
+    def progress(step: str, percent: int, message: str) -> None:
+        _check_run_cancellation(run_id)
+        emit_event(
+            db,
+            run_id,
+            "run.progress",
+            step=f"anomaly_detection_{step}",
+            progress=percent,
+            message=message,
+            payload={"operation_kind": "targetless", "task_type": "anomaly_detection", "origin": "agent"},
+        )
+
+    result = execute_targetless_configuration(
+        configuration,
+        db,
+        run_id=run_id,
+        user_id=user_id,
+        cancellation_requested=lambda: is_cancellation_requested(run_id),
+        progress=progress,
+    )
+    persisted_run = get_run(db, run_id)
+    if persisted_run is None:
+        raise ValueError("The anomaly detection run could not be finalized.")
+    updated_config = dict(persisted_run.config_json or {})
+    updated_config["agent_targetless_execution"] = {
+        "operation_kind": "targetless",
+        "task_type": "anomaly_detection",
+        "estimator_id": configuration.estimator_id,
+        "configuration_digest": canonical_configuration_digest(configuration),
+        "execution_id": execution_id,
+        "execution_configuration": configuration.model_dump(mode="json"),
+    }
+    updated_config["targetless_result"] = result
+    persisted_run.config_json = updated_config
+    db.commit()
+    return {
+        "operation_kind": "targetless",
+        "task_type": "anomaly_detection",
+        "estimator_id": result["estimator_id"],
+        "estimator_name": result["estimator_name"],
+        "processed_row_count": result["processed_row_count"],
+        "input_feature_count": result["input_feature_count"],
+        "anomaly_summary": result.get("anomaly_summary", {}),
+        "warnings": result.get("warnings", []),
+        "result_artifact_id": result.get("result_artifact_id"),
+        "model_artifact_id": result.get("model_artifact_id"),
+    }
+
+
+def _dimensionality_reduction_configuration(session_id: str, args: dict, db: DBSession):
+    frame = core_execution_service.load_dataset(db, session_id)
+    return validate_targetless_execution_configuration(
+        session_id, {"operation_kind": "targetless", **args}, frame,
+    )
+
+
+def _tool_propose_dimensionality_reduction_plan(
+    session_id: str, args: dict, db: DBSession, *, run_id: str | None, user_id: str | None,
+) -> dict[str, Any]:
+    if not run_id or not user_id or get_run(db, run_id) is None:
+        raise ValueError("A dimensionality reduction plan requires an active Agent run.")
+    configuration = _dimensionality_reduction_configuration(session_id, args, db)
+    options = TargetlessExecutionOptions.model_validate({"operation_kind": "targetless", **args})
+    existing = get_latest_plan_for_run(db, run_id)
+    if existing is not None and existing.approval_status == "pending":
+        if not isinstance(existing.plan_json, dict) or existing.plan_json.get("execution_configuration") != configuration.model_dump(mode="json"):
+            raise ValueError("A different plan is already waiting for approval. Start a new request to change it.")
+        return {"status": "awaiting_approval", "plan_id": str(existing.id),
+                "task_type": "dimensionality_reduction", "estimator_id": configuration.estimator_id}
+    plan = create_plan(db, run_id=run_id, approval_status="pending", plan_json={
+        "task_type": "dimensionality_reduction",
+        "options": options.model_dump(mode="json", exclude_none=True),
+        "execution_configuration": configuration.model_dump(mode="json"),
+    })
+    emit_event(db, run_id, "run.awaiting_approval", step="awaiting_approval",
+               message="The dimensionality reduction plan is waiting for user approval.",
+               payload={"plan_id": plan.id})
+    return {"status": "awaiting_approval", "plan_id": str(plan.id),
+            "task_type": "dimensionality_reduction", "estimator_id": configuration.estimator_id}
+
+
+def _tool_run_dimensionality_reduction(
+    session_id: str, args: dict, db: DBSession, *, run_id: str | None, user_id: str | None,
+) -> dict[str, Any]:
+    if not run_id or not user_id:
+        raise ValueError("Dimensionality reduction requires an active Agent run.")
+    _check_run_cancellation(run_id)
+    run = get_run(db, run_id)
+    if run is None:
+        raise ValueError("The dimensionality reduction run is unavailable.")
+    if isinstance((run.config_json or {}).get("agent_targetless_execution"), dict):
+        raise ValueError("This Agent run already completed a targetless operation.")
+    configuration = _dimensionality_reduction_configuration(session_id, args, db)
+    plan = get_latest_plan_for_run(db, run_id)
+    if plan is not None and isinstance(plan.plan_json, dict):
+        if plan.plan_json.get("task_type") == "dimensionality_reduction":
+            if plan.approval_status != "approved":
+                raise ValueError("Review and approve the dimensionality reduction plan before running it.")
+            approved = plan.plan_json.get("execution_configuration")
+            if approved != configuration.model_dump(mode="json"):
+                raise ValueError("The requested configuration differs from the approved plan. Review and approve a new plan.")
+
+    execution_id = record_effective_configuration(db, run=run, configuration=configuration, origin_if_missing="agent")
+
+    def progress(step: str, percent: int, message: str) -> None:
+        _check_run_cancellation(run_id)
+        emit_event(db, run_id, "run.progress", step=f"dimensionality_reduction_{step}",
+                   progress=percent, message=message,
+                   payload={"operation_kind": "targetless", "task_type": "dimensionality_reduction", "origin": "agent"})
+
+    result = execute_targetless_configuration(
+        configuration, db, run_id=run_id, user_id=user_id,
+        cancellation_requested=lambda: is_cancellation_requested(run_id), progress=progress,
+    )
+    persisted_run = get_run(db, run_id)
+    if persisted_run is None:
+        raise ValueError("The dimensionality reduction run could not be finalized.")
+    updated = dict(persisted_run.config_json or {})
+    updated["agent_targetless_execution"] = {
+        "operation_kind": "targetless", "task_type": "dimensionality_reduction",
+        "estimator_id": configuration.estimator_id,
+        "configuration_digest": canonical_configuration_digest(configuration), "execution_id": execution_id,
+        "execution_configuration": configuration.model_dump(mode="json"),
+    }
+    updated["targetless_result"] = result
+    persisted_run.config_json = updated
+    db.commit()
+    from app.services.dimensionality_reduction_visualization import diagnostic_view
+
+    summary = result["dimensionality_reduction_summary"]
+    metadata = result.get("execution_metadata", {})
+    return {
+        "operation_kind": "targetless", "task_type": "dimensionality_reduction", "run_id": run_id,
+        "status": "success", "estimator_id": result["estimator_id"], "estimator_name": result["estimator_name"],
+        "fitted_row_count": summary["fitted_row_count"],
+        "raw_selected_feature_count": summary["raw_selected_feature_count"],
+        "prepared_feature_count": summary["prepared_feature_count"],
+        "output_component_count": summary["output_component_count"],
+        "output_component_names": summary["output_feature_names_preview"][:50],
+        "diagnostics": diagnostic_view(result["estimator_id"], summary["estimator_statistics"], limit=8),
+        "warnings": [str(value)[:400] for value in result.get("warnings", [])[:20]],
+        "resource_usage": dict(list(result.get("resource_usage", {}).items())[:40]),
+        "model_artifact_id": result.get("model_artifact_id"), "result_artifact_id": result.get("result_artifact_id"),
+        "report_available": bool(metadata.get("report_artifact_id")),
+        "notebook_available": bool(metadata.get("notebook_artifact_id")),
+        "results_reference": {"session_id": session_id, "run_id": run_id},
+        "visualization_reference": {"session_id": session_id, "run_id": run_id},
+    }
+
+
+def _composition_configuration(session_id: str, args: dict, db: DBSession):
+    from app.schemas.targetless_composition import TargetlessCompositionConfiguration
+    from app.services.execution_configuration import _targetless_resource_limits
+    from app.services.targetless_composition_execution import resolve_composition
+
+    configuration = TargetlessCompositionConfiguration(
+        operation_kind="targetless_composition", session_id=session_id,
+        feature_columns=args["feature_columns"], preprocessing=args["preprocessing"],
+        resource_limits=_targetless_resource_limits(),
+        stages=(
+            {"stage": "dimensionality_reduction", "estimator_id": args["dr_estimator_id"],
+             "estimator_parameters": args.get("dr_parameters", {}),
+             "output_component_count": args["output_component_count"]},
+            {"stage": "clustering", "estimator_id": args["clustering_estimator_id"],
+             "estimator_parameters": args.get("clustering_parameters", {}),
+             "evaluation": {"max_metric_rows": args.get("max_metric_rows", 2000)}},
+        ),
+    )
+    resolve_composition(configuration, session_id, core_execution_service.load_dataset(db, session_id))
+    return configuration
+
+
+def _tool_propose_composition_plan(session_id, args, db, *, run_id, user_id):
+    if not run_id or not user_id or get_run(db, run_id) is None:
+        raise ValueError("A composition plan requires an active Agent run.")
+    configuration = _composition_configuration(session_id, args, db)
+    serialized = configuration.model_dump(mode="json")
+    existing = get_latest_plan_for_run(db, run_id)
+    if existing is not None and existing.approval_status == "pending":
+        if not isinstance(existing.plan_json, dict) or existing.plan_json.get("execution_configuration") != serialized:
+            raise ValueError("A different plan is already waiting for approval.")
+        return {"status": "awaiting_approval", "plan_id": str(existing.id), "task_type": "targetless_composition"}
+    plan = create_plan(db, run_id=run_id, approval_status="pending", plan_json={
+        "task_type": "targetless_composition", "execution_configuration": serialized,
+    })
+    emit_event(db, run_id, "run.awaiting_approval", step="awaiting_approval",
+               message="The composite plan is waiting for user approval.", payload={"plan_id": plan.id})
+    return {"status": "awaiting_approval", "plan_id": str(plan.id), "task_type": "targetless_composition"}
+
+
+def _tool_run_composition(session_id, args, db, *, run_id, user_id):
+    from datetime import datetime, timezone
+    from app.schemas.targetless_composition import CompositionProvenance, TargetlessCompositionConfiguration
+
+    if not run_id or not user_id:
+        raise ValueError("Composition requires an active Agent run.")
+    _check_run_cancellation(run_id)
+    run = get_run(db, run_id)
+    plan = get_latest_plan_for_run(db, run_id)
+    if (run is None or plan is None or plan.approval_status != "approved"
+            or not isinstance(plan.plan_json, dict) or plan.plan_json.get("task_type") != "targetless_composition"):
+        raise ValueError("Review and approve the composite plan before running it.")
+    configuration = TargetlessCompositionConfiguration.model_validate(plan.plan_json["execution_configuration"])
+    if configuration.session_id != str(session_id):
+        raise ValueError("The approved plan belongs to a different dataset.")
+    updated = dict(run.config_json or {})
+    if updated.get("execution_configuration") is not None:
+        raise ValueError("This run already has an execution configuration.")
+    updated.update({
+        "execution_kind": "targetless", "execution_configuration": configuration.model_dump(mode="json"),
+        "targetless_execution_identity": {"execution_id": str(uuid.uuid4()),
+            "configuration_digest": canonical_configuration_digest(configuration), "origin": "agent",
+            "created_at": datetime.now(timezone.utc).isoformat()},
+        "composition_provenance": CompositionProvenance.from_configuration(configuration, run_id).model_dump(mode="json"),
+    })
+    run.config_json = updated
+    db.commit()
+
+    def progress(step, percent, message):
+        _check_run_cancellation(run_id)
+        emit_event(db, run_id, "run.progress", step=f"composition_{step}", progress=percent, message=message,
+                   payload={"operation_kind": "targetless_composition", "origin": "agent"})
+
+    result = execute_targetless_configuration(
+        configuration, db, run_id=run_id, user_id=user_id,
+        cancellation_requested=lambda: is_cancellation_requested(run_id), progress=progress,
+    )
+    persisted = get_run(db, run_id)
+    snapshot = CompositionProvenance.model_validate(persisted.config_json["composition_provenance"])
+    cluster = result.get("clustering_summary") or {}
+    return {
+        "operation_kind": "targetless_composition", "run_id": run_id, "session_id": session_id,
+        "status": snapshot.status, "dr_estimator_id": snapshot.stages[0].estimator_id,
+        "clustering_estimator_id": snapshot.stages[1].estimator_id,
+        "fitted_row_count": snapshot.row_alignment.row_count if snapshot.row_alignment else None,
+        "prepared_feature_count": snapshot.resources.prepared_dimensions.columns if snapshot.resources and snapshot.resources.prepared_dimensions else None,
+        "dr_component_count": snapshot.component_schema.component_count if snapshot.component_schema else None,
+        "cluster_summary": {key: cluster[key] for key in ("cluster_count", "noise_count", "noise_ratio") if key in cluster},
+        "warnings": [str(value)[:400] for value in result.get("warnings", [])[:20]],
+        "stages": [stage.model_dump(mode="json", include={"stage", "status", "artifacts"}) for stage in snapshot.stages],
+        "results_reference": {"session_id": session_id, "run_id": run_id},
+        "visualization_reference": {"session_id": session_id, "run_id": run_id},
+        "report_available": bool(result.get("execution_metadata", {}).get("report_artifact_id")),
+        "notebook_available": bool(result.get("execution_metadata", {}).get("notebook_artifact_id")),
+    }
+
 
 def _tool_generate_report(
     session_id: str,
@@ -974,6 +1378,12 @@ _DISPATCH = {
     "run_eda": _tool_run_eda,
     "run_preprocessing": _tool_run_preprocessing,
     "train_models": _tool_train_models,
+    "run_clustering": _tool_run_clustering,
+    "run_anomaly_detection": _tool_run_anomaly_detection,
+    "run_dimensionality_reduction": _tool_run_dimensionality_reduction,
+    "propose_dimensionality_reduction_plan": _tool_propose_dimensionality_reduction_plan,
+    "propose_composition_plan": _tool_propose_composition_plan,
+    "run_composition": _tool_run_composition,
     "generate_report": _tool_generate_report,
     "get_operations_log": _tool_get_operations_log,
     "set_target_column": _tool_set_target_column,
@@ -1014,7 +1424,7 @@ def execute_tool(
                     or str(run.requested_by) != str(user_id)
                 ):
                     raise PermissionError("AnalysisRun not found for the authenticated session.")
-        if tool_name in {"train_models", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
+        if tool_name in {"train_models", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
             if tool_name == "train_models":
                 arguments = dict(arguments)
             if tool_name == "generate_report":
@@ -1026,6 +1436,14 @@ def execute_tool(
                 result = function(
                     session_id, arguments, db, run_id=run_id, user_id=user_id,
                     report_mode=report_mode,
+                )
+            elif tool_name == "run_clustering":
+                result = function(
+                    session_id, arguments, db, run_id=run_id, user_id=user_id,
+                )
+            elif tool_name in {"run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition"}:
+                result = function(
+                    session_id, arguments, db, run_id=run_id, user_id=user_id,
                 )
             else:
                 result = function(session_id, arguments, db, run_id=run_id)

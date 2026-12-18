@@ -4,6 +4,18 @@ from typing import Optional, Any
 from pydantic import BaseModel, Field
 from app.schemas.agent_response import AgentUserResponse
 from app.schemas.execution_provenance import ExecutionProvenanceRead
+from app.schemas.execution_configuration import TargetlessExecutionOptions, TargetlessExecutionResultRead
+from app.schemas.targetless_composition import CompositionProvenance, TargetlessCompositionConfiguration
+
+
+class PendingDimensionalityReductionPlan(BaseModel):
+    plan_id: str
+    options: TargetlessExecutionOptions
+
+
+class PendingCompositionPlan(BaseModel):
+    plan_id: str
+    configuration: TargetlessCompositionConfiguration
 
 class AnalysisRunCreate(BaseModel):
     session_id: str
@@ -35,6 +47,10 @@ class AnalysisRunRead(BaseModel):
     event_sequence: int = 0
     provider_attributions: list[ProviderAttributionRead] = Field(default_factory=list)
     execution_provenance: ExecutionProvenanceRead | None = None
+    targetless_result: TargetlessExecutionResultRead | None = None
+    composition_provenance: CompositionProvenance | None = None
+    pending_dimensionality_reduction_plan: PendingDimensionalityReductionPlan | None = None
+    pending_composition_plan: PendingCompositionPlan | None = None
 
     model_config = {"from_attributes": True}
 
@@ -52,13 +68,36 @@ class RunEventRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class DimensionalityReductionHistorySummary(BaseModel):
+    estimator_name: str
+    fitted_row_count: int
+    raw_selected_feature_count: int
+    prepared_feature_count: int
+    output_component_count: int
+    output_component_names: list[str] = Field(default_factory=list, max_length=50)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+    duration_seconds: float
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+    resource_usage: dict[str, int | float] = Field(default_factory=dict)
+    model_artifact_id: str | None = None
+    result_artifact_id: str | None = None
+    report_artifact_id: str | None = None
+    notebook_artifact_id: str | None = None
+
+
 class RunHistoryItemRead(BaseModel):
     id: str
     session_id: str
     dataset_name: str
+    session_archived: bool = False
     status: str
     progress_percent: int
+    operation_kind: Optional[str] = None
     task_type: Optional[str]
+    estimator_id: Optional[str] = None
+    anomaly_summary: dict[str, Any] | None = None
+    dimensionality_reduction_summary: DimensionalityReductionHistorySummary | None = None
+    composition_summary: dict[str, Any] | None = None
     target_column: Optional[str]
     created_at: datetime
     updated_at: datetime

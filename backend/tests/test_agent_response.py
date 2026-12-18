@@ -45,6 +45,22 @@ def test_failed_outcome_has_no_success_claim_or_result_link():
     assert "private detail" not in response.summary
 
 
+def test_anomaly_completion_links_dedicated_results_and_report_pages():
+    session_id = "11111111-1111-1111-1111-111111111111"
+    run_id = "22222222-2222-2222-2222-222222222222"
+    response = build_agent_user_response(
+        run_status="completed",
+        tool_results=[
+            {"name": "run_anomaly_detection", "success": True, "result": {"task_type": "anomaly_detection", "estimator_id": "anomaly_detection.isolation_forest", "anomaly_summary": {"detected_anomaly_count": 3}}},
+            {"name": "generate_report", "success": True, "result": {"status": "success", "artifact_registered": True}},
+        ],
+        session_id=session_id,
+        run_id=run_id,
+    )
+    assert [result.label for result in response.results] == ["View anomaly detection results", "View report"]
+    assert response.results[0].href == f"/workspace/results?session_id={session_id}&run_id={run_id}"
+
+
 def test_report_link_requires_backend_registered_artifact():
     response = build_agent_user_response(
         run_status="completed",

@@ -7,6 +7,45 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+class DimensionalityReductionAgentSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    session_id: str
+    status: str
+    estimator_id: str
+    estimator_name: str
+    fitted_row_count: int = Field(ge=0)
+    raw_selected_feature_count: int = Field(ge=1)
+    prepared_feature_count: int = Field(ge=1)
+    output_component_count: int = Field(ge=1)
+    output_component_names: list[str] = Field(default_factory=list, max_length=50)
+    diagnostics: dict = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+    resource_usage: dict[str, int | float] = Field(default_factory=dict)
+    model_artifact_id: str | None = None
+    result_artifact_id: str | None = None
+    report_available: bool = False
+    notebook_available: bool = False
+
+
+class CompositionAgentSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str
+    session_id: str
+    status: str
+    dr_estimator_id: str
+    clustering_estimator_id: str
+    fitted_row_count: int | None = Field(default=None, ge=0)
+    prepared_feature_count: int | None = Field(default=None, ge=1)
+    dr_component_count: int | None = Field(default=None, ge=1)
+    cluster_summary: dict[str, int | float] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+    stages: list[dict] = Field(default_factory=list, max_length=2)
+    report_available: bool = False
+    notebook_available: bool = False
+
+
 class AgentResultLink(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -35,6 +74,9 @@ class AgentResultLink(BaseModel):
 
 class AgentUserResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    dimensionality_reduction: DimensionalityReductionAgentSummary | None = None
+    composition: CompositionAgentSummary | None = None
 
     outcome: Literal[
         "answered",

@@ -28,7 +28,7 @@ from app.agents.pipeline_agent.tools import (
 )
 from app.config.settings import settings
 from app.schemas.chat import AnalysisOptions
-from app.db.crud import create_message, get_run, get_session
+from app.db.crud import create_message, get_latest_plan_for_run, get_run, get_session
 from app.db.session import SessionLocal
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.provider_runtime import RuntimeProvider
@@ -37,7 +37,8 @@ from app.services.agent_response import build_agent_user_response
 logger = logging.getLogger(__name__)
 execute_tool = executor.execute_tool
 _EXPENSIVE_TOOLS = frozenset({
-    "train_models", "rerun_pipeline", "generate_report", "load_from_kaggle",
+    "train_models", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "run_composition",
+    "rerun_pipeline", "generate_report", "load_from_kaggle",
 })
 
 
@@ -224,6 +225,7 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
         for key in (
             "target", "target_column", "task_type", "best_model", "best_score",
             "metric", "results", "evaluation", "final_test_metrics",
+            "anomaly_summary", "estimator_id", "dimensionality_reduction_summary",
             "report_status", "pdf_status", "report_path", "training_controls",
             "preprocessing_config",
         ):
@@ -301,12 +303,26 @@ async def run_agent(
             message="Preparing the request plan.",
             payload={"mode": mode},
         )
+    approved_dr_options = None
+    approved_composition = None
+    if run_id and user_message == "Execute the approved analysis plan.":
+        saved_plan = get_latest_plan_for_run(db, run_id)
+        if saved_plan is not None and saved_plan.approval_status == "approved" and isinstance(saved_plan.plan_json, dict):
+            if saved_plan.plan_json.get("task_type") == "dimensionality_reduction":
+                approved_dr_options = {
+                    key: value for key, value in saved_plan.plan_json.get("options", {}).items()
+                    if key != "operation_kind"
+                }
+            elif saved_plan.plan_json.get("task_type") == "targetless_composition":
+                approved_composition = saved_plan.plan_json.get("execution_configuration")
     plan = prepare_request_plan(
         session_id=session_id,
         user_message=user_message,
         mode=mode,
         analysis_options=options,
         current_target=target,
+        approved_dimensionality_reduction=approved_dr_options,
+        approved_composition=approved_composition,
     )
     if run_id:
         emit_event(
@@ -624,6 +640,11 @@ async def run_agent(
         if cancellation_observed:
             terminal_status = "cancelled"
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
+            break
+
+        if any(item.get("name") in {"propose_dimensionality_reduction_plan", "propose_composition_plan"} and item.get("success") for item in completed):
+            terminal_status = "awaiting_approval"
+            final_content = "The analysis plan is ready for approval."
             break
 
         if turn_failed:
