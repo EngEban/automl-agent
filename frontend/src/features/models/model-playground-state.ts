@@ -15,6 +15,16 @@ export type PlaygroundResult =
   | { kind: "regression"; value: number }
   | { kind: "invalid"; message: string };
 
+export function supportsNewRowPrediction(
+  model: Pick<ModelRegistryItem, "task_type" | "new_row_inference" | "dependency_compatibility">,
+): boolean {
+  return (
+    (model.task_type === "classification" || model.task_type === "regression")
+    && model.new_row_inference !== false
+    && model.dependency_compatibility !== "incompatible"
+  );
+}
+
 export class PredictionSubmissionGate {
   private active = false;
 
@@ -113,7 +123,10 @@ export function validatePlaygroundInput(
   return Object.keys(errors).length ? { ok: false, errors } : { ok: true, record, errors: {} };
 }
 
-export function formatPlaygroundResult(model: Pick<ModelRegistryDetail, "task_type">, response: PredictResponse): PlaygroundResult {
+export function formatPlaygroundResult(
+  model: Pick<ModelRegistryDetail, "task_type" | "probability_available">,
+  response: PredictResponse,
+): PlaygroundResult {
   const prediction = response.predictions?.[0];
   if (prediction === undefined) return { kind: "invalid", message: "The model returned no prediction." };
   if (model.task_type === "regression") {
@@ -131,7 +144,8 @@ export function formatPlaygroundResult(model: Pick<ModelRegistryDetail, "task_ty
       predicted: boolean;
     }> | null = null;
     if (
-      Array.isArray(labels)
+      model.probability_available === true
+      && Array.isArray(labels)
       && Array.isArray(probabilities)
       && labels.length > 0
       && labels.length === probabilities.length

@@ -73,7 +73,9 @@ class Settings(BaseSettings):
     RANDOM_STATE: int = 42
     TEST_SIZE: float = 0.2
     VALIDATION_SIZE: float = 0.1
+    # Bounds the automatic shortlist only; explicit choices use a resource budget.
     MAX_CANDIDATE_MODELS: int = 5
+    MAX_MANUAL_MODEL_RESOURCE_UNITS: int = Field(default=20, gt=0)
     MAX_DENSE_CONVERSION_MB: int = Field(default=512, gt=0)
     PREDICTION_BATCH_SIZE: int = Field(default=256, gt=0)
     # ---------- Agent LLM Defaults ----------

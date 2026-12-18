@@ -93,15 +93,15 @@ test("independent prediction failures do not prevent other model results", async
 });
 
 test("classification probability sets align by typed class identity, independent of response order", () => {
-  const first = formatPlaygroundResult({ task_type: "classification" }, {
+  const first = formatPlaygroundResult({ task_type: "classification", probability_available: true }, {
     predictions: [1], class_labels: [1, 0], probabilities: [[0.75, 0.25]],
   });
-  const second = formatPlaygroundResult({ task_type: "classification" }, {
+  const second = formatPlaygroundResult({ task_type: "classification", probability_available: true }, {
     predictions: [0], class_labels: [0, 1], probabilities: [[0.4, 0.6]],
   });
   assert.equal(hasCompatibleClassProbabilityLabels([first, second]), true);
 
-  const stringLabel = formatPlaygroundResult({ task_type: "classification" }, {
+  const stringLabel = formatPlaygroundResult({ task_type: "classification", probability_available: true }, {
     predictions: ["1"], class_labels: ["1", "0"], probabilities: [[0.75, 0.25]],
   });
   assert.equal(hasCompatibleClassProbabilityLabels([first, stringLabel]), false);

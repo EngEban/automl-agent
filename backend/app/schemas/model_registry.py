@@ -24,6 +24,16 @@ class ModelRegistryItemRead(BaseModel):
     version_count: int = Field(default=1, ge=1)
     artifact_available: bool
     bundle_format_version: int | None
+    artifact_format_version: int | None = None
+    manifest_schema_version: int | None = None
+    estimator_id: str | None = None
+    legacy_model_name: str | None = None
+    supported_operations: dict[str, list[str]] = Field(default_factory=dict)
+    output_semantics: dict[str, str] = Field(default_factory=dict)
+    probability_available: bool | None = None
+    new_row_inference: bool = False
+    dependency_versions: dict[str, str] = Field(default_factory=dict)
+    dependency_compatibility: Literal["verified", "unverified", "incompatible"] = "unverified"
 
     model_config = ConfigDict(from_attributes=True)
 

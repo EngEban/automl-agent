@@ -95,7 +95,7 @@ test("input validation rejects non-finite, underflowed, fractional integer, unsa
 
 test("classification maps every probability to its returned class label", () => {
   const classification = formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     {
       predictions: ["approved"],
       class_labels: ["rejected", "approved"],
@@ -115,22 +115,22 @@ test("classification maps every probability to its returned class label", () => 
 
 test("classification does not invent confidence when probability labels or values are missing", () => {
   assert.deepEqual(formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     { predictions: ["approved"], confidences: [0.875] },
   ), { kind: "classification", label: "approved", classProbabilities: null });
   assert.deepEqual(formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     { predictions: ["approved"], probabilities: [[0.4, 0.6]] },
   ), { kind: "classification", label: "approved", classProbabilities: null });
   assert.deepEqual(formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     { predictions: ["approved"], class_labels: ["approved", "rejected"] },
   ), { kind: "classification", label: "approved", classProbabilities: null });
 });
 
 test("classification preserves backend probability column ordering and rejects malformed rows", () => {
   const result = formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     {
       predictions: ["approved"],
       class_labels: ["zebra", "approved", "amber"],
@@ -141,11 +141,11 @@ test("classification preserves backend probability column ordering and rejects m
     ["zebra", false], ["approved", true], ["amber", false],
   ]);
   assert.equal(formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     { predictions: ["yes"], class_labels: ["yes", "no"], probabilities: [[0.2]] },
   ).kind, "classification");
   assert.deepEqual(formatPlaygroundResult(
-    { task_type: "classification" },
+    { task_type: "classification", probability_available: true },
     { predictions: ["yes"], class_labels: ["yes", "no"], probabilities: [[0.2, 0.2]] },
   ), { kind: "classification", label: "yes", classProbabilities: null });
 });

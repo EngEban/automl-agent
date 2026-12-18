@@ -12,6 +12,7 @@ from app.schemas.model_registry import (
     ModelRegistryItemRead,
     ModelRegistryPageRead,
 )
+from app.schemas.model_catalog import ModelCatalogEntryRead
 from app.services.model_registry import (
     InvalidModelLifecycleTransition,
     archive_model_version,
@@ -21,8 +22,25 @@ from app.services.model_registry import (
     promote_model_version,
     restore_model_version,
 )
+from app.services.model_catalog import list_model_catalog
 
 router = APIRouter()
+
+
+@router.get("/catalog", response_model=list[ModelCatalogEntryRead])
+def list_available_estimators(
+    current_user: CurrentUser,
+    task_type: Literal[
+        "classification",
+        "regression",
+        "clustering",
+        "anomaly_detection",
+        "dimensionality_reduction",
+    ] | None = None,
+) -> list[ModelCatalogEntryRead]:
+    """Return capabilities for the currently supported estimator catalog."""
+    del current_user  # Authentication protects the model options like other /models routes.
+    return list_model_catalog(task_type)
 
 
 @router.get("", response_model=ModelRegistryPageRead)

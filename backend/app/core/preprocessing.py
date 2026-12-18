@@ -15,12 +15,17 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
     LabelEncoder,
+    MinMaxScaler,
     OneHotEncoder,
     StandardScaler,
 )
 
 from app.core.data_profiler import is_date_like_series
-from app.core.model_selector import model_requires_scaling, validate_target_column
+from app.core.model_selector import (
+    model_requires_nonnegative_input,
+    model_requires_scaling,
+    validate_target_column,
+)
 from app.schemas.preprocessing import PreprocessingConfig
 
 logger = logging.getLogger(__name__)
@@ -61,6 +66,16 @@ def validate_preprocessing_compatibility(
                 + ", ".join(incompatible)
                 + ". Choose automatic or standard scaling, or select scale-insensitive models."
             )
+    nonnegative_models = [
+        str(name) for name, model in candidates
+        if model_requires_nonnegative_input(model)
+    ]
+    if normalized.get("scaling") in {"none", "standard"} and nonnegative_models:
+        raise ValueError(
+            "Complement Naive Bayes requires nonnegative numeric features, so the "
+            f"scaling choice '{normalized['scaling']}' is incompatible with "
+            f"{', '.join(nonnegative_models)}. Choose automatic scaling."
+        )
     return normalized
 
 
@@ -175,6 +190,7 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         categorical_missing_indicator: bool = False,
         scaling: str = "automatic",
         categorical_unknown_handling: str = "infrequent_if_exist",
+        requires_nonnegative_input: bool = False,
     ):
         self.feature_columns = feature_columns
         self.max_categories = max_categories
@@ -188,6 +204,7 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         self.categorical_missing_indicator = categorical_missing_indicator
         self.scaling = scaling
         self.categorical_unknown_handling = categorical_unknown_handling
+        self.requires_nonnegative_input = requires_nonnegative_input
 
     def _as_frame(self, X) -> pd.DataFrame:
         if isinstance(X, pd.DataFrame):
@@ -241,6 +258,7 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
             if self.scaling == "automatic"
             else self.scaling == "standard"
         )
+        self.effective_nonnegative_numeric_ = bool(self.requires_nonnegative_input)
         self.n_features_in_ = len(self.feature_columns)
         self.feature_names_in_ = np.asarray(self.feature_columns, dtype=object)
         self.removed_constant_columns_ = []
@@ -317,7 +335,11 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
                     add_indicator=self.numeric_missing_indicator,
                     keep_empty_features=True,
                 )),
-                ("scaler", StandardScaler() if self.effective_scale_numeric_ else "passthrough"),
+                ("scaler", (
+                    MinMaxScaler(clip=True)
+                    if self.effective_nonnegative_numeric_
+                    else StandardScaler() if self.effective_scale_numeric_ else "passthrough"
+                )),
             ])
             transformers.append(("num", numeric_pipe, self.numeric_features_))
         if self.categorical_features_:
@@ -384,8 +406,14 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         operations: list[dict[str, Any]] = [{
             "type": "numeric_scaling",
             "columns": [str(column) for column in self.numeric_features_],
-            "method": "StandardScaler" if self.effective_scale_numeric_ else "None (configured or model is scale-insensitive)",
+            "method": (
+                "MinMaxScaler(clip=True)"
+                if self.effective_nonnegative_numeric_
+                else "StandardScaler" if self.effective_scale_numeric_
+                else "None (configured or model is scale-insensitive)"
+            ),
             "strategy": self.scaling,
+            "required_for_nonnegative_model": self.effective_nonnegative_numeric_,
         }]
         source_numeric = [
             str(column) for column in self.kept_columns_

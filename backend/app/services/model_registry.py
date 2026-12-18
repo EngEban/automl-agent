@@ -10,6 +10,13 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_manifest import (
+    ArtifactManifestError,
+    dependency_version_mismatches,
+    dependency_version_snapshot,
+    validate_model_manifest,
+)
+from app.core.model_catalog import get_estimator_spec, operation_capabilities
 from app.core.model_feature_schema import unpack_stored_feature_schema
 from app.db.models import AnalysisRun, Experiment, ModelVersion, Session
 from app.schemas.model_registry import (
@@ -135,7 +142,7 @@ def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]
     if not isinstance(value, dict):
         return None, None, {}
     task_type = value.get("task_type")
-    task_type = task_type if isinstance(task_type, str) and task_type in {"classification", "regression"} else None
+    task_type = _safe_text(task_type, limit=50)
     target = _safe_text(value.get("target"), limit=255)
     config: dict[str, Any] = {}
     for key in _CONFIG_FIELDS:
@@ -148,6 +155,125 @@ def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]
         if sanitized is not None:
             config[key] = sanitized
     return task_type, target, config
+
+
+def _artifact_metadata_fields(
+    model: ModelVersion,
+    task_type: str | None,
+) -> dict[str, Any]:
+    """Project compact persisted capabilities without opening the artifact."""
+    metrics_source = model.metrics_json if isinstance(model.metrics_json, dict) else {}
+    metadata = metrics_source.get("artifact_metadata")
+    artifact_format_version = None
+    manifest_schema_version = None
+    estimator_id = None
+    legacy_model_name = _safe_text(model.model_name, limit=100)
+    capabilities: dict[str, Any] | None = None
+    dependency_versions: dict[str, str] = {}
+    output_semantics: dict[str, str] = {}
+    manifest: dict[str, Any] | None = None
+    spec = None
+    manifest_was_persisted = isinstance(metadata, dict) and "model_manifest" in metadata
+    dependency_compatibility = "unverified"
+
+    if isinstance(metadata, dict):
+        raw_format = metadata.get("artifact_format_version")
+        format_supported = raw_format is None or (
+            isinstance(raw_format, int)
+            and not isinstance(raw_format, bool)
+            and raw_format == 1
+        )
+        if isinstance(raw_format, int) and not isinstance(raw_format, bool) and raw_format > 0:
+            artifact_format_version = raw_format
+        if not format_supported:
+            dependency_compatibility = "incompatible"
+        if manifest_was_persisted:
+            try:
+                manifest = validate_model_manifest(metadata["model_manifest"])
+            except ArtifactManifestError:
+                manifest = None
+                dependency_compatibility = "incompatible"
+        if (
+            manifest is not None
+            and artifact_format_version == 1
+            and manifest["task_type"] == task_type
+        ):
+            manifest_schema_version = manifest["manifest_schema_version"]
+            estimator_id = manifest["estimator_id"]
+            legacy_model_name = manifest["legacy_model_name"]
+            capabilities = {
+                "training_operations": manifest["training_operations"],
+                "inference_operations": manifest["inference_operations"],
+                "new_row_operations": manifest["new_row_operations"],
+                "fitted_dataset_outputs": manifest["fitted_dataset_outputs"],
+            }
+            output_semantics = manifest["output_semantics"]
+            dependency_versions = manifest["dependency_versions"]
+            probability_available = manifest["probability_available"]
+            new_row_inference = manifest["new_row_inference"]
+            dependency_compatibility = (
+                "incompatible"
+                if dependency_version_mismatches(
+                    manifest["dependency_versions"], dependency_version_snapshot()
+                )
+                else "verified"
+            )
+        else:
+            probability_available = None
+            new_row_inference = False
+            if manifest_was_persisted or not format_supported:
+                dependency_compatibility = "incompatible"
+    else:
+        probability_available = None
+        new_row_inference = False
+
+    # Older registry rows have no manifest snapshot. Their exact supervised
+    # estimator remains identifiable from the task-scoped legacy name.
+    if (
+        capabilities is None
+        and not manifest_was_persisted
+        and dependency_compatibility != "incompatible"
+        and task_type
+        and legacy_model_name
+    ):
+        try:
+            spec = get_estimator_spec(legacy_model_name, task_type=task_type)
+        except ValueError:
+            spec = None
+        if spec is not None:
+            estimator_id = spec.id
+            legacy_model_name = spec.legacy_name
+            catalog_capabilities = operation_capabilities(spec)
+            capabilities = {
+                "training_operations": catalog_capabilities["training_operations"],
+                "inference_operations": catalog_capabilities["inference_operations"],
+                "new_row_operations": catalog_capabilities["new_row_operations"],
+                "fitted_dataset_outputs": catalog_capabilities["fitted_dataset_outputs"],
+            }
+            probability_available = catalog_capabilities["supports_probability"]
+            new_row_inference = catalog_capabilities["new_row_inference"]
+            output_semantics = catalog_capabilities["output_semantics"]
+
+    if capabilities is None:
+        capabilities = {
+            "training_operations": [],
+            "inference_operations": [],
+            "new_row_operations": [],
+            "fitted_dataset_outputs": [],
+        }
+    return {
+        "bundle_format_version": artifact_format_version,
+        "artifact_format_version": artifact_format_version,
+        "manifest_schema_version": manifest_schema_version,
+        "estimator_id": estimator_id,
+        "legacy_model_name": legacy_model_name,
+        "supported_operations": capabilities,
+        "output_semantics": output_semantics,
+        "probability_available": probability_available,
+        "new_row_inference": new_row_inference,
+        "dependency_versions": dependency_versions,
+        "dependency_compatibility": dependency_compatibility,
+    }
 
 
 def _artifact_available(artifact_uri: object, session_id: str) -> bool:
@@ -198,6 +324,7 @@ def _serialize_item(
         for key in _METRIC_FIELDS
         if (sanitized := _safe_json(metrics_source.get(key))) is not None
     }
+    artifact_metadata = _artifact_metadata_fields(model, task_type)
     return {
         "id": str(model.id),
         "model_name": _safe_text(model.model_name, limit=100),
@@ -215,9 +342,7 @@ def _serialize_item(
         "metrics": metrics,
         "version_count": version_count,
         "artifact_available": _artifact_available(model.artifact_uri, str(session.id)),
-        # Bundle format is not stored outside the serialized file. Do not load
-        # a pickle merely to infer it for a metadata-only registry response.
-        "bundle_format_version": None,
+        **artifact_metadata,
     }
 
 

@@ -20,6 +20,7 @@ import pandas as pd
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_manifest import build_training_manifest
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.data_loader import load_from_path, load_from_url
@@ -578,20 +579,23 @@ def _execute_training(
     model_run_dir = session_dir / "training_runs" / run_key
     model_run_dir.mkdir(parents=True, exist_ok=True)
     model_artifact_path = model_run_dir / "best_model.pkl"
-    joblib.dump(
-        {
-            "artifact_format_version": 1,
-            "pipeline": training["best_model"],
-            "target_encoder": target_encoder,
-            "task_type": task_type,
-            "input_columns": list(X.columns),
-            "feature_selection": feature_selection,
-            "preprocessing_config": training.get(
-                "preprocessing_config", preprocessing_config
-            ),
-        },
-        model_artifact_path,
+    model_manifest = build_training_manifest(
+        training["best_model"], training["best_model_name"], task_type
     )
+    artifact_bundle = {
+        "artifact_format_version": 1,
+        "pipeline": training["best_model"],
+        "target_encoder": target_encoder,
+        "task_type": task_type,
+        "input_columns": list(X.columns),
+        "feature_selection": feature_selection,
+        "preprocessing_config": training.get(
+            "preprocessing_config", preprocessing_config
+        ),
+    }
+    if model_manifest is not None:
+        artifact_bundle["model_manifest"] = model_manifest
+    joblib.dump(artifact_bundle, model_artifact_path)
     (session_dir / "training_results.json").write_text(
         json.dumps(
             {
@@ -649,6 +653,13 @@ def _execute_training(
             "training_controls": state.get("training_controls", {}),
             "preprocessing_config": state.get("preprocessing_config", {}),
         }
+        if model_manifest is not None:
+            # Existing JSON storage avoids a migration and lets the Registry
+            # expose capabilities without deserializing the model artifact.
+            metrics["artifact_metadata"] = {
+                "artifact_format_version": 1,
+                "model_manifest": model_manifest,
+            }
         create_experiment_fn = _port(context, "create_experiment", create_experiment)
         create_model_version_fn = _port(
             context, "create_model_version", create_model_version

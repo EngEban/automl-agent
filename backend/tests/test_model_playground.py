@@ -445,6 +445,7 @@ def test_prediction_failures_do_not_reflect_exception_values(monkeypatch, tmp_pa
     monkeypatch.setattr(inference_service.joblib, "load", lambda _path: {
         "artifact_format_version": 1,
         "pipeline": BrokenPipeline(),
+            "task_type": "classification",
         "input_columns": list(_SCHEMA),
     })
     _owned_route(monkeypatch, model)

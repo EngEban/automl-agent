@@ -7,158 +7,55 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import (
-    GradientBoostingClassifier,
-    GradientBoostingRegressor,
-    HistGradientBoostingClassifier,
-    HistGradientBoostingRegressor,
-    RandomForestClassifier,
-    RandomForestRegressor,
-)
-from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
-from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from app.config.settings import settings
+from app.core.model_catalog import (
+    EstimatorSpec as ModelSpec,
+    get_estimator_spec,
+    get_estimator_spec_for_instance,
+    list_estimators,
+    resolve_legacy_name,
+    validate_estimator_compatibility,
+)
 
 logger = logging.getLogger(__name__)
 
-TaskType = str  # "classification" or "regression"
+TaskType = str  # Current runtime tasks are classification and regression.
 
-
-@dataclass
-class ModelSpec:
-    """Metadata for a candidate model."""
-    name: str
-    factory: Callable[[], Any]
-    task_type: TaskType
-    requires_scaling: bool
-    supports_multiclass: bool
-    is_fast: bool
-    supports_sparse_input: bool = True
-
-
-# ==========================================
-# MODEL REGISTRY
-# ==========================================
+# Kept as a compatibility view for existing callers and tests. Entries and
+# estimator factories come from the single canonical catalog.
 MODEL_REGISTRY: dict[str, list[ModelSpec]] = {
-    "classification": [
-        ModelSpec(
-            name="LogisticRegression",
-            factory=lambda: LogisticRegression(max_iter=1000, random_state=settings.RANDOM_STATE),
-            task_type="classification",
-            requires_scaling=True,
-            supports_multiclass=True,
-            is_fast=True,
-        ),
-        ModelSpec(
-            name="DecisionTree",
-            factory=lambda: DecisionTreeClassifier(random_state=settings.RANDOM_STATE),
-            task_type="classification",
-            requires_scaling=False,
-            supports_multiclass=True,
-            is_fast=True,
-        ),
-        ModelSpec(
-            name="RandomForest",
-            factory=lambda: RandomForestClassifier(n_estimators=100, random_state=settings.RANDOM_STATE, n_jobs=-1),
-            task_type="classification",
-            requires_scaling=False,
-            supports_multiclass=True,
-            is_fast=False,
-        ),
-        ModelSpec(
-            name="HistGradientBoosting",
-            factory=lambda: HistGradientBoostingClassifier(random_state=settings.RANDOM_STATE),
-            task_type="classification",
-            requires_scaling=False,
-            supports_multiclass=True,
-            is_fast=True,
-            supports_sparse_input=False,
-        ),
-        ModelSpec(
-            name="GradientBoosting",
-            factory=lambda: GradientBoostingClassifier(random_state=settings.RANDOM_STATE),
-            task_type="classification",
-            requires_scaling=False,
-            supports_multiclass=True,
-            is_fast=False,
-        ),
-    ],
-    "regression": [
-        ModelSpec(
-            name="LinearRegression",
-            factory=lambda: LinearRegression(),
-            task_type="regression",
-            requires_scaling=True,
-            supports_multiclass=False,
-            is_fast=True,
-        ),
-        ModelSpec(
-            name="Ridge",
-            factory=lambda: Ridge(random_state=settings.RANDOM_STATE),
-            task_type="regression",
-            requires_scaling=True,
-            supports_multiclass=False,
-            is_fast=True,
-        ),
-        ModelSpec(
-            name="DecisionTree",
-            factory=lambda: DecisionTreeRegressor(random_state=settings.RANDOM_STATE),
-            task_type="regression",
-            requires_scaling=False,
-            supports_multiclass=False,
-            is_fast=True,
-        ),
-        ModelSpec(
-            name="RandomForest",
-            factory=lambda: RandomForestRegressor(n_estimators=100, random_state=settings.RANDOM_STATE, n_jobs=-1),
-            task_type="regression",
-            requires_scaling=False,
-            supports_multiclass=False,
-            is_fast=False,
-        ),
-        ModelSpec(
-            name="HistGradientBoosting",
-            factory=lambda: HistGradientBoostingRegressor(random_state=settings.RANDOM_STATE),
-            task_type="regression",
-            requires_scaling=False,
-            supports_multiclass=False,
-            is_fast=True,
-            supports_sparse_input=False,
-        ),
-        ModelSpec(
-            name="GradientBoosting",
-            factory=lambda: GradientBoostingRegressor(random_state=settings.RANDOM_STATE),
-            task_type="regression",
-            requires_scaling=False,
-            supports_multiclass=False,
-            is_fast=False,
-        ),
-    ],
+    task: list_estimators(task)
+    for task in ("classification", "regression")
 }
-
-_SCALING_REQUIREMENTS: dict[type, bool] = {}
-_SPARSE_INPUT_SUPPORT: dict[type, bool] = {}
-for _model_specs in MODEL_REGISTRY.values():
-    for _model_spec in _model_specs:
-        _model_type = type(_model_spec.factory())
-        _SCALING_REQUIREMENTS[_model_type] = _model_spec.requires_scaling
-        _SPARSE_INPUT_SUPPORT[_model_type] = _model_spec.supports_sparse_input
 
 
 def model_requires_scaling(model: Any) -> bool:
     """Return the registered preprocessing requirement for a candidate estimator."""
-    return _SCALING_REQUIREMENTS.get(type(model), False)
+    spec = get_estimator_spec_for_instance(model)
+    return spec.requires_scaling if spec is not None else False
 
 
 def model_supports_sparse_input(model: Any) -> bool:
     """Return sparse-input capability recorded for a registered estimator."""
-    return _SPARSE_INPUT_SUPPORT.get(type(model), True)
+    spec = get_estimator_spec_for_instance(model)
+    return spec.supports_sparse_input if spec is not None else True
+
+
+def model_requires_nonnegative_input(model: Any) -> bool:
+    """Return whether a catalog estimator needs nonnegative transformed features."""
+    spec = get_estimator_spec_for_instance(model)
+    return spec.requires_nonnegative_input if spec is not None else False
+
+
+def model_max_dense_features(model: Any) -> int | None:
+    """Return a dense feature-count limit for memory-sensitive estimators."""
+    spec = get_estimator_spec_for_instance(model)
+    return spec.max_dense_features if spec is not None else None
 
 
 _TARGET_NAME_SIGNALS = {
@@ -465,70 +362,161 @@ def detect_task_type(
     return inference["task_type"]
 
 
+_AUTO_SELECTION_POLICY = {
+    # Within the bounded shortlist, order is the priority if an operator sets a
+    # lower MAX_CANDIDATE_MODELS limit.
+    "classification": (
+        "classification.logistic_regression",
+        "classification.decision_tree",
+        "classification.random_forest",
+        "classification.hist_gradient_boosting",
+        "classification.gradient_boosting",
+    ),
+    # Keep one of the two boosting families in the automatic shortlist: the
+    # medium-resource HistGradientBoosting entry is the default booster, while
+    # GradientBoosting remains available through explicit selection.
+    "regression": (
+        "regression.linear_regression",
+        "regression.ridge",
+        "regression.decision_tree",
+        "regression.random_forest",
+        "regression.hist_gradient_boosting",
+    ),
+}
+_SMALL_DATASET_SELECTION = {
+    "classification": {
+        "classification.logistic_regression",
+        "classification.decision_tree",
+    },
+    "regression": {
+        "regression.linear_regression",
+        "regression.ridge",
+        "regression.decision_tree",
+    },
+}
+
+
+def normalize_model_selection(
+    requested_models: list[str] | None,
+    *,
+    task_type: str | None = None,
+) -> list[str] | None:
+    """Validate IDs/aliases and return existing public model-name values."""
+    if requested_models is None:
+        return None
+    if not requested_models:
+        raise ValueError("Choose at least one model candidate.")
+    if task_type is not None:
+        for identifier in requested_models:
+            validate_estimator_compatibility(
+                identifier,
+                task_type,
+                has_target=True,
+                required_methods=("fit", "predict"),
+            )
+    normalized = [resolve_legacy_name(name) for name in requested_models]
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("Model candidates must be unique.")
+    return normalized
+
+
+def manual_selection_resource_budget(n_samples: int) -> int:
+    """Return the explicit-selection workload budget for a training partition."""
+    configured = int(settings.MAX_MANUAL_MODEL_RESOURCE_UNITS)
+    if n_samples > 100_000:
+        return min(configured, 17)
+    if n_samples > 25_000:
+        return min(configured, 18)
+    return configured
+
+
+def validate_manual_selection_resources(
+    specs: list[ModelSpec],
+    *,
+    n_samples: int,
+    n_cv_folds: int,
+) -> None:
+    """Reject unsafe explicit model combinations before constructing estimators."""
+    training_rows = int(n_samples)
+    limited = [
+        spec for spec in specs
+        if spec.max_training_rows is not None and training_rows > spec.max_training_rows
+    ]
+    if limited:
+        limits = "; ".join(
+            f"{spec.display_name} is limited to {spec.max_training_rows:,} training rows"
+            for spec in limited
+        )
+        raise ValueError(
+            f"This selection is not safe for {training_rows:,} training rows: {limits}. "
+            "Choose a lower-cost compatible model or reduce the training dataset."
+        )
+
+    requested_units = sum(spec.resource_units for spec in specs) * max(2, n_cv_folds) / 3
+    budget = manual_selection_resource_budget(training_rows)
+    if requested_units > budget:
+        breakdown = ", ".join(
+            f"{spec.display_name} ({spec.resource_units} units)" for spec in specs
+        )
+        raise ValueError(
+            "The explicit model selection exceeds the safe resource budget: "
+            f"estimated workload {requested_units:.1f} units versus a limit of {budget} "
+            f"for {training_rows:,} training rows and {n_cv_folds} CV folds. "
+            f"Selected models: {breakdown}. Remove costly candidates or choose fewer CV folds."
+        )
+
+
 def get_candidate_models(
     task_type: TaskType,
     n_samples: int = 1000,
     n_classes: int = 2,
     requested_models: list[str] | None = None,
+    n_cv_folds: int = 3,
 ) -> list[tuple[str, Any]]:
-    """
-    Select candidate models based on task type and data characteristics.
-    Returns a list of (name, model_instance) tuples.
-    """
+    """Instantiate the selected catalog entries using a separate shortlist policy."""
     if task_type not in MODEL_REGISTRY:
         raise ValueError(f"Unsupported task type: {task_type}")
 
-    task_specs = MODEL_REGISTRY[task_type]
+    requested_models = normalize_model_selection(
+        requested_models,
+        task_type=task_type,
+    )
     if requested_models is not None:
-        if not requested_models:
-            raise ValueError("Choose at least one model candidate.")
-        if len(requested_models) > settings.MAX_CANDIDATE_MODELS:
-            raise ValueError(
-                f"Choose no more than {settings.MAX_CANDIDATE_MODELS} model candidates."
-            )
-        if len(set(requested_models)) != len(requested_models):
-            raise ValueError("Model candidates must be unique.")
-        all_specs = {
-            spec.name: spec
-            for specs in MODEL_REGISTRY.values()
-            for spec in specs
-        }
-        unknown = [name for name in requested_models if name not in all_specs]
-        if unknown:
-            raise ValueError(
-                "Unsupported model candidate(s): " + ", ".join(unknown) + "."
-            )
-        task_names = {spec.name for spec in task_specs}
-        incompatible = [name for name in requested_models if name not in task_names]
-        if incompatible:
-            raise ValueError(
-                f"Model candidate(s) incompatible with {task_type}: "
-                + ", ".join(incompatible) + "."
-            )
-        task_specs_by_name = {spec.name: spec for spec in task_specs}
-        candidates = [task_specs_by_name[name] for name in requested_models]
+        candidates = [
+            get_estimator_spec(name, task_type=task_type)
+            for name in requested_models
+        ]
+        validate_manual_selection_resources(
+            candidates,
+            n_samples=n_samples,
+            n_cv_folds=n_cv_folds,
+        )
     else:
-        candidates = task_specs.copy()
-
-    if requested_models is None:
-        # Filter based on multiclass support if needed.
+        candidates = [
+            get_estimator_spec(estimator_id, task_type=task_type)
+            for estimator_id in _AUTO_SELECTION_POLICY[task_type]
+        ]
         if task_type == "classification" and n_classes > 2:
-            candidates = [c for c in candidates if c.supports_multiclass]
-
-        # Resource-aware filtering for automatic selection:
-        # If the user explicitly selected a supported candidate, honor that
-        # choice while retaining the bounded candidate-count safeguard.
+            candidates = [spec for spec in candidates if spec.supports_multiclass]
         if n_samples > 100_000:
             logger.info("Large dataset detected. Prioritizing fast models.")
-            candidates = [c for c in candidates if c.is_fast]
+            candidates = [spec for spec in candidates if spec.is_fast]
         elif n_samples < 50:
             logger.info("Small dataset detected. Dropping heavy ensembles.")
-            candidates = [c for c in candidates if c.name in ("LogisticRegression", "LinearRegression", "Ridge", "DecisionTree")]
+            candidates = [
+                spec for spec in candidates
+                if spec.id in _SMALL_DATASET_SELECTION[task_type]
+            ]
 
-    # Limit automatic selection to settings.MAX_CANDIDATE_MODELS (default is 5).
-    # Explicit candidates have already been bounded above and preserve user order.
-    max_models = settings.MAX_CANDIDATE_MODELS
-    if requested_models is None and len(candidates) > max_models:
-        candidates = candidates[:max_models]
+        # The explicit policy already defines an ordered, bounded shortlist;
+        # this guard protects deployments with a lower configured safety cap.
+        candidates = candidates[: settings.MAX_CANDIDATE_MODELS]
 
-    return [(spec.name, spec.factory()) for spec in candidates]
+    for spec in candidates:
+        validate_estimator_compatibility(
+            spec.id,
+            task_type,
+            has_target=True,
+            required_methods=("fit", "predict"),
+        )
+    return [(spec.legacy_name, spec.factory()) for spec in candidates]

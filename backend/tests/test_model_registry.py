@@ -59,18 +59,23 @@ def _patch_training(monkeypatch, tmp_path, *, run):
     db = Mock()
     db.saved_artifacts = []
     db.training_result = _training_result()
-    X = pd.DataFrame({"feature": [1.0, 2.0]})
-    y = pd.Series([0, 1], name="target")
+    X = pd.DataFrame({"feature": [float(value) for value in range(60)]})
+    y = pd.Series([0, 1] * 30, name="target")
     target_encoder = LabelEncoder().fit(["class-a", "class-b"])
 
     monkeypatch.setattr(executor, "_session_dir", lambda _: tmp_path)
     monkeypatch.setattr(
         executor,
         "_load_raw",
-        lambda *_: pd.DataFrame({"feature": [1, 2], "target": [0, 1]}),
+        lambda *_: pd.DataFrame({"feature": [float(value) for value in range(60)], "target": [0, 1] * 30}),
     )
     monkeypatch.setattr(executor, "get_session", lambda *_: session)
     monkeypatch.setattr(executor, "get_run", lambda *_: run)
+    monkeypatch.setattr(
+        executor.core_execution_service,
+        "record_effective_configuration",
+        lambda *_args, **_kwargs: "execution-test",
+    )
     monkeypatch.setattr(executor, "_check_run_cancellation", lambda *_: None)
     monkeypatch.setattr(executor, "emit_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -99,6 +104,11 @@ def _patch_training(monkeypatch, tmp_path, *, run):
 def test_training_registers_against_actual_run_and_session(monkeypatch, tmp_path) -> None:
     run = SimpleNamespace(id="run-actual", session_id="session-1")
     db, session = _patch_training(monkeypatch, tmp_path, run=run)
+    from app.core.model_catalog import get_estimator_spec
+
+    db.training_result["best_model"] = Pipeline([
+        ("model", get_estimator_spec("classification.random_forest").factory())
+    ])
     experiment = SimpleNamespace(id="experiment-1")
     experiment_call = {}
     model_version_call = {}
@@ -168,6 +178,9 @@ def test_training_registers_against_actual_run_and_session(monkeypatch, tmp_path
     assert list(saved_bundle["target_encoder"].classes_) == ["class-a", "class-b"]
     assert saved_bundle["task_type"] == "classification"
     assert saved_bundle["input_columns"] == ["feature"]
+    assert saved_bundle["model_manifest"]["estimator_id"] == "classification.random_forest"
+    assert model_version_call["metrics_json"]["artifact_metadata"]["artifact_format_version"] == 1
+    assert model_version_call["metrics_json"]["artifact_metadata"]["model_manifest"] == saved_bundle["model_manifest"]
     assert model_version_call["artifact_uri"] == str(saved_path)
     db.commit.assert_called_once_with()
 
@@ -192,6 +205,11 @@ def test_training_persists_date_like_object_metadata_from_fitted_preprocessor(
     assert pipeline.named_steps["prep"].date_columns_ == ["event_date"]
     db.training_result["best_model"] = pipeline
     workflow = SimpleNamespace(
+        detect_target_column=lambda _frame, explicit_target=None: {
+            "status": "selected",
+            "selected": explicit_target,
+            "candidates": [],
+        },
         prepare_training_data=lambda *_args, **_kwargs: SimpleNamespace(
             X=X,
             y=y,
@@ -271,7 +289,7 @@ def test_feature_selection_configuration_and_results_are_persisted(monkeypatch, 
         {
             "task_type": "classification",
             "feature_selection": {"method": "mutual_information", "top_k": 1},
-            "preprocessing": {"numeric_imputation": "mean", "scaling": "none"},
+            "preprocessing": {"numeric_imputation": "mean", "scaling": "automatic"},
         },
         db,
         run_id=run.id,
@@ -281,7 +299,7 @@ def test_feature_selection_configuration_and_results_are_persisted(monkeypatch, 
         "method": "mutual_information", "top_k": 1, "min_features": 1,
     }
     assert captured_training["preprocessing_config"] == {
-        "numeric_imputation": "mean", "scaling": "none",
+        "numeric_imputation": "mean", "scaling": "automatic",
     }
     assert result["feature_selection"]["selected_feature_names"] == ["num__feature"]
     assert model_version_call["metrics_json"]["feature_selection"] == result["feature_selection"]

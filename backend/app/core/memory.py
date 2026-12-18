@@ -153,13 +153,29 @@ def sparse_to_dense_checked(matrix: Any, max_memory_mb: int | float | None = Non
 class SparseToDenseGuard(BaseEstimator, TransformerMixin):
     """Pipeline adapter that preflights dense allocations before model fitting."""
 
-    def __init__(self, max_memory_mb: int | float | None = None, projected_rows: int | None = None):
+    def __init__(
+        self,
+        max_memory_mb: int | float | None = None,
+        projected_rows: int | None = None,
+        max_features: int | None = None,
+    ):
         self.max_memory_mb = max_memory_mb
         self.projected_rows = projected_rows
+        self.max_features = max_features
 
     def fit(self, X, y=None):
+        _, columns = X.shape
+        if self.max_features is not None and columns > _dimension(
+            "max_features", self.max_features
+        ):
+            raise DenseConversionLimitError(
+                "This estimator's dense input limit is "
+                f"{self.max_features:,} encoded features, but preprocessing produced "
+                f"{columns:,}. Reduce categorical feature expansion or choose an estimator "
+                "with a higher dense-feature limit."
+            )
         if sparse.issparse(X):
-            rows, columns = X.shape
+            rows, _ = X.shape
             projected_rows = rows if self.projected_rows is None else max(
                 rows, _dimension("projected_rows", self.projected_rows)
             )

@@ -173,14 +173,103 @@ export interface PreprocessingConfig {
   max_categories?: number;
 }
 
-export type ModelSelection =
-  | "LogisticRegression"
-  | "LinearRegression"
-  | "Ridge"
-  | "DecisionTree"
-  | "RandomForest"
-  | "HistGradientBoosting"
-  | "GradientBoosting";
+/** Existing public config value (legacy name) or a stable catalog identifier. */
+export type ModelSelection = string;
+
+export interface DimensionalityReductionCapabilities {
+  supports_fit_transform: boolean;
+  supports_transform: boolean;
+  supports_inverse_transform: boolean;
+  inverse_transform_requires: string[];
+  supports_partial_fit: boolean;
+  supports_explained_variance: boolean;
+  explained_variance_attributes: string[];
+  explained_variance_semantics: string | null;
+  supports_reconstruction_error: boolean;
+  reconstruction_error_attribute: string | null;
+  component_metadata_type:
+    | "feature_loadings"
+    | "right_singular_vectors"
+    | "kernel_sample_eigenvectors"
+    | "nonnegative_basis"
+    | "ica_mixing_and_unmixing";
+  component_metadata_attributes: string[];
+  supports_random_state: boolean;
+  sparse_input_restrictions: string[];
+  resource_profile:
+    | "feature_factorization"
+    | "incremental_dense_batches"
+    | "sparse_low_rank_factorization"
+    | "kernel_matrix_quadratic"
+    | "nonnegative_factor_matrices"
+    | "dense_whitening";
+  resource_notes: string[];
+  output_representation: "dense";
+  output_size_estimate: "rows_times_components";
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  display_name: string;
+  description: string;
+  task_type: "classification" | "regression" | "clustering" | "anomaly_detection" | "dimensionality_reduction";
+  family: string;
+  legacy_name: string;
+  aliases: string[];
+  requires_scaling: boolean;
+  supports_sparse_input: boolean;
+  supports_dense_input: boolean;
+  supports_missing_values: boolean;
+  requires_nonnegative_input: boolean;
+  requires_target: boolean;
+  supported_methods: string[];
+  training_operations: string[];
+  inference_operations: string[];
+  new_row_operations: string[];
+  fitted_dataset_outputs: string[];
+  output_semantics: Record<string, string>;
+  raw_score_methods: string[];
+  raw_score_direction: string | null;
+  raw_score_directions: Record<string, string>;
+  output_label_semantics: Record<string, number>;
+  threshold_semantics: string | null;
+  threshold_source_attribute: string | null;
+  capability_mode_parameter: string | null;
+  mode_capabilities: Record<string, {
+    supported_methods: string[];
+    training_operations: string[];
+    inference_operations: string[];
+    new_row_operations: string[];
+    fitted_dataset_outputs: string[];
+    output_semantics: Record<string, string>;
+    new_row_inference: boolean;
+    supports_probability: boolean;
+  }>;
+  new_row_inference: boolean;
+  supports_probability: boolean;
+  supports_multiclass: boolean;
+  resource_class: "low" | "medium" | "high";
+  resource_units: number;
+  max_training_iterations: number | null;
+  is_fast: boolean;
+  max_training_rows: number | null;
+  max_dense_features: number | null;
+  max_estimator_jobs?: number | null;
+  tuning_parameters: string[];
+  optional_dependency: string | null;
+  default_parameters: Record<string, string | number | boolean | null>;
+  parameter_schemas: ModelCatalogParameter[];
+  dimensionality_reduction?: DimensionalityReductionCapabilities | null;
+}
+
+export interface ModelCatalogParameter {
+  name: string;
+  value_type: "integer" | "number" | "boolean" | "string" | "number_or_auto" | "number_or_mode" | "integer_or_fraction" | "integer_fraction_or_auto";
+  minimum: number | null;
+  maximum: number | null;
+  allowed_values: Array<string | number | boolean>;
+  allow_none: boolean;
+}
 
 export type CvScoring = "Accuracy" | "F1_Weighted" | "F1_Macro" | "R2" | "RMSE" | "MAE";
 
@@ -398,13 +487,23 @@ export interface ModelRegistryItem {
   run_id: string;
   session_id: string;
   dataset_name: string | null;
-  task_type: "classification" | "regression" | null;
+  task_type: string | null;
   target_column: string | null;
   created_at: string;
   metrics: Record<string, unknown>;
   version_count: number;
   artifact_available: boolean;
   bundle_format_version: number | null;
+  artifact_format_version: number | null;
+  manifest_schema_version: number | null;
+  estimator_id: string | null;
+  legacy_model_name: string | null;
+  supported_operations: Record<string, string[]>;
+  output_semantics: Record<string, string>;
+  probability_available: boolean | null;
+  new_row_inference: boolean;
+  dependency_versions: Record<string, string>;
+  dependency_compatibility: "verified" | "unverified" | "incompatible";
 }
 
 export interface ModelRegistryDetail extends ModelRegistryItem {

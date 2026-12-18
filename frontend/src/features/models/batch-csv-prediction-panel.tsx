@@ -17,6 +17,7 @@ import {
   getFeatureInputFields,
   modelSelectionLabel,
   PredictionSubmissionGate,
+  supportsNewRowPrediction,
   validatePlaygroundInput,
   type PlaygroundResult,
 } from "@/features/models/model-playground-state";
@@ -268,6 +269,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
     && selectedModel
     && selectedModel.lifecycle_status !== "archived"
     && selectedModel.artifact_available
+    && supportsNewRowPrediction(selectedModel)
     && (selectedModel.task_type === "classification" || selectedModel.task_type === "regression")
     && featureForm?.supported
     && parsedCsv?.rows.length
@@ -427,10 +429,12 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
   };
 
   const options = useMemo(() => {
-    const items = (modelPage?.items ?? []).filter((model) => model.lifecycle_status !== "archived");
+    const items = (modelPage?.items ?? []).filter((model) =>
+      model.lifecycle_status !== "archived" && supportsNewRowPrediction(model)
+    );
     const selectedInPage = items.some((model) => model.id === selectedModelId);
     const result = [{ label: "Select a registered model version", value: "" }];
-    if (selectedModel && selectedModel.lifecycle_status !== "archived" && !selectedInPage) {
+    if (selectedModel && selectedModel.lifecycle_status !== "archived" && supportsNewRowPrediction(selectedModel) && !selectedInPage) {
       result.push({ label: modelSelectionLabel(selectedModel), value: selectedModel.id });
     }
     result.push(...items.map((model) => ({ label: modelSelectionLabel(model), value: model.id })));
@@ -490,6 +494,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
           <p className="playground-hint">Upload a prediction input file. It is validated and used only for this operation; it is not added to Datasets or used for training.</p>
           {!selectedModel.artifact_available && <Alert tone="warning" title="Model artifact unavailable">Choose a model version with an available registered artifact.</Alert>}
           {selectedModel.task_type !== "classification" && selectedModel.task_type !== "regression" && <Alert tone="warning" title="Unsupported task type">This model version does not have a supported prediction task.</Alert>}
+          {(selectedModel.task_type === "classification" || selectedModel.task_type === "regression") && !supportsNewRowPrediction(selectedModel) && <Alert tone="warning" title="Prediction is unavailable">This artifact does not support prediction for new rows.</Alert>}
           {featureForm && !featureForm.supported && <Alert tone="warning" title="Unsupported input schema">{featureForm.reason}</Alert>}
           <label className="playground-batch-file-field">
             <span className="field-label">CSV file</span>
@@ -497,7 +502,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
               className="input"
               type="file"
               accept=".csv,text/csv"
-              disabled={phase === "uploading" || phase === "processing"}
+              disabled={!supportsNewRowPrediction(selectedModel) || phase === "uploading" || phase === "processing"}
               onChange={(event) => {
                 const nextFile = event.currentTarget.files?.[0] ?? null;
                 event.currentTarget.value = "";

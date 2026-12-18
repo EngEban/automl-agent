@@ -36,7 +36,7 @@ class _FakePipeline:
         return self.named_steps["model"].predict_proba(features)
 
 
-def _persist_artifact(tmp_path: Path, monkeypatch, artifact):
+def _persist_artifact(tmp_path: Path, monkeypatch, artifact, *, model_name="TestClassifier"):
     storage_root = tmp_path / "storage"
     storage_root.mkdir()
     artifact_path = storage_root / "models" / "model.pkl"
@@ -47,7 +47,7 @@ def _persist_artifact(tmp_path: Path, monkeypatch, artifact):
         id="model-version-1",
         artifact_uri=str(artifact_path),
         schema_json={"feature": "float64"},
-        model_name="TestClassifier",
+        model_name=model_name,
     )
     monkeypatch.setattr(
         inference_service,
@@ -165,6 +165,52 @@ def test_regression_bundle_without_encoder_preserves_numeric_predictions(
 
     assert response.predictions == [12.5]
     assert response.probabilities is None
+
+
+@pytest.mark.parametrize(
+    "estimator_id",
+    [
+        "classification.ridge_classifier",
+        "classification.linear_svc",
+        "classification.svc",
+        "classification.sgd",
+    ],
+)
+def test_classifiers_without_probability_support_predict_without_calling_proba(
+    estimator_id, monkeypatch, tmp_path
+):
+    from app.core.model_catalog import get_estimator_spec
+
+    features = np.arange(48, dtype=float).reshape(24, 2)
+    target = np.array([0, 1] * 12)
+    estimator = get_estimator_spec(estimator_id).factory()
+    estimator.fit(features, target)
+    pipeline = Pipeline([("model", estimator)])
+    artifact_path = _persist_artifact(
+        tmp_path,
+        monkeypatch,
+        {
+            "artifact_format_version": 1,
+            "pipeline": pipeline,
+            "target_encoder": None,
+            "task_type": "classification",
+            "input_columns": ["feature_0", "feature_1"],
+        },
+        model_name=get_estimator_spec(estimator_id).legacy_name,
+    )
+
+    response = inference_service.run_inference(
+        object(),
+        "model-version-1",
+        [
+            {"feature_0": float(features[0, 0]), "feature_1": float(features[0, 1])},
+            {"feature_0": float(features[1, 0]), "feature_1": float(features[1, 1])},
+        ],
+    )
+
+    assert len(response.predictions) == 2
+    assert response.probabilities is None
+    assert artifact_path.is_file()
 
 
 def test_legacy_pipeline_artifact_still_returns_its_predictions(monkeypatch, tmp_path) -> None:

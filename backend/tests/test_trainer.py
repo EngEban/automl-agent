@@ -114,7 +114,7 @@ def test_holdout_precedes_selection_and_training_boundaries_are_enforced(monkeyp
         _EVENTS.append(("split", train_ids, test_ids))
         return result
 
-    def candidates(task_type, n_samples, n_classes):
+    def candidates(task_type, n_samples, n_classes, **_kwargs):
         split_event = next(event for event in _EVENTS if event[0] == "split")
         assert n_samples == len(split_event[1])
         assert n_samples < len(X)
@@ -251,7 +251,7 @@ def test_automatic_task_inference_uses_only_a_training_probe(monkeypatch):
         )
         return X_train, X_test, y_train, y_test, task_type
 
-    def candidates(task_type, n_samples, n_classes):
+    def candidates(task_type, n_samples, n_classes, **_kwargs):
         assert inference_rows
         assert task_type == "classification"
         assert n_samples < len(X)
@@ -335,6 +335,31 @@ def test_model_registry_scaling_and_training_only_class_weight_decisions():
     )
     assert regressors[0][1].get_params() == LinearRegression().get_params()
     assert regression_operation is None
+
+
+def test_catalog_tuning_spaces_map_only_to_valid_estimator_parameters():
+    from app.core.model_catalog import list_estimators
+
+    class LowestValueTrial:
+        def suggest_int(self, _name, low, _high):
+            return low
+
+        def suggest_float(self, _name, low, _high, **_kwargs):
+            return low
+
+        def suggest_categorical(self, _name, choices):
+            return choices[0]
+
+    for spec in list_estimators():
+        if not spec.tuning_parameters:
+            continue
+        estimator = spec.factory()
+        parameters = trainer._suggest_catalog_tuning_parameters(
+            LowestValueTrial(), spec, min_fold_train_rows=10
+        )
+
+        assert set(parameters) == set(spec.tuning_parameters), spec.id
+        estimator.set_params(**parameters)
 
 
 def test_dense_only_model_is_stopped_by_preflight_before_sparse_conversion(monkeypatch):
@@ -436,6 +461,53 @@ def test_training_stops_clearly_when_every_candidate_needs_unsafe_dense_input(
         trainer.train_and_evaluate(
             frame, target, build_preprocessor(frame)[0], "classification"
         )
+
+
+@pytest.mark.parametrize(
+    ("task_type", "model_name"),
+    [
+        ("classification", "ComplementNB"),
+        ("classification", "SVC"),
+        ("regression", "BayesianRidge"),
+    ],
+)
+def test_phase_two_candidates_complete_training_cv_holdout_and_production_fit(
+    task_type, model_name, monkeypatch
+):
+    _EVENTS.clear()
+    row_count = 72
+    X = pd.DataFrame({
+        "signal": np.linspace(-4.0, 4.0, row_count),
+        "cycle": np.sin(np.arange(row_count, dtype=float) / 5),
+        "group": ["north", "south", "west"] * (row_count // 3),
+    })
+    if task_type == "regression":
+        y = pd.Series(2.5 * X["signal"] - X["cycle"], name="target")
+    elif model_name == "SVC":
+        y = pd.Series(np.array(["red", "green", "blue"] * (row_count // 3)), name="target")
+    else:
+        y = pd.Series(np.array(["negative", "positive"] * (row_count // 2)), name="target")
+
+    _quiet_training(monkeypatch)
+    result = trainer.train_and_evaluate(
+        X,
+        y,
+        build_preprocessor(X)[0],
+        task_type,
+        model_selection=[model_name],
+        cv_folds=2,
+        tuning_enabled=False,
+    )
+
+    assert result["best_model_name"] == model_name
+    assert result["results"]
+    assert result["evaluation"]["available"] is True
+    assert result["final_test_metrics"]
+    assert result["best_model"].named_steps["model"].__class__.__name__ == {
+        "ComplementNB": "ComplementNB",
+        "SVC": "SVC",
+        "BayesianRidge": "BayesianRidge",
+    }[model_name]
 
 
 def test_regression_holdout_is_random_and_metrics_are_holdout_metrics(monkeypatch):

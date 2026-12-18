@@ -148,6 +148,10 @@ def _predict_records(
         return inference_service.run_inference(db, model_version_id, records)
     except inference_service.ModelArtifactUnavailable as exc:
         raise HTTPException(status_code=409, detail="The selected model artifact is unavailable.") from exc
+    except inference_service.UnsupportedModelOperation as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    except inference_service.ModelArtifactCompatibilityError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
     except inference_service.InvalidPredictionInput as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
@@ -322,6 +326,12 @@ def predict_csv_batch(
                         probabilities=probabilities,
                     )
             except HTTPException as exc:
+                if (
+                    exc.status_code == 409
+                    and isinstance(exc.detail, dict)
+                    and isinstance(exc.detail.get("code"), str)
+                ):
+                    raise
                 safe_error = (
                     str(exc.detail)
                     if exc.status_code < 500 and isinstance(exc.detail, str)
@@ -416,6 +426,8 @@ def explain_single_prediction(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Model version not found.") from exc
+    except inference_service.ModelArtifactCompatibilityError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
 
 
 @router.get("/models/{session_id}", response_model=list[dict])

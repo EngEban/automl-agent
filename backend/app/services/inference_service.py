@@ -13,6 +13,17 @@ from sklearn.base import is_classifier, is_regressor
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_manifest import (
+    ArtifactManifestError,
+    dependency_version_mismatches,
+    dependency_version_snapshot,
+    validate_model_manifest,
+)
+from app.core.model_catalog import (
+    get_estimator_spec,
+    get_estimator_spec_for_instance,
+    operation_capabilities,
+)
 from app.core.memory import DenseConversionLimitError
 from app.core.model_feature_schema import (
     has_date_like_metadata,
@@ -35,6 +46,30 @@ class InvalidPredictionInput(ValueError):
 
 class ModelArtifactUnavailable(RuntimeError):
     """Raised when the owned model bundle cannot be resolved or loaded."""
+
+
+class ModelArtifactCompatibilityError(RuntimeError):
+    """Raised when an artifact format or its persisted identity is unsupported."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "artifact_compatibility_error",
+        diagnostics: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.detail = {"code": code, "message": message}
+        if diagnostics:
+            self.detail["diagnostics"] = diagnostics
+
+
+class UnsupportedModelOperation(ModelArtifactCompatibilityError):
+    """Raised when an artifact cannot perform ordinary prediction on new rows."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="unsupported_model_operation")
 
 
 _NUMERIC_DTYPE = re.compile(
@@ -153,6 +188,259 @@ def _prediction_confidences(predictions, probabilities, model) -> list[float] | 
         return None
 
 
+def _model_supports_probability(model) -> bool:
+    """Respect catalog capability over a conditional estimator method stub."""
+    spec = get_estimator_spec_for_instance(model)
+    if spec is not None:
+        return spec.supports_probability
+    return callable(getattr(model, "predict_proba", None))
+
+
+def _terminal_estimator(pipeline):
+    named_steps = getattr(pipeline, "named_steps", None)
+    if isinstance(named_steps, dict) and named_steps:
+        return named_steps.get("model", next(reversed(named_steps.values())))
+    return pipeline
+
+
+def _registered_task_type(model_version) -> str | None:
+    experiment = getattr(model_version, "experiment", None)
+    config = getattr(experiment, "config_json", None)
+    task_type = config.get("task_type") if isinstance(config, dict) else None
+    return task_type if isinstance(task_type, str) else None
+
+
+def _preflight_artifact_compatibility(model_version) -> dict | None:
+    """Validate persisted manifest and dependencies before deserializing a model."""
+    metrics = getattr(model_version, "metrics_json", None)
+    metadata = metrics.get("artifact_metadata") if isinstance(metrics, dict) else None
+    if not isinstance(metadata, dict):
+        return None
+
+    raw_format = metadata.get("artifact_format_version")
+    if raw_format is not None and (
+        not isinstance(raw_format, int)
+        or isinstance(raw_format, bool)
+        or raw_format != 1
+    ):
+        raise ModelArtifactCompatibilityError(
+            "This model artifact format is not supported by this application version.",
+            code="unsupported_artifact_format",
+        )
+
+    if "model_manifest" not in metadata:
+        return None
+    if raw_format != 1 or isinstance(raw_format, bool):
+        raise ModelArtifactCompatibilityError(
+            "The registered model manifest is missing a supported artifact format version.",
+            code="invalid_artifact_manifest",
+        )
+    try:
+        manifest = validate_model_manifest(metadata["model_manifest"])
+    except ArtifactManifestError as exc:
+        raise ModelArtifactCompatibilityError(
+            "The registered model manifest is malformed or unsupported.",
+            code="invalid_artifact_manifest",
+        ) from exc
+
+    registered_task = _registered_task_type(model_version)
+    if registered_task is not None and registered_task != manifest["task_type"]:
+        raise ModelArtifactCompatibilityError(
+            "The registered task does not match the model manifest.",
+            code="invalid_artifact_manifest",
+        )
+    registered_name = getattr(model_version, "model_name", None)
+    if isinstance(registered_name, str):
+        try:
+            registered_spec = get_estimator_spec(
+                registered_name, task_type=manifest["task_type"]
+            )
+        except ValueError as exc:
+            raise ModelArtifactCompatibilityError(
+                "The registered model name does not match the model manifest.",
+                code="invalid_artifact_manifest",
+            ) from exc
+        if registered_spec.id != manifest["estimator_id"]:
+            raise ModelArtifactCompatibilityError(
+                "The registered model name does not match the model manifest.",
+                code="invalid_artifact_manifest",
+            )
+
+    mismatches = dependency_version_mismatches(
+        manifest["dependency_versions"], dependency_version_snapshot()
+    )
+    if mismatches:
+        raise ModelArtifactCompatibilityError(
+            "The model artifact requires exact Python, scikit-learn, NumPy, SciPy, and joblib versions. "
+            "Use the recorded training environment or retrain the model in the current environment.",
+            code="dependency_mismatch",
+            diagnostics={
+                "policy": "exact_versions",
+                "mismatches": mismatches,
+            },
+        )
+    return manifest
+
+
+def _supervised_task_type(
+    pipeline,
+    declared_task: str | None,
+    model_version,
+) -> tuple[str | None, object | None]:
+    """Resolve only task evidence supported by metadata, tags, or known classes."""
+    estimator = _terminal_estimator(pipeline)
+    spec = get_estimator_spec_for_instance(estimator)
+    model_name = getattr(model_version, "model_name", None)
+    if spec is not None and isinstance(model_name, str):
+        try:
+            name_spec = get_estimator_spec(model_name, task_type=spec.task_type)
+        except ValueError:
+            # Historical labels that are not catalog aliases do not override
+            # the concrete estimator class stored in the artifact.
+            name_spec = None
+        if name_spec is not None and name_spec.id != spec.id:
+            raise ModelArtifactCompatibilityError(
+                "The registered model name does not match the fitted estimator."
+            )
+    if spec is None:
+        if isinstance(model_name, str):
+            try:
+                name_spec = get_estimator_spec(model_name, task_type=declared_task)
+            except ValueError:
+                name_spec = None
+            if name_spec is not None:
+                if type(estimator).__name__ != name_spec.estimator_class:
+                    raise ModelArtifactCompatibilityError(
+                        "The registered model name does not match the fitted estimator."
+                    )
+                spec = name_spec
+    if spec is not None:
+        if declared_task is not None and declared_task != spec.task_type:
+            raise ModelArtifactCompatibilityError(
+                "The artifact task does not match its registered estimator."
+            )
+        return spec.task_type, spec
+
+    inferred_task = None
+    try:
+        if is_classifier(estimator):
+            inferred_task = "classification"
+        elif is_regressor(estimator):
+            inferred_task = "regression"
+    except Exception:
+        inferred_task = None
+    if inferred_task is None and (
+        getattr(estimator, "classes_", None) is not None
+        and callable(getattr(pipeline, "predict_proba", None))
+    ):
+        # Class order plus a callable probability method is direct evidence for
+        # the legacy classification response contract, without inventing an ID.
+        inferred_task = "classification"
+    if inferred_task is not None:
+        if declared_task is not None and declared_task != inferred_task:
+            raise ModelArtifactCompatibilityError(
+                "The artifact task does not match the fitted estimator."
+            )
+        return inferred_task, None
+
+    if declared_task is not None:
+        # Preserve explicit task evidence so unsupported task types get a
+        # deliberate operation error instead of being misreported as unknown.
+        return declared_task, None
+
+    return None, None
+
+
+def _resolve_artifact_manifest(
+    pipeline,
+    model_version,
+    *,
+    declared_task: str | None,
+    raw_manifest: object,
+) -> tuple[dict | None, object | None, str | None]:
+    estimator = _terminal_estimator(pipeline)
+    registered_task = _registered_task_type(model_version)
+    if (
+        declared_task is not None
+        and registered_task is not None
+        and declared_task != registered_task
+    ):
+        raise ModelArtifactCompatibilityError(
+            "The artifact task does not match its registered task."
+        )
+    if declared_task is not None and not isinstance(declared_task, str):
+        raise ModelArtifactCompatibilityError("The artifact task metadata is invalid.")
+    if raw_manifest is not None:
+        try:
+            manifest = validate_model_manifest(raw_manifest)
+        except ArtifactManifestError as exc:
+            raise ModelArtifactCompatibilityError(
+                "The model artifact manifest is malformed or unsupported.",
+                code="invalid_artifact_manifest",
+            ) from exc
+        if declared_task is not None and manifest["task_type"] != declared_task:
+            raise ModelArtifactCompatibilityError(
+                "The artifact task does not match its manifest."
+            )
+        if registered_task is not None and manifest["task_type"] != registered_task:
+            raise ModelArtifactCompatibilityError(
+                "The artifact manifest does not match its registered task."
+            )
+        registered_name = getattr(model_version, "model_name", None)
+        if isinstance(registered_name, str):
+            try:
+                registered_spec = get_estimator_spec(
+                    registered_name, task_type=manifest["task_type"]
+                )
+            except ValueError as exc:
+                raise ModelArtifactCompatibilityError(
+                    "The registered model name does not match the artifact manifest."
+                ) from exc
+            if registered_spec.id != manifest["estimator_id"]:
+                raise ModelArtifactCompatibilityError(
+                    "The registered model name does not match the artifact manifest."
+                )
+        if (
+            type(estimator).__name__ != manifest["estimator"]["class"]
+            or type(estimator).__module__ != manifest["estimator"]["module"]
+        ):
+            raise ModelArtifactCompatibilityError(
+                "The fitted estimator does not match the artifact manifest."
+            )
+        metrics = getattr(model_version, "metrics_json", None)
+        metadata = metrics.get("artifact_metadata") if isinstance(metrics, dict) else None
+        if isinstance(metadata, dict) and "model_manifest" in metadata:
+            try:
+                registered_manifest = validate_model_manifest(metadata["model_manifest"])
+            except ArtifactManifestError as exc:
+                raise ModelArtifactCompatibilityError(
+                "The registered model manifest is malformed or unsupported.",
+                code="invalid_artifact_manifest",
+                ) from exc
+            if registered_manifest != manifest:
+                raise ModelArtifactCompatibilityError(
+                    "The registered model manifest does not match the model artifact."
+                )
+            registered_format = metadata.get("artifact_format_version")
+            if registered_format != 1 or isinstance(registered_format, bool):
+                raise ModelArtifactCompatibilityError(
+                    "The registered artifact format does not match the model artifact."
+                )
+        task_type, spec = _supervised_task_type(pipeline, manifest["task_type"], model_version)
+        return manifest, spec, task_type
+
+    metrics = getattr(model_version, "metrics_json", None)
+    metadata = metrics.get("artifact_metadata") if isinstance(metrics, dict) else None
+    if isinstance(metadata, dict) and "model_manifest" in metadata:
+        raise ModelArtifactCompatibilityError(
+            "The registered model manifest is missing from the model artifact.",
+            code="invalid_artifact_manifest",
+        )
+    registered_task = declared_task or _registered_task_type(model_version)
+    task_type, spec = _supervised_task_type(pipeline, registered_task, model_version)
+    return None, spec, task_type
+
+
 def _prediction_class_labels(model, target_encoder, probabilities) -> list | None:
     """Return labels in the exact class order used by predict_proba columns."""
     classes = getattr(model, "classes_", None)
@@ -214,28 +502,48 @@ def run_inference(
     if not model_version:
         raise LookupError("Model version not found.")
 
+    # A persisted manifest snapshot is available without opening the pickle.
+    # Verify its exact environment policy before any joblib deserialization.
+    preflight_manifest = _preflight_artifact_compatibility(model_version)
+
     if strict_schema:
         _validate_single_record(model_version, records)
 
     # Resolve and validate the path (including symlinks) before loading.
     try:
         artifact_path = _validated_artifact_path(model_version.artifact_uri)
+    except Exception as exc:
+        logger.warning("Could not resolve artifact for model version %s", model_version_id)
+        raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
+    try:
         artifact = joblib.load(artifact_path)
     except Exception as exc:
         logger.exception("Failed to load artifact for model version %s", model_version_id)
         raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
 
     target_encoder = None
+    raw_manifest = None
+    declared_task = None
     if isinstance(artifact, dict) and "artifact_format_version" in artifact:
-        if artifact.get("artifact_format_version") != 1:
-            raise RuntimeError("Model artifact format is not supported.")
+        artifact_format_version = artifact.get("artifact_format_version")
+        if (
+            not isinstance(artifact_format_version, int)
+            or isinstance(artifact_format_version, bool)
+            or artifact_format_version != 1
+        ):
+            raise ModelArtifactCompatibilityError(
+                "This model artifact format is not supported by this application version.",
+                code="unsupported_artifact_format",
+            )
         pipeline = artifact.get("pipeline")
         target_encoder = artifact.get("target_encoder")
+        declared_task = artifact.get("task_type")
+        raw_manifest = artifact.get("model_manifest")
         input_columns = artifact.get("input_columns")
         if not isinstance(input_columns, (list, tuple)) or not all(
             isinstance(column, str) for column in input_columns
         ):
-            raise RuntimeError("Model artifact input schema is invalid.")
+            raise ModelArtifactCompatibilityError("The model artifact input schema is invalid.")
         expected_cols = list(input_columns)
     else:
         # Legacy registry artifacts contain the fitted pipeline directly.
@@ -246,7 +554,21 @@ def run_inference(
         expected_cols = list(stored_features.keys())
 
     if pipeline is None:
-        raise RuntimeError("Model artifact does not contain a fitted pipeline.")
+        raise ModelArtifactCompatibilityError("The model artifact does not contain a fitted pipeline.")
+
+    if raw_manifest is not None and preflight_manifest is None:
+        raise ModelArtifactCompatibilityError(
+            "This artifact contains a manifest but its Registry compatibility snapshot is missing. "
+            "Restore the Registry manifest metadata or retrain the model.",
+            code="invalid_artifact_manifest",
+        )
+
+    manifest, spec, task_type = _resolve_artifact_manifest(
+        pipeline,
+        model_version,
+        declared_task=declared_task,
+        raw_manifest=raw_manifest,
+    )
 
     if strict_schema and (
         len(set(expected_cols)) != len(expected_cols)
@@ -270,6 +592,34 @@ def run_inference(
             f"Missing required columns for prediction: {missing_cols}"
         )
 
+    if task_type is None:
+        raise ModelArtifactCompatibilityError(
+            "Legacy artifact compatibility could not be verified because its task and estimator "
+            "cannot be identified. Restore its task and model name metadata for a supported "
+            "catalog estimator, or retrain using a supported model. The stored artifact was not changed.",
+            code="legacy_artifact_unverified",
+        )
+    if task_type not in {"classification", "regression"}:
+        raise UnsupportedModelOperation(
+            f"This artifact records task '{task_type}', which does not support the supervised "
+            "new-row prediction endpoint. Select a classification or regression model."
+        )
+
+    pipeline_predict = getattr(pipeline, "predict", None)
+    manifest_predict = (
+        "predict" in manifest["new_row_operations"] if manifest is not None
+        else (
+            "predict" in operation_capabilities(spec)["new_row_operations"]
+            if spec is not None
+            else callable(pipeline_predict)
+        )
+    )
+    if not manifest_predict or not callable(pipeline_predict):
+        raise UnsupportedModelOperation(
+            "This artifact has no callable new-row predict operation. Select a compatible "
+            "supervised model or retrain with one of the supported catalog estimators."
+        )
+
     batch_size = int(settings.PREDICTION_BATCH_SIZE)
     batch_count = math.ceil(len(records) / batch_size) if records else 0
     logger.info(
@@ -282,7 +632,7 @@ def run_inference(
     probabilities: list[list[float]] | None = None
     confidences: list[float] | None = []
     model = getattr(pipeline, "named_steps", {}).get("model")
-    has_probabilities = callable(getattr(model, "predict_proba", None))
+    has_probabilities = _model_supports_probability(model)
     if has_probabilities:
         probabilities = []
     else:
@@ -364,13 +714,13 @@ def _predict_batch(pipeline, batch: pd.DataFrame, model):
         predictions = model.predict(transformed)
         probabilities = (
             model.predict_proba(transformed)
-            if callable(getattr(model, "predict_proba", None))
+            if _model_supports_probability(model)
             else None
         )
         return predictions, probabilities
 
     predictions = pipeline.predict(batch)
-    if not callable(getattr(model, "predict_proba", None)):
+    if not _model_supports_probability(model):
         return predictions, None
     pipeline_predict_proba = getattr(pipeline, "predict_proba", None)
     if callable(pipeline_predict_proba):
@@ -514,6 +864,7 @@ def explain_prediction(
     model_version = get_model_version(db, model_version_id)
     if model_version is None:
         raise LookupError("Model version not found.")
+    preflight_manifest = _preflight_artifact_compatibility(model_version)
     _validate_single_record(model_version, [record])
 
     try:
@@ -528,11 +879,20 @@ def explain_prediction(
     target_encoder = None
     artifact_task = None
     if isinstance(artifact, dict) and "artifact_format_version" in artifact:
-        if artifact.get("artifact_format_version") != 1:
-            return _unsupported_local_explanation("unsupported_artifact")
+        artifact_format_version = artifact.get("artifact_format_version")
+        if (
+            not isinstance(artifact_format_version, int)
+            or isinstance(artifact_format_version, bool)
+            or artifact_format_version != 1
+        ):
+            raise ModelArtifactCompatibilityError(
+                "This model artifact format is not supported by this application version.",
+                code="unsupported_artifact_format",
+            )
         pipeline = artifact.get("pipeline")
         target_encoder = artifact.get("target_encoder")
         artifact_task = artifact.get("task_type")
+        raw_manifest = artifact.get("model_manifest")
         input_columns = artifact.get("input_columns")
         if not isinstance(input_columns, (list, tuple)) or not all(
             isinstance(column, str) for column in input_columns
@@ -541,6 +901,8 @@ def explain_prediction(
         expected_columns = list(input_columns)
     else:
         pipeline = artifact
+        artifact_task = None
+        raw_manifest = None
         stored_features, _ = unpack_stored_feature_schema(model_version.schema_json)
         if not isinstance(stored_features, dict):
             return _unsupported_local_explanation("unsupported_artifact")
@@ -553,6 +915,28 @@ def explain_prediction(
     ):
         return _unsupported_local_explanation("unsupported_artifact")
 
+    if raw_manifest is not None and preflight_manifest is None:
+        raise ModelArtifactCompatibilityError(
+            "This artifact contains a manifest but its Registry compatibility snapshot is missing. "
+            "Restore the Registry manifest metadata or retrain the model.",
+            code="invalid_artifact_manifest",
+        )
+    _manifest, _spec, resolved_task = _resolve_artifact_manifest(
+        pipeline,
+        model_version,
+        declared_task=artifact_task,
+        raw_manifest=raw_manifest,
+    )
+    if resolved_task is None:
+        raise ModelArtifactCompatibilityError(
+            "Legacy artifact compatibility could not be verified because its task and estimator "
+            "cannot be identified. Restore its task and model name metadata for a supported "
+            "catalog estimator, or retrain using a supported model. The stored artifact was not changed.",
+            code="legacy_artifact_unverified",
+        )
+    if resolved_task not in {"classification", "regression"}:
+        return _unsupported_local_explanation("unsupported_model", resolved_task)
+
     steps = getattr(pipeline, "named_steps", None)
     if not isinstance(steps, dict):
         return _unsupported_local_explanation("unsupported_artifact")
@@ -561,20 +945,9 @@ def explain_prediction(
     if not isinstance(preprocessor, IntelligentPreprocessor):
         return _unsupported_local_explanation("unsupported_preprocessing")
 
-    task_type = (
-        artifact_task
-        if isinstance(artifact_task, str)
-        and artifact_task in {"classification", "regression"}
-        else None
-    )
-    if task_type is None:
-        task_type = (
-            "classification" if is_classifier(model)
-            else "regression" if is_regressor(model)
-            else None
-        )
+    task_type = resolved_task
     if task_type == "classification":
-        if not is_classifier(model) or not callable(getattr(model, "predict_proba", None)):
+        if not is_classifier(model) or not _model_supports_probability(model):
             return _unsupported_local_explanation("unsupported_model", task_type)
     elif task_type == "regression":
         if not is_regressor(model):

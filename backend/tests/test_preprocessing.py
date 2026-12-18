@@ -357,6 +357,40 @@ def test_no_scaling_rejects_scale_sensitive_selected_models():
     ) == {"scaling": "none"}
 
 
+@pytest.mark.parametrize("scaling", ["none", "standard"])
+def test_complement_nb_rejects_scaling_that_can_produce_negative_values(scaling):
+    from app.core.model_selector import get_estimator_spec
+
+    complement_nb = get_estimator_spec("classification.complement_naive_bayes").factory()
+    with pytest.raises(ValueError, match="requires nonnegative numeric features"):
+        validate_preprocessing_compatibility(
+            {"scaling": scaling}, [("ComplementNB", complement_nb)]
+        )
+
+
+def test_complement_nb_gets_nonnegative_numeric_features_even_for_unseen_extremes():
+    from app.core.preprocessing import IntelligentPreprocessor
+    from app.core.model_selector import get_estimator_spec
+
+    frame = pd.DataFrame({"number": [-20.0, -10.0, 0.0, 10.0]})
+    preprocessor = IntelligentPreprocessor(
+        list(frame.columns),
+        scale_numeric=False,
+        requires_nonnegative_input=True,
+    )
+    preprocessor.fit(frame)
+
+    transformed = preprocessor.transform(pd.DataFrame({"number": [-100.0, 100.0]}))
+    dense = transformed.toarray() if sparse.issparse(transformed) else transformed
+    assert np.isfinite(dense).all()
+    assert (dense >= 0).all()
+    assert dense[0, 0] == pytest.approx(0.0)
+    assert dense[1, 0] == pytest.approx(1.0)
+
+    model = get_estimator_spec("classification.complement_naive_bayes").factory()
+    model.fit(preprocessor.transform(frame), np.array([0, 0, 1, 1]))
+
+
 def test_cv_fits_preprocessing_independently_inside_each_fold(monkeypatch):
     from sklearn.base import BaseEstimator
 

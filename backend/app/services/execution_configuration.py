@@ -165,15 +165,16 @@ def validate_execution_configuration(
         )
 
     n_classes = int(y_train.nunique()) if task_type == "classification" else 2
+    normalized_model_selection = model_selector.normalize_model_selection(
+        source_options.model_selection,
+        task_type=task_type,
+    )
     candidates = model_selector.get_candidate_models(
         task_type,
         n_samples=len(X_train),
         n_classes=n_classes,
-        requested_models=(
-            list(source_options.model_selection)
-            if source_options.model_selection is not None
-            else None
-        ),
+        n_cv_folds=int(splitter.n_splits),
+        requested_models=normalized_model_selection,
     )
     normalized_preprocessing = preprocessing.normalize_preprocessing_config(
         source_options.preprocessing
@@ -200,6 +201,7 @@ def validate_execution_configuration(
     configuration_values = source_options.model_dump()
     configuration_values.update(
         {
+            "model_selection": normalized_model_selection,
             "session_id": str(session_id),
             "target_column": str(target),
             "task_type": task_type,

@@ -31,11 +31,14 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
 
 from app.config.settings import settings
+from app.core.model_catalog import get_estimator_spec_for_instance
 from app.core.model_selector import (
     get_candidate_models,
     infer_task_type,
     is_categorical_target_schema,
+    model_max_dense_features,
     model_requires_scaling,
+    model_requires_nonnegative_input,
     model_supports_sparse_input,
 )
 from app.core.memory import SparseToDenseGuard, estimate_dataframe_memory
@@ -98,10 +101,17 @@ def _pipeline(
     if hasattr(fitted_preprocessor, "scale_numeric"):
         if getattr(fitted_preprocessor, "scaling", "automatic") == "automatic":
             fitted_preprocessor.set_params(scale_numeric=model_requires_scaling(model))
+    if hasattr(fitted_preprocessor, "requires_nonnegative_input"):
+        fitted_preprocessor.set_params(
+            requires_nonnegative_input=model_requires_nonnegative_input(model)
+        )
     model_input = (
         "passthrough"
         if model_supports_sparse_input(model)
-        else SparseToDenseGuard(projected_rows=projected_rows)
+        else SparseToDenseGuard(
+            projected_rows=projected_rows,
+            max_features=model_max_dense_features(model),
+        )
     )
     steps = [("prep", fitted_preprocessor)]
     if feature_selection_config is not None:
@@ -319,6 +329,41 @@ _REGRESSION_SCORING = {"R2", "RMSE", "MAE"}
 def _selection_score(metrics: dict[str, float], metric: str) -> float:
     value = float(metrics.get(metric, -np.inf))
     return -value if metric in {"RMSE", "MAE"} else value
+
+
+def _suggest_catalog_tuning_parameters(trial, spec, min_fold_train_rows: int) -> dict[str, Any]:
+    """Suggest only bounded parameters declared by the selected catalog entry."""
+    params: dict[str, Any] = {}
+    for name in spec.tuning_parameters:
+        if name == "n_estimators":
+            params[name] = trial.suggest_int(name, 50, 200)
+        elif name == "max_depth":
+            upper_bound = 15 if spec.estimator_class.startswith("HistGradientBoosting") else 20
+            params[name] = trial.suggest_int(name, 3, upper_bound)
+        elif name == "min_samples_split":
+            params[name] = trial.suggest_int(name, 2, 10)
+        elif name == "max_iter":
+            params[name] = trial.suggest_int(name, 50, 200)
+        elif name == "learning_rate":
+            upper_bound = 0.3 if "GradientBoosting" in spec.estimator_class else 0.5
+            params[name] = trial.suggest_float(name, 0.01, upper_bound, log=True)
+        elif name == "alpha":
+            params[name] = trial.suggest_float(name, 1e-5, 10.0, log=True)
+        elif name == "C":
+            params[name] = trial.suggest_float(name, 0.01, 100.0, log=True)
+        elif name == "l1_ratio":
+            params[name] = trial.suggest_float(name, 0.0, 1.0)
+        elif name == "n_neighbors":
+            params[name] = trial.suggest_int(name, 1, min(15, min_fold_train_rows))
+        elif name == "weights":
+            params[name] = trial.suggest_categorical(name, ["uniform", "distance"])
+        elif name == "var_smoothing":
+            params[name] = trial.suggest_float(name, 1e-12, 1e-7, log=True)
+        elif name == "reg_param":
+            params[name] = trial.suggest_float(name, 0.0, 0.5)
+        else:
+            raise ValueError(f"No safe tuning space is registered for '{name}'.")
+    return params
 
 
 def _validated_cv_scoring(task_type: str, requested_scoring: str | None) -> str:
@@ -561,11 +606,9 @@ def _tune_with_optuna(
     projected_rows=None, cancel_check=None, feature_selection_config=None,
     requested_folds=None, n_trials=10,
 ):
-    """Tune RandomForest or HistGradientBoosting using Optuna."""
-    model_name = type(model).__name__
-    
-    # We only tune tree-based models that have meaningful hyperparameters
-    if "RandomForest" not in model_name and "HistGradientBoosting" not in model_name:
+    """Tune selected models according to their catalog-supported parameters."""
+    spec = get_estimator_spec_for_instance(model)
+    if spec is None or not spec.tuning_parameters:
         return _clone_or_copy(model), {}
 
     splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds)
@@ -574,22 +617,19 @@ def _tune_with_optuna(
             "Optuna tuning requires a defensible cross-validation split inside "
             "the training partition."
         )
+    min_fold_train_rows = min(
+        len(train_indices)
+        for train_indices, _ in splitter.split(X_train, y_train)
+    )
 
     def objective(trial):
         _raise_if_cancelled(cancel_check)
-        if "RandomForest" in model_name:
-            params = {
-                "n_estimators": trial.suggest_int("n_estimators", 50, 200),
-                "max_depth": trial.suggest_int("max_depth", 3, 20),
-                "min_samples_split": trial.suggest_int("min_samples_split", 2, 10),
-            }
-        else: # HistGradientBoosting
-            params = {
-                "max_iter": trial.suggest_int("max_iter", 50, 200),
-                "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-                "max_depth": trial.suggest_int("max_depth", 3, 15),
-            }
-            
+        params = _suggest_catalog_tuning_parameters(
+            trial,
+            spec,
+            min_fold_train_rows,
+        )
+
         trial_model = _clone_or_copy(model)
         trial_model.set_params(**params)
         cv_options = {"projected_rows": projected_rows}
@@ -769,7 +809,11 @@ def train_and_evaluate(
         )
 
     n_classes = int(y_train.nunique()) if task_type == "classification" else 2
-    candidate_kwargs = {"n_samples": len(X_train), "n_classes": n_classes}
+    candidate_kwargs = {
+        "n_samples": len(X_train),
+        "n_classes": n_classes,
+        "n_cv_folds": int(splitter.n_splits),
+    }
     if model_selection is not None:
         candidate_kwargs["requested_models"] = model_selection
     candidates = get_candidate_models(task_type, **candidate_kwargs)

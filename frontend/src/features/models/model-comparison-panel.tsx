@@ -26,6 +26,7 @@ import {
   modelSelectionLabel,
   playgroundFailureMessage,
   PredictionSubmissionGate,
+  supportsNewRowPrediction,
   validatePlaygroundInput,
   type PlaygroundResult,
 } from "@/features/models/model-playground-state";
@@ -269,6 +270,10 @@ export function ModelComparisonPanel({
       setSelectionNotice(`${modelSelectionName(summary ?? { model_name: null, version: 0 })} could not be selected because its schema is unavailable.`);
       return;
     }
+    if (!supportsNewRowPrediction(candidate)) {
+      setSelectionNotice(`${modelSelectionLabel(candidate)} cannot be selected because it does not support prediction for new rows.`);
+      return;
+    }
     if (!candidate.artifact_available) {
       setSelectionNotice(`${modelSelectionLabel(candidate)} cannot be selected because its registered artifact is unavailable.`);
       return;
@@ -336,6 +341,7 @@ export function ModelComparisonPanel({
     accessToken
       && selectedIds.length >= 2
       && allSchemasReady
+      && readyDetails.every(supportsNewRowPrediction)
       && readyDetails.every((model) => model.artifact_available)
       && compatibility?.compatible
       && featureForm?.supported
@@ -488,6 +494,7 @@ export function ModelComparisonPanel({
     .filter((row): row is Extract<PredictionRow, { state: "success" }> => row?.state === "success")
     .map((row) => row.result);
   const canAlignProbabilities = selectedIds.length >= 2
+    && readyDetails.every((model) => model.probability_available === true)
     && selectedIds.every((id) => rowResults[id]?.state === "success")
     && hasCompatibleClassProbabilityLabels(probabilityResults);
   const probabilityRows = canAlignProbabilities && probabilityResults[0]?.kind === "classification"
@@ -522,24 +529,22 @@ export function ModelComparisonPanel({
         {currentList?.state === "cancelled" && <Alert tone="info" title="Model list request cancelled">Search again to continue.</Alert>}
         {!currentList && <div className="playground-loading" role="status" aria-label="Loading model versions"><Skeleton /><Skeleton /></div>}
         {modelPage && modelPage.total === 0 && <p className="playground-hint">No registered model versions match this search.</p>}
-        {modelPage && modelPage.items.length > 0 && (
+        {modelPage && modelPage.items.some(supportsNewRowPrediction) && (
           <div className="playground-comparison-model-list" aria-label="Registered model versions">
-            {modelPage.items.map((model) => {
+            {modelPage.items.filter(supportsNewRowPrediction).map((model) => {
               const selected = selectedIds.includes(model.id);
-              const unsupportedTask = model.task_type !== "classification" && model.task_type !== "regression";
               const unavailableArtifact = !model.artifact_available;
               return (
                 <label className="playground-comparison-model-option" key={model.id}>
                   <input
                     type="checkbox"
                     checked={selected}
-                    disabled={Boolean(addingModelId || refreshingSchemas || comparisonPhase === "running" || unsupportedTask || unavailableArtifact)}
+                    disabled={Boolean(addingModelId || refreshingSchemas || comparisonPhase === "running" || unavailableArtifact)}
                     onChange={(event) => { void handleModelToggle(model.id, event.currentTarget.checked); }}
                   />
                   <span>
                     <strong>{modelSelectionLabel(model)}</strong>
                     <small>{model.dataset_name ?? "Dataset unavailable"} · {model.target_column ?? "Target unavailable"}</small>
-                    {unsupportedTask && <small className="playground-comparison-option-warning">Cannot select: supported task type is unavailable.</small>}
                     {unavailableArtifact && <small className="playground-comparison-option-warning">Cannot select: registered model artifact is unavailable.</small>}
                   </span>
                 </label>
@@ -547,6 +552,7 @@ export function ModelComparisonPanel({
             })}
           </div>
         )}
+        {modelPage && modelPage.items.length > 0 && !modelPage.items.some(supportsNewRowPrediction) && <p className="playground-hint">No prediction-compatible model versions are available on this page.</p>}
         {modelPage && modelPage.total_pages > 1 && (
           <div className="playground-model-pagination">
             <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString()} versions</span>

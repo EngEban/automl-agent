@@ -187,8 +187,8 @@ def test_target_model_preprocessing_cv_and_tuning_constraints_are_enforced():
             frame,
         )
 
-    with pytest.raises(ValidationError):
-        adapt_tool_arguments({"model_selection": ["KNeighborsClassifier"]})
+    neighbor_options = adapt_tool_arguments({"model_selection": ["KNeighborsClassifier"]})
+    assert neighbor_options.model_selection == ["KNeighborsClassifier"]
     with pytest.raises(ValidationError, match="incompatible with classification"):
         adapt_tool_arguments(
             {"task_type": "classification", "model_selection": ["LinearRegression"]}
@@ -274,6 +274,32 @@ def test_target_model_preprocessing_cv_and_tuning_constraints_are_enforced():
             ),
             frame,
         )
+
+
+def test_inferred_task_does_not_reinterpret_task_specific_stable_model_ids():
+    options = adapt_tool_arguments({
+        "target_column": "revenue",
+        "model_selection": ["classification.decision_tree"],
+    })
+
+    with pytest.raises(ValueError, match="incompatible with regression"):
+        validate_execution_configuration(
+            "session-4",
+            options,
+            _regression_frame(),
+        )
+
+    compatible = validate_execution_configuration(
+        "session-4",
+        adapt_tool_arguments({
+            "target_column": "label",
+            "model_selection": ["classification.decision_tree"],
+            "tuning_enabled": False,
+        }),
+        _classification_frame(),
+    )
+    assert compatible.model_selection == ["DecisionTree"]
+    assert compatible.effective_training.model_candidates == ["DecisionTree"]
 
 
 def test_legacy_adapter_preserves_target_and_report_mode():

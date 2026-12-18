@@ -32,6 +32,7 @@ import {
   modelSelectionLabel,
   playgroundFailureMessage,
   PredictionSubmissionGate,
+  supportsNewRowPrediction,
   validatePlaygroundInput,
   type PlaygroundResult,
 } from "@/features/models/model-playground-state";
@@ -301,6 +302,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
       && selectedModel
       && selectedModel.lifecycle_status !== "archived"
       && selectedModel.artifact_available
+      && supportsNewRowPrediction(selectedModel)
       && featureForm?.supported
       && (selectedModel.task_type === "classification" || selectedModel.task_type === "regression"),
   );
@@ -534,10 +536,12 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
   }
 
   const options = useMemo(() => {
-    const items = (modelPage?.items ?? []).filter((model) => model.lifecycle_status !== "archived");
+    const items = (modelPage?.items ?? []).filter((model) =>
+      model.lifecycle_status !== "archived" && supportsNewRowPrediction(model)
+    );
     const selectedFromList = items.some((model) => model.id === selectedModelId);
     const result = [{ label: "Select a model version", value: "" }];
-    if (selectedModel && selectedModel.lifecycle_status !== "archived" && !selectedFromList) {
+    if (selectedModel && selectedModel.lifecycle_status !== "archived" && supportsNewRowPrediction(selectedModel) && !selectedFromList) {
       result.push({ label: modelSelectionLabel(selectedModel), value: selectedModel.id });
     }
     result.push(...items.map((model) => ({ label: modelSelectionLabel(model), value: model.id })));
@@ -649,6 +653,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
             {!selectedModel.artifact_available && <Alert tone="warning" title="Model artifact unavailable">This registered version’s artifact is missing or outside its approved storage location. Select another version or restore the artifact.</Alert>}
             {selectedModel.lifecycle_status === "archived" && <Alert tone="warning" title="Archived model version">Archived versions remain available in the registry history but cannot be used for new predictions. Restore this version first.</Alert>}
             {selectedModel.task_type !== "classification" && selectedModel.task_type !== "regression" && <Alert tone="warning" title="Unsupported task type">This model version does not have a supported classification or regression task recorded.</Alert>}
+            {(selectedModel.task_type === "classification" || selectedModel.task_type === "regression") && !supportsNewRowPrediction(selectedModel) && <Alert tone="warning" title="Prediction is unavailable">This artifact does not support prediction for new rows.</Alert>}
             {featureForm && !featureForm.supported && <Alert tone="warning" title="Unsupported input schema">{featureForm.reason} Choose a model version with a supported stored feature schema.</Alert>}
 
             {selectedModel.artifact_available && featureForm?.supported && (selectedModel.task_type === "classification" || selectedModel.task_type === "regression") && (
@@ -705,7 +710,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
                   elapsedMs={predictionCurrent.elapsedMs}
                 />
                 <div className="playground-explanation-actions">
-                  <Button
+                  {(selectedModel.task_type === "regression" || selectedModel.probability_available === true) && <Button
                     type="button"
                     variant="outline"
                     onClick={() => void explainCurrentPrediction()}
@@ -713,7 +718,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
                     loading={explanationCurrent.state === "loading"}
                   >
                     {explanationCurrent.state === "loading" ? "Explaining prediction" : "Explain This Prediction"}
-                  </Button>
+                  </Button>}
                   {explanationCurrent.state === "error" && (
                     <Alert tone="warning" title="Explanation unavailable">
                       {explanationCurrent.error ?? "A reliable local explanation could not be produced."}
