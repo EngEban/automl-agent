@@ -291,6 +291,169 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         return names[self.support_]
 
 
+class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
+    """Optional variance/correlation filtering that never consumes a label."""
+
+    def __init__(
+        self,
+        method: str,
+        threshold: float,
+        top_k: int | None = None,
+        min_features: int = 1,
+    ) -> None:
+        self.method = method
+        self.threshold = threshold
+        self.top_k = top_k
+        self.min_features = min_features
+
+    def fit(self, X, y=None):
+        if y is not None:
+            raise FeatureSelectionError(
+                "Targetless feature selection does not accept target values."
+            )
+        if self.method not in {"variance_filter", "correlation_filter"}:
+            raise FeatureSelectionError(
+                f"Unsupported targetless feature-selection method '{self.method}'."
+            )
+        if X is None or len(getattr(X, "shape", ())) != 2 or X.shape[1] == 0:
+            raise FeatureSelectionError(
+                "Targetless feature selection received no transformed features."
+            )
+        if self.min_features < 1:
+            raise FeatureSelectionError("min_features must be at least 1.")
+        n_features = int(X.shape[1])
+        if self.top_k is not None and self.top_k < 1:
+            raise FeatureSelectionError("top_k must be at least 1.")
+        if self.method == "correlation_filter":
+            if not 0 <= float(self.threshold) <= 1:
+                raise FeatureSelectionError(
+                    "correlation_filter threshold must be between 0 and 1."
+                )
+            if n_features > MAX_SCORED_FEATURES:
+                raise FeatureSelectionError(
+                    "Targetless correlation filtering is limited to "
+                    f"{MAX_SCORED_FEATURES} transformed features; found {n_features}."
+                )
+
+        _, variances = _moments(X)
+        active = np.isfinite(variances) & (variances > 1e-12)
+        selected = active.copy()
+        self.excluded_reasons_ = {
+            int(index): "Constant or zero-variance after preprocessing."
+            for index in np.flatnonzero(~active)
+        }
+        if self.method == "variance_filter":
+            selected = active & (variances > float(self.threshold))
+            for index in np.flatnonzero(active & ~selected):
+                self.excluded_reasons_[int(index)] = (
+                    f"Variance did not exceed threshold {float(self.threshold):g}."
+                )
+        else:
+            selected = self._correlation_mask(X, variances, active)
+
+        selected_indices = np.flatnonzero(selected)
+        if self.top_k is not None and len(selected_indices) > self.top_k:
+            ranked = sorted(
+                selected_indices.tolist(),
+                key=lambda index: (-variances[index], index),
+            )
+            retained = set(ranked[: self.top_k])
+            for index in selected_indices:
+                if int(index) not in retained:
+                    self.excluded_reasons_[int(index)] = (
+                        f"Ranked below top_k={self.top_k} by variance."
+                    )
+            selected_indices = np.asarray(
+                sorted(retained), dtype=int
+            )
+
+        if len(selected_indices) < self.min_features:
+            raise FeatureSelectionError(
+                f"Targetless {self.method} retained {len(selected_indices)} features, "
+                f"below min_features={self.min_features}."
+            )
+        self.n_features_in_ = n_features
+        self.n_samples_fit_ = int(X.shape[0])
+        self.feature_names_in_ = np.asarray(
+            [f"feature_{index}" for index in range(n_features)], dtype=object
+        )
+        self.support_ = np.zeros(n_features, dtype=bool)
+        self.support_[selected_indices] = True
+        self.selected_indices_ = selected_indices
+        self.n_features_selected_ = int(len(selected_indices))
+        return self
+
+    def _correlation_mask(
+        self,
+        X,
+        variances: np.ndarray,
+        active: np.ndarray,
+    ) -> np.ndarray:
+        indices = np.flatnonzero(active)
+        if not len(indices):
+            return np.zeros(len(active), dtype=bool)
+        selected = X[:, indices]
+        gram = selected.T @ selected
+        gram = gram.toarray() if sparse.issparse(gram) else np.asarray(gram)
+        means, _ = _moments(selected)
+        covariance = gram / max(1, int(X.shape[0])) - np.outer(means, means)
+        denominator = np.sqrt(np.outer(variances[indices], variances[indices]))
+        correlation = np.divide(
+            np.abs(covariance),
+            denominator,
+            out=np.zeros_like(covariance, dtype=float),
+            where=denominator > 0,
+        )
+        ranked = sorted(
+            range(len(indices)),
+            key=lambda local: (-variances[indices[local]], int(indices[local])),
+        )
+        retained: list[int] = []
+        for local in ranked:
+            original_index = int(indices[local])
+            if any(
+                correlation[local, prior] >= float(self.threshold)
+                for prior in retained
+            ):
+                self.excluded_reasons_[original_index] = (
+                    "Absolute correlation exceeds the configured threshold with "
+                    "a higher-variance feature."
+                )
+            else:
+                retained.append(local)
+        selected_mask = np.zeros(len(active), dtype=bool)
+        selected_mask[indices[retained]] = True
+        return selected_mask
+
+    def transform(self, X):
+        if not hasattr(self, "support_"):
+            raise FeatureSelectionError(
+                "The targetless feature selector must be fitted before transform."
+            )
+        if X.shape[1] != self.n_features_in_:
+            raise FeatureSelectionError(
+                "The transformed feature count changed after targetless selector fitting."
+            )
+        return X[:, self.support_]
+
+    def get_support(self, indices: bool = False):
+        if not hasattr(self, "support_"):
+            raise FeatureSelectionError(
+                "The targetless feature selector has not been fitted."
+            )
+        return self.selected_indices_.copy() if indices else self.support_.copy()
+
+    def get_feature_names_out(self, input_features=None):
+        names = self.feature_names_in_ if input_features is None else np.asarray(
+            input_features, dtype=object
+        )
+        if len(names) != self.n_features_in_:
+            raise FeatureSelectionError(
+                "The transformed feature names do not match targetless selector input."
+            )
+        return names[self.support_]
+
+
 def selector_config_dict(config: Any) -> dict[str, Any] | None:
     """Return validated, serialization-safe selector settings or None."""
     if config is None:

@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     MAX_MANUAL_MODEL_RESOURCE_UNITS: int = Field(default=20, gt=0)
     MAX_DENSE_CONVERSION_MB: int = Field(default=512, gt=0)
     PREDICTION_BATCH_SIZE: int = Field(default=256, gt=0)
+    # Server-only ceilings for the future targetless execution path. The
+    # request schema does not accept overrides for any of these values.
+    TARGETLESS_MAX_ROWS: int = Field(default=100_000, gt=0, le=1_000_000)
+    TARGETLESS_MAX_FEATURES: int = Field(default=500, gt=0, le=10_000)
+    TARGETLESS_MAX_MEMORY_MB: int = Field(default=512, gt=0, le=16_384)
+    TARGETLESS_MAX_EXECUTION_SECONDS: int = Field(default=1_800, gt=0, le=7_200)
+    TARGETLESS_MAX_ESTIMATOR_JOBS: int = Field(default=2, ge=1, le=8)
     # ---------- Agent LLM Defaults ----------
 
     # These are fallback defaults. Each user can override temperature/max_tokens

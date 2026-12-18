@@ -6,10 +6,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, model_validator
 
-from app.schemas.execution_configuration import ExecutionConfiguration
+from app.schemas.execution_configuration import CanonicalExecutionConfiguration
 
 
-ExecutionOrigin = Literal["standard_manual", "standard_ai_assisted", "agent"]
+ExecutionOrigin = Literal[
+    "standard_manual", "standard_ai_assisted", "targetless_manual", "agent"
+]
 
 
 class ProvenanceProviderAttribution(BaseModel):
@@ -36,8 +38,15 @@ class EffectiveConfigurationSnapshot(BaseModel):
 
     execution_id: StrictStr
     validated_at: datetime
-    configuration: ExecutionConfiguration
+    # The union is additive: existing supervised snapshots still validate
+    # unchanged, while a future targetless run can persist its separate contract.
+    configuration: CanonicalExecutionConfiguration
     execution_provider: ProvenanceProviderAttribution | None = None
+    # Added for explicit targetless execution identity. Kept optional so saved
+    # supervised provenance snapshots retain their original shape and meaning.
+    configuration_digest: StrictStr | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
 
 
 class ExecutionProvenance(BaseModel):

@@ -72,6 +72,9 @@ def test_csv_below_or_at_limit_keeps_every_row_and_is_not_marked_sampled(
         "sampling_seed": settings.RANDOM_STATE,
         "chunk_size": 3,
     }
+    assert frame.attrs["_source_row_ids"] == list(range(row_count))
+    assert frame.attrs["_source_row_id_kind"] == "source_row_position"
+    assert frame.attrs["_source_row_scope"] == "full_source"
     assert data_loader.describe(frame)["loading_metadata"]["original_row_count"] == row_count
 
 
@@ -93,6 +96,8 @@ def test_csv_reservoir_sampling_is_uniform_seeded_ordered_and_bounded(
     assert first["id"].is_unique
     assert first["id"].tolist() == sorted(first["id"].tolist())
     assert first["id"].tolist() != list(range(9))
+    assert first.attrs["_source_row_ids"] == first["id"].tolist()
+    assert first.attrs["_source_row_scope"] == "loaded_sample"
     assert first.attrs["loading_metadata"] == {
         "original_row_count": 80,
         "loaded_row_count": 9,
@@ -291,6 +296,8 @@ def test_non_csv_formats_keep_full_reader_behavior_and_report_sample_scope(
 
     assert len(frame) == 5
     assert frame["id"].tolist() == sorted(frame["id"].tolist())
+    assert frame.attrs["_source_row_ids"] == frame["id"].tolist()
+    assert frame.attrs["_source_row_scope"] == "loaded_sample"
     assert frame.attrs["loading_metadata"] == {
         "original_row_count": 20,
         "loaded_row_count": 5,

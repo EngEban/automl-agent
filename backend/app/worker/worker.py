@@ -13,6 +13,7 @@ celery_app = Celery(
         "app.tasks.analyze",
         "app.tasks.agent_tasks",
         "app.tasks.standard_tasks",
+        "app.tasks.targetless_tasks",
     ],
 )
 

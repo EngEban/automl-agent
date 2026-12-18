@@ -145,6 +145,7 @@ def _read_csv_chunked(
             raise DataLoadError("CSV file is empty or has no header row.")
 
         reservoir.sort(key=lambda item: item[0])
+        source_row_ids = [int(position) for position, _ in reservoir]
         sample_records = [values for _, values in reservoir]
         sampled = pd.DataFrame.from_records(
             sample_records, columns=columns
@@ -193,6 +194,11 @@ def _read_csv_chunked(
             "sampling_seed": int(seed),
             "chunk_size": chunk_size,
         }
+        sampled.attrs["_source_row_ids"] = source_row_ids
+        sampled.attrs["_source_row_id_kind"] = "source_row_position"
+        sampled.attrs["_source_row_scope"] = (
+            "loaded_sample" if source_rows > sample_limit else "full_source"
+        )
         return sampled
     except DataLoadError:
         raise
@@ -245,6 +251,18 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
     """Light cleaning after loading."""
     loading_metadata = dict(df.attrs.get("loading_metadata", {}))
     source_non_null_mask = df.attrs.get("_source_non_null_mask")
+    source_row_ids = df.attrs.get("_source_row_ids")
+    source_row_id_kind = df.attrs.get("_source_row_id_kind")
+    source_row_scope = df.attrs.get("_source_row_scope")
+    if not isinstance(source_row_ids, (list, tuple)) or len(source_row_ids) != len(df):
+        source_row_ids = list(range(len(df)))
+        sampled_before_postprocess = bool(
+            loading_metadata.get("sampling_applied", False)
+        )
+        source_row_id_kind = (
+            "loaded_row_position" if sampled_before_postprocess else "source_row_position"
+        )
+        source_row_scope = "loaded_sample" if sampled_before_postprocess else "full_source"
     sample_limit = _positive_integer_setting(
         "MAX_ROWS_SAMPLE", settings.MAX_ROWS_SAMPLE
     )
@@ -269,6 +287,7 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
         selected_positions = sorted(
             random.Random(_sampling_seed()).sample(range(len(df)), sample_limit)
         )
+        source_row_ids = [source_row_ids[position] for position in selected_positions]
         df = df.iloc[selected_positions].reset_index(drop=True)
 
     for col in df.select_dtypes(include="object").columns:
@@ -287,6 +306,14 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
         }
     else:
         loading_metadata["loaded_row_count"] = int(len(df))
+    if len(source_row_ids) != len(df):
+        raise DataLoadError("Source row identity metadata does not match the loaded rows.")
+    sampled = bool(loading_metadata.get("sampling_applied", False))
+    df.attrs["_source_row_ids"] = list(source_row_ids)
+    df.attrs["_source_row_id_kind"] = str(source_row_id_kind or "source_row_position")
+    df.attrs["_source_row_scope"] = (
+        "loaded_sample" if sampled else str(source_row_scope or "full_source")
+    )
     df.attrs["loading_metadata"] = loading_metadata
 
     source_label = (

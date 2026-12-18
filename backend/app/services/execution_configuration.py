@@ -15,6 +15,9 @@ from app.schemas.execution_configuration import (
     ExecutionNeedsInput,
     ExecutionOptions,
     LegacyAnalysisOptions,
+    TargetlessExecutionConfiguration,
+    TargetlessExecutionOptions,
+    TargetlessResourceLimits,
 )
 from app.schemas.reports import ReportMode
 from app.workflows.tabular_workflow import TabularWorkflow
@@ -211,3 +214,362 @@ def validate_execution_configuration(
         }
     )
     return ExecutionConfiguration.model_validate(configuration_values)
+
+
+def targetless_feature_frame(
+    frame: pd.DataFrame,
+    configuration: TargetlessExecutionConfiguration,
+) -> pd.DataFrame:
+    """Return only the resolved training features, never the evaluation label."""
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("Targetless data selection requires a pandas DataFrame.")
+    if not isinstance(configuration, TargetlessExecutionConfiguration):
+        raise TypeError("configuration must be a TargetlessExecutionConfiguration.")
+    if (
+        configuration.evaluation_target_column is not None
+        and configuration.evaluation_target_column in configuration.feature_columns
+    ):
+        raise ValueError("The evaluation target cannot be included in training features.")
+
+    missing = [column for column in configuration.feature_columns if column not in frame.columns]
+    if missing:
+        raise ValueError(
+            "Selected targetless feature column(s) do not exist in the dataset: "
+            + ", ".join(repr(column) for column in missing)
+            + "."
+        )
+    if frame.columns.has_duplicates:
+        raise ValueError("Targetless data requires unique dataset column names.")
+    return frame.loc[:, configuration.feature_columns].copy()
+
+
+def _targetless_resource_limits() -> TargetlessResourceLimits:
+    """Build immutable execution limits from server configuration only."""
+    return TargetlessResourceLimits(
+        max_rows=min(settings.TARGETLESS_MAX_ROWS, settings.MAX_ROWS_SAMPLE),
+        max_features=settings.TARGETLESS_MAX_FEATURES,
+        max_memory_mb=settings.TARGETLESS_MAX_MEMORY_MB,
+        max_execution_seconds=settings.TARGETLESS_MAX_EXECUTION_SECONDS,
+    )
+
+
+def _validate_estimator_parameters(estimator: Any, parameters: Mapping[str, Any]) -> None:
+    schemas = {item.name: item for item in estimator.parameter_schemas}
+    if len(schemas) != len(estimator.parameter_schemas):
+        raise ValueError(
+            f"Estimator '{estimator.id}' has duplicate parameter validation metadata."
+        )
+    unsupported = sorted(set(parameters) - set(schemas))
+    if unsupported:
+        raise ValueError(
+            f"Unsupported estimator parameter(s) for '{estimator.id}': "
+            f"{', '.join(unsupported)}."
+        )
+
+    for name, value in parameters.items():
+        schema = schemas[name]
+        value_type = schema.value_type
+        if value is None and schema.allow_none:
+            continue
+        if value_type == "integer":
+            matches_type = type(value) is int
+        elif value_type == "number":
+            matches_type = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif value_type == "boolean":
+            matches_type = type(value) is bool
+        elif value_type == "string":
+            matches_type = isinstance(value, str)
+        elif value_type in {"number_or_auto", "number_or_mode"}:
+            matches_type = (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+            ) or (isinstance(value, str) and value in schema.allowed_values)
+        elif value_type == "integer_or_fraction":
+            matches_type = (type(value) is int and value >= 1) or (
+                type(value) is float and 0 < value <= 1
+            )
+        elif value_type == "integer_fraction_or_auto":
+            matches_type = (type(value) is int and value >= 1) or (
+                type(value) is float and 0 < value <= 1
+            ) or (isinstance(value, str) and value in schema.allowed_values)
+        else:
+            raise ValueError(
+                f"Estimator '{estimator.id}' has invalid parameter type metadata "
+                f"for '{name}'."
+            )
+        if value_type not in {
+            "integer", "number", "number_or_auto", "number_or_mode",
+            "integer_or_fraction", "integer_fraction_or_auto",
+        } and (
+            schema.minimum is not None or schema.maximum is not None
+        ):
+            raise ValueError(
+                f"Estimator '{estimator.id}' has invalid numeric bounds for '{name}'."
+            )
+        if not matches_type:
+            if (
+                value_type in {"integer_or_fraction", "integer_fraction_or_auto"}
+                and type(value) is float
+                and value > 1
+            ):
+                raise ValueError(
+                    f"Estimator parameter '{name}' for '{estimator.id}' must be an integer or a fraction in (0, 1]."
+                )
+            raise ValueError(
+                f"Estimator parameter '{name}' for '{estimator.id}' must have type "
+                f"'{value_type}'."
+            )
+        if value_type in {
+            "integer", "number", "number_or_auto", "number_or_mode",
+            "integer_or_fraction", "integer_fraction_or_auto",
+        } and isinstance(value, (int, float)):
+            if value_type in {"integer_or_fraction", "integer_fraction_or_auto"} and type(value) is float and value > 1:
+                raise ValueError(
+                    f"Estimator parameter '{name}' for '{estimator.id}' must be an integer or a fraction in (0, 1]."
+                )
+            if schema.minimum is not None and value < schema.minimum:
+                raise ValueError(
+                    f"Estimator parameter '{name}' for '{estimator.id}' must be at "
+                    f"least {schema.minimum}."
+                )
+            if schema.maximum is not None and value > schema.maximum:
+                raise ValueError(
+                    f"Estimator parameter '{name}' for '{estimator.id}' must be at "
+                    f"most {schema.maximum}."
+                )
+        if schema.allowed_values and isinstance(value, str) and value not in schema.allowed_values:
+            raise ValueError(
+                f"Estimator parameter '{name}' for '{estimator.id}' must be one of "
+                f"{schema.allowed_values}."
+            )
+
+    if "n_jobs" in parameters and parameters["n_jobs"] > settings.TARGETLESS_MAX_ESTIMATOR_JOBS:
+        raise ValueError(
+            "Estimator parameter 'n_jobs' exceeds the server targetless worker limit "
+            f"of {settings.TARGETLESS_MAX_ESTIMATOR_JOBS}."
+        )
+    if "cache_size" in parameters:
+        cache_ceiling = max(32, min(256, settings.TARGETLESS_MAX_MEMORY_MB // 2))
+        if parameters["cache_size"] > cache_ceiling:
+            raise ValueError(
+                f"Estimator parameter 'cache_size' cannot exceed the server limit of {cache_ceiling} MiB."
+            )
+
+
+def validate_targetless_execution_configuration(
+    session_id: str,
+    options: TargetlessExecutionOptions
+    | TargetlessExecutionConfiguration
+    | Mapping[str, Any],
+    frame: pd.DataFrame,
+) -> TargetlessExecutionConfiguration:
+    """Resolve an explicit targetless request without target inference or fitting.
+
+    Only stable IDs present in the implemented catalog and marked targetless
+    are accepted. Callers must verify ownership before loading or passing the
+    dataset, as with supervised config.
+    """
+    if isinstance(options, TargetlessExecutionConfiguration):
+        if str(options.session_id) != str(session_id):
+            raise ValueError(
+                "Targetless execution configuration session_id does not match "
+                "the selected session."
+            )
+        source_options = TargetlessExecutionOptions.model_validate(
+            options.model_dump(exclude={"session_id", "resource_limits"})
+        )
+    elif isinstance(options, TargetlessExecutionOptions):
+        source_options = options
+    else:
+        source_options = TargetlessExecutionOptions.model_validate(
+            _mapping_from(options, name="Targetless execution options")
+        )
+
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("Targetless dataset validation requires a pandas DataFrame.")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("session_id must not be empty.")
+
+    from app.core import model_catalog
+
+    try:
+        estimator = model_catalog.get_estimator_spec(source_options.estimator_id)
+    except ValueError:
+        raise ValueError(
+            f"Targetless estimator '{source_options.estimator_id}' is not implemented. "
+            "Choose an estimator currently listed for this targetless task."
+        ) from None
+    if estimator.id != source_options.estimator_id:
+        raise ValueError("Targetless execution requires a stable estimator ID.")
+    if estimator.task_type != source_options.task_type:
+        raise ValueError(
+            f"Estimator '{source_options.estimator_id}' is incompatible with "
+            f"{source_options.task_type}."
+        )
+    if estimator.requires_target:
+        raise ValueError(
+            f"Estimator '{source_options.estimator_id}' requires a target and "
+            "cannot be used for targetless execution."
+        )
+    parameters = dict(estimator.default_parameters)
+    parameters.update(source_options.estimator_parameters)
+    supported_methods = model_catalog.supported_methods_for(estimator, parameters)
+    if not {"fit", "fit_predict"}.intersection(supported_methods):
+        raise ValueError(
+            f"Estimator '{source_options.estimator_id}' does not support fit or fit_predict."
+        )
+
+    _validate_estimator_parameters(estimator, parameters)
+    if estimator.task_type == "dimensionality_reduction":
+        model_catalog.validate_estimator_parameters(estimator, parameters)
+        nonnegative_transform = (
+            source_options.preprocessing.nonnegative_transform
+            if source_options.preprocessing is not None
+            else None
+        )
+        if estimator.id == "dimensionality_reduction.nmf":
+            if nonnegative_transform != "minmax":
+                raise ValueError(
+                    "NMF requires preprocessing.nonnegative_transform='minmax' to be selected explicitly."
+                )
+        elif nonnegative_transform is not None:
+            raise ValueError(
+                "preprocessing.nonnegative_transform is supported only for NMF."
+            )
+
+    columns = list(frame.columns)
+    if any(not isinstance(column, str) or not column.strip() for column in columns):
+        raise ValueError(
+            "Targetless execution requires non-empty string dataset column names."
+        )
+    if frame.columns.has_duplicates:
+        raise ValueError("Targetless execution requires unique dataset column names.")
+
+    evaluation_target = source_options.evaluation_target_column
+    if evaluation_target is not None and evaluation_target not in columns:
+        raise ValueError(
+            f"evaluation_target_column '{evaluation_target}' does not exist in the dataset."
+        )
+    if source_options.feature_columns is None:
+        resolved_features = [
+            column for column in columns if column != evaluation_target
+        ]
+    else:
+        resolved_features = list(source_options.feature_columns)
+        missing_features = [
+            column for column in resolved_features if column not in columns
+        ]
+        if missing_features:
+            raise ValueError(
+                "Selected targetless feature column(s) do not exist in the dataset: "
+                + ", ".join(repr(column) for column in missing_features)
+                + "."
+            )
+        if evaluation_target in resolved_features:
+            raise ValueError(
+                "evaluation_target_column cannot be selected as a training feature."
+            )
+    if not resolved_features:
+        raise ValueError("Targetless execution requires at least one eligible feature.")
+
+    if estimator.task_type == "clustering":
+        requested_clusters = parameters.get("n_clusters")
+        if requested_clusters is not None and requested_clusters > len(frame):
+            raise ValueError(
+                "Estimator parameter 'n_clusters' cannot exceed the number of rows."
+            )
+        if estimator.id == "clustering.agglomerative":
+            linkage = parameters.get("linkage", dict(estimator.default_parameters).get("linkage"))
+            metric = parameters.get("metric", dict(estimator.default_parameters).get("metric"))
+            distance_threshold = parameters.get("distance_threshold")
+            if linkage == "ward" and metric != "euclidean":
+                raise ValueError("Ward linkage requires the euclidean metric.")
+            if distance_threshold is not None:
+                if "n_clusters" not in parameters or parameters["n_clusters"] is not None:
+                    raise ValueError(
+                        "Agglomerative distance_threshold requires explicitly set n_clusters to null."
+                    )
+            elif parameters.get("n_clusters", dict(estimator.default_parameters).get("n_clusters")) is None:
+                raise ValueError(
+                    "Agglomerative n_clusters may be null only when distance_threshold is set."
+                )
+
+    if estimator.task_type == "anomaly_detection":
+        if estimator.id == "anomaly_detection.local_outlier_factor":
+            if parameters.get("n_neighbors", 20) >= len(frame):
+                raise ValueError("LOF n_neighbors must be smaller than the fitted row count.")
+            if (
+                parameters.get("algorithm") in {"kd_tree", "ball_tree"}
+                and parameters.get("metric") == "cosine"
+            ):
+                raise ValueError("LOF cosine distance requires algorithm='auto' or 'brute'.")
+        if estimator.id == "anomaly_detection.isolation_forest":
+            max_samples = parameters.get("max_samples", "auto")
+            if isinstance(max_samples, int) and max_samples > len(frame):
+                raise ValueError("Isolation Forest max_samples cannot exceed the fitted row count.")
+
+    limits = _targetless_resource_limits()
+    if len(frame) > limits.max_rows:
+        raise ValueError(
+            f"Dataset has {len(frame)} rows; targetless execution is limited to "
+            f"{limits.max_rows} rows."
+        )
+    if estimator.max_training_rows is not None and len(frame) > estimator.max_training_rows:
+        raise ValueError(
+            f"Estimator '{estimator.id}' is limited to {estimator.max_training_rows:,} rows."
+        )
+    if estimator.id in {
+        "clustering.dbscan",
+        "clustering.agglomerative",
+        "anomaly_detection.local_outlier_factor",
+        "anomaly_detection.one_class_svm",
+    }:
+        pairwise_jobs = (
+            min(int(parameters.get("n_jobs", 1)), settings.TARGETLESS_MAX_ESTIMATOR_JOBS)
+            if estimator.id == "anomaly_detection.local_outlier_factor"
+            else 1
+        )
+        pairwise_bytes = len(frame) * len(frame) * 8 * pairwise_jobs
+        pairwise_budget = limits.max_memory_mb * 1024 * 1024 // 2
+        if pairwise_bytes > pairwise_budget:
+            work_name = (
+                "anomaly neighborhood/kernel"
+                if estimator.task_type == "anomaly_detection"
+                else "pairwise"
+            )
+            raise ValueError(
+                f"Estimator '{estimator.id}' may require about "
+                f"{pairwise_bytes / (1024 * 1024):.1f} MiB for {work_name} work, "
+                "above half of the configured targetless memory limit. Reduce rows "
+                "or select a lower-memory clustering estimator."
+            )
+    if len(resolved_features) > limits.max_features:
+        raise ValueError(
+            f"Selected {len(resolved_features)} features; targetless execution is "
+            f"limited to {limits.max_features} features."
+        )
+
+    memory_bytes = int(frame.index.memory_usage(deep=True)) + sum(
+        int(frame[column].memory_usage(index=False, deep=True))
+        for column in resolved_features
+    )
+    memory_limit_bytes = limits.max_memory_mb * 1024 * 1024
+    if memory_bytes > memory_limit_bytes:
+        memory_mb = memory_bytes / (1024 * 1024)
+        raise ValueError(
+            f"Selected targetless features use {memory_mb:.1f} MiB; the server limit is "
+            f"{limits.max_memory_mb} MiB."
+        )
+
+    return TargetlessExecutionConfiguration(
+        operation_kind=source_options.operation_kind,
+        session_id=str(session_id),
+        task_type=source_options.task_type,
+        estimator_id=source_options.estimator_id,
+        feature_columns=resolved_features,
+        evaluation_target_column=evaluation_target,
+        evaluation_anomaly_label_value=source_options.evaluation_anomaly_label_value,
+        estimator_parameters=parameters,
+        preprocessing=source_options.preprocessing,
+        feature_selection=source_options.feature_selection,
+        resource_limits=limits,
+    )

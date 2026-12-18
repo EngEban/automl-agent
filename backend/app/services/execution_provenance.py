@@ -14,7 +14,11 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.db.models import AnalysisRun
-from app.schemas.execution_configuration import ExecutionConfiguration
+from app.schemas.execution_configuration import (
+    CanonicalExecutionConfiguration,
+    ExecutionConfiguration,
+    TargetlessExecutionConfiguration,
+)
 from app.schemas.execution_provenance import (
     EffectiveConfigurationSnapshot,
     ExecutionProvenance,
@@ -32,7 +36,9 @@ class PlanningReceiptError(ValueError):
     """The supplied AI planning approval could not be verified."""
 
 
-def canonical_configuration_digest(configuration: ExecutionConfiguration) -> str:
+def canonical_configuration_digest(
+    configuration: CanonicalExecutionConfiguration,
+) -> str:
     encoded = json.dumps(
         configuration.model_dump(mode="json"),
         sort_keys=True,
@@ -116,7 +122,7 @@ def new_execution_provenance(
     session_id: str,
     origin: str,
     execution_provider_required: bool,
-    effective_configuration: ExecutionConfiguration | None = None,
+    effective_configuration: CanonicalExecutionConfiguration | None = None,
     planning: PlanningAttribution | None = None,
     rerun_of: str | None = None,
     created_at: datetime | None = None,
@@ -124,14 +130,20 @@ def new_execution_provenance(
     now = created_at or datetime.now(timezone.utc)
     snapshots: list[EffectiveConfigurationSnapshot] = []
     if effective_configuration is not None:
+        configuration_digest = (
+            canonical_configuration_digest(effective_configuration)
+            if isinstance(effective_configuration, TargetlessExecutionConfiguration)
+            else None
+        )
         snapshots.append(
             EffectiveConfigurationSnapshot(
                 execution_id=str(uuid.uuid4()),
                 validated_at=now,
                 configuration=effective_configuration,
+                configuration_digest=configuration_digest,
             )
         )
-    return ExecutionProvenance(
+    serialized = ExecutionProvenance(
         run_id=str(run_id),
         session_id=str(session_id),
         origin=origin,  # type: ignore[arg-type]
@@ -141,13 +153,19 @@ def new_execution_provenance(
         rerun_of=str(rerun_of) if rerun_of else None,
         effective_configurations=snapshots,
     ).model_dump(mode="json")
+    # The field is additive for targetless snapshots; do not add null-valued
+    # digest keys to existing supervised provenance records.
+    if not isinstance(effective_configuration, TargetlessExecutionConfiguration):
+        for snapshot in serialized.get("effective_configurations", []):
+            snapshot.pop("configuration_digest", None)
+    return serialized
 
 
 def record_effective_configuration(
     db: DBSession,
     *,
     run: AnalysisRun,
-    configuration: ExecutionConfiguration,
+    configuration: CanonicalExecutionConfiguration,
     origin_if_missing: str | None = None,
 ) -> str | None:
     """Reuse a Standard record or append an Agent snapshot when origin is trusted."""
@@ -207,13 +225,21 @@ def record_effective_configuration(
         validated_at=datetime.now(timezone.utc),
         configuration=configuration,
         execution_provider=provider_attribution,
+        configuration_digest=(
+            canonical_configuration_digest(configuration)
+            if isinstance(configuration, TargetlessExecutionConfiguration)
+            else None
+        ),
     )
+    snapshot_data = snapshot.model_dump(mode="json")
+    if snapshot.configuration_digest is None:
+        snapshot_data.pop("configuration_digest", None)
     append_execution_configuration_snapshot(
         db,
         str(run.id),
         expected_owner_id=str(run.requested_by),
         expected_session_id=str(run.session_id),
-        snapshot=snapshot.model_dump(mode="json"),
+        snapshot=snapshot_data,
         provenance_if_missing=provenance_data if provenance_missing else None,
     )
     return snapshot.execution_id

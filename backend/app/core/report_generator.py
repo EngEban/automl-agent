@@ -65,6 +65,100 @@ FIGURE_LABELS = {
     "residuals": "Residual Distribution",
 }
 
+CLUSTERING_REPORT_TEMPLATE = r"""
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Melyron | Clustering Report</title>
+  <style>
+    :root { --ink:#172033; --muted:#64748b; --line:#e2e8f0; --soft:#f5f8fc; --primary:#2563eb; --dark:#173b73; --accent:#0f766e; --warning:#b45309; }
+    @page { size:A4; margin:18mm 16mm; }
+    * { box-sizing:border-box; }
+    body { font-family:Inter,"Segoe UI",Arial,sans-serif; color:var(--ink); font-size:9.5pt; line-height:1.55; }
+    h1 { color:var(--dark); font-size:27pt; margin:28mm 0 4mm; }
+    h2 { color:var(--dark); font-size:15pt; margin:20px 0 8px; padding-bottom:6px; border-bottom:1px solid var(--line); page-break-after:avoid; }
+    h3 { color:var(--dark); font-size:11pt; margin-bottom:5px; }
+    p { margin:5px 0 10px; }
+    .brand { color:var(--dark); font-size:12pt; font-weight:850; letter-spacing:2px; }
+    .kicker { color:var(--accent); font-size:8pt; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; }
+    .muted { color:var(--muted); }
+    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin:14px 0; }
+    .card { background:var(--soft); border:1px solid var(--line); border-radius:7px; padding:11px 13px; page-break-inside:avoid; }
+    .label { display:block; color:var(--muted); font-size:7.5pt; text-transform:uppercase; letter-spacing:.4px; }
+    .value { display:block; color:var(--dark); font-size:13pt; font-weight:750; overflow-wrap:anywhere; }
+    .callout { border-left:4px solid var(--primary); background:#eff6ff; padding:10px 13px; margin:13px 0; }
+    .warning { border-left-color:var(--warning); background:#fffbeb; }
+    table { width:100%; border-collapse:collapse; margin:9px 0 15px; font-size:8.5pt; }
+    th { text-align:left; color:white; background:var(--dark); padding:7px 8px; }
+    td { border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; overflow-wrap:anywhere; }
+    tr:nth-child(even) { background:#f8fafc; }
+    code { overflow-wrap:anywhere; }
+    ul { padding-left:20px; }
+    li { margin:4px 0; }
+    .footer { margin-top:26px; border-top:1px solid var(--line); padding-top:9px; color:var(--muted); font-size:8pt; }
+  </style>
+</head>
+<body>
+  <div class="brand">MELYRON</div>
+  <p class="kicker">Targetless clustering report · {{ timestamp }}</p>
+  <h1>Clustering results</h1>
+  <p class="muted">Dataset: <strong>{{ dataset_name }}</strong></p>
+  <div class="grid">
+    <div class="card"><span class="label">Estimator</span><span class="value">{{ estimator.display_name }}</span><code>{{ estimator.estimator_id }}</code></div>
+    <div class="card"><span class="label">Processed rows</span><span class="value">{{ data.processed_rows|number }}</span><span class="muted">{{ data.source_row_scope|replace('_',' ')|title }} scope</span></div>
+    <div class="card"><span class="label">Clusters</span><span class="value">{{ clustering.cluster_count|number }}</span><span class="muted">Noise rows: {{ clustering.noise_count|number }} ({{ clustering.noise_ratio|fraction_percent }})</span></div>
+    <div class="card"><span class="label">Fitted duration</span><span class="value">{{ duration_seconds|number }} s</span><span class="muted">Feature representation: {{ preprocessing.representation }}</span></div>
+  </div>
+  <div class="callout"><strong>How to read this report.</strong> Clustering groups the selected feature rows without using an outcome label. Cluster identifiers are arbitrary labels, not ranked classes. The quality scores below are internal clustering diagnostics and are not supervised prediction scores.</div>
+
+  <h2>Dataset and feature scope</h2>
+  <p>{{ data.input_rows|number }} rows were loaded; {{ data.processed_rows|number }} rows were fitted from {{ data.input_columns|number }} input columns. {{ data.missing_values|number }} missing selected-feature values were present before preprocessing. Duplicate observations were retained during preprocessing; the report does not recount them.</p>
+  <p>Selected features (in training order): {% if data.selected_features %}<code>{{ data.selected_features|join(', ') }}</code>{% else %}Unavailable{% endif %}{% if data.selected_features_truncated %} <span class="muted">(first {{ data.selected_features|length }} shown)</span>{% endif %}.</p>
+  <p>Source-row scope: <strong>{{ data.source_row_scope|replace('_',' ')|title }}</strong>.{% if data.source_row_scope == 'loaded_sample' %} The run processed {{ data.processed_rows|number }} loaded rows out of {{ data.source_row_count|number }} source rows; these results do not describe rows omitted during sampling.{% else %} The recorded source contained {{ data.source_row_count|number }} rows.{% endif %}</p>
+  <p>No target values were used in feature preparation or fitting. The optional evaluation label, if configured, was excluded.</p>
+
+  <h2>Estimator and effective parameters</h2>
+  <p><strong>{{ estimator.display_name }}</strong> · stable ID <code>{{ estimator.estimator_id }}</code></p>
+  <table><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
+    {% for key, value in estimator.parameters.items() %}<tr><td>{{ key }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+  </tbody></table>
+
+  <h2>Cluster assignment summary</h2>
+  <p>Cluster quality evaluation scope: <strong>{{ clustering.evaluation_scope|replace('_',' ')|title }}</strong>; {{ clustering.metric_sample_rows|number }} rows were used for metric calculations.</p>
+  <table><thead><tr><th>Cluster label</th><th>Rows</th></tr></thead><tbody>
+    {% for label, count in clustering.cluster_size_distribution.items() %}<tr><td>{% if label == '-1' %}Noise (-1){% else %}{{ label }}{% endif %}</td><td>{{ count|number }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if clustering.distribution_truncated %}<p class="muted">The size distribution is capped at 50 labels; the complete output remains in the fitted-dataset result artifact.</p>{% endif %}
+  <table><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>
+    {% for key, label in metric_labels.items() %}{% if key in clustering.metrics %}<tr><td>{{ label }}</td><td>{{ clustering.metrics[key]|number }}</td></tr>{% endif %}{% endfor %}
+    {% if not clustering.metrics %}<tr><td colspan="2">No cluster-quality metric was available for this run.</td></tr>{% endif %}
+  </tbody></table>
+  {% if center_summary.available %}<p>Cluster centers are available: {{ center_summary.count|number }} center(s) across {{ center_summary.dimensions|number }} processed features. Center arrays remain in the fitted-dataset result artifact.</p>{% endif %}
+
+  <h2>Preprocessing and transformation</h2>
+  <p>The feature-only Melyron <strong>{{ preprocessing.method }}</strong> transformed {{ data.selected_feature_count|number }} selected input features to {{ preprocessing.output_feature_count|number }} output features using a {{ preprocessing.representation }} matrix.</p>
+  <table><thead><tr><th>Setting</th><th>Effective configuration</th></tr></thead><tbody>
+    {% for key, value in preprocessing.configuration.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+    {% if preprocessing.feature_selection %}<tr><td>Feature selection</td><td>{{ preprocessing.feature_selection|display }}</td></tr>{% endif %}
+  </tbody></table>
+  {% if preprocessing.dropped_features %}<p>Dropped features (first {{ preprocessing.dropped_features|length }}): {% for item in preprocessing.dropped_features %}<code>{{ item.name }}</code> — {{ item.reason }}{% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+
+  <h2>Duration and resources</h2>
+  <table><thead><tr><th>Resource measurement</th><th>Value</th></tr></thead><tbody>
+    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}
+  </tbody></table>
+
+  <h2>Warnings and limitations</h2>
+  {% if warnings %}<ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% else %}<p>No warnings were recorded by preprocessing or clustering evaluation.</p>{% endif %}
+  {% if limitations %}<ul>{% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>{% endif %}
+  <div class="callout warning"><strong>Interpretation.</strong> Cluster labels depend on the selected features, transformations, estimator settings, and data scope. These exploratory groupings do not establish causal relationships or predictive performance.</div>
+  <p class="footer">Run reference {{ report_reference }} · This clustering report contains no target-based scores or supervised model comparison.</p>
+</body>
+</html>
+"""
+
 # Avoid embedding accidentally oversized or malformed payloads into the HTML.
 MAX_FIGURE_BYTES = 12 * 1024 * 1024
 MAX_FIGURE_DIMENSION = 30_000
@@ -781,6 +875,494 @@ def generate_report(
             logger.warning("Could not remove an incomplete temporary report: %s", temporary_path)
         logger.exception("Failed to generate report for task %s", safe_reference)
         raise
+
+
+def generate_clustering_report(
+    task_id: str,
+    payload: dict[str, Any],
+) -> tuple[Path | None, Path]:
+    """Render a targetless clustering PDF and HTML report from bounded metadata.
+
+    HTML is the durable fallback when the existing Playwright PDF renderer is
+    unavailable. This task-specific entry point intentionally does not route
+    through supervised report normalizers or metric sections.
+    """
+    raw = payload if isinstance(payload, dict) else {}
+    raw_data = raw.get("dataset") if isinstance(raw.get("dataset"), dict) else {}
+    raw_estimator = raw.get("estimator") if isinstance(raw.get("estimator"), dict) else {}
+    raw_clustering = raw.get("clustering") if isinstance(raw.get("clustering"), dict) else {}
+    raw_preprocessing = raw.get("preprocessing") if isinstance(raw.get("preprocessing"), dict) else {}
+
+    source_scope = raw_data.get("source_row_scope")
+    if source_scope not in {"full_source", "loaded_sample", "provided_frame"}:
+        source_scope = "provided_frame"
+    features = raw_data.get("selected_features")
+    features = [str(item)[:200] for item in features if item is not None][:100] if isinstance(features, list) else []
+    distribution = raw_clustering.get("cluster_size_distribution")
+    distribution = distribution if isinstance(distribution, dict) else {}
+    safe_distribution: dict[str, int] = {}
+    for label, count in list(distribution.items())[:50]:
+        try:
+            safe_distribution[str(label)[:80]] = max(0, int(count))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    metric_labels = {
+        "silhouette_score": "Silhouette score",
+        "calinski_harabasz_index": "Calinski-Harabasz index",
+        "davies_bouldin_index": "Davies-Bouldin index",
+        "inertia": "Inertia",
+    }
+    raw_metrics = raw_clustering.get("metrics")
+    raw_metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+    metrics = {
+        key: value
+        for key, value in raw_metrics.items()
+        if key in metric_labels and isinstance(value, (int, float)) and math.isfinite(float(value))
+    }
+    config = raw_preprocessing.get("configuration")
+    config = config if isinstance(config, dict) else {}
+    selection = raw_preprocessing.get("feature_selection")
+    if not isinstance(selection, dict):
+        selection = None
+    dropped = raw_preprocessing.get("dropped_features")
+    dropped = [item for item in dropped if isinstance(item, dict)][:30] if isinstance(dropped, list) else []
+    raw_resources = raw.get("resources")
+    raw_resources = raw_resources if isinstance(raw_resources, dict) else {}
+    resources = {
+        str(key)[:100]: value
+        for key, value in list(raw_resources.items())[:30]
+        if isinstance(value, (int, float)) and math.isfinite(float(value))
+    }
+    warnings = _normalize_text_list(raw.get("warnings"), limit=20)
+    limitations = _normalize_text_list(raw.get("limitations"), limit=20)
+    metrics_payload = {
+        "cluster_count": _optional_non_negative_int(raw_clustering.get("cluster_count")),
+        "cluster_size_distribution": safe_distribution,
+        "distribution_truncated": bool(raw_clustering.get("cluster_size_distribution_truncated"))
+        or len(distribution) > len(safe_distribution),
+        "noise_count": _optional_non_negative_int(raw_clustering.get("noise_count")) or 0,
+        "noise_ratio": raw_clustering.get("noise_ratio", 0.0),
+        "evaluation_scope": str(raw_clustering.get("evaluation_scope", "all_fitted_rows"))[:80],
+        "metric_sample_rows": _optional_non_negative_int(raw_clustering.get("metric_sample_rows")) or 0,
+        "metrics": metrics,
+    }
+    try:
+        noise_ratio = float(metrics_payload["noise_ratio"])
+        metrics_payload["noise_ratio"] = noise_ratio if math.isfinite(noise_ratio) else 0.0
+    except (TypeError, ValueError):
+        metrics_payload["noise_ratio"] = 0.0
+    safe_dataset_name = str(raw.get("dataset_name") or "Dataset").replace("\\", "/").split("/")[-1][:200]
+    report_data = {
+        "input_rows": _optional_non_negative_int(raw_data.get("input_rows")),
+        "processed_rows": _optional_non_negative_int(raw_data.get("processed_rows")),
+        "input_columns": _optional_non_negative_int(raw_data.get("input_columns")),
+        "selected_features": features,
+        "selected_features_truncated": bool(raw_data.get("selected_features_truncated")),
+        "selected_feature_count": _optional_non_negative_int(raw_data.get("selected_feature_count")) or len(features),
+        "missing_values": _optional_non_negative_int(raw_data.get("missing_values")),
+        "duplicate_rows": _optional_non_negative_int(raw_data.get("duplicate_rows")),
+        "source_row_scope": source_scope,
+        "source_row_count": _optional_non_negative_int(raw_data.get("source_row_count")) or _optional_non_negative_int(raw_data.get("processed_rows")),
+    }
+    estimator = {
+        "display_name": str(raw_estimator.get("display_name") or "Unknown estimator")[:120],
+        "estimator_id": str(raw_estimator.get("estimator_id") or "unknown")[:160],
+        "parameters": raw_estimator.get("parameters") if isinstance(raw_estimator.get("parameters"), dict) else {},
+    }
+    preprocessing = {
+        "method": str(raw_preprocessing.get("method") or "Melyron feature-only preprocessing")[:120],
+        "configuration": config,
+        "representation": str(raw_preprocessing.get("representation") or "unknown")[:40],
+        "output_feature_count": _optional_non_negative_int(raw_preprocessing.get("output_feature_count")),
+        "feature_selection": selection,
+        "dropped_features": dropped,
+    }
+    centers = raw.get("center_summary") if isinstance(raw.get("center_summary"), dict) else {}
+    center_summary = {
+        "available": bool(centers.get("available")),
+        "count": _optional_non_negative_int(centers.get("count")) or 0,
+        "dimensions": _optional_non_negative_int(centers.get("dimensions")) or 0,
+    }
+
+    environment = Environment(
+        autoescape=select_autoescape(["html", "xml"], default_for_string=True),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    environment.filters["number"] = _format_number
+    environment.filters["display"] = _display_value
+    environment.filters["percentage"] = _format_percentage
+    environment.filters["fraction_percent"] = _format_fraction_percent
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    safe_reference = _safe_report_reference(task_id)
+    html = environment.from_string(CLUSTERING_REPORT_TEMPLATE).render(
+        timestamp=timestamp,
+        report_reference=safe_reference,
+        dataset_name=safe_dataset_name,
+        data=report_data,
+        estimator=estimator,
+        clustering=metrics_payload,
+        preprocessing=preprocessing,
+        duration_seconds=raw.get("duration_seconds"),
+        resources=resources,
+        warnings=warnings,
+        limitations=limitations,
+        center_summary=center_summary,
+        metric_labels=metric_labels,
+    )
+
+    return _write_targetless_report(safe_reference, "clustering", html)
+
+
+ANOMALY_REPORT_TEMPLATE = r"""
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Melyron | Anomaly Detection Report</title>
+  <style>
+    :root { --ink:#172033; --muted:#64748b; --line:#e2e8f0; --soft:#f5f8fc; --primary:#2563eb; --dark:#173b73; --accent:#0f766e; --warning:#b45309; }
+    @page { size:A4; margin:18mm 16mm; } * { box-sizing:border-box; }
+    body { font-family:Inter,"Segoe UI",Arial,sans-serif; color:var(--ink); font-size:9.5pt; line-height:1.55; }
+    h1 { color:var(--dark); font-size:27pt; margin:24mm 0 4mm; } h2 { color:var(--dark); font-size:15pt; margin:20px 0 8px; padding-bottom:6px; border-bottom:1px solid var(--line); page-break-after:avoid; }
+    p { margin:5px 0 10px; } .brand { color:var(--dark); font-size:12pt; font-weight:850; letter-spacing:2px; }
+    .kicker { color:var(--accent); font-size:8pt; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; }
+    .muted { color:var(--muted); } .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin:14px 0; }
+    .card { background:var(--soft); border:1px solid var(--line); border-radius:7px; padding:11px 13px; page-break-inside:avoid; }
+    .label { display:block; color:var(--muted); font-size:7.5pt; text-transform:uppercase; letter-spacing:.4px; }
+    .value { display:block; color:var(--dark); font-size:13pt; font-weight:750; overflow-wrap:anywhere; }
+    .callout { border-left:4px solid var(--primary); background:#eff6ff; padding:10px 13px; margin:13px 0; }
+    .warning { border-left-color:var(--warning); background:#fffbeb; }
+    table { width:100%; border-collapse:collapse; margin:9px 0 15px; font-size:8.5pt; }
+    th { text-align:left; color:white; background:var(--dark); padding:7px 8px; }
+    td { border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; overflow-wrap:anywhere; }
+    tr:nth-child(even) { background:#f8fafc; } code { overflow-wrap:anywhere; } ul { padding-left:20px; } li { margin:4px 0; }
+    .footer { margin-top:26px; border-top:1px solid var(--line); padding-top:9px; color:var(--muted); font-size:8pt; }
+  </style>
+</head>
+<body>
+  <div class="brand">MELYRON</div>
+  <p class="kicker">Targetless anomaly detection report · {{ timestamp }}</p>
+  <h1>Anomaly detection results</h1>
+  <p class="muted">Dataset: <strong>{{ dataset_name }}</strong> · run <code>{{ report_reference }}</code></p>
+  <div class="grid">
+    <div class="card"><span class="label">Estimator</span><span class="value">{{ estimator.display_name }}</span><code>{{ estimator.estimator_id }}</code></div>
+    <div class="card"><span class="label">Rows analyzed</span><span class="value">{{ data.processed_rows|number }}</span><span class="muted">{{ data.source_row_scope|replace('_',' ')|title }} scope</span></div>
+    <div class="card"><span class="label">Anomalous observations</span><span class="value">{{ anomaly.anomaly_count|number }} · {{ anomaly.anomaly_percentage|number }}%</span><span class="muted">{{ anomaly.inlier_count|number }} inliers</span></div>
+    <div class="card"><span class="label">Execution duration</span><span class="value">{{ duration_seconds|number }} s</span><span class="muted">{{ preprocessing.output_feature_count|number }} transformed features</span></div>
+  </div>
+  <div class="callout"><strong>Score interpretation.</strong> Higher normalized anomaly scores mean more anomalous. Scores are not probabilities and are not directly comparable across estimator families or score methods. Model labels and the estimator decision threshold remain authoritative for their own fitted operation.</div>
+
+  <h2>Dataset and feature scope</h2>
+  <p>{{ data.input_rows|number }} rows were loaded from {{ data.input_columns|number }} input columns; {{ data.processed_rows|number }} rows were processed. Selected features preserve their configured order: {% if data.selected_features %}<code>{{ data.selected_features|join(', ') }}</code>{% else %}unavailable{% endif %}.</p>
+  <p>Source-row scope: <strong>{{ data.source_row_scope|replace('_',' ')|title }}</strong>.{% if data.source_row_scope == 'loaded_sample' %} The fitted outputs cover the loaded sample only; omitted source rows were not scored.{% endif %} The optional evaluation label, when supplied, was excluded from feature preparation and fitting.</p>
+
+  <h2>Estimator configuration</h2>
+  <p><strong>{{ estimator.display_name }}</strong> · stable ID <code>{{ estimator.estimator_id }}</code>{% if anomaly.novelty is not none %} · LOF novelty={{ anomaly.novelty }}{% endif %}</p>
+  <table><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
+    {% for key, value in estimator.parameters.items() %}<tr><td>{{ key }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+  </tbody></table>
+  <p>New-row operations declared by the saved manifest: {% if new_row_operations %}<code>{{ new_row_operations|join(', ') }}</code>{% else %}none{% endif %}.</p>
+
+  <h2>Labels, scores, and threshold</h2>
+  {% if anomaly.fitted_row_outputs_available %}
+  <p>Model labels: {{ anomaly.inlier_count|number }} inliers (+1), {{ anomaly.anomaly_count|number }} anomalies (-1), or {{ anomaly.anomaly_percentage|number }}% anomalous.</p>
+  <p>Raw score method: <code>{{ anomaly.raw_score_method|display }}</code> · raw direction: <code>{{ anomaly.raw_score_direction|display }}</code> · normalized direction: higher means more anomalous.</p>
+  {% if anomaly.raw_score_summary %}<table><thead><tr><th>Raw score summary</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.raw_score_summary.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+  {% if anomaly.score_quantiles %}<table><thead><tr><th>Normalized anomaly-score quantile</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.score_quantiles.items() %}<tr><td>{{ key }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+  {% else %}<div class="callout warning"><strong>Fitted-row scores are unavailable.</strong> LOF novelty mode fits a reference model without scoring its training rows. Use supported new-row operations for unseen records.</div>{% endif %}
+  <table><thead><tr><th>Threshold detail</th><th>Value</th></tr></thead><tbody>
+    {% for key, value in threshold.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+    {% if not threshold %}<tr><td colspan="2">The fitted estimator did not provide a supported threshold for this score method.</td></tr>{% endif %}
+  </tbody></table>
+  {% if diagnostics %}<h2>Algorithm diagnostics</h2><table><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>{% for key, value in diagnostics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+
+  {% if evaluation %}<h2>Optional external evaluation · in-sample</h2>
+  <div class="callout warning"><strong>This is in-sample evaluation.</strong> The supplied anomaly-label mapping was applied after fitting and scoring. These values are not independent test-set performance.</div>
+  <p>Label column: <code>{{ evaluation.target_column }}</code> · configured value meaning anomaly: <code>{{ evaluation.anomaly_label_value|display }}</code> · evaluated rows: {{ evaluation.evaluated_rows|number }} · excluded missing labels: {{ evaluation.excluded_rows|number }}.</p>
+  {% if evaluation.metrics %}<table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{% for key, value in evaluation.metrics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>{% else %}<p>No external evaluation metrics were available.</p>{% endif %}
+  {% if evaluation.warnings %}<ul>{% for warning in evaluation.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}{% endif %}
+
+  <h2>Preprocessing and resources</h2>
+  <p>Melyron feature-only preprocessing transformed {{ data.selected_feature_count|number }} selected input features to {{ preprocessing.output_feature_count|number }} output features using {{ preprocessing.representation }} representation.</p>
+  <table><thead><tr><th>Setting or resource</th><th>Recorded value</th></tr></thead><tbody>
+    {% for key, value in preprocessing.configuration.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if warnings or limitations %}<h2>Warnings and limitations</h2><ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}{% for item in limitations %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+  <div class="footer">Generated by Melyron from recorded run metadata. Row-level labels and scores remain in the owner-scoped result artifact.</div>
+</body></html>
+"""
+
+
+def generate_anomaly_report(task_id: str, payload: dict[str, Any]) -> tuple[Path | None, Path]:
+    """Render a bounded anomaly report using the shared Melyron report renderer."""
+    raw = payload if isinstance(payload, dict) else {}
+    raw_data = raw.get("dataset") if isinstance(raw.get("dataset"), dict) else {}
+    raw_estimator = raw.get("estimator") if isinstance(raw.get("estimator"), dict) else {}
+    raw_preprocessing = raw.get("preprocessing") if isinstance(raw.get("preprocessing"), dict) else {}
+    raw_anomaly = raw.get("anomaly") if isinstance(raw.get("anomaly"), dict) else {}
+    raw_threshold = raw_anomaly.get("threshold") if isinstance(raw_anomaly.get("threshold"), dict) else {}
+    raw_evaluation = raw_anomaly.get("external_evaluation") if isinstance(raw_anomaly.get("external_evaluation"), dict) else None
+    raw_metrics = raw_evaluation.get("metrics") if raw_evaluation and isinstance(raw_evaluation.get("metrics"), dict) else {}
+    metrics = {
+        str(key)[:80]: _safe_detail_value(value)
+        for key, value in list(raw_metrics.items())[:20]
+        if isinstance(key, str)
+    }
+    evaluation = None
+    if raw_evaluation and raw_evaluation.get("status") == "completed":
+        evaluation = {
+            "target_column": _optional_text(raw_anomaly.get("evaluation_target_column")),
+            "anomaly_label_value": _safe_detail_value(raw_anomaly.get("evaluation_anomaly_label_value")),
+            "evaluated_rows": _optional_non_negative_int(raw_evaluation.get("evaluated_rows")),
+            "excluded_rows": _optional_non_negative_int(raw_evaluation.get("excluded_rows")),
+            "metrics": metrics,
+            "warnings": _normalize_text_list(raw_evaluation.get("warnings"), limit=10),
+        }
+    raw_parameters = raw_estimator.get("parameters") if isinstance(raw_estimator.get("parameters"), dict) else {}
+    parameters = {str(key)[:80]: _safe_detail_value(value) for key, value in list(raw_parameters.items())[:30] if isinstance(key, str)}
+    features = raw_data.get("selected_features")
+    features = [str(item)[:200] for item in features if item is not None][:100] if isinstance(features, list) else []
+    source_scope = raw_data.get("source_row_scope")
+    if source_scope not in {"full_source", "loaded_sample", "provided_frame"}:
+        source_scope = "provided_frame"
+    raw_preprocess_config = raw_preprocessing.get("configuration")
+    preprocessing_config = {str(key)[:80]: _safe_detail_value(value) for key, value in list(raw_preprocess_config.items())[:50] if isinstance(key, str)} if isinstance(raw_preprocess_config, dict) else {}
+    raw_resources = raw.get("resources") if isinstance(raw.get("resources"), dict) else {}
+    resources = {
+        str(key)[:100]: value for key, value in list(raw_resources.items())[:40]
+        if isinstance(value, (int, float)) and math.isfinite(float(value))
+    }
+    raw_quantiles = raw_anomaly.get("score_quantiles")
+    quantiles = {
+        str(key)[:40]: float(value) for key, value in list(raw_quantiles.items())[:20]
+        if isinstance(key, str) and isinstance(value, (int, float)) and math.isfinite(float(value))
+    } if isinstance(raw_quantiles, dict) else {}
+    raw_score_summary = raw_anomaly.get("raw_score_summary")
+    score_summary = {
+        str(key)[:40]: float(value) for key, value in list(raw_score_summary.items())[:10]
+        if isinstance(key, str) and isinstance(value, (int, float)) and math.isfinite(float(value))
+    } if isinstance(raw_score_summary, dict) else {}
+    raw_diagnostics = raw_anomaly.get("diagnostics")
+    diagnostics = {str(key)[:80]: _safe_detail_value(value) for key, value in list(raw_diagnostics.items())[:30] if isinstance(key, str)} if isinstance(raw_diagnostics, dict) else {}
+    try:
+        anomaly_percentage = float(raw_anomaly.get("anomaly_percentage"))
+        if not math.isfinite(anomaly_percentage):
+            anomaly_percentage = None
+    except (TypeError, ValueError):
+        anomaly_percentage = None
+    anomaly = {
+        "anomaly_count": _optional_non_negative_int(raw_anomaly.get("detected_anomaly_count")),
+        "inlier_count": _optional_non_negative_int(raw_anomaly.get("inlier_count")),
+        "anomaly_percentage": anomaly_percentage,
+        "raw_score_method": _optional_text(raw_anomaly.get("raw_score_method")),
+        "raw_score_direction": _optional_text(raw_anomaly.get("raw_score_direction")),
+        "fitted_row_outputs_available": bool(raw_anomaly.get("fitted_row_outputs_available")),
+        "raw_score_summary": score_summary,
+        "score_quantiles": quantiles,
+        "threshold": {str(key)[:80]: _safe_detail_value(value) for key, value in list(raw_threshold.items())[:30] if isinstance(key, str)},
+        "novelty": raw_anomaly.get("novelty") if type(raw_anomaly.get("novelty")) is bool else None,
+        "diagnostics": diagnostics,
+        "external_evaluation": raw_evaluation,
+        "evaluation_target_column": _optional_text(raw_anomaly.get("evaluation_target_column")),
+        "evaluation_anomaly_label_value": _safe_detail_value(raw_anomaly.get("evaluation_anomaly_label_value")),
+    }
+    raw_ops = raw.get("new_row_operations")
+    new_row_operations = [str(value)[:80] for value in raw_ops[:10] if isinstance(value, str)] if isinstance(raw_ops, list) else []
+    preprocessing = {
+        "method": str(raw_preprocessing.get("method") or "Melyron IntelligentPreprocessor")[:120],
+        "configuration": preprocessing_config,
+        "representation": str(raw_preprocessing.get("representation") or "unknown")[:40],
+        "output_feature_count": _optional_non_negative_int(raw_preprocessing.get("output_feature_count")),
+    }
+    dataset = {
+        "input_rows": _optional_non_negative_int(raw_data.get("input_rows")),
+        "processed_rows": _optional_non_negative_int(raw_data.get("processed_rows")),
+        "input_columns": _optional_non_negative_int(raw_data.get("input_columns")),
+        "selected_features": features,
+        "selected_feature_count": _optional_non_negative_int(raw_data.get("selected_feature_count")) or len(features),
+        "source_row_scope": source_scope,
+    }
+    estimator = {
+        "display_name": str(raw_estimator.get("display_name") or "Unknown estimator")[:120],
+        "estimator_id": str(raw_estimator.get("estimator_id") or "unknown")[:160],
+        "parameters": parameters,
+    }
+    environment = Environment(autoescape=select_autoescape(["html", "xml"], default_for_string=True), trim_blocks=True, lstrip_blocks=True)
+    environment.filters["number"] = _format_number
+    environment.filters["display"] = _display_value
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    safe_reference = _safe_report_reference(task_id)
+    html = environment.from_string(ANOMALY_REPORT_TEMPLATE).render(
+        timestamp=timestamp,
+        report_reference=safe_reference,
+        dataset_name=str(raw.get("dataset_name") or "Dataset").replace("\\", "/").split("/")[-1][:200],
+        data=dataset,
+        estimator=estimator,
+        preprocessing=preprocessing,
+        anomaly=anomaly,
+        threshold=anomaly["threshold"],
+        evaluation=evaluation,
+        diagnostics=diagnostics,
+        new_row_operations=new_row_operations,
+        duration_seconds=raw.get("duration_seconds"),
+        resources=resources,
+        warnings=_normalize_text_list(raw.get("warnings"), limit=20),
+        limitations=_normalize_text_list(raw.get("limitations"), limit=20),
+    )
+    return _write_targetless_report(safe_reference, "anomaly", html)
+
+
+DIMENSIONALITY_REDUCTION_REPORT_TEMPLATE = r"""
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<title>Melyron | Dimensionality Reduction Report</title>
+<style>
+@page { size:A4; margin:18mm 16mm; }
+body { font: 10pt/1.5 "Segoe UI",Arial,sans-serif; color:#172033; }
+h1,h2 { color:#173b73; } h1 { font-size:25pt; } h2 { font-size:15pt; border-bottom:1px solid #dbe3ef; }
+table { border-collapse:collapse; width:100%; margin:8px 0; } th,td { text-align:left; padding:6px; border-bottom:1px solid #dbe3ef; overflow-wrap:anywhere; }
+th { background:#eaf1fb; } .note { background:#f3f7fc; padding:10px; } figure { margin:12px 0; break-inside:avoid; }
+svg { max-width:100%; } code { overflow-wrap:anywhere; }
+</style></head><body>
+<strong>MELYRON</strong><p>Dimensionality reduction report · {{ timestamp }}</p>
+<h1>Dimensionality reduction results</h1>
+<p>Dataset {{ dataset_name }} · run <code>{{ run_id }}</code> · {{ status }}</p>
+<h2>Execution overview</h2>
+<table><tbody>
+<tr><th>Estimator</th><td>{{ estimator.display_name }} · {{ estimator.estimator_id }}</td></tr>
+<tr><th>Fitted rows</th><td>{{ overview.fitted_rows|number }}</td></tr>
+<tr><th>Raw selected features</th><td>{{ overview.raw_features|number }}</td></tr>
+<tr><th>Prepared features</th><td>{{ overview.prepared_features|number }}</td></tr>
+<tr><th>Output components</th><td>{{ overview.components|number }}</td></tr>
+<tr><th>Input / output shapes</th><td>{{ overview.input_shape|display }} / {{ overview.output_shape|display }}</td></tr>
+<tr><th>Duration</th><td>{{ duration|number }} s</td></tr>
+</tbody></table>
+<h2>Estimator configuration</h2>
+<table><tbody>{% for key, value in estimator.parameters.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
+<h2>Preprocessing and input</h2>
+<p>Selected input order: <code>{{ input_features|join(', ') }}</code>{% if input_truncated %} (truncated){% endif %}.</p>
+{% if input_schema %}<table><thead><tr><th>Input feature</th><th>Type</th></tr></thead><tbody>
+{% for name, dtype in input_schema.items() %}<tr><td>{{ name }}</td><td>{{ dtype }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}
+<p>Prepared feature schema: <code>{{ prepared_features|join(', ') }}</code>{% if prepared_truncated %} (truncated){% endif %}.</p>
+<p>Source-row scope {{ overview.source_row_scope }}. Explicit non-negative scaling for NMF {{ nonnegative }}.</p>
+<table><tbody>{% for key, value in preprocessing.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
+<h2>Estimator diagnostics</h2>
+{% if diagnostic.centered is defined %}
+<p>{% if diagnostic.centered %}PCA centers the prepared input.{% else %}Truncated SVD does not center the input like PCA.{% endif %}
+Explained variance ratio total {{ diagnostic.ratio_total|display }}. The table and chart show up to 100 components.</p>
+{% if diagnostic.explained_variance_ratio %}
+<figure><svg viewBox="0 0 540 150" role="img" aria-label="Explained variance ratios">
+<path d="M 35 10 V 125 H 530" fill="none" stroke="#64748b"/>
+{% for ratio in diagnostic.explained_variance_ratio %}<rect x="{{ 36 + loop.index0 * (490 / diagnostic.explained_variance_ratio|length) }}" y="{{ 125 - 110 * ratio }}" width="{{ 0.8 * 490 / diagnostic.explained_variance_ratio|length }}" height="{{ 110 * ratio }}" fill="#2563eb"/>{% endfor %}
+</svg><figcaption>Explained variance ratio by component</figcaption></figure>
+<table><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>
+{% for ratio in diagnostic.explained_variance_ratio %}<tr><td>{{ loop.index }}</td><td>{{ ratio|number }}</td><td>{{ diagnostic.cumulative_explained_variance[loop.index0]|number }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}
+{% elif diagnostic.kernel_eigenvalues is defined %}
+<p>Kernel eigenvalues describe the centered kernel representation. Standard PCA explained variance is unavailable.</p>
+<table><tbody>{% for value in diagnostic.kernel_eigenvalues %}<tr><th>Eigenvalue {{ loop.index }}</th><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>
+{% elif diagnostic.reconstruction_error is defined %}
+<p>NMF reconstruction error {{ diagnostic.reconstruction_error|display }}. NMF requires non-negative input. Its factors do not have PCA explained variance.</p>
+{% elif diagnostic.converged is defined %}
+<p>FastICA convergence {{ diagnostic.converged|display }} · iterations {{ diagnostic.n_iter|display }}.
+Component matrix shape {{ diagnostic.components_shape|display }} · mixing matrix shape {{ diagnostic.mixing_shape|display }}.
+ICA component signs and order can change between fits.</p>
+{% else %}<p>No estimator diagnostics were recorded.</p>{% endif %}
+{% if component_preview %}
+<h2>{{ component_preview.label }}</h2>
+<p>Showing up to five components and ten prepared features of a {{ component_preview.shape|display }} matrix.</p>
+<table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th>{{ name }}</th>{% endfor %}</tr></thead><tbody>
+{% for row in component_preview["values"] %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td>{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
+</tbody></table>
+{% if component_preview.mixing_values %}
+<p>ICA mixing coefficients map component values to prepared features.</p>
+<table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th>{{ name }}</th>{% endfor %}</tr></thead><tbody>
+{% for row in component_preview.mixing_values %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td>{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% endif %}
+{% if plot %}
+<h2>Fitted component projection</h2>
+<figure><svg viewBox="0 0 550 270" role="img" aria-label="Bounded fitted component sample">
+<path d="M 48 18 V 228 H 528" fill="none" stroke="#64748b"/>
+{% for point in plot.points %}<circle cx="{{ point[0] }}" cy="{{ point[1] }}" r="2.5" fill="#2563eb" opacity=".65"/>{% endfor %}
+<text x="288" y="254" text-anchor="middle">{{ plot.x_label }}</text>
+<text x="13" y="123" text-anchor="middle" transform="rotate(-90 13 123)">{{ plot.y_label or 'Distribution' }}</text>
+</svg><figcaption>{{ plot.sample_count }} of {{ plot.row_count }} fitted rows, evenly spaced in fitted order.</figcaption></figure>
+{% endif %}
+<h2>Resources and warnings</h2>
+<table><tbody>{% for key, value in resources.items() %}<tr><th>{{ key }}</th><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>
+{% if warnings %}<ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+<h2>Interpretation and limitations</h2>
+<p>Components are transformed representations of prepared features. Reducing dimensions can lose information.
+Inverse transformation, when supported, reconstructs prepared-feature-space values and need not recover raw dataset values.
+Kernel PCA eigenvalues, NMF factors and ICA components have different meanings from PCA explained variance.
+ICA component signs and order do not establish stable feature rankings.</p>
+</body></html>
+"""
+
+
+def generate_dimensionality_reduction_report(task_id: str, payload: dict[str, Any]) -> tuple[Path | None, Path]:
+    """Render a DR report through the shared HTML and PDF report service."""
+    environment = Environment(autoescape=select_autoescape(["html", "xml"], default_for_string=True), trim_blocks=True, lstrip_blocks=True)
+    environment.filters["number"] = _format_number
+    environment.filters["display"] = _display_value
+    reference = _safe_report_reference(task_id)
+    overview = {key: None for key in (
+        "fitted_rows", "raw_features", "prepared_features", "components",
+        "input_shape", "output_shape", "source_row_scope",
+    )}
+    overview.update(payload.get("overview", {}))
+    html = environment.from_string(DIMENSIONALITY_REDUCTION_REPORT_TEMPLATE).render(
+        timestamp=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+        dataset_name=str(payload.get("dataset_name") or "Dataset").replace("\\", "/").split("/")[-1][:200],
+        run_id=reference, status=payload.get("status", "succeeded"),
+        overview=overview, estimator=payload.get("estimator", {}),
+        input_features=payload.get("input_features", [])[:100], input_truncated=payload.get("input_truncated", False),
+        input_schema=dict(list(payload.get("input_schema", {}).items())[:100]),
+        prepared_features=payload.get("prepared_features", [])[:100], prepared_truncated=payload.get("prepared_truncated", False),
+        preprocessing=dict(list(payload.get("preprocessing", {}).items())[:40]),
+        nonnegative=payload.get("nonnegative", False), diagnostic=payload.get("diagnostic", {}),
+        component_preview=payload.get("component_preview"),
+        plot=payload.get("plot"), duration=payload.get("duration_seconds"),
+        resources=dict(list(payload.get("resources", {}).items())[:40]),
+        warnings=_normalize_text_list(payload.get("warnings"), limit=20),
+    )
+    return _write_targetless_report(reference, "dimensionality_reduction", html)
+
+
+def _write_targetless_report(reference: str, kind: str, html: str) -> tuple[Path | None, Path]:
+    """Publish a targetless report using the existing HTML/PDF rendering lifecycle."""
+    report_dir = Path(settings.REPORT_DIR)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    html_path = report_dir / f"{reference}.{kind}.html"
+    pdf_path = report_dir / f"{reference}.{kind}.pdf"
+    temporary_html = report_dir / f".{reference}.{uuid.uuid4().hex}.tmp.html"
+    temporary_pdf = report_dir / f".{reference}.{uuid.uuid4().hex}.tmp.pdf"
+    try:
+        temporary_html.write_text(html, encoding="utf-8")
+        os.replace(temporary_html, html_path)
+    finally:
+        temporary_html.unlink(missing_ok=True)
+    rendered_pdf = None
+    try:
+        _render_pdf_in_worker(html, temporary_pdf)
+        if not temporary_pdf.is_file() or temporary_pdf.stat().st_size < 5:
+            raise RuntimeError("PDF renderer produced no valid output.")
+        with temporary_pdf.open("rb") as pdf_file:
+            if pdf_file.read(5) != b"%PDF-":
+                raise RuntimeError("PDF renderer produced an invalid PDF signature.")
+        os.replace(temporary_pdf, pdf_path)
+        rendered_pdf = pdf_path
+    except Exception:
+        logger.warning("PDF rendering failed for %s report %s; HTML remains available", kind, reference, exc_info=True)
+        temporary_pdf.unlink(missing_ok=True)
+        if pdf_path.is_file():
+            rendered_pdf = pdf_path
+    return rendered_pdf, html_path
 
 
 async def _render_pdf_async(html: str, output_path: Path) -> None:
