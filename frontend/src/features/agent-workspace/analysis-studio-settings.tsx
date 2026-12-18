@@ -1,16 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, Database, Gauge, Layers3, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { CheckboxField, SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
-import type { ExecutionPlanResponse, SessionDetails } from "@/types/api";
+import type { ExecutionPlanResponse, ModelCatalogEntry, SessionDetails, TargetlessExecutionOptions, TargetlessCompositionOptions } from "@/types/api";
+import { getModelCatalog } from "./model-catalog-api";
+import { availableModelOptions } from "./model-catalog-state";
+import { buildClusteringExecutionOptions } from "./analysis-studio-clustering-state";
+import { buildAnomalyExecutionOptions, parameterMaximum, type AnomalyLabelValueType } from "./analysis-studio-anomaly-state";
+import { buildDimensionalityReductionExecutionOptions } from "./analysis-studio-dimensionality-reduction-state";
+import { buildCompositionOptions } from "./analysis-studio-composition-state";
 import {
   analysisTaskLabel,
   analysisTargetLabel,
   preprocessingSummaryLabel,
+  preprocessingConfigFromDraft,
   type AnalysisTaskType,
   type FeatureSelectionDraft,
   type PreprocessingDraft,
@@ -20,6 +27,7 @@ import type { ModelSelection } from "@/types/api";
 
 interface AnalysisStudioSettingsProps {
   session: SessionDetails | null;
+  accessToken: string | null;
   columns: string[];
   targetColumn: string;
   taskType: AnalysisTaskType;
@@ -43,12 +51,30 @@ interface AnalysisStudioSettingsProps {
   onApprovePlan: () => void;
   onStart: () => void;
   onStartStandard: () => void;
+  onStartTargetless: (configuration: TargetlessExecutionOptions | TargetlessCompositionOptions) => void;
 }
 
-const modelCandidates = {
-  classification: ["LogisticRegression", "DecisionTree", "RandomForest", "HistGradientBoosting", "GradientBoosting"],
-  regression: ["LinearRegression", "Ridge", "DecisionTree", "RandomForest", "HistGradientBoosting", "GradientBoosting"],
-};
+type Workflow = "supervised" | "clustering" | "anomaly_detection" | "dimensionality_reduction" | "composition";
+
+function CatalogStageFields({ model, values, disabled, onChange }: {
+  model: ModelCatalogEntry; values: Record<string, string>; disabled: boolean; onChange: (name: string, value: string) => void;
+}) {
+  return <fieldset className="analysis-studio-fields"><legend>Catalog parameters</legend>
+    {model.parameter_schemas.map((parameter) => {
+      const value = values[parameter.name] ?? "";
+      const label = parameter.name.replaceAll("_", " ");
+      if (parameter.allowed_values.length || parameter.value_type === "boolean") {
+        const choices = parameter.allowed_values.length ? parameter.allowed_values.map(String) : ["true", "false"];
+        return <SelectField key={parameter.name} label={label} value={value} disabled={disabled}
+          options={[...(parameter.allow_none ? [{ label: "Automatic", value: "" }] : []), ...choices.map((item) => ({ label: item, value: item }))]}
+          onChange={(event) => onChange(parameter.name, event.currentTarget.value)} />;
+      }
+      return <TextInput key={parameter.name} label={label} type={parameter.value_type === "integer" || parameter.value_type === "number" ? "number" : "text"}
+        min={parameter.minimum ?? undefined} max={parameter.maximum ?? undefined} step={parameter.value_type === "integer" ? 1 : "any"}
+        value={value} disabled={disabled} onChange={(event) => onChange(parameter.name, event.currentTarget.value)} />;
+    })}
+  </fieldset>;
+}
 
 function Section({ title, description, icon, children, open = false }: { title: string; description: string; icon: ReactNode; children: ReactNode; open?: boolean }) {
   return (
@@ -65,6 +91,7 @@ function Section({ title, description, icon, children, open = false }: { title: 
 
 export function AnalysisStudioSettings({
   session,
+  accessToken,
   columns,
   targetColumn,
   taskType,
@@ -88,10 +115,206 @@ export function AnalysisStudioSettings({
   onApprovePlan,
   onStart,
   onStartStandard,
+  onStartTargetless,
 }: AnalysisStudioSettingsProps) {
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogEntry[]>([]);
+  const [modelCatalogLoading, setModelCatalogLoading] = useState(true);
+  const [modelCatalogError, setModelCatalogError] = useState(false);
+  const [modelCatalogReload, setModelCatalogReload] = useState(0);
+  const [operation, setOperation] = useState<Workflow>("supervised");
+  const [compositionFeatures, setCompositionFeatures] = useState<Record<string, string[]>>({});
+  const [compositionMetricRows, setCompositionMetricRows] = useState("2000");
+  const [clusterModelId, setClusterModelId] = useState("");
+  const [clusterParameters, setClusterParameters] = useState<Record<string, Record<string, string>>>({});
+  const [clusterFeatures, setClusterFeatures] = useState<string[]>([]);
+  const [evaluationLabel, setEvaluationLabel] = useState("");
+  const [anomalyModelId, setAnomalyModelId] = useState("");
+  const [anomalyParameters, setAnomalyParameters] = useState<Record<string, Record<string, string>>>({});
+  const [anomalyFeaturesBySession, setAnomalyFeaturesBySession] = useState<Record<string, string[]>>({});
+  const [anomalyEvaluationLabel, setAnomalyEvaluationLabel] = useState("");
+  const [anomalyValueType, setAnomalyValueType] = useState<AnomalyLabelValueType>("string");
+  const [anomalyValue, setAnomalyValue] = useState("");
+  const [reductionModelId, setReductionModelId] = useState("");
+  const [reductionParameters, setReductionParameters] = useState<Record<string, Record<string, string>>>({});
+  const [reductionFeaturesBySession, setReductionFeaturesBySession] = useState<Record<string, string[]>>({});
+  const [nmfNonnegativeTransform, setNmfNonnegativeTransform] = useState<"" | "minmax">("");
+  useEffect(() => {
+    const controller = new AbortController();
+    setModelCatalogLoading(true);
+    setModelCatalogError(false);
+    if (!accessToken) {
+      setModelCatalog([]);
+      setModelCatalogLoading(false);
+      return () => controller.abort();
+    }
+    getModelCatalog(accessToken, controller.signal)
+      .then(setModelCatalog)
+      .catch(() => {
+        if (!controller.signal.aborted) setModelCatalogError(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setModelCatalogLoading(false);
+      });
+    return () => controller.abort();
+  }, [accessToken, modelCatalogReload]);
+
   const selectedTask = taskType || (session?.task_type === "classification" || session?.task_type === "regression" ? session.task_type : "");
-  const candidates = selectedTask ? modelCandidates[selectedTask] : [...new Set([...modelCandidates.classification, ...modelCandidates.regression])];
+  const candidates = availableModelOptions(modelCatalog, selectedTask);
+  const clusteringModels = modelCatalog.filter((entry) => entry.task_type === "clustering");
+  const anomalyModels = modelCatalog.filter((entry) => entry.task_type === "anomaly_detection");
+  const reductionModels = modelCatalog.filter((entry) => entry.task_type === "dimensionality_reduction");
+  const reductionFeatures = session
+    ? (reductionFeaturesBySession[session.id] ?? columns).filter((column) => columns.includes(column))
+    : [];
+  const anomalyFeatures = session
+    ? anomalyFeaturesBySession[session.id] ?? columns.filter((column) => column !== anomalyEvaluationLabel)
+    : [];
+  const selectedClusterModel = clusteringModels.find((entry) => entry.id === clusterModelId) ?? clusteringModels[0];
+  const selectedClusterParameters = selectedClusterModel
+    ? clusterParameters[selectedClusterModel.id] ?? Object.fromEntries(
+      selectedClusterModel.parameter_schemas.map((parameter) => [
+        parameter.name,
+        selectedClusterModel.default_parameters[parameter.name] == null
+          ? ""
+          : String(selectedClusterModel.default_parameters[parameter.name]),
+      ]),
+    )
+    : {};
+  const clusterParameterError = selectedClusterModel?.parameter_schemas.some((parameter) => {
+    const value = selectedClusterParameters[parameter.name] ?? "";
+    if (!value) return !parameter.allow_none;
+    if (parameter.value_type === "integer" || parameter.value_type === "number") {
+      const parsed = Number(value);
+      return !Number.isFinite(parsed)
+        || (parameter.value_type === "integer" && !Number.isInteger(parsed))
+        || (parameter.minimum != null && parsed < parameter.minimum)
+        || (parameter.maximum != null && parsed > parameter.maximum);
+    }
+    return parameter.allowed_values.length > 0 && !parameter.allowed_values.some((allowed) => String(allowed) === value);
+  }) ?? false;
+  const selectedAnomalyModel = anomalyModels.find((entry) => entry.id === anomalyModelId) ?? anomalyModels[0];
+  const selectedAnomalyParameters = selectedAnomalyModel
+    ? anomalyParameters[selectedAnomalyModel.id] ?? Object.fromEntries(
+      selectedAnomalyModel.parameter_schemas.map((parameter) => [
+        parameter.name,
+        selectedAnomalyModel.default_parameters[parameter.name] == null ? "" : String(selectedAnomalyModel.default_parameters[parameter.name]),
+      ]),
+    )
+    : {};
+  const anomalyRequest = buildAnomalyExecutionOptions(
+    selectedAnomalyModel ?? null,
+    anomalyFeatures,
+    anomalyEvaluationLabel,
+    { type: anomalyValueType, value: anomalyValue },
+    selectedAnomalyParameters,
+  );
+  const anomalyModeValue = selectedAnomalyModel?.capability_mode_parameter
+    ? selectedAnomalyParameters[selectedAnomalyModel.capability_mode_parameter] ?? "false"
+    : "";
+  const anomalyModeCapabilities = selectedAnomalyModel?.capability_mode_parameter
+    ? selectedAnomalyModel.mode_capabilities?.[anomalyModeValue]
+    : undefined;
+  const anomalyFittedOperations = anomalyModeCapabilities?.fitted_dataset_outputs ?? selectedAnomalyModel?.fitted_dataset_outputs ?? [];
+  const anomalyNewRowOperations = anomalyModeCapabilities?.new_row_operations ?? selectedAnomalyModel?.new_row_operations ?? [];
+  const anomalyParameterError = Boolean(selectedAnomalyModel && anomalyFeatures.length && !anomalyRequest);
+  const selectedReductionModel = reductionModels.find((entry) => entry.id === reductionModelId) ?? reductionModels[0];
+  const selectedReductionParameters = selectedReductionModel
+    ? reductionParameters[selectedReductionModel.id] ?? Object.fromEntries(
+      selectedReductionModel.parameter_schemas.map((parameter) => [
+        parameter.name,
+        selectedReductionModel.default_parameters[parameter.name] == null ? "" : String(selectedReductionModel.default_parameters[parameter.name]),
+      ]),
+    )
+    : {};
+  const reductionRequest = buildDimensionalityReductionExecutionOptions(
+    selectedReductionModel ?? null,
+    reductionFeatures,
+    selectedReductionParameters,
+    selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
+  );
+  const reductionParameterError = Boolean(selectedReductionModel && reductionFeatures.length && !reductionRequest);
+  const sharedFeatures = session ? (compositionFeatures[session.id] ?? columns).filter((column) => columns.includes(column)) : [];
+  const compositionRequest = buildCompositionOptions(session?.id ?? "", sharedFeatures, selectedReductionModel ?? null,
+    selectedReductionParameters, selectedClusterModel ?? null, selectedClusterParameters,
+    selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
+    preprocessingConfigFromDraft(preprocessing), Number(compositionMetricRows));
+  const compositionDRValid = Boolean(buildDimensionalityReductionExecutionOptions(selectedReductionModel ?? null,
+    sharedFeatures, selectedReductionParameters, selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : ""));
+  const compositionClusterValid = Boolean(buildClusteringExecutionOptions(selectedClusterModel ?? null, sharedFeatures, "", selectedClusterParameters));
   const methodLabel = featureSelection.method.replaceAll("_", " ");
+
+  useEffect(() => {
+    if (!clusterModelId && clusteringModels.length) setClusterModelId(clusteringModels[0].id);
+  }, [clusterModelId, clusteringModels]);
+
+  useEffect(() => {
+    setClusterFeatures((current) => {
+      const kept = current.filter((column) => columns.includes(column));
+      if (!columns.length || kept.length === current.length) return current;
+      return kept.length ? kept : columns.filter((column) => column !== evaluationLabel);
+    });
+  }, [columns, evaluationLabel, session?.id]);
+
+  function updateAnomalyFeatures(update: string[] | ((current: string[]) => string[])) {
+    if (!session) return;
+    setAnomalyFeaturesBySession((currentBySession) => {
+      const current = currentBySession[session.id] ?? columns.filter((column) => column !== anomalyEvaluationLabel);
+      const next = typeof update === "function" ? update(current) : update;
+      return { ...currentBySession, [session.id]: next.filter((column) => columns.includes(column) && column !== anomalyEvaluationLabel) };
+    });
+  }
+
+  function updateReductionFeatures(update: string[] | ((current: string[]) => string[])) {
+    if (!session) return;
+    setReductionFeaturesBySession((currentBySession) => {
+      const current = currentBySession[session.id] ?? columns;
+      const next = typeof update === "function" ? update(current) : update;
+      return { ...currentBySession, [session.id]: next.filter((column) => columns.includes(column)) };
+    });
+  }
+
+  function updateClusterParameter(name: string, value: string) {
+    if (!selectedClusterModel) return;
+    setClusterParameters((current) => ({
+      ...current,
+      [selectedClusterModel.id]: { ...selectedClusterParameters, [name]: value },
+    }));
+  }
+
+  function updateAnomalyParameter(name: string, value: string) {
+    if (!selectedAnomalyModel) return;
+    setAnomalyParameters((current) => ({
+      ...current,
+      [selectedAnomalyModel.id]: { ...selectedAnomalyParameters, [name]: value },
+    }));
+  }
+
+  function updateReductionParameter(name: string, value: string) {
+    if (!selectedReductionModel) return;
+    setReductionParameters((current) => ({
+      ...current,
+      [selectedReductionModel.id]: { ...selectedReductionParameters, [name]: value },
+    }));
+  }
+
+  function submitClustering() {
+    if (!selectedClusterModel || !clusterFeatures.length || clusterParameterError) return;
+    const request = buildClusteringExecutionOptions(
+      selectedClusterModel,
+      clusterFeatures,
+      evaluationLabel,
+      selectedClusterParameters,
+    );
+    if (request) onStartTargetless(request);
+  }
+
+  function submitAnomalyDetection() {
+    if (anomalyRequest) onStartTargetless(anomalyRequest);
+  }
+
+  function submitDimensionalityReduction() {
+    if (reductionRequest) onStartTargetless(reductionRequest);
+  }
 
   return (
     <Card className="analysis-studio-settings">
@@ -102,6 +325,207 @@ export function AnalysisStudioSettings({
           <p>Choose the dataset and prediction task. Optional settings below let you refine data preparation, model selection, and evaluation.</p>
         </div>
       </div>
+
+      <SelectField
+        label="Workflow"
+        hint="Choose the operation explicitly. An empty target never switches to an unsupervised workflow automatically."
+        value={operation}
+        disabled={!session || isSubmitting}
+        options={[{ label: "Supervised learning", value: "supervised" }, { label: "Unsupervised learning · Clustering", value: "clustering" }, { label: "Unsupervised learning · Anomaly Detection", value: "anomaly_detection" }, { label: "Unsupervised learning · Dimensionality Reduction", value: "dimensionality_reduction" }, { label: "Composite · DR + Clustering", value: "composition" }]}
+        onChange={(event) => setOperation(event.currentTarget.value as Workflow)}
+      />
+
+      {operation === "composition" ? (
+        <div className="analysis-studio-clustering">
+          <p className="analysis-studio-note">Dataset → Preprocessing → Dimensionality Reduction → Clustering</p>
+          <Section title="Shared dataset and preprocessing" description="Both stages use the selected rows and one fitted preprocessing pipeline." icon={<Database size={15} aria-hidden="true" />} open>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset"} · source rows follow the existing server loading limits.</p>
+            <Button type="button" variant="outline" disabled={!session || isSubmitting} onClick={() => session && setCompositionFeatures((current) => ({ ...current, [session.id]: [...columns] }))}>Select all features</Button>
+            <fieldset className="analysis-studio-model-options"><legend>Shared features · {sharedFeatures.length} selected</legend>
+              {columns.map((column) => <CheckboxField key={column} label={column} checked={sharedFeatures.includes(column)} disabled={!session || isSubmitting}
+                onChange={(event) => { if (!session) return; const checked = event.currentTarget.checked; setCompositionFeatures((current) => {
+                  const previous = current[session.id] ?? columns;
+                  return { ...current, [session.id]: checked ? [...previous, column] : previous.filter((item) => item !== column) };
+                }); }} />)}
+            </fieldset>
+            <SelectField label="Numeric scaling" value={preprocessing.scaling} disabled={isSubmitting}
+              options={[{ label: "Automatic", value: "automatic" }, { label: "Standard", value: "standard" }, { label: "None", value: "none" }]}
+              onChange={(event) => onPreprocessingChange({ scaling: event.currentTarget.value as PreprocessingDraft["scaling"] })} />
+            <SelectField label="Numeric imputation" value={preprocessing.numericImputation} disabled={isSubmitting}
+              options={["automatic", "median", "mean", "most_frequent", "constant"].map((value) => ({ label: value, value }))}
+              onChange={(event) => onPreprocessingChange({ numericImputation: event.currentTarget.value as PreprocessingDraft["numericImputation"] })} />
+            {preprocessing.numericImputation === "constant" && <TextInput label="Numeric fill value" type="number" step="any" value={preprocessing.numericFillValue} onChange={(event) => onPreprocessingChange({ numericFillValue: event.currentTarget.value })} />}
+            <SelectField label="Categorical imputation" value={preprocessing.categoricalImputation} disabled={isSubmitting}
+              options={["automatic", "most_frequent", "constant"].map((value) => ({ label: value, value }))}
+              onChange={(event) => onPreprocessingChange({ categoricalImputation: event.currentTarget.value as PreprocessingDraft["categoricalImputation"] })} />
+            {preprocessing.categoricalImputation === "constant" && <TextInput label="Categorical fill value" value={preprocessing.categoricalFillValue} onChange={(event) => onPreprocessingChange({ categoricalFillValue: event.currentTarget.value })} />}
+            <Toggle label="Numeric missing indicators" checked={preprocessing.numericMissingIndicator} onCheckedChange={(value) => onPreprocessingChange({ numericMissingIndicator: value })} disabled={isSubmitting} />
+            <Toggle label="Categorical missing indicators" checked={preprocessing.categoricalMissingIndicator} onCheckedChange={(value) => onPreprocessingChange({ categoricalMissingIndicator: value })} disabled={isSubmitting} />
+            <SelectField label="Unknown categories" value={preprocessing.categoricalUnknownHandling} disabled={isSubmitting}
+              options={["automatic", "infrequent_if_exist", "ignore"].map((value) => ({ label: value, value }))}
+              onChange={(event) => onPreprocessingChange({ categoricalUnknownHandling: event.currentTarget.value as PreprocessingDraft["categoricalUnknownHandling"] })} />
+            <TextInput label="Rare category threshold" type="number" min={0.0001} max={1} step="any" value={preprocessing.rareThreshold} onChange={(event) => onPreprocessingChange({ rareThreshold: event.currentTarget.value })} />
+            <TextInput label="Maximum categories" type="number" min={2} max={500} value={preprocessing.maxCategories} onChange={(event) => onPreprocessingChange({ maxCategories: event.currentTarget.value })} />
+            <p className="analysis-studio-note">{preprocessingSummaryLabel(preprocessing)}</p>
+            {preprocessingError && <p role="alert" className="analysis-studio-inline-error">{preprocessingError}</p>}
+          </Section>
+          <Section title="1 · Dimensionality Reduction" description="Choose the fitted component projection." icon={<Layers3 size={15} aria-hidden="true" />} open>
+            {selectedReductionModel && <><SelectField label="DR algorithm" value={selectedReductionModel.id} disabled={isSubmitting}
+              options={reductionModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setReductionModelId(event.currentTarget.value)} />
+              <CatalogStageFields model={selectedReductionModel} values={selectedReductionParameters} disabled={isSubmitting} onChange={updateReductionParameter} />
+              {selectedReductionModel.id === "dimensionality_reduction.nmf" && <SelectField label="NMF nonnegative preprocessing" value={nmfNonnegativeTransform} disabled={isSubmitting}
+                options={[{ label: "Choose explicitly", value: "" }, { label: "MinMax", value: "minmax" }]}
+                onChange={(event) => setNmfNonnegativeTransform(event.currentTarget.value as "" | "minmax")} />}
+            </>}
+            {!reductionModels.length && <p role="status">{modelCatalogLoading ? "Loading catalog…" : "No DR models available."}</p>}
+          </Section>
+          <Section title="2 · Clustering" description="Clusters are fitted on DR component coordinates." icon={<Gauge size={15} aria-hidden="true" />} open>
+            {selectedClusterModel && <><SelectField label="Clustering algorithm" value={selectedClusterModel.id} disabled={isSubmitting}
+              options={clusteringModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setClusterModelId(event.currentTarget.value)} />
+              <CatalogStageFields model={selectedClusterModel} values={selectedClusterParameters} disabled={isSubmitting} onChange={updateClusterParameter} />
+              <TextInput label="Maximum metric sample rows" type="number" min={2} max={2000} step={1} value={compositionMetricRows}
+                disabled={isSubmitting} onChange={(event) => setCompositionMetricRows(event.currentTarget.value)} />
+            </>}
+            {!clusteringModels.length && <p role="status">{modelCatalogLoading ? "Loading catalog…" : "No clustering models available."}</p>}
+          </Section>
+          {!compositionDRValid && <p role="alert" className="analysis-studio-inline-error">DR: check component count, catalog parameters and explicit NMF preprocessing.</p>}
+          {!compositionClusterValid && <p role="alert" className="analysis-studio-inline-error">Clustering: check the selected algorithm and its parameters.</p>}
+          {(!Number.isInteger(Number(compositionMetricRows)) || Number(compositionMetricRows) < 2 || Number(compositionMetricRows) > 2000) && <p role="alert">Clustering: metric sample must be between 2 and 2,000 rows.</p>}
+          {!compositionRequest && <p className="analysis-studio-note">Complete both stages and shared features before starting.</p>}
+          {modelCatalogError && <p role="alert">Model catalog unavailable. <Button type="button" variant="outline" onClick={() => setModelCatalogReload((value) => value + 1)}>Retry</Button></p>}
+          <p className="analysis-studio-note">The server validates parameters and cumulative resource estimates before fitting.</p>
+          <Button type="button" disabled={!compositionRequest || Boolean(preprocessingError) || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError}
+            onClick={() => compositionRequest && onStartTargetless(compositionRequest)}>Start composite workflow</Button>
+        </div>
+      ) : operation === "clustering" ? (
+        <div className="analysis-studio-clustering">
+          <Section title="Dataset and features" description="Clustering has no prediction target. Choose the columns used to group the fitted rows." icon={<Database size={15} aria-hidden="true" />} open>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. The selected feature order is preserved in the run configuration.</p>
+            <div className="analysis-studio-fields">
+              <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatures(columns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
+              <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatures((current) => current.filter((column) => column !== label)); }} />
+            </div>
+            <fieldset className="analysis-studio-model-options">
+              <legend>Feature columns · {clusterFeatures.length} selected</legend>
+              {columns.map((column) => (
+                <CheckboxField key={column} label={column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel} onChange={(event) => setClusterFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />
+              ))}
+            </fieldset>
+          </Section>
+
+          <Section title="Clustering algorithm" description="Only implemented clustering estimators from the backend catalog are available." icon={<Gauge size={15} aria-hidden="true" />} open>
+            {modelCatalogLoading && <p className="analysis-studio-note">Loading supported clustering models…</p>}
+            {modelCatalogError && <p className="analysis-studio-note" role="alert">The supported model catalog could not be loaded. <Button type="button" variant="outline" onClick={() => setModelCatalogReload((value) => value + 1)}>Retry</Button></p>}
+            {!modelCatalogLoading && !modelCatalogError && selectedClusterModel && <>
+              <SelectField label="Algorithm" value={selectedClusterModel.id} disabled={isSubmitting} options={clusteringModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setClusterModelId(event.currentTarget.value)} />
+              <p className="analysis-studio-note">{selectedClusterModel.description}</p>
+              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · {selectedClusterModel.resource_units} resource units · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
+              <fieldset className="analysis-studio-fields">
+                <legend>Supported parameters</legend>
+                {selectedClusterModel.parameter_schemas.map((parameter) => {
+                  const value = selectedClusterParameters[parameter.name] ?? "";
+                  if (parameter.allowed_values.length) return <SelectField key={parameter.name} label={parameter.name.replaceAll("_", " ")} value={value} disabled={isSubmitting} options={parameter.allowed_values.map((item) => ({ label: String(item), value: String(item) }))} onChange={(event) => updateClusterParameter(parameter.name, event.currentTarget.value)} />;
+                  return <TextInput key={parameter.name} label={`${parameter.name.replaceAll("_", " ")}${parameter.allow_none ? " (optional)" : ""}`} type={parameter.value_type === "integer" || parameter.value_type === "number" ? "number" : "text"} min={parameter.minimum ?? undefined} max={parameter.maximum ?? undefined} step={parameter.value_type === "integer" ? 1 : "any"} value={value} disabled={isSubmitting} onChange={(event) => updateClusterParameter(parameter.name, event.currentTarget.value)} />;
+                })}
+              </fieldset>
+            </>}
+            {!modelCatalogLoading && !modelCatalogError && !clusteringModels.length && <p className="analysis-studio-note">No clustering estimator is currently available in the backend catalog.</p>}
+          </Section>
+          <div className="analysis-studio-summary" aria-live="polite"><span>Effective workflow</span><strong>{selectedClusterModel?.display_name ?? "Clustering"} · {clusterFeatures.length} features · no target · {session?.dataset_meta?.loading_metadata && typeof session.dataset_meta.loading_metadata === "object" ? "loaded dataset scope" : "saved dataset"}</strong></div>
+          <p className="analysis-studio-note">Preprocessing warnings and effective resource limits are revalidated by the backend before fitting. DBSCAN and Agglomerative results apply to fitted rows only.</p>
+          {clusterParameterError && <p className="analysis-studio-inline-error" role="alert">Enter valid values for all required parameters within the ranges shown.</p>}
+          <div className="analysis-studio-actions"><Button type="button" disabled={!session || !clusterFeatures.length || !selectedClusterModel || clusterParameterError || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitClustering}>{isSubmitting ? "Starting clustering…" : "Start Clustering"}</Button></div>
+        </div>
+      ) : operation === "anomaly_detection" ? (
+        <div className="analysis-studio-clustering">
+          <Section title="Dataset and features" description="Anomaly Detection fits selected feature columns only; no target column is required." icon={<Database size={15} aria-hidden="true" />} open>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
+            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateAnomalyFeatures(columns.filter((column) => column !== anomalyEvaluationLabel))}>Select all eligible features</Button>
+            <fieldset className="analysis-studio-model-options">
+              <legend>Feature columns · {anomalyFeatures.length} selected</legend>
+              {columns.map((column) => <CheckboxField key={column} label={column} checked={anomalyFeatures.includes(column)} disabled={!session || isSubmitting || column === anomalyEvaluationLabel} onChange={(event) => updateAnomalyFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
+            </fieldset>
+            <p className="analysis-studio-note">Feature eligibility and preprocessing are validated by the backend catalog and canonical targetless configuration. {selectedAnomalyModel?.requires_scaling ? "This estimator requires scaled feature inputs." : "This estimator does not require feature scaling."}</p>
+          </Section>
+
+          <Section title="Optional post-fit evaluation" description="Ground-truth labels are compared only after the estimator has fitted and scored the selected feature rows." icon={<SlidersHorizontal size={15} aria-hidden="true" />}>
+            <div className="analysis-studio-fields">
+              <SelectField label="Evaluation-label column" hint="This column is excluded from preprocessing and fitting." value={anomalyEvaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation labels", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setAnomalyEvaluationLabel(label); setAnomalyValue(""); updateAnomalyFeatures((current) => current.filter((item) => item !== label)); }} />
+              {anomalyEvaluationLabel && <SelectField label="Anomaly value type" value={anomalyValueType} disabled={isSubmitting} options={[{ label: "Text", value: "string" }, { label: "Number", value: "number" }, { label: "Boolean", value: "boolean" }]} onChange={(event) => setAnomalyValueType(event.currentTarget.value as AnomalyLabelValueType)} />}
+              {anomalyEvaluationLabel && <TextInput label="Value that means anomalous" value={anomalyValue} disabled={isSubmitting} placeholder={anomalyValueType === "boolean" ? "true or false" : anomalyValueType === "number" ? "For example: 1" : "For example: anomaly"} onChange={(event) => setAnomalyValue(event.currentTarget.value)} />}
+            </div>
+            <p className="analysis-studio-note">Mapping must be explicit. The chosen value is interpreted as anomalous; every other valid label is treated as normal. These are in-sample post-fit metrics, not independent test-set performance.</p>
+          </Section>
+
+          <Section title="Anomaly detection model" description="The authenticated backend catalog supplies supported algorithms, parameters, capabilities, and resource limits." icon={<Gauge size={15} aria-hidden="true" />} open>
+            {modelCatalogLoading && <p className="analysis-studio-note">Loading supported anomaly estimators…</p>}
+            {modelCatalogError && <p className="analysis-studio-note" role="alert">The supported model catalog could not be loaded. <Button type="button" variant="outline" onClick={() => setModelCatalogReload((value) => value + 1)}>Retry</Button></p>}
+            {!modelCatalogLoading && !modelCatalogError && selectedAnomalyModel && <>
+              <SelectField label="Algorithm" value={selectedAnomalyModel.id} disabled={isSubmitting} options={anomalyModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setAnomalyModelId(event.currentTarget.value)} />
+              <p className="analysis-studio-note">{selectedAnomalyModel.description}</p>
+              <p className="analysis-studio-note">{selectedAnomalyModel.requires_scaling ? "Scaling required" : "Scaling not required"} · {selectedAnomalyModel.resource_class} resource ({selectedAnomalyModel.resource_units} units) · {selectedAnomalyModel.max_training_rows == null ? "server row limit" : `up to ${selectedAnomalyModel.max_training_rows.toLocaleString()} rows`}</p>
+              <p className="analysis-studio-note">Raw score methods: {selectedAnomalyModel.raw_score_methods.join(", ") || "catalog does not list one"}. Fitted-row outputs: {anomalyFittedOperations.join(", ") || "none"}. {anomalyNewRowOperations.length ? `New-row operations: ${anomalyNewRowOperations.join(", ")}.` : "New-row scoring is unavailable for this mode."}</p>
+              {selectedAnomalyModel.capability_mode_parameter === "novelty" && <div className="analysis-studio-fields"><SelectField label="LOF novelty mode" value={selectedAnomalyParameters.novelty ?? "false"} disabled={isSubmitting} options={[{ label: "Off · fitted-row detection only", value: "false" }, { label: "On · fit for unseen-row scoring", value: "true" }]} onChange={(event) => updateAnomalyParameter("novelty", event.currentTarget.value)} /><p className="analysis-studio-note">With novelty off, LOF can label fitted rows but cannot score new records. With novelty on, fitted-row labels are not produced; only unseen records can be scored.</p></div>}
+              {selectedAnomalyModel.id === "anomaly_detection.one_class_svm" && <p className="analysis-studio-note">One-Class SVM `nu` controls the boundary and bounds the training error fraction; it is not the same parameter as contamination.</p>}
+              <fieldset className="analysis-studio-fields"><legend>Catalog parameters</legend>
+                {selectedAnomalyModel.parameter_schemas.map((parameter) => {
+                  if (parameter.name === selectedAnomalyModel.capability_mode_parameter) return null;
+                  const value = selectedAnomalyParameters[parameter.name] ?? "";
+                  const maximum = parameterMaximum(parameter, selectedAnomalyModel);
+                  const unionValue = ["number_or_auto", "number_or_mode", "integer_or_fraction", "integer_fraction_or_auto"].includes(parameter.value_type);
+                  if (parameter.allowed_values.length && !unionValue) return <SelectField key={parameter.name} label={parameter.name.replaceAll("_", " ")} value={value} disabled={isSubmitting} options={parameter.allowed_values.map((item) => ({ label: String(item), value: String(item) }))} onChange={(event) => updateAnomalyParameter(parameter.name, event.currentTarget.value)} />;
+                  if (parameter.value_type === "boolean") return <SelectField key={parameter.name} label={parameter.name.replaceAll("_", " ")} value={value} disabled={isSubmitting} options={[{ label: "True", value: "true" }, { label: "False", value: "false" }]} onChange={(event) => updateAnomalyParameter(parameter.name, event.currentTarget.value)} />;
+                  const numeric = parameter.value_type === "integer" || parameter.value_type === "number" || parameter.value_type === "integer_or_fraction" || parameter.value_type === "integer_fraction_or_auto" || parameter.value_type === "number_or_auto" || parameter.value_type === "number_or_mode";
+                  const freeformUnion = ["number_or_auto", "number_or_mode", "integer_fraction_or_auto"].includes(parameter.value_type);
+                  return <TextInput key={parameter.name} label={`${parameter.name.replaceAll("_", " ")}${parameter.allow_none ? " (optional)" : ""}${freeformUnion ? " · value, or supported mode" : ""}`} type={numeric && !freeformUnion ? "number" : "text"} min={parameter.minimum ?? undefined} max={maximum} step={parameter.value_type === "integer" ? 1 : "any"} value={value} disabled={isSubmitting} onChange={(event) => updateAnomalyParameter(parameter.name, event.currentTarget.value)} />;
+                })}
+              </fieldset>
+            </>}
+            {!modelCatalogLoading && !modelCatalogError && !anomalyModels.length && <p className="analysis-studio-note">No anomaly estimator is currently available in the backend catalog.</p>}
+          </Section>
+          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedAnomalyModel?.display_name ?? "Anomaly Detection"} · {anomalyFeatures.length} features · no target{selectedAnomalyModel?.capability_mode_parameter === "novelty" ? ` · LOF novelty ${selectedAnomalyParameters.novelty ?? "false"}` : ""} · fitted {anomalyFittedOperations.join(", ") || "none"} · new rows {anomalyNewRowOperations.join(", ") || "none"}</strong></div>
+          <p className="analysis-studio-note">Higher normalized anomaly scores mean more anomalous. Scores are not probabilities. The worker revalidates estimator parameters, selected features, resource limits, and optional label mapping.</p>
+          {anomalyEvaluationLabel && !anomalyValue.trim() && <p className="analysis-studio-inline-error" role="status">Evaluation is disabled until the anomalous label value and its type are supplied.</p>}
+          {anomalyParameterError && anomalyFeatures.length > 0 && <p className="analysis-studio-inline-error" role="alert">Enter valid catalog parameters and an explicit anomaly-label mapping, or remove the optional evaluation label.</p>}
+          <div className="analysis-studio-actions"><Button type="button" disabled={!session || !anomalyFeatures.length || !selectedAnomalyModel || !anomalyRequest || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitAnomalyDetection}>{isSubmitting ? "Starting anomaly detection…" : "Start Anomaly Detection"}</Button></div>
+        </div>
+      ) : operation === "dimensionality_reduction" ? (
+        <div className="analysis-studio-clustering">
+          <Section title="Dataset and features" description="Dimensionality Reduction uses selected features only and never requires or infers a target." icon={<Database size={15} aria-hidden="true" />} open>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order and source-row order are preserved.</p>
+            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateReductionFeatures(columns)}>Select all eligible features</Button>
+            <fieldset className="analysis-studio-model-options">
+              <legend>Feature columns · {reductionFeatures.length} selected</legend>
+              {columns.map((column) => <CheckboxField key={column} label={column} checked={reductionFeatures.includes(column)} disabled={!session || isSubmitting} onChange={(event) => updateReductionFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
+            </fieldset>
+          </Section>
+          <Section title="Dimensionality Reduction estimator" description="Select an implemented estimator and configure only its catalog-supported parameters." icon={<Gauge size={15} aria-hidden="true" />} open>
+            {modelCatalogLoading && <p className="analysis-studio-note">Loading supported dimensionality reduction estimators…</p>}
+            {modelCatalogError && <p className="analysis-studio-note" role="alert">The supported model catalog could not be loaded. <Button type="button" variant="outline" onClick={() => setModelCatalogReload((value) => value + 1)}>Retry</Button></p>}
+            {!modelCatalogLoading && !modelCatalogError && selectedReductionModel && <>
+              <SelectField label="Algorithm" value={selectedReductionModel.id} disabled={isSubmitting} options={reductionModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setReductionModelId(event.currentTarget.value)} />
+              <p className="analysis-studio-note">{selectedReductionModel.description}</p>
+              <p className="analysis-studio-note">{selectedReductionModel.resource_class} resource · {selectedReductionModel.max_training_rows == null ? "server row limit" : `up to ${selectedReductionModel.max_training_rows.toLocaleString()} rows`} · prepared dimensions and component limits are checked before fitting.</p>
+              <p className="analysis-studio-note">Sparse input: {selectedReductionModel.supports_sparse_input ? "supported subject to estimator and parameter restrictions" : "requires a bounded dense conversion"} · explained variance: {selectedReductionModel.dimensionality_reduction?.supports_explained_variance ? "available" : "not applicable"}.</p>
+              {selectedReductionModel.id === "dimensionality_reduction.nmf" && <SelectField label="NMF nonnegative preprocessing" hint="MinMax scaling changes numeric feature values and must be explicitly selected for NMF." value={nmfNonnegativeTransform} disabled={isSubmitting} options={[{ label: "Choose explicitly…", value: "" }, { label: "MinMax scaling to nonnegative values", value: "minmax" }]} onChange={(event) => setNmfNonnegativeTransform(event.currentTarget.value as "" | "minmax")} />}
+              <fieldset className="analysis-studio-fields"><legend>Catalog parameters</legend>
+                {selectedReductionModel.parameter_schemas.map((parameter) => {
+                  const value = selectedReductionParameters[parameter.name] ?? "";
+                  if (parameter.allowed_values.length) return <SelectField key={parameter.name} label={`${parameter.name.replaceAll("_", " ")}${parameter.allow_none ? " (optional)" : ""}`} value={value} disabled={isSubmitting} options={[...(parameter.allow_none ? [{ label: "Use estimator default", value: "" }] : []), ...parameter.allowed_values.map((item) => ({ label: String(item), value: String(item) }))]} onChange={(event) => updateReductionParameter(parameter.name, event.currentTarget.value)} />;
+                  if (parameter.value_type === "boolean") return <SelectField key={parameter.name} label={parameter.name.replaceAll("_", " ")} value={value} disabled={isSubmitting} options={[{ label: "True", value: "true" }, { label: "False", value: "false" }]} onChange={(event) => updateReductionParameter(parameter.name, event.currentTarget.value)} />;
+                  return <TextInput key={parameter.name} label={`${parameter.name.replaceAll("_", " ")}${parameter.allow_none ? " (optional)" : ""}`} type={parameter.value_type === "integer" || parameter.value_type === "number" ? "number" : "text"} min={parameter.minimum ?? undefined} max={parameter.maximum ?? undefined} step={parameter.value_type === "integer" ? 1 : "any"} value={value} disabled={isSubmitting} onChange={(event) => updateReductionParameter(parameter.name, event.currentTarget.value)} />;
+                })}
+              </fieldset>
+            </>}
+            {!modelCatalogLoading && !modelCatalogError && !reductionModels.length && <p className="analysis-studio-note">No dimensionality reduction estimator is currently available in the backend catalog.</p>}
+          </Section>
+          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedReductionModel?.display_name ?? "Dimensionality Reduction"} · {reductionFeatures.length} selected features · no target · fitted-row projection</strong></div>
+          <p className="analysis-studio-note">The worker validates prepared dimensions and resource estimates before fitting. This phase computes the projection and run summary; the matrix is not yet retained for download or visualization.</p>
+          {reductionParameterError && reductionFeatures.length > 0 && <p className="analysis-studio-inline-error" role="alert">Enter valid catalog parameters, select explicit MinMax preprocessing for NMF, and use a compatible parameter combination.</p>}
+          <div className="analysis-studio-actions"><Button type="button" disabled={!session || !reductionFeatures.length || !selectedReductionModel || !reductionRequest || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitDimensionalityReduction}>{isSubmitting ? "Starting dimensionality reduction…" : "Start Dimensionality Reduction"}</Button></div>
+        </div>
+      ) : (
+      <>
 
       <Section title="Target and task" description="Choose the dataset column the models should predict and whether the outcome is a category or a number." icon={<Database size={15} aria-hidden="true" />} open>
         <div className="analysis-studio-fields">
@@ -322,26 +746,38 @@ export function AnalysisStudioSettings({
 
           <Section title="Model selection" description="Choose candidate algorithms to compare, or let Melyron select compatible models automatically." icon={<Gauge size={15} aria-hidden="true" />}>
             <fieldset className="analysis-studio-model-options">
-              <legend>Candidate models (up to five)</legend>
-              {candidates.map((candidate) => {
-                const model = candidate as ModelSelection;
+              <legend>Candidate models</legend>
+              {modelCatalogLoading && <p className="analysis-studio-note">Loading supported models…</p>}
+              {modelCatalogError && (
+                <p className="analysis-studio-note" role="alert">
+                  Supported model options could not be loaded. <Button type="button" variant="outline" onClick={() => setModelCatalogReload((value) => value + 1)}>Retry</Button>
+                </p>
+              )}
+              {!modelCatalogLoading && !modelCatalogError && candidates.map((candidate) => {
+                const model: ModelSelection = candidate.id;
+                const checked = trainingControls.modelSelection.includes(candidate.id)
+                  || trainingControls.modelSelection.includes(candidate.legacy_name);
+                const limits: string[] = [];
+                if (candidate.max_training_rows != null) limits.push(`up to ${candidate.max_training_rows.toLocaleString()} training rows`);
+                if (candidate.max_training_iterations != null) limits.push(`up to ${candidate.max_training_iterations.toLocaleString()} iterations`);
+                if (candidate.max_dense_features != null) limits.push(`up to ${candidate.max_dense_features.toLocaleString()} dense features`);
                 return (
                   <CheckboxField
-                    key={candidate}
-                    label={candidate}
-                    checked={trainingControls.modelSelection.includes(model)}
+                    key={candidate.id}
+                    label={`${candidate.display_name} · ${candidate.resource_class} resource · ${candidate.resource_units} units · ${candidate.supports_probability ? "probability estimates" : "no probability estimates"}${limits.length ? ` · ${limits.join(" · ")}` : ""}`}
+                    checked={checked}
                     disabled={!session || isSubmitting}
                     onChange={(event) => {
                       const next = event.currentTarget.checked
                         ? [...trainingControls.modelSelection, model]
-                        : trainingControls.modelSelection.filter((value) => value !== model);
+                        : trainingControls.modelSelection.filter((value) => value !== candidate.id && value !== candidate.legacy_name);
                       onTrainingControlsChange({ modelSelection: next });
                     }}
                   />
                 );
               })}
             </fieldset>
-            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Explicit task selection is recommended when choosing a task-specific model.</p>
+            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
           </Section>
 
           <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final holdout stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
@@ -391,6 +827,8 @@ export function AnalysisStudioSettings({
             {trainingControls.tuningEnabled === true && <TextInput label="Tuning trials" hint="More trials can improve parameter search but take longer. Limit: 1–10." type="number" min={1} max={10} step={1} value={trainingControls.tuningTrials} disabled={!session || isSubmitting} onChange={(event) => onTrainingControlsChange({ tuningTrials: event.currentTarget.value })} />}
           </Section>
       </>
+      </>
+      )}
     </Card>
   );
 }

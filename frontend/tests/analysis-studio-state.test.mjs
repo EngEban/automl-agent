@@ -62,6 +62,23 @@ test("automatic tuning leaves the backend's existing dataset-size policy unchang
   assert.deepEqual(options, {});
 });
 
+test("explicit model selection is not capped at the old five-model shortlist", () => {
+  assert.equal(validateTrainingControlsDraft({
+    modelSelection: [
+      "LogisticRegression",
+      "DecisionTree",
+      "RandomForest",
+      "HistGradientBoosting",
+      "GradientBoosting",
+      "classification.svc",
+    ],
+    cvFolds: "",
+    cvScoring: "",
+    tuningEnabled: null,
+    tuningTrials: "",
+  }), "");
+});
+
 test("Advanced payload preserves explicit target, task, and selector settings", () => {
   assert.deepEqual(buildAdvancedAnalysisOptions({
     targetColumn: " Churn ",

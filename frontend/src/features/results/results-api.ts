@@ -1,6 +1,6 @@
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
 import { listModelRegistry } from "@/features/models/model-registry-api";
-import type { RegisteredModelVersion, SessionArtifact } from "@/types/api";
+import type { AnomalyResultsPage, AnomalyVisualizationResponse, ClusteringVisualizationResponse, DimensionalityReductionResultsPage, DimensionalityReductionSummary, DimensionalityReductionVisualization, RegisteredModelVersion, SessionArtifact, TargetlessFittedRowsPage } from "@/types/api";
 
 export type DownloadableArtifactType = "report" | "report_html" | "notebook" | "cleaned_data";
 
@@ -90,3 +90,134 @@ export function downloadSessionArtifactById(
     { token, signal, timeoutMs: 60_000 },
   );
 }
+
+export function getTargetlessFittedRows(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  offset: number,
+  signal?: AbortSignal,
+): Promise<TargetlessFittedRowsPage> {
+  const query = new URLSearchParams({ offset: String(offset), limit: "100" });
+  return apiRequest<TargetlessFittedRowsPage>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/fitted-rows?${query.toString()}`,
+    { token, signal },
+  );
+}
+
+export function getAnomalyResults(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  offset: number,
+  label: "all" | "inlier" | "anomaly",
+  order: "source_order" | "most_anomalous",
+  signal?: AbortSignal,
+): Promise<AnomalyResultsPage> {
+  const query = new URLSearchParams({ offset: String(offset), limit: "100", label, order });
+  return apiRequest<AnomalyResultsPage>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/anomaly-results?${query.toString()}`,
+    { token, signal },
+  );
+}
+
+export function downloadAnomalyResults(token: string, sessionId: string, artifactId: string, signal?: AbortSignal) {
+  return apiDownloadFile(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/anomaly-results/download`,
+    { token, signal, timeoutMs: 60_000 },
+  );
+}
+
+export function getDimensionalityReductionSummary(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  signal?: AbortSignal,
+): Promise<DimensionalityReductionSummary> {
+  return apiRequest<DimensionalityReductionSummary>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction`,
+    { token, signal },
+  );
+}
+
+export function getDimensionalityReductionResults(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  offset: number,
+  componentOffset: number,
+  signal?: AbortSignal,
+): Promise<DimensionalityReductionResultsPage> {
+  const query = new URLSearchParams({
+    offset: String(offset),
+    limit: "100",
+    component_offset: String(componentOffset),
+    component_limit: "12",
+  });
+  return apiRequest<DimensionalityReductionResultsPage>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/preview?${query.toString()}`,
+    { token, signal },
+  );
+}
+
+export function downloadDimensionalityReductionResults(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  signal?: AbortSignal,
+) {
+  return apiDownloadFile(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/export.csv`,
+    { token, signal, timeoutMs: 60_000 },
+  );
+}
+
+export function getClusteringVisualization(
+  token: string,
+  sessionId: string,
+  runId: string,
+  x: string,
+  y: string,
+  signal?: AbortSignal,
+): Promise<ClusteringVisualizationResponse> {
+  const query = new URLSearchParams({ run_id: runId, x, y, limit: "1500" });
+  return apiRequest<ClusteringVisualizationResponse>(
+    `/visualizations/${encodeURIComponent(sessionId)}/clustering?${query.toString()}`,
+    { token, signal },
+  );
+}
+
+export function getDimensionalityReductionVisualization(
+  token: string, sessionId: string, runId: string, x: number, y: number | null, signal?: AbortSignal,
+): Promise<DimensionalityReductionVisualization> {
+  const query = new URLSearchParams({ run_id: runId, x: String(x), limit: "1500" });
+  if (y !== null) query.set("y", String(y));
+  return apiRequest<DimensionalityReductionVisualization>(
+    `/visualizations/${encodeURIComponent(sessionId)}/dimensionality-reduction?${query.toString()}`,
+    { token, signal },
+  );
+}
+
+export function getCompositeVisualization(token: string, sessionId: string, runId: string, x: number, y: number | null, signal?: AbortSignal) {
+  const query = new URLSearchParams({ run_id: runId, x: String(x), limit: "1500" });
+  if (y !== null) query.set("y", String(y));
+  return apiRequest<CompositeVisualization>(`/visualizations/${encodeURIComponent(sessionId)}/composite?${query}`, { token, signal });
+}
+
+export function getAnomalyVisualization(
+  token: string,
+  sessionId: string,
+  runId: string,
+  x?: string,
+  y?: string,
+  signal?: AbortSignal,
+): Promise<AnomalyVisualizationResponse> {
+  const query = new URLSearchParams({ run_id: runId, limit: "1500" });
+  if (x) query.set("x", x);
+  if (y) query.set("y", y);
+  return apiRequest<AnomalyVisualizationResponse>(
+    `/visualizations/${encodeURIComponent(sessionId)}/anomaly?${query.toString()}`,
+    { token, signal },
+  );
+}
+import type { CompositeVisualization } from "@/types/api";

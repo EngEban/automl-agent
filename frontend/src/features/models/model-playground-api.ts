@@ -1,5 +1,81 @@
 import { apiRequest } from "@/lib/api/client";
-import type { PredictResponse } from "@/types/api";
+import type { CompositeModelDescription, CompositePrediction } from "@/types/api";
+import type { AnomalyScoreResponse, DimensionalityReductionInverseResponse, DimensionalityReductionModelManifest, DimensionalityReductionTransformResponse, PredictResponse, SessionArtifact, TargetlessClusterAssignmentResponse } from "@/types/api";
+
+export function listTargetlessArtifacts(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionArtifact[]> {
+  return apiRequest<SessionArtifact[]>(`/artifacts/${encodeURIComponent(sessionId)}`, { token, signal });
+}
+
+export function getCompositeModel(token: string, sessionId: string, runId: string, signal?: AbortSignal) {
+  return apiRequest<CompositeModelDescription>(`/artifacts/${encodeURIComponent(sessionId)}/composite/${encodeURIComponent(runId)}`, { token, signal });
+}
+
+export function predictCompositeModel(token: string, sessionId: string, runId: string, records: Array<Record<string, unknown>>, signal?: AbortSignal) {
+  return apiRequest<CompositePrediction, { records: Array<Record<string, unknown>> }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/composite/${encodeURIComponent(runId)}/predict`,
+    { method: "POST", token, body: { records }, signal, timeoutMs: 60_000 });
+}
+
+export function assignTargetlessClusters(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  records: Array<Record<string, unknown>>,
+): Promise<TargetlessClusterAssignmentResponse> {
+  return apiRequest<TargetlessClusterAssignmentResponse, { records: Array<Record<string, unknown>> }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/cluster-assignment`,
+    { method: "POST", token, body: { records } },
+  );
+}
+
+export function scoreTargetlessAnomalies(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  records: Array<Record<string, unknown>>,
+  scoreMethod: "score_samples" | "decision_function",
+): Promise<AnomalyScoreResponse> {
+  return apiRequest<AnomalyScoreResponse, { records: Array<Record<string, unknown>>; score_method: "score_samples" | "decision_function" }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/anomaly-score`,
+    { method: "POST", token, body: { records, score_method: scoreMethod }, timeoutMs: 60_000 },
+  );
+}
+
+export function getDimensionalityReductionManifest(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  signal?: AbortSignal,
+): Promise<DimensionalityReductionModelManifest> {
+  return apiRequest<DimensionalityReductionModelManifest>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/manifest`,
+    { token, signal },
+  );
+}
+
+export function transformDimensionalityReduction(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  records: Array<Record<string, unknown>>,
+): Promise<DimensionalityReductionTransformResponse> {
+  return apiRequest<DimensionalityReductionTransformResponse, { records: Array<Record<string, unknown>> }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/transform`,
+    { method: "POST", token, body: { records }, timeoutMs: 60_000 },
+  );
+}
+
+export function inverseTransformDimensionalityReduction(
+  token: string,
+  sessionId: string,
+  artifactId: string,
+  records: Array<Record<string, number>>,
+): Promise<DimensionalityReductionInverseResponse> {
+  return apiRequest<DimensionalityReductionInverseResponse, { records: Array<Record<string, number>> }>(
+    `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/inverse-transform`,
+    { method: "POST", token, body: { records }, timeoutMs: 60_000 },
+  );
+}
 
 export interface LocalExplanationContribution {
   feature_name: string;

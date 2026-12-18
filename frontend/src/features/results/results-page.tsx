@@ -31,6 +31,11 @@ import {
 } from "@/features/results/results-state";
 import { modelVersionDetailHref } from "@/features/models/model-registry-state";
 import { ResultsVisualizationWorkspace } from "@/features/results/visualization/results-visualization-workspace";
+import { ClusteringRunResults } from "@/features/results/clustering-run-results";
+import { AnomalyRunResults } from "@/features/results/anomaly-run-results";
+import { DimensionalityReductionRunResults } from "@/features/results/dimensionality-reduction-run-results";
+import { CompositeRunResults } from "@/features/results/composite-run-results";
+import { compositeVisualizationRefs } from "@/features/results/composite-workflow-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type {
   AnalysisRunStatus,
@@ -705,7 +710,13 @@ export function ResultsPage({
   const selectedEvaluation = useMemo(() => readEvaluation(modelMetrics), [modelMetrics]);
   const artifactsForDisplay = useMemo(
     () => latestArtifactsForRun(visibleData?.artifacts ?? [], selectedRunId)
-      .filter((artifact) => artifact.artifact_type === "notebook" || artifact.artifact_type === "cleaned_data"),
+      .filter((artifact) => artifact.artifact_kind == null
+        && (artifact.artifact_type === "notebook" || artifact.artifact_type === "cleaned_data")),
+    [selectedRunId, visibleData?.artifacts],
+  );
+  const targetlessArtifactsForDisplay = useMemo(
+    () => latestArtifactsForRun(visibleData?.artifacts ?? [], selectedRunId)
+      .filter((artifact) => artifact.artifact_kind != null),
     [selectedRunId, visibleData?.artifacts],
   );
   const sessionLevelArtifacts = useMemo(
@@ -723,6 +734,20 @@ export function ResultsPage({
     [selectedRunId, visibleData?.artifacts, visibleData?.run, visibleData?.runError],
   );
   const detailModel = models.find((model) => model.id === detailModelId) ?? null;
+  const clusteringRun = visibleData?.run?.targetless_result?.task_type === "clustering" && selectedRunId
+    ? {
+      runId: selectedRunId,
+      featureSchema: (visibleData.artifacts.find((artifact) => artifact.artifact_kind === "fitted_model" && artifact.estimator_id === visibleData.run?.targetless_result?.estimator_id)?.feature_schema ?? {}),
+      summary: visibleData.run.targetless_result.clustering_summary ?? {},
+    }
+    : null;
+  const anomalyRun = visibleData?.run?.targetless_result?.task_type === "anomaly_detection" && selectedRunId
+    ? { runId: selectedRunId }
+    : null;
+  const dimensionalityReductionRun = visibleData?.run?.targetless_result?.task_type === "dimensionality_reduction" && selectedRunId
+    ? { runId: selectedRunId }
+    : null;
+  const composition = useMemo(() => compositeVisualizationRefs(visibleData?.run, selectedRunId), [visibleData?.run, selectedRunId]);
   const isLoadingResults = Boolean(
     accessToken && !selectionErrorMessage && (selectedSessionId || selectedRunId) && !visibleData,
   );
@@ -809,6 +834,8 @@ export function ResultsPage({
       }
       setDownloadError(error instanceof ApiError && error.status === 404
         ? "This artifact file is no longer available."
+        : error instanceof ApiError && error.status === 409
+          ? "This targetless artifact failed integrity or environment compatibility checks. Review its compatibility status or retrain it."
         : safeErrorMessage(error, "artifacts"));
     } finally {
       setDownloadingArtifact("");
@@ -825,9 +852,15 @@ export function ResultsPage({
       ? `${format?.toUpperCase() ?? "PDF"} report`
       : artifact.artifact_type === "notebook"
         ? "Jupyter notebook"
-        : artifact.artifact_type === "cleaned_data"
-          ? "Cleaned dataset"
-          : "Model artifact";
+          : artifact.artifact_type === "cleaned_data"
+            ? "Cleaned dataset"
+            : artifact.artifact_kind === "fitted_model"
+              ? "Targetless fitted model"
+              : artifact.artifact_kind === "fitted_dataset_results"
+                ? "Targetless fitted-row results"
+                : artifact.artifact_kind === "legacy_combined_targetless"
+                  ? "Legacy targetless artifact"
+                  : "Model artifact";
     setDownloadingArtifact(downloadKey);
     setDownloadError("");
     setDownloadNotice("");
@@ -848,7 +881,13 @@ export function ResultsPage({
           ? "analysis_pipeline.ipynb"
           : artifact.artifact_type === "cleaned_data"
             ? "cleaned_data.csv"
-            : "model.pkl";
+            : artifact.artifact_kind === "fitted_model"
+              ? "targetless_model.joblib"
+              : artifact.artifact_kind === "fitted_dataset_results"
+                ? "fitted_dataset_results.joblib"
+                : artifact.artifact_kind === "legacy_combined_targetless"
+                  ? "targetless_legacy.joblib"
+                  : "model.pkl";
       anchor.download = file.filename
         || artifact.download_filenames?.[format ?? artifact.artifact_type]
         || fallbackFilename;
@@ -1016,13 +1055,68 @@ export function ResultsPage({
               </Card>
             )}
 
-            <ResultsVisualizationWorkspace
+            {(!visibleData.run?.composition_provenance || composition) && <ResultsVisualizationWorkspace
               token={accessToken ?? ""}
               sessionId={visibleData.session.id}
               runId={selectedRunId}
-            />
+              clusteringRun={clusteringRun}
+              anomalyRun={anomalyRun}
+              dimensionalityReductionRun={dimensionalityReductionRun}
+              composition={composition}
+              onUnauthorized={logout}
+            />}
 
-            {canShowFinalResults && (
+            {visibleData.run?.composition_provenance && <CompositeRunResults token={accessToken ?? ""} run={visibleData.run} artifacts={visibleData.artifacts} onUnauthorized={logout} />}
+
+            {canShowFinalResults && visibleData.run?.targetless_result?.task_type === "dimensionality_reduction" && <DimensionalityReductionRunResults
+              token={accessToken ?? ""}
+              sessionId={visibleData.session.id}
+              datasetName={visibleData.session.name}
+              run={visibleData.run}
+              onUnauthorized={logout}
+            />}
+
+            {canShowFinalResults && visibleData.run?.targetless_result?.task_type === "dimensionality_reduction" && <Card className="results-section-card">
+              <div className="results-section-heading"><div><span className="section-overline">RUN EXPORTS</span><h2>Report and notebook</h2></div></div>
+              {visibleData.artifactsError && <Alert tone="error" title="Artifact list unavailable">{visibleData.artifactsError}</Alert>}
+              <ul className="results-artifact-list">
+                {([
+                  ["dimensionality_reduction_report", "Dimensionality reduction report"],
+                  ["dimensionality_reduction_reproduction_notebook", "Reproduction notebook"],
+                ] as const).map(([kind, label]) => {
+                  const artifact = targetlessArtifactsForDisplay.find((item) => item.artifact_kind === kind);
+                  const format = kind === "dimensionality_reduction_report" && artifact?.formats?.includes("html") && !artifact.formats.includes("pdf") ? "html" : undefined;
+                  return <li key={kind}><div><strong>{label}</strong><small>{artifact ? "Available for this run" : "Unavailable for this run"}</small></div>
+                    {artifact && <Button type="button" variant="outline" disabled={Boolean(downloadingArtifact)} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleSessionLevelArtifactDownload(artifact, format); }}>Download {label}</Button>}
+                  </li>;
+                })}
+              </ul>
+              {downloadError && <Alert tone="error" title="Download failed">{downloadError}</Alert>}
+              {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
+            </Card>}
+
+            {canShowFinalResults && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type === "clustering" && <ClusteringRunResults
+              token={accessToken ?? ""}
+              sessionId={visibleData.session.id}
+              datasetName={visibleData.session.name}
+              run={visibleData.run}
+              featureCount={visibleData.run.targetless_result.input_feature_count}
+              onUnauthorized={logout}
+            />}
+
+            {canShowFinalResults && visibleData.run?.targetless_result?.task_type === "anomaly_detection" && <AnomalyRunResults
+              token={accessToken ?? ""}
+              sessionId={visibleData.session.id}
+              datasetName={visibleData.session.name}
+              runId={visibleData.run.id}
+              runStatus={visibleData.run.status}
+              result={visibleData.run.targetless_result}
+              featureSchema={visibleData.artifacts.find((artifact) => artifact.artifact_kind === "fitted_model" && artifact.estimator_id === visibleData.run?.targetless_result?.estimator_id)?.feature_schema ?? {}}
+              artifactId={visibleData.run.targetless_result.result_artifact_id ?? ""}
+              onUnauthorized={logout}
+            />}
+
+            {canShowFinalResults && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
               <>
                 <Card className="results-overview-card">
                   <div className="results-overview-heading">
@@ -1208,6 +1302,60 @@ export function ResultsPage({
                   {downloadError && <Alert tone="error" title="Download failed">{downloadError}</Alert>}
                   {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
                 </Card>
+                {targetlessArtifactsForDisplay.length > 0 && (
+                  <Card className="results-section-card">
+                    <div className="results-section-heading"><div><span className="section-overline">UNSUPERVISED ARTIFACTS</span><h2>Fitted outputs and run files</h2></div></div>
+                    <p className="results-ranking-note">These artifacts belong to a Clustering or Anomaly Detection run. They remain separate from supervised model versions and comparison.</p>
+                    <ul className="results-artifact-list">
+                      {targetlessArtifactsForDisplay.map((artifact) => {
+                        const label = artifact.artifact_kind === "anomaly_report"
+                          ? "Anomaly Detection report"
+                          : artifact.artifact_kind === "anomaly_reproduction_notebook"
+                            ? "Anomaly reproduction notebook"
+                            : artifact.artifact_kind === "clustering_report"
+                          ? "Clustering report"
+                          : artifact.artifact_kind === "clustering_reproduction_notebook"
+                            ? "Clustering reproduction notebook"
+                            : artifact.artifact_kind === "fitted_model"
+                          ? "Fitted model"
+                          : artifact.artifact_kind === "fitted_dataset_results"
+                            ? artifact.supported_operations?.length
+                              ? "Fitted-row outputs"
+                              : "Fitted dataset mapping"
+                            : "Legacy combined fitted artifact";
+                        const defaultFormat = (artifact.artifact_kind === "clustering_report" || artifact.artifact_kind === "anomaly_report")
+                          && !artifact.formats?.includes("pdf")
+                          && artifact.formats?.includes("html")
+                          ? "html"
+                          : undefined;
+                        const key = `${artifact.id}:${defaultFormat ?? artifact.artifact_type}`;
+                        return <li key={artifact.id}>
+                          <span className="results-artifact-icon"><FileText size={16} aria-hidden="true" /></span>
+                          <div>
+                            <strong>{label}</strong>
+                            <small>
+                              {[artifact.task_type, artifact.estimator_id, artifact.output_scope]
+                                .filter(Boolean).join(" · ") || "Targetless artifact"}
+                              {artifact.dependency_compatibility === "unverified"
+                                ? " · Legacy environment unverified"
+                                : artifact.dependency_compatibility === "incompatible"
+                                  ? " · Environment incompatible"
+                                  : artifact.dependency_compatibility === "unsupported"
+                                    ? " · Compatibility could not be verified"
+                                    : ""}
+                              {artifact.compatibility_message ? ` · ${artifact.compatibility_message}` : ""}
+                            </small>
+                          </div>
+                          <Button type="button" variant="outline" loading={downloadingArtifact === key} disabled={Boolean(downloadingArtifact) || artifact.dependency_compatibility === "incompatible" || artifact.dependency_compatibility === "unsupported"} leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void handleSessionLevelArtifactDownload(artifact, defaultFormat); }}>
+                            Download {label}
+                          </Button>
+                        </li>;
+                      })}
+                    </ul>
+                    {downloadError && <Alert tone="error" title="Download failed">{downloadError}</Alert>}
+                    {downloadNotice && <Alert tone="success" title="Download started">{downloadNotice}</Alert>}
+                  </Card>
+                )}
               </>
             )}
           </>

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import Link from "next/link";
-import { ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Database, RefreshCw, Search } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,9 @@ import {
   restoreModelVersion,
 } from "@/features/models/model-registry-api";
 import { RegistryComparisonPanel } from "@/features/models/registry-comparison-panel";
+import { DimensionalityReductionRegistryPanel } from "@/features/models/dimensionality-reduction-registry-panel";
+import { CompositeRegistryPanel } from "@/features/models/composite-registry-panel";
+import { listSessionArtifacts } from "@/features/results/results-api";
 import {
   removeRegistryComparisonSelection,
   toggleRegistryComparisonSelection,
@@ -40,7 +43,7 @@ import {
   type ModelLifecycleAction,
 } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
-import type { ModelRegistryItem, ModelRegistryPage, SessionListItem } from "@/types/api";
+import type { ModelRegistryItem, ModelRegistryPage, SessionArtifact, SessionListItem } from "@/types/api";
 
 const PAGE_SIZE = 20;
 
@@ -147,6 +150,9 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
   const [pendingLifecycleId, setPendingLifecycleId] = useState<string | null>(null);
   const [lifecycleError, setLifecycleError] = useState("");
   const [lifecycleNotice, setLifecycleNotice] = useState("");
+  const [targetlessArtifacts, setTargetlessArtifacts] = useState<SessionArtifact[]>([]);
+  const [targetlessArtifactsError, setTargetlessArtifactsError] = useState("");
+  const [targetlessArtifactsLoading, setTargetlessArtifactsLoading] = useState(false);
   const requestGeneration = useRef(0);
   const query = useMemo(() => filters, [filters]);
   const requestKey = `${user?.id ?? ""}:${reloadGeneration}:${JSON.stringify(query)}`;
@@ -187,6 +193,27 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
       controller.abort();
     };
   }, [accessToken, logout, query, requestKey]);
+
+  useEffect(() => {
+    if (!accessToken || !filters.sessionId) {
+      setTargetlessArtifacts([]);
+      setTargetlessArtifactsError("");
+      setTargetlessArtifactsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setTargetlessArtifactsLoading(true);
+    setTargetlessArtifactsError("");
+    listSessionArtifacts(accessToken, filters.sessionId, controller.signal)
+      .then((items) => setTargetlessArtifacts(items.filter((item) => item.operation_kind === "targetless" && item.artifact_kind != null && item.task_type !== "dimensionality_reduction" && !item.composition_stage)))
+      .catch((error: unknown) => {
+        if (isApiCancelled(error)) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        else setTargetlessArtifactsError(error instanceof ApiError ? error.message : "Clustering artifacts could not be loaded.");
+      })
+      .finally(() => { if (!controller.signal.aborted) setTargetlessArtifactsLoading(false); });
+    return () => controller.abort();
+  }, [accessToken, filters.sessionId, logout]);
 
   const groups = useMemo(() => groupModelVersionsByExperiment(data?.items ?? []), [data?.items]);
   const pageCount = Math.max(1, data?.total_pages ?? 1);
@@ -324,6 +351,29 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
           />
           {filters.sessionId && <Button type="button" variant="ghost" onClick={clearDatasetFilter}>Clear dataset filter</Button>}
         </Card>
+
+        {accessToken && <DimensionalityReductionRegistryPanel
+          key={`${filters.sessionId ?? ""}:${initialRunId ?? ""}`}
+          token={accessToken} sessionId={filters.sessionId} runId={initialRunId} onUnauthorized={logout}
+        />}
+        {accessToken && <CompositeRegistryPanel key={`${filters.sessionId ?? ""}:${initialRunId ?? ""}`}
+          token={accessToken} sessionId={filters.sessionId} runId={initialRunId} onUnauthorized={logout} />}
+
+        {filters.sessionId && <Card className="model-registry-targetless-artifacts">
+          <div className="model-registry-experiment-heading"><div><span className="section-overline">UNSUPERVISED ARTIFACTS</span><h2>Clustering and Anomaly Detection</h2><p>These fitted artifacts are managed separately from supervised ModelVersions and cannot be used in supervised comparison or prediction.</p></div></div>
+          {targetlessArtifactsLoading && <p role="status">Loading owner-scoped unsupervised artifacts…</p>}
+          {targetlessArtifactsError && <Alert tone="error" title="Unsupervised artifacts unavailable">{targetlessArtifactsError}</Alert>}
+          {!targetlessArtifactsLoading && !targetlessArtifactsError && targetlessArtifacts.length === 0 && <p className="model-registry-count">No clustering or anomaly artifacts are registered for this dataset.</p>}
+          {targetlessArtifacts.length > 0 && <ul className="results-artifact-list">{targetlessArtifacts.map((artifact) => <li key={artifact.id}>
+            <span className="results-artifact-icon"><Database size={16} aria-hidden="true" /></span>
+            <div><strong>{artifact.artifact_kind === "fitted_model" ? `Fitted ${artifact.task_type === "anomaly_detection" ? "anomaly" : "clustering"} model` : artifact.artifact_kind === "fitted_dataset_results" ? "Fitted-row results" : artifact.artifact_kind === "clustering_report" ? "Clustering report" : artifact.artifact_kind === "clustering_reproduction_notebook" ? "Clustering notebook" : artifact.artifact_kind === "anomaly_report" ? "Anomaly detection report" : artifact.artifact_kind === "anomaly_reproduction_notebook" ? "Anomaly reproduction notebook" : "Targetless artifact"}</strong>
+              <small>{[artifact.estimator_id, artifact.task_type, artifact.output_scope, artifact.supported_operations?.join(", "), `${Object.keys(artifact.feature_schema ?? {}).length}${artifact.feature_schema_truncated ? "+" : ""} features`, artifact.dependency_compatibility ?? "compatibility unavailable"].filter(Boolean).join(" · ")}</small>
+              {artifact.anomaly_output_contract && <small>{[String(artifact.anomaly_output_contract.primary_raw_score_method ?? "score method unavailable"), String(artifact.anomaly_output_contract.raw_score_direction ?? "score direction unavailable").replaceAll("_", " "), String(artifact.anomaly_output_contract.threshold_semantics ?? "threshold unavailable"), `parameters ${JSON.stringify(artifact.effective_parameters ?? {})}`].join(" · ")}</small>}
+              {artifact.compatibility_message && <small>{artifact.compatibility_message}</small>}
+            </div>
+            {artifact.run_id && <Link className="button button-outline" href={`/workspace/results?session_id=${encodeURIComponent(filters.sessionId ?? "")}&run_id=${encodeURIComponent(artifact.run_id)}`}>Open run files</Link>}
+          </li>)}</ul>}
+        </Card>}
 
         {currentResult?.state === "error" && (
           <div className="model-registry-error-row">

@@ -7,6 +7,7 @@ export type RunsHistorySortOrder = "asc" | "desc";
 
 export interface RunsHistoryFilters {
   status: string;
+  taskType?: string;
   dateFrom: string;
   dateTo: string;
   search: string;
@@ -17,6 +18,9 @@ export interface RunsHistoryFilters {
 export interface RunsHistoryQuery extends RunsHistoryFilters {
   page: number;
   pageSize: number;
+  hasTargetlessModel?: boolean;
+  runId?: string;
+  sessionId?: string;
 }
 
 export function buildRunsHistoryQuery(query: RunsHistoryQuery): string {
@@ -27,6 +31,10 @@ export function buildRunsHistoryQuery(query: RunsHistoryQuery): string {
     sort_order: query.sortOrder,
   });
   if (query.status) params.set("status", query.status);
+  if (query.taskType) params.set("task_type", query.taskType);
+  if (query.hasTargetlessModel) params.set("has_targetless_model", "true");
+  if (query.runId) params.set("run_id", query.runId);
+  if (query.sessionId) params.set("session_id", query.sessionId);
   if (query.dateFrom) params.set("date_from", query.dateFrom);
   if (query.dateTo) params.set("date_to", query.dateTo);
   if (query.search.trim()) params.set("search", query.search.trim());
@@ -99,12 +107,49 @@ export function runHistoryRowPresentation(
 }
 
 export function runHistoryResultLinks(run: RunHistoryItem): Array<{ label: string; href: string }> {
-  return run.user_response?.results.filter((result) =>
+  const links = run.user_response?.results.filter((result) =>
     (result.href.startsWith("/workspace/results?") || result.href.startsWith("/workspace/reports?"))
     && !result.href.startsWith("//")
     && !result.href.includes("\\")
     && !/[\r\n]/.test(result.href),
   ) ?? [];
+  if (run.task_type === "targetless_composition") {
+    const href = runHistoryNavigation(run).resultsHref;
+    return links.some((item) => item.href === href) ? links : [...links, { label: "Composite results", href }];
+  }
+  if (run.task_type === "dimensionality_reduction" && ["targetless", "agent_targetless"].includes(run.operation_kind ?? "")) {
+    const href = runHistoryNavigation(run).resultsHref;
+    return links.some((item) => item.href === href) ? links : [...links, { label: "Dimensionality reduction results", href }];
+  }
+  if (["targetless", "agent_targetless"].includes(run.operation_kind ?? "") && !links.some((item) => item.href.includes(encodeURIComponent(run.id)))) {
+    return [...links, { label: run.task_type === "anomaly_detection" ? "Anomaly detection results" : "Clustering results", href: runHistoryNavigation(run).resultsHref }];
+  }
+  return links;
+}
+
+export function compositeHistoryNavigation(run: { id: string; session_id: string }) {
+  const { resultsHref } = runHistoryNavigation(run);
+  const query = new URLSearchParams({ session_id: run.session_id, run_id: run.id });
+  const playground = new URLSearchParams({ composite_session_id: run.session_id, composite_run_id: run.id });
+  return {
+    resultsHref,
+    visualizationHref: `${resultsHref}#dimensionality-reduction-visualization`,
+    drHref: `${resultsHref}#composite-dr`,
+    clusteringHref: `${resultsHref}#composite-clustering`,
+    playgroundHref: `/workspace/playground?${playground}`,
+    reportsHref: `/workspace/reports?${query}`,
+  };
+}
+
+export function dimensionalityReductionNavigation(sessionId: string, runId: string, modelId?: string | null, inverse = false) {
+  const results = new URLSearchParams({ session_id: sessionId, run_id: runId });
+  const playground = modelId ? new URLSearchParams({ dr_session_id: sessionId, dr_model_id: modelId }) : null;
+  if (playground && inverse) playground.set("dr_mode", "inverse_transform");
+  return {
+    resultsHref: `/workspace/results?${results.toString()}`,
+    visualizationHref: `/workspace/results?${results.toString()}#dimensionality-reduction-visualization`,
+    playgroundHref: playground ? `/workspace/playground?${playground.toString()}` : null,
+  };
 }
 
 export function reconcileRunsHistoryPage(page: number, totalPages: number): number {

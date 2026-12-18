@@ -318,6 +318,281 @@ export interface ExecutionConfiguration extends AnalysisOptions {
   report_mode: "standard" | "ai";
 }
 
+export type TargetlessTaskType =
+  | "clustering"
+  | "anomaly_detection"
+  | "dimensionality_reduction";
+
+export interface TargetlessFeatureSelectionConfig {
+  method: "variance_filter" | "correlation_filter";
+  threshold?: number | null;
+  top_k?: number | null;
+  min_features?: number;
+}
+
+export interface TargetlessPreprocessingConfig extends PreprocessingConfig {
+  nonnegative_transform?: "minmax" | null;
+}
+
+export interface TargetlessExecutionOptions {
+  operation_kind: "targetless";
+  task_type: TargetlessTaskType;
+  estimator_id: string;
+  feature_columns?: string[] | "all" | null;
+  evaluation_target_column?: string | null;
+  evaluation_anomaly_label_value?: string | number | boolean | null;
+  estimator_parameters?: Record<string, unknown>;
+  preprocessing?: TargetlessPreprocessingConfig | null;
+  feature_selection?: TargetlessFeatureSelectionConfig | null;
+}
+
+export interface TargetlessExecutionConfiguration extends TargetlessExecutionOptions {
+  session_id: string;
+  feature_columns: string[];
+  resource_limits: {
+    max_rows: number;
+    max_features: number;
+    max_memory_mb: number;
+    max_execution_seconds: number;
+  };
+}
+
+export interface TargetlessRunRequest {
+  session_id: string;
+  execution_configuration: TargetlessExecutionOptions | TargetlessCompositionOptions;
+}
+
+export interface TargetlessCompositionOptions {
+  operation_kind: "targetless_composition";
+  schema_version: 1;
+  session_id: string;
+  feature_columns: string[];
+  preprocessing?: TargetlessPreprocessingConfig;
+  stages: [
+    { stage: "dimensionality_reduction"; estimator_id: string; estimator_parameters: Record<string, unknown>; output_component_count: number },
+    { stage: "clustering"; estimator_id: string; estimator_parameters: Record<string, unknown>; evaluation: { max_metric_rows: number } },
+  ];
+}
+
+export interface CompositionProvenance {
+  run_id: string;
+  session_id: string;
+  status: string;
+  stages: Array<{
+    stage: "dimensionality_reduction" | "clustering";
+    estimator_id: string;
+    approved_parameters: Record<string, unknown>;
+    status: string;
+    input_dimensions?: { rows: number; columns: number } | null;
+    output_dimensions?: { rows: number; columns: number } | null;
+    artifacts: { model_artifact_id: string | null; result_artifact_id: string | null };
+    started_at?: string | null;
+    ended_at?: string | null;
+  }>;
+  row_alignment?: { scope: string; row_count: number; mapping_sha256?: string | null } | null;
+  component_schema?: { component_count: number; names_preview: string[] } | null;
+  resources?: { peak_estimate_bytes?: number | null } | null;
+}
+
+export interface CompositionHistorySummary {
+  run_id: string;
+  session_id: string;
+  status: string;
+  stages: Array<{
+    stage: "dimensionality_reduction" | "clustering";
+    estimator_id: string;
+    status: string;
+    input_dimensions: { rows: number; columns: number } | null;
+    output_dimensions: { rows: number; columns: number } | null;
+    artifacts: { model_artifact_id: string | null; result_artifact_id: string | null };
+    artifacts_available: boolean;
+  }>;
+  fitted_row_count: number | null;
+  original_feature_count: number;
+  prepared_dimensions: { rows: number; columns: number } | null;
+  component_count: number | null;
+  component_names: string[];
+  input_schema: Record<string, string>;
+  input_schema_truncated: boolean;
+  dr_operations: string[];
+  clustering_operations: string[];
+  dependency_compatibility: string;
+  prediction_available: boolean;
+  cluster_summary: Record<string, number>;
+  warnings: string[];
+  report_artifact_id: string | null;
+  notebook_artifact_id: string | null;
+}
+
+export interface CompositeModelDescription {
+  run_id: string;
+  dr_model_artifact_id: string;
+  dr_result_artifact_id: string;
+  clustering_model_artifact_id: string;
+  clustering_result_artifact_id: string;
+  dr_estimator_id: string;
+  clustering_estimator_id: string;
+  input_columns: string[];
+  input_feature_schema: Record<string, string>;
+  feature_metadata?: Record<string, { logical_type: "date_like" }>;
+  prepared_feature_names: string[];
+  component_names: string[];
+  clustering_input_columns: string[];
+  dr_operations: string[];
+  clustering_operations: string[];
+  prediction_available: boolean;
+  dependency_versions: Record<string, string>;
+}
+
+export interface CompositePrediction {
+  operation: "composite_prediction";
+  run_id: string;
+  dr_estimator_id: string;
+  clustering_estimator_id: string;
+  row_count: number;
+  component_names: string[];
+  coordinates: number[][];
+  cluster_assignments: number[];
+  row_indices: number[];
+  duration_seconds: number;
+  chunked: boolean;
+  batch_size: number;
+  estimated_workspace_bytes: number;
+  warnings: string[];
+  prediction_available: boolean;
+}
+
+export type TargetlessRunAcceptedResponse = ChatAcceptedResponse;
+
+export interface DimensionalityReductionExecutionSummary {
+  fitted_row_count: number;
+  raw_selected_feature_count: number;
+  prepared_feature_count: number;
+  output_component_count: number;
+  input_shape: [number, number];
+  output_shape: [number, number];
+  output_dtype: string;
+  output_feature_name_count: number;
+  output_feature_names_preview: string[];
+  source_row_scope: "full_source" | "loaded_sample" | "provided_frame";
+  source_row_id_kind: string;
+  source_row_mapping_sha256: string;
+  execution_duration_seconds: number;
+  estimator_statistics: Record<string, unknown>;
+  resource_estimates: Record<string, number>;
+}
+
+export interface TargetlessExecutionResult {
+  operation_kind: "targetless";
+  task_type: TargetlessTaskType;
+  estimator_id: string;
+  estimator_name: string;
+  input_row_count: number;
+  processed_row_count: number;
+  input_feature_count: number;
+  output_feature_count: number;
+  output_scope: "fitted_rows" | "new_rows" | null;
+  supported_operations: string[];
+  executed_operations: string[];
+  warnings: string[];
+  output_summary: Record<string, unknown>;
+  clustering_summary?: Record<string, unknown> | null;
+  anomaly_summary?: Record<string, unknown> | null;
+  dimensionality_reduction_summary?: DimensionalityReductionExecutionSummary | null;
+  effective_parameters: Record<string, unknown>;
+  resource_usage: Record<string, number>;
+  execution_metadata: Record<string, unknown>;
+  artifact_id: string | null;
+  model_artifact_id?: string | null;
+  result_artifact_id?: string | null;
+}
+
+export interface DimensionalityReductionSummary {
+  estimator_id: string;
+  manifest_schema_version: 3;
+  fitted_row_count: number;
+  input_shape: [number, number];
+  output_shape: [number, number];
+  input_feature_count: number;
+  prepared_feature_count: number;
+  component_count: number;
+  output_feature_names: string[];
+  source_row_scope: string;
+  source_row_id_kind: string;
+  estimator_statistics: Record<string, unknown>;
+  resource_estimates: Record<string, number>;
+}
+
+export interface DimensionalityReductionResultsPage {
+  operation: "dimensionality_reduction_results";
+  output_scope: "fitted_rows";
+  source_row_scope: string;
+  offset: number;
+  limit: number;
+  total: number;
+  component_names: string[];
+  items: Array<{
+    row_index: number;
+    source_row_id: string | number | boolean | null;
+    values: Record<string, number>;
+  }>;
+}
+
+export interface DimensionalityReductionVisualization {
+  session_id: string;
+  run_id: string;
+  result_artifact_id: string;
+  estimator_id: string;
+  estimator_name: string;
+  row_count: number;
+  sample_count: number;
+  sampled: boolean;
+  source_row_scope: string;
+  component_names: string[];
+  x_index: number;
+  y_index: number | null;
+  diagnostics: Record<string, unknown>;
+  data: Array<{ row_index: number; source_row_id: string | number | boolean | null; x: number; y: number | null; cluster_id?: number }>;
+}
+
+export interface CompositeVisualization extends DimensionalityReductionVisualization {
+  clustering_estimator_id: string;
+  dr_model_artifact_id: string;
+  clustering_result_artifact_id: string;
+}
+
+export interface DimensionalityReductionModelManifest {
+  manifest_schema_version: 3;
+  estimator_id: string;
+  estimator_parameters: Record<string, unknown>;
+  input_columns: string[];
+  input_feature_schema: Record<string, string>;
+  prepared_feature_names: string[];
+  output_feature_names: string[];
+  input_shape: [number, number];
+  output_shape: [number, number];
+  preprocessing: Record<string, unknown>;
+  capabilities: { fit_transform: boolean; transform: boolean; inverse_transform: boolean };
+  estimator_statistics: Record<string, unknown>;
+  dependency_versions: Record<string, string>;
+  dependency_compatibility: string;
+}
+
+export interface DimensionalityReductionTransformResponse {
+  operation: "transform";
+  estimator_id: string;
+  output_feature_names: string[];
+  records: Array<Record<string, number>>;
+}
+
+export interface DimensionalityReductionInverseResponse {
+  operation: "inverse_transform";
+  estimator_id: string;
+  output_space: "prepared_feature_space";
+  output_feature_names: string[];
+  records: Array<Record<string, number>>;
+}
+
 export interface ExecutionPlanRequest {
   session_id: string;
   request: string;
@@ -376,6 +651,59 @@ export interface AgentUserResponse {
   results: AgentResultLink[];
   limitations: string[];
   next_action: string | null;
+  dimensionality_reduction?: DimensionalityReductionAgentSummary | null;
+  composition?: {
+    run_id: string;
+    session_id: string;
+    status: string;
+    dr_estimator_id: string;
+    clustering_estimator_id: string;
+    fitted_row_count: number | null;
+    prepared_feature_count: number | null;
+    dr_component_count: number | null;
+    cluster_summary: Record<string, number>;
+    warnings: string[];
+    stages: Array<{ stage: string; status: string; artifacts: { model_artifact_id: string | null; result_artifact_id: string | null } }>;
+    report_available: boolean;
+    notebook_available: boolean;
+  } | null;
+}
+
+export interface DimensionalityReductionHistorySummary {
+  estimator_name: string;
+  fitted_row_count: number;
+  raw_selected_feature_count: number;
+  prepared_feature_count: number;
+  output_component_count: number;
+  output_component_names: string[];
+  diagnostics: Record<string, unknown>;
+  duration_seconds: number;
+  warnings: string[];
+  resource_usage: Record<string, number>;
+  model_artifact_id: string | null;
+  result_artifact_id: string | null;
+  report_artifact_id: string | null;
+  notebook_artifact_id: string | null;
+}
+
+export interface DimensionalityReductionAgentSummary {
+  run_id: string;
+  session_id: string;
+  status: string;
+  estimator_id: string;
+  estimator_name: string;
+  fitted_row_count: number;
+  raw_selected_feature_count: number;
+  prepared_feature_count: number;
+  output_component_count: number;
+  output_component_names: string[];
+  diagnostics: Record<string, unknown>;
+  warnings: string[];
+  resource_usage: Record<string, number>;
+  model_artifact_id: string | null;
+  result_artifact_id: string | null;
+  report_available: boolean;
+  notebook_available: boolean;
 }
 
 /** Current run snapshot returned by GET /api/runs/{run_id}. */
@@ -396,6 +724,10 @@ export interface AnalysisRunStatus {
   event_sequence: number;
   provider_attributions?: ProviderAttribution[];
   execution_provenance?: ExecutionProvenance | null;
+  targetless_result?: TargetlessExecutionResult | null;
+  composition_provenance?: CompositionProvenance | null;
+  pending_dimensionality_reduction_plan?: { plan_id: string; options: TargetlessExecutionOptions } | null;
+  pending_composition_plan?: { plan_id: string; configuration: TargetlessCompositionOptions & { resource_limits: Record<string, number> } } | null;
 }
 
 export interface ProviderAttribution {
@@ -408,13 +740,22 @@ export interface ProviderAttribution {
   resolved_at: string;
 }
 
-export type ExecutionOrigin = "standard_manual" | "standard_ai_assisted" | "agent";
+export type ExecutionOrigin =
+  | "standard_manual"
+  | "standard_ai_assisted"
+  | "targetless_manual"
+  | "agent";
+
+export type CanonicalExecutionConfiguration =
+  | ExecutionConfiguration
+  | TargetlessExecutionConfiguration;
 
 export interface EffectiveConfigurationSnapshot {
   execution_id: string;
   validated_at: string;
-  configuration: ExecutionConfiguration;
+  configuration: CanonicalExecutionConfiguration;
   execution_provider: ProviderAttribution | null;
+  configuration_digest?: string | null;
 }
 
 export interface ExecutionProvenance {
@@ -435,9 +776,15 @@ export interface RunHistoryItem {
   id: string;
   session_id: string;
   dataset_name: string;
+  session_archived?: boolean;
   status: string;
   progress_percent: number;
+  operation_kind?: string | null;
   task_type: string | null;
+  estimator_id?: string | null;
+  anomaly_summary?: Record<string, unknown> | null;
+  dimensionality_reduction_summary?: DimensionalityReductionHistorySummary | null;
+  composition_summary?: CompositionHistorySummary | null;
   target_column: string | null;
   created_at: string;
   updated_at: string;
@@ -536,6 +883,144 @@ export interface SessionArtifact {
   generation_status?: string | null;
   run_id?: string | null;
   download_filenames?: Record<string, string>;
+  /** Present for targetless artifacts and their run-scoped deliverables; these are not supervised ModelVersions. */
+  artifact_kind?: "fitted_model" | "fitted_dataset_results" | "legacy_combined_targetless" | "clustering_report" | "clustering_reproduction_notebook" | "anomaly_report" | "anomaly_reproduction_notebook" | "dimensionality_reduction_report" | "dimensionality_reduction_reproduction_notebook" | null;
+  composition_stage?: "dimensionality_reduction" | "clustering" | null;
+  task_type?: string | null;
+  operation_kind?: string | null;
+  estimator_id?: string | null;
+  feature_schema?: Record<string, string>;
+  feature_schema_truncated?: boolean;
+  owner_id?: string | null;
+  prepared_feature_names?: string[];
+  prepared_feature_count?: number | null;
+  output_feature_names?: string[];
+  output_feature_count?: number | null;
+  capabilities?: { fit_transform?: boolean; transform?: boolean; inverse_transform?: boolean };
+  supported_operations?: string[];
+  new_row_operations?: string[];
+  training_operations?: string[];
+  output_semantics?: Record<string, string>;
+  anomaly_output_contract?: Record<string, unknown>;
+  effective_parameters?: Record<string, unknown>;
+  anomaly_summary?: Record<string, unknown>;
+  dimensionality_reduction_summary?: Record<string, unknown>;
+  inverse_transform_available?: boolean;
+  output_scope?: "fitted_rows" | "new_rows" | null;
+  source_row_scope?: string | null;
+  source_row_id_kind?: string | null;
+  source_row_count?: number | null;
+  source_row_mapping_sha256?: string | null;
+  artifact_format_version?: number | null;
+  manifest_schema_version?: number | null;
+  dependency_versions?: Record<string, string>;
+  dependency_compatibility?: "verified" | "unverified" | "incompatible" | "unsupported" | null;
+  compatibility_message?: string | null;
+  related_artifact_id?: string | null;
+}
+
+export interface TargetlessClusterAssignmentResponse {
+  operation: "cluster_assignment";
+  estimator_id: string;
+  records: Array<{ row_index: number; cluster_id: number }>;
+}
+
+export interface TargetlessFittedRowsPage {
+  operation: "fitted_dataset_results";
+  output_scope: "fitted_rows";
+  source_row_scope: string;
+  offset: number;
+  limit: number;
+  total: number;
+  items: Array<{ row_index: number; source_row_id: unknown; cluster_id: number }>;
+}
+
+export interface AnomalyResultsPage {
+  operation: "anomaly_results";
+  output_scope: "fitted_rows";
+  source_row_scope: string;
+  offset: number;
+  limit: number;
+  total: number;
+  label_filter: "all" | "inlier" | "anomaly";
+  order: "source_order" | "most_anomalous";
+  raw_score_method: string;
+  raw_score_direction: string;
+  normalized_score_direction: "higher_is_more_anomalous";
+  threshold: Record<string, unknown>;
+  items: Array<{
+    row_index: number;
+    source_row_id: unknown;
+    model_label: -1 | 1;
+    normalized_label: "inlier" | "anomaly";
+    raw_score: number;
+    raw_score_method: string;
+    raw_score_direction: string;
+    anomaly_score: number;
+    threshold_classification: "inlier" | "anomaly" | null;
+  }>;
+}
+
+export interface AnomalyScoreResponse {
+  operation: "anomaly_score";
+  estimator_id: string;
+  result_scope: "new_rows";
+  normalized_score_direction: "higher_is_more_anomalous";
+  threshold: Record<string, unknown>;
+  records: Array<{
+    row_index: number;
+    model_label: -1 | 1;
+    normalized_label: "inlier" | "anomaly";
+    raw_score: number;
+    raw_score_method: "score_samples" | "decision_function";
+    raw_score_direction: string;
+    anomaly_score: number;
+  }>;
+}
+
+export interface AnomalyVisualizationResponse {
+  session_id: string;
+  run_id: string;
+  estimator_id: string;
+  row_count: number;
+  sample_count: number;
+  sampled: boolean;
+  source_row_scope: string;
+  features: string[];
+  x: string | null;
+  y: string | null;
+  fitted_row_outputs_available: boolean;
+  model_score_method: string | null;
+  model_score_direction: string | null;
+  normalized_score_direction: "higher_is_more_anomalous";
+  threshold: Record<string, unknown>;
+  distribution: Record<string, number>;
+  anomaly_percentage: number | null;
+  score_quantiles: Record<string, number>;
+  score_histogram: Array<{ start: number; end: number; count: number }>;
+  top_anomalies: Array<{ row_index: number; source_row_id: unknown; normalized_label: "inlier" | "anomaly"; anomaly_score: number; x_value: number | null; y_value: number | null }>;
+  data: Array<{ row_index: number; source_row_id: unknown; normalized_label: "inlier" | "anomaly"; anomaly_score: number; x_value: number | null; y_value: number | null }>;
+  external_evaluation: Record<string, unknown> | null;
+  limitations: string[];
+}
+
+export interface ClusteringVisualizationResponse {
+  session_id: string;
+  run_id: string;
+  estimator_id: string;
+  x: string;
+  y: string;
+  row_count: number;
+  sample_count: number;
+  sampled: boolean;
+  source_row_scope: string;
+  features: string[];
+  cluster_summary: Record<string, unknown>;
+  center_dimensions: string[];
+  centers: Array<{ cluster_id: number; coordinates: Record<string, number> }>;
+  centers_truncated: boolean;
+  data: Array<{ row_index: number; source_row_id: string | number | boolean | null; cluster_id: number; x: number; y: number }>;
+  limitations: string[];
 }
 
 /** Persisted event shape returned by the run history endpoint and embedded in SSE data. */

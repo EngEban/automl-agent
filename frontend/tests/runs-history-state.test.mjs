@@ -172,3 +172,39 @@ test("history links navigate with the real run and session identifiers", () => {
     monitorHref: `/workspace/agent?session_id=${sessionId}&run_id=${id}`,
   });
 });
+
+test("targetless run history provides a clustering results link without changing supervised links", () => {
+  const clusteringLinks = runHistoryResultLinks({
+    id: "run-123",
+    session_id: "session-456",
+    operation_kind: "targetless",
+    user_response: { results: [] },
+  });
+  assert.deepEqual(clusteringLinks, [{
+    label: "Clustering results",
+    href: "/workspace/results?session_id=session-456&run_id=run-123",
+  }]);
+
+  const supervisedLinks = runHistoryResultLinks({
+    id: "run-789",
+    session_id: "session-456",
+    operation_kind: "standard_automl",
+    user_response: { results: [{ label: "Analysis results", href: "/workspace/results?session_id=session-456&run_id=run-789" }] },
+  });
+  assert.equal(supervisedLinks.length, 1);
+  assert.equal(supervisedLinks[0].label, "Analysis results");
+});
+
+test("anomaly run history labels target type and result link explicitly", () => {
+  const anomalyRun = {
+    id: "run-anomaly",
+    session_id: "session-456",
+    operation_kind: "targetless",
+    task_type: "anomaly_detection",
+    user_response: { results: [] },
+  };
+  assert.deepEqual(runHistoryResultLinks(anomalyRun), [{
+    label: "Anomaly detection results",
+    href: "/workspace/results?session_id=session-456&run_id=run-anomaly",
+  }]);
+});

@@ -1,4 +1,8 @@
-import type { ExecutionConfiguration, ExecutionOrigin } from "@/types/api";
+import type {
+  CanonicalExecutionConfiguration,
+  ExecutionConfiguration,
+  ExecutionOrigin,
+} from "@/types/api";
 
 export interface ProvenanceRow {
   label: string;
@@ -9,12 +13,33 @@ export function executionOriginLabel(origin: ExecutionOrigin): string {
   switch (origin) {
     case "standard_manual": return "Standard AutoML · Manual";
     case "standard_ai_assisted": return "Standard AutoML · AI-assisted";
+    case "targetless_manual": return "Targetless execution";
     case "agent": return "AI Agent";
   }
   return origin;
 }
 
-export function effectiveConfigurationRows(configuration: ExecutionConfiguration): ProvenanceRow[] {
+export function effectiveConfigurationRows(configuration: CanonicalExecutionConfiguration): ProvenanceRow[] {
+  if ("operation_kind" in configuration) {
+    return [
+      { label: "Operation", value: configuration.operation_kind },
+      { label: "Task", value: configuration.task_type },
+      { label: "Estimator", value: configuration.estimator_id },
+      { label: "Features", value: configuration.feature_columns.join(", ") },
+      {
+        label: "Evaluation label",
+        value: configuration.evaluation_target_column ?? "Not selected",
+      },
+      {
+        label: "Feature selection",
+        value: configuration.feature_selection?.method ?? "Disabled",
+      },
+      {
+        label: "Execution limit",
+        value: `${configuration.resource_limits.max_execution_seconds} seconds`,
+      },
+    ];
+  }
   const training = configuration.effective_training;
   const rows: ProvenanceRow[] = [
     { label: "Target", value: configuration.target_column },

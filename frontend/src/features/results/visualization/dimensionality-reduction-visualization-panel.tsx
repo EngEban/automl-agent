@@ -1,0 +1,126 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Alert } from "@/components/ui/feedback";
+import { Button } from "@/components/ui/button";
+import { SelectField } from "@/components/ui/form-controls";
+import { Card } from "@/components/ui/surfaces";
+import { ApiError, isApiCancelled } from "@/lib/api/client";
+import type { DimensionalityReductionVisualization } from "@/types/api";
+import { getCompositeVisualization, getDimensionalityReductionVisualization } from "../results-api";
+import { clusterColor, compositeProjectionMatches, finiteValues, projectionDisplayState, projectionRange, selectComponent, type ComponentSelection } from "./dimensionality-reduction-visualization-state";
+
+function format(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString(undefined, { maximumSignificantDigits: 5 }) : "Unavailable";
+}
+
+function Diagnostics({ data }: { data: DimensionalityReductionVisualization }) {
+  const diagnostics = data.diagnostics;
+  const ratios = finiteValues(diagnostics.explained_variance_ratio);
+  const cumulative = finiteValues(diagnostics.cumulative_explained_variance);
+  const eigenvalues = finiteValues(diagnostics.kernel_eigenvalues);
+  if (typeof diagnostics.centered === "boolean") return <section className="results-section-card">
+    <h3>Explained variance</h3>
+    <p className="results-ranking-note">{diagnostics.centered ? "PCA centers the prepared input." : "Truncated SVD does not center the input like PCA."} Total ratio {format(diagnostics.ratio_total)}. Showing {ratios.length} of {format(diagnostics.ratio_count)} component ratios.</p>
+    {ratios.length > 0 && <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 540 180" role="img" aria-label="Explained variance ratios by component">
+      <path d="M 34 12 V 148 H 530" fill="none" stroke="currentColor" opacity=".55" />
+      {ratios.map((ratio, index) => <rect key={index} x={36 + index * 490 / ratios.length} y={148 - Math.max(0, Math.min(1, ratio)) * 130} width={0.8 * 490 / ratios.length} height={Math.max(0, Math.min(1, ratio)) * 130} fill="#2563eb"><title>{`Component ${index + 1}: ratio ${format(ratio)}, cumulative ${format(cumulative[index])}`}</title></rect>)}
+      <text x="270" y="172" textAnchor="middle">Component</text>
+    </svg></div>}
+    {ratios.length > 0 && <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>{ratios.map((ratio, index) => <tr key={index}><td>{index + 1}</td><td>{format(ratio)}</td><td>{format(cumulative[index])}</td></tr>)}</tbody></table></div>}
+  </section>;
+  if (data.estimator_id === "dimensionality_reduction.kernel_pca") return <section className="results-section-card">
+    <h3>Kernel eigenvalues</h3><p>These describe the centered kernel representation. Standard PCA explained variance is unavailable.</p>
+    {eigenvalues.length ? <p>{eigenvalues.map(format).join(", ")}</p> : <p>Eigenvalues unavailable.</p>}
+  </section>;
+  if (data.estimator_id === "dimensionality_reduction.nmf") return <section className="results-section-card">
+    <h3>NMF diagnostics</h3><p>Reconstruction error {format(diagnostics.reconstruction_error)}. NMF requires non-negative input.</p>
+  </section>;
+  if (data.estimator_id === "dimensionality_reduction.fast_ica") return <section className="results-section-card">
+    <h3>FastICA diagnostics</h3><p>Convergence {diagnostics.converged === true ? "reported" : diagnostics.converged === false ? "not reached" : "unavailable"} · iterations {format(diagnostics.n_iter)}.</p>
+    <p>Component matrix shape {finiteValues(diagnostics.components_shape).join(" × ") || "Unavailable"} · mixing matrix shape {finiteValues(diagnostics.mixing_shape).join(" × ") || "Unavailable"}.</p>
+    <p>ICA signs and ordering can change between fits and do not establish stable feature rankings.</p>
+  </section>;
+  return null;
+}
+
+export function DimensionalityReductionVisualizationPanel({ token, sessionId, runId, onUnauthorized, composition }: {
+  token: string; sessionId: string; runId: string; onUnauthorized?: () => void;
+  composition?: { drResultId: string | null; clusteringResultId: string | null };
+}) {
+  const [selection, setSelection] = useState<ComponentSelection>({ x: 0, y: null });
+  const [state, setState] = useState<{ key: string; data?: DimensionalityReductionVisualization; error?: string } | null>(null);
+  const [selectedRow, setSelectedRow] = useState<{ key: string; index: number } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const key = JSON.stringify([sessionId, runId, selection.x, selection.y, attempt]);
+  const data = state?.key === key ? state.data : undefined;
+  const names = state?.data?.component_names ?? [];
+  const display = projectionDisplayState(key, state);
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = composition
+      ? getCompositeVisualization(token, sessionId, runId, selection.x, selection.y, controller.signal)
+      : getDimensionalityReductionVisualization(token, sessionId, runId, selection.x, selection.y, controller.signal);
+    request
+      .then((next) => {
+        if (composition && !compositeProjectionMatches(next, composition)) {
+          setState({ key, error: "The composite sample does not match the selected stage artifacts." });
+          return;
+        }
+        if (!controller.signal.aborted) setState({ key, data: next });
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted || isApiCancelled(reason)) return;
+        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized?.();
+        setState({ key, error: reason instanceof ApiError ? reason.message : "The fitted projection could not be loaded." });
+      });
+    return () => controller.abort();
+  }, [token, sessionId, runId, selection.x, selection.y, key, onUnauthorized, composition]);
+
+  const points = data?.data ?? [];
+  const clusters = composition ? [...new Set(points.flatMap((point) => point.cluster_id === undefined ? [] : [point.cluster_id]))].sort((a, b) => a - b) : [];
+  const [minX, maxX] = projectionRange(points.map((point) => point.x));
+  const [minY, maxY] = projectionRange(points.map((point) => point.y ?? 0));
+  const active = selectedRow?.key === key ? points.find((point) => point.row_index === selectedRow.index) : undefined;
+  const options = names.map((name, index) => ({ label: name, value: String(index) }));
+  const currentY = data?.y_index ?? selection.y ?? (names.length > 1 ? (selection.x === 0 ? 1 : 0) : null);
+  function change(axis: "x" | "y", index: number) {
+    setSelection((current) => selectComponent(names.length, current, axis, index));
+    setSelectedRow(null);
+  }
+  return <Card className="visualization-card" id="dimensionality-reduction-visualization">
+    <div className="results-section-heading"><div><span className="section-overline">VISUALIZATION LAB</span><h2>Dimensionality reduction</h2></div></div>
+    <p className="results-ranking-note">{composition ? "Fitted coordinates are colored by their aligned cluster assignments." : "Component coordinates represent the fitted projection. Source-feature coloring is unavailable because the original dataset may no longer match the fitted rows. The current chart supports two axes."}</p>
+    {names.length > 0 && <div className="visualization-toolbar">
+      <SelectField label="X component" value={String(selection.x)} options={options} onChange={(event) => change("x", Number(event.currentTarget.value))} />
+      {names.length > 1 && currentY !== null && <SelectField label="Y component" value={String(currentY)} options={options.filter((option) => option.value !== String(selection.x))} onChange={(event) => change("y", Number(event.currentTarget.value))} />}
+    </div>}
+    {display === "loading" && <p role="status">Loading bounded projection sample…</p>}
+    {state?.key === key && state.error && <Alert tone="error" title="Projection unavailable">{state.error} <Button type="button" variant="outline" onClick={() => setAttempt((value) => value + 1)}>Retry</Button></Alert>}
+    {data && <>
+      <p>{data.estimator_name} · run <code>{data.run_id}</code> · {data.sample_count.toLocaleString()} of {data.row_count.toLocaleString()} fitted rows</p>
+      {composition && "clustering_estimator_id" in data && <p>Clustering · {String(data.clustering_estimator_id)}</p>}
+      {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ color: clusterColor(id), marginRight: 12 }}>● {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
+        {clusters.length > 24 && <span> +{clusters.length - 24} groups; inspect points for their labels</span>}</div>}
+      {display === "empty" ? <Alert tone="info" title="No fitted points">The projection has no available sample points.</Alert> : <>
+        {display === "single" && <p className="results-ranking-note">One component is available. The strip plot shows its distribution along the horizontal axis.</p>}
+        <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 720 340" role="img" aria-label="Bounded fitted component scatter plot">
+          <path d="M 78 20 V 292 H 700" fill="none" stroke="currentColor" opacity=".55" />
+          {[0, 0.25, 0.5, 0.75, 1].map((fraction) => <g key={fraction}>
+            <text x={78 + fraction * 622} y="309" textAnchor="middle" fontSize="10">{format(minX + fraction * (maxX - minX))}</text>
+            {data.y_index !== null && <text x="72" y={296 - fraction * 272} textAnchor="end" fontSize="10">{format(minY + fraction * (maxY - minY))}</text>}
+          </g>)}
+          {points.map((point) => <circle key={point.row_index} cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "#2563eb"} fillOpacity=".7" onClick={() => setSelectedRow({ key, index: point.row_index })}>
+            <title>{`Fitted row ${point.row_index + 1} · source ${String(point.source_row_id)} · X ${format(point.x)} · Y ${format(point.y)}${composition ? ` · cluster ${point.cluster_id}` : ""}`}</title>
+          </circle>)}
+          <text x="389" y="330" textAnchor="middle">{data.component_names[data.x_index]}</text>
+          {data.y_index !== null && <text x="16" y="156" textAnchor="middle" transform="rotate(-90 16 156)">{data.component_names[data.y_index]}</text>}
+        </svg></div>
+        <SelectField label="Inspect sampled row" value={active ? String(active.row_index) : ""} options={[{ label: "Choose a sampled row", value: "" }, ...points.map((point) => ({ label: `Fitted row ${point.row_index + 1}`, value: String(point.row_index) }))]} onChange={(event) => setSelectedRow(event.currentTarget.value === "" ? null : { key, index: Number(event.currentTarget.value) })} />
+        {active && <p>Source row ID {String(active.source_row_id ?? "Unavailable")} · {data.component_names[data.x_index]} {format(active.x)}{data.y_index !== null && ` · ${data.component_names[data.y_index]} ${format(active.y)}`}{composition && ` · cluster ${active.cluster_id}`}</p>}
+      </>}
+      <Diagnostics data={data} />
+    </>}
+  </Card>;
+}

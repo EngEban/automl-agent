@@ -30,6 +30,7 @@ import {
   requestStandardExecutionPlan,
   sendAgentMessage,
   startStandardRun,
+  startTargetlessRun,
 } from "@/features/agent-workspace/agent-api";
 import { AgentMessageList } from "@/features/agent-workspace/agent-message-list";
 import { AnalysisStudioSettings } from "@/features/agent-workspace/analysis-studio-settings";
@@ -76,6 +77,8 @@ import type {
   ModelSelection,
   SessionDetails,
   SessionListItem,
+  TargetlessExecutionOptions,
+  TargetlessCompositionOptions,
 } from "@/types/api";
 
 type LoadState = "loading" | "ready" | "error";
@@ -807,6 +810,45 @@ function AgentWorkspacePageContent() {
     }
   }
 
+  async function submitTargetless(configuration: TargetlessExecutionOptions | TargetlessCompositionOptions) {
+    if (session?.archived_at) {
+      setRequestError("This dataset is archived. Restore it from Datasets before starting an unsupervised run.");
+      return;
+    }
+    if (!session || !accessToken || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+    sendLock.current = true;
+    setIsSubmitting(true);
+    setRequestError("");
+    setRequestNotice("");
+    try {
+      const response = await startTargetlessRun(accessToken, {
+        session_id: session.id,
+        execution_configuration: configuration,
+      });
+      runMonitor.startRun(response.run_id, session.id);
+      const label = configuration.operation_kind === "targetless_composition" ? "DR + Clustering"
+        : configuration.task_type === "anomaly_detection" ? "Anomaly Detection"
+          : configuration.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : "Clustering";
+      setRequestNotice(`${label} was queued. Progress and cancellation are available in this run.`);
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setRequestError("");
+        return;
+      }
+      const existingRunId = conflictRunId(error);
+      if (existingRunId) {
+        runMonitor.startRun(existingRunId, session.id);
+        setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
+      } else {
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        setRequestError(safeErrorMessage(error, "standard"));
+      }
+    } finally {
+      sendLock.current = false;
+      setIsSubmitting(false);
+    }
+  }
+
   async function generateExecutionPlan() {
     if (session?.archived_at) {
       setPlanningError("This dataset is archived. Restore it from Datasets before requesting a plan.");
@@ -1003,6 +1045,7 @@ function AgentWorkspacePageContent() {
 
               <AnalysisStudioSettings
                 session={session}
+                accessToken={accessToken}
                 columns={columns}
                 targetColumn={targetColumn}
                 taskType={taskType}
@@ -1053,6 +1096,7 @@ function AgentWorkspacePageContent() {
                 onApprovePlan={() => { void approveExecutionPlan(); }}
                 onStart={() => { void submitAnalysis(buildSimpleAnalysisPrompt({ targetColumn, taskType })); }}
                 onStartStandard={() => { void submitStandard(); }}
+                onStartTargetless={(configuration) => { void submitTargetless(configuration); }}
               />
 
               <div className="agent-context-note"><CheckCircle2 size={14} aria-hidden="true" /><span>Requests are sent securely through your authenticated workspace.</span></div>
@@ -1146,6 +1190,7 @@ function AgentWorkspacePageContent() {
 
           {runMonitor.runId && session && (
             <RunMonitorPanel
+              accessToken={accessToken}
               run={runMonitor.run}
               runId={runMonitor.runId}
               sessionName={session.name}

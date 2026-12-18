@@ -13,6 +13,7 @@ import type {
   SessionDetails,
   SessionListItem,
   StandardRunRequest,
+  TargetlessRunRequest,
 } from "@/types/api";
 
 export function listAgentSessions(
@@ -56,6 +57,18 @@ export function startStandardRun(
   request: StandardRunRequest,
 ): Promise<ChatAcceptedResponse> {
   return apiRequest<ChatAcceptedResponse, StandardRunRequest>(STANDARD_RUN_ENDPOINT, {
+    method: "POST",
+    token,
+    body: request,
+    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
+  });
+}
+
+export function startTargetlessRun(
+  token: string,
+  request: TargetlessRunRequest,
+): Promise<ChatAcceptedResponse> {
+  return apiRequest<ChatAcceptedResponse, TargetlessRunRequest>("/runs/targetless", {
     method: "POST",
     token,
     body: request,

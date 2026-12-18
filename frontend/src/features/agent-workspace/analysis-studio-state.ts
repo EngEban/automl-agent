@@ -89,8 +89,8 @@ export function featureSelectionConfigFromDraft(draft: FeatureSelectionDraft): F
 }
 
 export function validateTrainingControlsDraft(draft: TrainingControlsDraft): string {
-  if (draft.modelSelection.length > 5 || new Set(draft.modelSelection).size !== draft.modelSelection.length) {
-    return "Choose up to five unique registered model candidates, or leave automatic selection enabled.";
+  if (new Set(draft.modelSelection).size !== draft.modelSelection.length) {
+    return "Choose each registered model candidate only once, or leave automatic selection enabled.";
   }
   if (draft.cvFolds.trim()) {
     const folds = Number(draft.cvFolds);

@@ -20,6 +20,10 @@ import {
 import { topLocalContributions } from "@/features/models/local-explanation-state";
 import { ModelComparisonPanel } from "@/features/models/model-comparison-panel";
 import { BatchCsvPredictionPanel } from "@/features/models/batch-csv-prediction-panel";
+import { ClusterAssignmentPanel } from "@/features/models/cluster-assignment-panel";
+import { AnomalyScoringPanel } from "@/features/models/anomaly-scoring-panel";
+import { DimensionalityReductionPlaygroundPanel } from "@/features/models/dimensionality-reduction-playground-panel";
+import { CompositePlaygroundPanel } from "@/features/models/composite-playground-panel";
 import { PredictionHistoryPanel } from "@/features/models/prediction-history-panel";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
 import { buildSingleHistoryInput, historyErrorCodeFrom } from "@/features/models/prediction-history-state";
@@ -253,9 +257,9 @@ function LocalExplanationCard({ explanation }: { explanation: LocalPredictionExp
   );
 }
 
-export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }: { initialModelId?: string; selectionError?: string }) {
+export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = "", initialDrSessionId = "", initialDrMode = "transform", initialCompositeRunId = "", initialCompositeSessionId = "", selectionError = "" }: { initialModelId?: string; initialDrModelId?: string; initialDrSessionId?: string; initialDrMode?: "transform" | "inverse_transform"; initialCompositeRunId?: string; initialCompositeSessionId?: string; selectionError?: string }) {
   const { accessToken, user, logout } = useAuth();
-  const [playgroundMode, setPlaygroundMode] = useState<"single" | "comparison" | "batch-csv" | "history">("single");
+  const [playgroundMode, setPlaygroundMode] = useState<"single" | "comparison" | "batch-csv" | "cluster-assignment" | "anomaly-scoring" | "dimensionality-reduction" | "composite" | "history">(initialCompositeRunId ? "composite" : initialDrModelId ? "dimensionality-reduction" : "single");
   const [selectedModelId, setSelectedModelId] = useState(initialModelId);
   const [selectedDataset, setSelectedDataset] = useState<SessionListItem | null>(null);
   const [modelsPage, setModelsPage] = useState(1);
@@ -557,7 +561,7 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
     <AppShell
       title="Model Playground"
       eyebrow="INTERACTIVE PREDICTION"
-      description="Run a single prediction, compare model versions, or predict rows from a CSV using a registered model."
+      description="Run supervised predictions, compare models, assign clusters, score anomalies, or transform rows with a fitted dimensionality reduction model."
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Playground" }]}
       activeItem="Playground"
       homeHref="/workspace"
@@ -583,6 +587,30 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
             aria-pressed={playgroundMode === "batch-csv"}
             onClick={() => setPlaygroundMode("batch-csv")}
           >Batch CSV Prediction</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "cluster-assignment" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "cluster-assignment"}
+            onClick={() => setPlaygroundMode("cluster-assignment")}
+          >Cluster Assignment</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "anomaly-scoring" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "anomaly-scoring"}
+            onClick={() => setPlaygroundMode("anomaly-scoring")}
+          >Anomaly Scoring</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "dimensionality-reduction" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "dimensionality-reduction"}
+            onClick={() => setPlaygroundMode("dimensionality-reduction")}
+          >Dimensionality Reduction</Button>
+          <Button
+            type="button"
+            variant={playgroundMode === "composite" ? "primary" : "outline"}
+            aria-pressed={playgroundMode === "composite"}
+            onClick={() => setPlaygroundMode("composite")}
+          >Composite DR + Clustering</Button>
           <Button
             type="button"
             variant={playgroundMode === "history" ? "primary" : "outline"}
@@ -747,6 +775,24 @@ export function ModelPlaygroundPage({ initialModelId = "", selectionError = "" }
             sessionId={selectedSessionId}
             onUnauthorized={logout}
             onHistorySaveError={setHistorySaveError}
+          />
+        ) : playgroundMode === "cluster-assignment" ? (
+          <ClusterAssignmentPanel token={accessToken ?? ""} sessionId={selectedSessionId} onUnauthorized={logout} />
+        ) : playgroundMode === "anomaly-scoring" ? (
+          <AnomalyScoringPanel token={accessToken ?? ""} sessionId={selectedSessionId} onUnauthorized={logout} />
+        ) : playgroundMode === "composite" ? (
+          <CompositePlaygroundPanel key={selectedSessionId ?? initialCompositeSessionId}
+            token={accessToken ?? ""} sessionId={selectedSessionId ?? (initialCompositeSessionId || null)}
+            initialRunId={!selectedSessionId || selectedSessionId === initialCompositeSessionId ? initialCompositeRunId : ""}
+            onUnauthorized={logout} />
+        ) : playgroundMode === "dimensionality-reduction" ? (
+          <DimensionalityReductionPlaygroundPanel
+            token={accessToken ?? ""}
+            sessionId={selectedSessionId}
+            initialSessionId={initialDrSessionId}
+            initialArtifactId={initialDrModelId}
+            initialMode={initialDrMode}
+            onUnauthorized={logout}
           />
         ) : (
           <PredictionHistoryPanel

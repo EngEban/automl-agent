@@ -10,6 +10,9 @@ import { ApiError, isApiCancelled } from "@/lib/api/client";
 import { getVisualization } from "./visualization-api";
 import { downloadCsv, downloadPng, downloadSvg } from "./export-utils";
 import { VisualizationChart } from "./visualization-chart";
+import { ClusteringVisualizationPanel } from "./clustering-visualization-panel";
+import { AnomalyVisualizationPanel } from "./anomaly-visualization-panel";
+import { DimensionalityReductionVisualizationPanel } from "./dimensionality-reduction-visualization-panel";
 import {
   defaultCorrelationFeatures,
   parsePositiveBinWidth,
@@ -56,7 +59,7 @@ function metadataCategories(response: VisualizationResponse | null): string[] {
   return Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : [];
 }
 
-export function ResultsVisualizationWorkspace({ token, sessionId, runId }: { token: string; sessionId: string; runId: string | null }) {
+export function ResultsVisualizationWorkspace({ token, sessionId, runId, clusteringRun, anomalyRun, dimensionalityReductionRun, composition, onUnauthorized }: { token: string; sessionId: string; runId: string | null; clusteringRun?: { runId: string; featureSchema: Record<string, string>; summary: Record<string, unknown> } | null; anomalyRun?: { runId: string } | null; dimensionalityReductionRun?: { runId: string } | null; composition?: { drResultId: string | null; clusteringResultId: string | null } | null; onUnauthorized?: () => void }) {
   const [chart, setChart] = useState<VisualizationChartType>("histogram");
   const [x, setX] = useState("");
   const [y, setY] = useState("");
@@ -104,6 +107,7 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId }: { tok
   const showResponse = !binWidthError && loadedKey === requestKey && response !== null;
 
   useEffect(() => {
+    if (anomalyRun || dimensionalityReductionRun || composition) return;
     if (!token || !sessionId) return;
     if (chart === "histogram" && binSizing === "width" && parsedBinWidth === undefined) return;
     const controller = new AbortController();
@@ -155,7 +159,7 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId }: { tok
     return () => controller.abort();
   }, [
     binSizing, binWidth, bins, chart, features, fit, group, groupA, groupB, histogramMode, parsedBinWidth,
-    refreshNonce, requestKey, runId, sessionId, size, token, valueMax, valueMin, x, xMax, xMin, y, yMax, yMin,
+    anomalyRun, dimensionalityReductionRun, composition, refreshNonce, requestKey, runId, sessionId, size, token, valueMax, valueMin, x, xMax, xMin, y, yMax, yMin,
   ]);
 
   const canUseX = ["histogram", "density", "category_frequency", "box", "scatter"].includes(chart);
@@ -201,6 +205,10 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId }: { tok
     setGroupB("");
   }
 
+  if (composition && runId) return <DimensionalityReductionVisualizationPanel key={runId} token={token} sessionId={sessionId} runId={runId} composition={composition} onUnauthorized={onUnauthorized} />;
+  if (dimensionalityReductionRun) return <DimensionalityReductionVisualizationPanel key={dimensionalityReductionRun.runId} token={token} sessionId={sessionId} runId={dimensionalityReductionRun.runId} onUnauthorized={onUnauthorized} />;
+  if (anomalyRun) return <AnomalyVisualizationPanel token={token} sessionId={sessionId} runId={anomalyRun.runId} onUnauthorized={onUnauthorized} />;
+
   return (
     <Card className="results-section-card visualization-workspace-card">
       <div className="results-section-heading">
@@ -208,6 +216,15 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId }: { tok
         <span className="results-section-caption">Selected session · read-only analysis</span>
       </div>
       <p className="results-ranking-note">Charts use the selected Dataset Session. Only bounded chart results are sent to this page; visualization settings do not change saved data.</p>
+
+      {clusteringRun && <ClusteringVisualizationPanel
+        token={token}
+        sessionId={sessionId}
+        runId={clusteringRun.runId}
+        featureSchema={clusteringRun.featureSchema}
+        summary={clusteringRun.summary}
+        onUnauthorized={onUnauthorized ?? (() => undefined)}
+      />}
 
       <div className="visualization-toolbar">
         <SelectField label="Visualization" value={chart} options={chartOptions} onChange={(event) => changeChart(event.currentTarget.value as VisualizationChartType)} />

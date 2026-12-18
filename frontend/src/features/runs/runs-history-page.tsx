@@ -13,8 +13,11 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { ACTIVE_RUN_STATUSES, formatRunDuration, runDurationMilliseconds, runStatusPresentation } from "@/features/agent-workspace/run-state";
 import { listRunHistory, rerunRun } from "@/features/runs/runs-history-api";
+import { downloadDimensionalityReductionResults, downloadSessionArtifactById } from "@/features/results/results-api";
 import {
+  compositeHistoryNavigation,
   buildRunsHistoryQuery,
+  dimensionalityReductionNavigation,
   isCurrentRunsHistoryRequest,
   reconcileRunsHistoryPage,
   runHistoryNavigation,
@@ -57,6 +60,16 @@ const SORT_OPTIONS = [
   { label: "Least recently updated", value: "updated_at:asc" },
 ];
 
+const TASK_OPTIONS = [
+  { label: "All tasks", value: "" },
+  { label: "Classification", value: "classification" },
+  { label: "Regression", value: "regression" },
+  { label: "Clustering", value: "clustering" },
+  { label: "Anomaly detection", value: "anomaly_detection" },
+  { label: "Dimensionality reduction", value: "dimensionality_reduction" },
+  { label: "Reduction + Clustering", value: "targetless_composition" },
+];
+
 function historyErrorMessage(error: unknown): string {
   if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
@@ -94,12 +107,44 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
   const router = useRouter();
   const [isRerunning, setIsRerunning] = useState(false);
   const [rerunError, setRerunError] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const [downloading, setDownloading] = useState(false);
   const idempotencyKey = useRef<string | null>(null);
   const presentation = runHistoryRowPresentation(run, runStatusPresentation, ACTIVE_RUN_STATUSES);
   const navigation = runHistoryNavigation(run);
   const progress = presentation.progress;
   const duration = runDurationMilliseconds(run.started_at, run.finished_at);
   const results = runHistoryResultLinks(run);
+  const dr = run.dimensionality_reduction_summary;
+  const composition = run.composition_summary?.run_id === run.id && run.composition_summary.session_id === run.session_id
+    ? run.composition_summary : null;
+  const compositeLinks = composition ? compositeHistoryNavigation(run) : null;
+  const drLinks = run.task_type === "dimensionality_reduction"
+    ? dimensionalityReductionNavigation(run.session_id, run.id, dr?.model_artifact_id) : null;
+
+  const downloadDr = async (kind: "report" | "notebook" | "csv") => {
+    if (!accessToken || !dr || downloading) return;
+    const id = kind === "report" ? dr.report_artifact_id : kind === "notebook" ? dr.notebook_artifact_id : dr.result_artifact_id;
+    if (!id) return;
+    setDownloading(true);
+    setDownloadError("");
+    try {
+      const file = kind === "csv"
+        ? await downloadDimensionalityReductionResults(accessToken, run.session_id, id)
+        : await downloadSessionArtifactById(accessToken, run.session_id, id);
+      const url = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = file.filename ?? `dimensionality_reduction_${kind}`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      else setDownloadError(error instanceof ApiError ? error.message : "This artifact could not be downloaded.");
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const startRerun = async () => {
     if (!accessToken || isRerunning) return;
@@ -125,6 +170,16 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
     <tr>
       <th scope="row">
         <span className="runs-history-dataset">{run.dataset_name}</span>
+        <small className="runs-history-current-stage">{composition ? "Composite · Reduction + Clustering" : run.operation_kind === "targetless" ? `Unsupervised · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "agent_targetless" ? `Agent · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "standard_automl" ? "Standard AutoML" : "Agent run"}{run.estimator_id ? ` · ${run.estimator_id}` : ""}</small>
+        {composition && <details><summary>Composite stages</summary>
+          <p>Original features · {composition.original_feature_count} · Prepared · {composition.prepared_dimensions?.columns ?? "Unavailable"} · Components · {composition.component_count ?? "Unavailable"} · Fitted rows · {composition.fitted_row_count ?? "Unavailable"}</p>
+          {composition.stages.map((stage) => <p key={stage.stage}>{stage.estimator_id} · {stage.status}
+            <br />Model <code>{stage.artifacts.model_artifact_id ?? "Unavailable"}</code>
+            <br />Result <code>{stage.artifacts.result_artifact_id ?? "Unavailable"}</code></p>)}
+          <p>{Object.entries(composition.cluster_summary).map(([name, value]) => `${name}: ${value}`).join(" · ")}</p>
+          {composition.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+          <p>Report · {composition.report_artifact_id ?? "Unavailable"} · Notebook · {composition.notebook_artifact_id ?? "Unavailable"}</p>
+        </details>}
         <code className="runs-history-id" title={run.id}>{presentation.runIdLabel}</code>
         {run.provider_attributions?.map((attribution) => (
           <small className="runs-history-provider" key={`${attribution.resolved_at}-${attribution.profile_id ?? attribution.provider_id}`}>
@@ -135,6 +190,16 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       <td>
         <Badge tone={presentation.statusTone}>{presentation.statusLabel}</Badge>
         {run.error_summary && <small className="runs-history-error-summary">{run.error_summary}</small>}
+        {run.task_type === "anomaly_detection" && run.anomaly_summary && <small className="runs-history-current-stage">{typeof run.anomaly_summary.detected_anomaly_count === "number" ? `${run.anomaly_summary.detected_anomaly_count.toLocaleString()} anomalous` : "Anomaly run"}{typeof run.anomaly_summary.anomaly_percentage === "number" ? ` · ${run.anomaly_summary.anomaly_percentage.toFixed(2)}%` : ""}</small>}
+        {dr && <small className="runs-history-current-stage">{dr.estimator_name} · {dr.fitted_row_count.toLocaleString()} rows · {dr.raw_selected_feature_count} raw features · {dr.prepared_feature_count} prepared · {dr.output_component_count} components</small>}
+        {dr && <details><summary>Reduction details</summary>
+          <p>Components: {dr.output_component_names.join(", ") || "Unavailable"}</p>
+          <p>Model: <code>{dr.model_artifact_id ?? "Unavailable"}</code></p>
+          <p>Result: <code>{dr.result_artifact_id ?? "Unavailable"}</code></p>
+          <p>Report · {dr.report_artifact_id ? "Registered" : "Unavailable"} · Notebook · {dr.notebook_artifact_id ? "Registered" : "Unavailable"}</p>
+          {dr.warnings.length > 0 && <ul>{dr.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}
+          <pre>{JSON.stringify({ diagnostics: dr.diagnostics, resources: dr.resource_usage }, null, 2)}</pre>
+        </details>}
       </td>
       <td>
         {progress !== null ? (
@@ -145,7 +210,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
         ) : "—"}
         {run.current_step && <small className="runs-history-current-stage">Stage · {run.current_step.replaceAll("_", " ")}</small>}
       </td>
-      <td>{presentation.taskType || "—"}</td>
+      <td>{run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
       <td>{presentation.targetColumn || "—"}</td>
       <td><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
       <td>{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>
@@ -156,9 +221,22 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
         <div className="runs-history-row-actions">
           <Link className="button button-ghost" href={navigation.monitorHref} aria-label={`View activity for run ${run.id}`}>Run details</Link>
           {results.map((result) => <Link className="button button-ghost" href={result.href} key={result.href}>{result.label}</Link>)}
+          {composition && compositeLinks && <>
+            {composition.stages[0]?.artifacts_available && <Link className="button button-ghost" href={compositeLinks.drHref}>Reduction stage</Link>}
+            {composition.stages[1]?.artifacts_available && <Link className="button button-ghost" href={compositeLinks.clusteringHref}>Clustering stage</Link>}
+            {composition.status === "completed" && <Link className="button button-ghost" href={compositeLinks.visualizationHref}>Visualization</Link>}
+            {composition.prediction_available && !run.session_archived && <Link className="button button-ghost" href={compositeLinks.playgroundHref}>Playground</Link>}
+            {(composition.report_artifact_id || composition.notebook_artifact_id) && <Link className="button button-ghost" href={compositeLinks.reportsHref}>Reports and notebooks</Link>}
+          </>}
+          {drLinks && dr && <>
+            <Link className="button button-ghost" href={drLinks.visualizationHref}>Visualization Lab</Link>
+            {drLinks.playgroundHref && <Link className="button button-ghost" href={drLinks.playgroundHref}>Playground</Link>}
+            {(["report", "notebook", "csv"] as const).filter((kind) => kind === "report" ? dr.report_artifact_id : kind === "notebook" ? dr.notebook_artifact_id : dr.result_artifact_id).map((kind) => <Button key={kind} type="button" variant="ghost" disabled={downloading || !accessToken} onClick={() => void downloadDr(kind)}>Download {kind.toUpperCase()}</Button>)}
+          </>}
           {run.can_rerun && <Button type="button" variant="outline" loading={isRerunning} disabled={!accessToken} onClick={() => void startRerun()}>Run again</Button>}
         </div>
         {rerunError && <span className="runs-history-rerun-error" role="alert">{rerunError}</span>}
+        {downloadError && <span className="runs-history-rerun-error" role="alert">{downloadError}</span>}
       </td>
     </tr>
   );
@@ -232,7 +310,7 @@ export function RunsHistoryPage() {
   }, [accessToken, invalidDateRange, logout, page, query, requestKey]);
 
   const hasActiveFilters = Boolean(
-    filters.status || filters.dateFrom || filters.dateTo || filters.search,
+    filters.status || filters.taskType || filters.dateFrom || filters.dateTo || filters.search,
   );
   const contentState = runsHistoryContentState(loadState, Boolean(data?.items.length));
   const updateFilter = useCallback(<Key extends keyof RunsHistoryFilters>(key: Key, value: RunsHistoryFilters[Key]) => {
@@ -293,6 +371,7 @@ export function RunsHistoryPage() {
           </form>
           <div className="runs-history-filters">
             <SelectField label="Status" value={filters.status} options={STATUS_OPTIONS} onChange={(event) => updateFilter("status", event.currentTarget.value)} />
+            <SelectField label="Task type" value={filters.taskType ?? ""} options={TASK_OPTIONS} onChange={(event) => updateFilter("taskType", event.currentTarget.value)} />
             <TextInput label="Created from (UTC date)" type="date" value={filters.dateFrom} onChange={(event) => updateFilter("dateFrom", event.currentTarget.value)} />
             <TextInput label="Created through (UTC date)" type="date" value={filters.dateTo} onChange={(event) => updateFilter("dateTo", event.currentTarget.value)} />
             <SelectField

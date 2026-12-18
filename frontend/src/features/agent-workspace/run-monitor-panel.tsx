@@ -11,10 +11,24 @@ import { formatRunDuration, observedRunStages, runDurationMilliseconds, runStatu
 import type { AnalysisRunStatus, ExecutionProvenance, RunEventRead } from "@/types/api";
 import type { RunStreamState } from "@/features/agent-workspace/use-run-monitor";
 import { effectiveConfigurationRows, executionOriginLabel } from "@/features/agent-workspace/execution-provenance-view";
+import { dimensionalityReductionNavigation } from "@/features/runs/runs-history-state";
+import { compositeHistoryNavigation } from "@/features/runs/runs-history-state";
+import { ApiError, apiRequest } from "@/lib/api/client";
+import { CompositionStages } from "@/features/results/composite-run-results";
 
 type Tone = RunStatusTone;
 
 function ExecutionProvenanceDetails({ provenance }: { provenance: ExecutionProvenance }) {
+  const targetlessExecution = provenance.effective_configurations.some(
+    (snapshot) => "operation_kind" in snapshot.configuration,
+  );
+  const anomalyExecution = provenance.effective_configurations.some(
+    (snapshot) => "task_type" in snapshot.configuration && snapshot.configuration.task_type === "anomaly_detection",
+  );
+  const reductionExecution = provenance.effective_configurations.some(
+    (snapshot) => "task_type" in snapshot.configuration && snapshot.configuration.task_type === "dimensionality_reduction",
+  );
+  const targetlessLabel = reductionExecution ? "Dimensionality reduction" : anomalyExecution ? "Anomaly detection" : "Clustering";
   const parentHref = provenance.rerun_of
     ? `/workspace/results?session_id=${encodeURIComponent(provenance.session_id)}&run_id=${encodeURIComponent(provenance.rerun_of)}`
     : null;
@@ -30,7 +44,7 @@ function ExecutionProvenanceDetails({ provenance }: { provenance: ExecutionProve
       <dl className="run-provenance-summary">
         <div><dt>Origin</dt><dd>{executionOriginLabel(provenance.origin)}</dd></div>
         <div><dt>Training provider</dt><dd>{provenance.execution_provider_required ? "Required for Agent execution" : "Not required for training"}</dd></div>
-        <div><dt>Run</dt><dd><Link href={resultsHref}>View run results</Link></dd></div>
+        <div><dt>Run</dt><dd><Link href={resultsHref}>{targetlessExecution ? `View ${targetlessLabel.toLowerCase()} results` : "View run results"}</Link></dd></div>
         {provenance.experiment_ids.length > 0 && <div><dt>Experiments</dt><dd>{provenance.experiment_ids.map((id) => <span key={id}><Link href={resultsHref}>Open results</Link> · <code>{id}</code></span>)}</dd></div>}
         {parentHref && <div><dt>Rerun parent</dt><dd><Link href={parentHref}>{provenance.rerun_of}</Link></dd></div>}
         {provenance.planning && <div><dt>Planning provider</dt><dd>{provenance.planning.provider.provider_name} · {provenance.planning.provider.model_identifier} · Plan <code>{provenance.planning.plan_id}</code></dd></div>}
@@ -47,7 +61,7 @@ function ExecutionProvenanceDetails({ provenance }: { provenance: ExecutionProve
           {snapshot.execution_provider && <p className="run-provenance-provider">Execution provider · {snapshot.execution_provider.provider_name} · {snapshot.execution_provider.model_identifier}</p>}
         </article>
       ))}
-      <div className="run-provenance-links"><Link href={resultsHref}>Results and models</Link><Link href={reportsHref}>Reports</Link></div>
+      <div className="run-provenance-links"><Link href={resultsHref}>{targetlessExecution ? `${targetlessLabel} results and artifacts` : "Results and models"}</Link><Link href={reportsHref}>Reports</Link></div>
       <p className="run-provenance-limit">These records describe the validated execution settings and provider attribution. They support traceability and do not guarantee bit-for-bit reproduction across environments.</p>
     </section>
   );
@@ -184,6 +198,7 @@ function ActivityTimeline({ events }: { events: RunEventRead[] }) {
 }
 
 export function RunMonitorPanel({
+  accessToken,
   run,
   runId,
   sessionName,
@@ -198,6 +213,7 @@ export function RunMonitorPanel({
   onReconnect,
   onCancel,
 }: {
+  accessToken: string | null;
   run: AnalysisRunStatus | null;
   runId: string;
   sessionName: string;
@@ -214,6 +230,8 @@ export function RunMonitorPanel({
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [clockNow, setClockNow] = useState(0);
+  const [approving, setApproving] = useState(false);
+  const [approvalError, setApprovalError] = useState("");
   const status = run ? runStatusPresentation(run.status) : null;
   const terminal = run ? ["succeeded", "partially_completed", "failed", "cancelled"].includes(run.status) : false;
   const connection = connectionLabel(streamState, terminal);
@@ -221,6 +239,27 @@ export function RunMonitorPanel({
     ? run.progress_percent
     : null;
   const userResponse = run?.user_response ?? null;
+  const reduction = userResponse?.dimensionality_reduction;
+  const reductionLinks = reduction ? dimensionalityReductionNavigation(reduction.session_id, reduction.run_id, reduction.model_artifact_id) : null;
+  const composite = userResponse?.composition;
+  const compositeLinks = composite && composite.run_id === run?.id && composite.session_id === run.session_id
+    ? compositeHistoryNavigation({ id: composite.run_id, session_id: composite.session_id }) : null;
+  const pendingReduction = run?.status === "awaiting_approval" ? run.pending_dimensionality_reduction_plan : null;
+  const pendingComposition = run?.status === "awaiting_approval" ? run.pending_composition_plan : null;
+  const approveReduction = async () => {
+    const planId = pendingReduction?.plan_id ?? pendingComposition?.plan_id;
+    if (!accessToken || !run || !planId || approving) return;
+    setApproving(true);
+    setApprovalError("");
+    try {
+      await apiRequest<{ run_id: string; status: string }, { plan_id: string }>(`/runs/${encodeURIComponent(run.id)}/approve`, {
+        method: "POST", token: accessToken, body: { plan_id: planId },
+      });
+      onReconnect();
+    } catch (error) {
+      setApprovalError(error instanceof ApiError ? error.message : "The plan could not be approved. Refresh the run and try again.");
+    } finally { setApproving(false); }
+  };
   const visibleResults = userResponse?.results.filter((result) =>
     (result.href.startsWith("/workspace/results?") || result.href.startsWith("/workspace/reports?"))
     && !result.href.startsWith("//")
@@ -264,6 +303,7 @@ export function RunMonitorPanel({
           {run.current_step && <span>Current stage · {stageLabel(run.current_step)}</span>}
         </div>}
         {run && status && <p className="run-monitor-description">{status.description}</p>}
+        {run?.composition_provenance && <CompositionStages run={run} />}
         {progress !== null && (
           <div className="run-progress-block">
             <div><span>Backend-reported progress</span><strong>{progress}%</strong></div>
@@ -291,6 +331,26 @@ export function RunMonitorPanel({
       {error && <div className="run-monitor-alert"><Alert tone="error" title="Run monitoring issue">{error}</Alert></div>}
       {historyWarning && <div className="run-monitor-alert"><Alert tone="warning" title="Activity history notice">{historyWarning}</Alert></div>}
       {cancelNotice && <div className="run-monitor-alert"><Alert tone="info" title="Cancellation response">{cancelNotice}</Alert></div>}
+      {pendingReduction && <section className="run-user-response" aria-label="Dimensionality reduction plan">
+        <h3>Review dimensionality reduction plan</h3>
+        <p>Estimator · {pendingReduction.options.estimator_id}</p>
+        <p>Features · {Array.isArray(pendingReduction.options.feature_columns) ? pendingReduction.options.feature_columns.join(", ") : "All eligible features"}</p>
+        <pre>{JSON.stringify({ parameters: pendingReduction.options.estimator_parameters, preprocessing: pendingReduction.options.preprocessing }, null, 2)}</pre>
+        <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve plan and run</Button>
+        {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
+      </section>}
+      {pendingComposition && <section className="run-user-response" aria-label="Composite plan">
+        <h3>Review reduction and clustering plan</h3>
+        <p>Dataset · {pendingComposition.configuration.session_id}</p>
+        <p>Features · {pendingComposition.configuration.feature_columns.join(", ")}</p>
+        <pre>{JSON.stringify({
+          preprocessing: pendingComposition.configuration.preprocessing,
+          stages: pendingComposition.configuration.stages,
+          resources: pendingComposition.configuration.resource_limits,
+        }, null, 2)}</pre>
+        <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve plan and run</Button>
+        {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
+      </section>}
 
       {userResponse && <section className="run-user-response" aria-labelledby="run-user-response-title">
         <div><span className="section-overline">RUN OUTCOME</span><h3 id="run-user-response-title">{userResponse.outcome === "partial" ? "Partially completed" : userResponse.outcome === "failed" ? "Run outcome" : userResponse.outcome === "awaiting_input" ? "More information needed" : userResponse.outcome === "awaiting_approval" ? "Approval needed" : userResponse.outcome === "cancelled" ? "Run cancelled" : userResponse.outcome === "answered" ? "Response" : "Completed work"}</h3></div>
@@ -298,6 +358,25 @@ export function RunMonitorPanel({
         {userResponse.achievements.length > 0 && <ul>{userResponse.achievements.map((item) => <li key={item}>{item}</li>)}</ul>}
         {userResponse.limitations.length > 0 && <div className="run-user-response-limitations"><strong>Limitations</strong><ul>{userResponse.limitations.map((item) => <li key={item}>{item}</li>)}</ul></div>}
         {userResponse.next_action && <p className="run-user-response-next"><strong>Next step:</strong> {userResponse.next_action}</p>}
+        {reduction && <details><summary>Dimensionality reduction details</summary>
+          <p>{reduction.estimator_name} · {reduction.fitted_row_count.toLocaleString()} fitted rows · {reduction.raw_selected_feature_count} raw features · {reduction.prepared_feature_count} prepared · {reduction.output_component_count} components</p>
+          <p>Components · {reduction.output_component_names.join(", ")}</p>
+          <p>Report · {reduction.report_available ? "Available" : "Unavailable"} · Notebook · {reduction.notebook_available ? "Available" : "Unavailable"}</p>
+          {reduction.warnings.length > 0 && <ul>{reduction.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}
+          <pre>{JSON.stringify({ diagnostics: reduction.diagnostics, resources: reduction.resource_usage }, null, 2)}</pre>
+        </details>}
+        {reductionLinks && <div className="run-user-response-links">
+          <Link href={reductionLinks.visualizationHref}>Visualization Lab</Link>
+          {reductionLinks.playgroundHref && <Link href={reductionLinks.playgroundHref}>Playground</Link>}
+        </div>}
+        {composite && compositeLinks && <details><summary>Composite details</summary>
+          <p>{composite.dr_estimator_id} + {composite.clustering_estimator_id}</p>
+          <p>{composite.fitted_row_count ?? "Unavailable"} fitted rows · {composite.prepared_feature_count ?? "Unavailable"} prepared features · {composite.dr_component_count ?? "Unavailable"} components</p>
+          <p>{Object.entries(composite.cluster_summary).map(([name, value]) => `${name}: ${value}`).join(" · ")}</p>
+          <p>Report · {composite.report_available ? "Available" : "Unavailable"} · Notebook · {composite.notebook_available ? "Available" : "Unavailable"}</p>
+          {composite.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+          <Link href={compositeLinks.visualizationHref}>Visualization Lab</Link>
+        </details>}
         {visibleResults.length > 0 && <div className="run-user-response-links">{visibleResults.map((result) => <Link href={result.href} key={result.href}>{result.label}</Link>)}</div>}
       </section>}
       {!userResponse && run?.error_message && <div className="run-monitor-alert"><Alert tone="error" title="Run outcome">{run.error_message}</Alert></div>}

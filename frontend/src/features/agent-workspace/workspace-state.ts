@@ -33,15 +33,6 @@ const featureMethods = new Set<FeatureSelectionDraft["method"]>([
   "univariate_test",
   "extra_trees",
 ]);
-const models = new Set<ModelSelection>([
-  "LogisticRegression",
-  "LinearRegression",
-  "Ridge",
-  "DecisionTree",
-  "RandomForest",
-  "HistGradientBoosting",
-  "GradientBoosting",
-]);
 const scorings = new Set<CvScoring>([
   "Accuracy",
   "F1_Weighted",
@@ -93,7 +84,8 @@ function readSnapshot(value: unknown): WorkspaceStateSnapshot | null {
     || !isString(value.featureSelectionThreshold)
     || !isString(value.featureSelectionTrees)
     || !Array.isArray(value.modelSelection)
-    || !value.modelSelection.every((model) => isString(model) && models.has(model as ModelSelection))
+    || !value.modelSelection.every((model) => isString(model) && model.length > 0 && model.length <= 100)
+    || new Set(value.modelSelection).size !== value.modelSelection.length
     || !isString(value.cvFolds)
     || !(value.cvScoring === "" || (isString(value.cvScoring) && scorings.has(value.cvScoring as CvScoring)))
     || !(value.tuningEnabled === null || typeof value.tuningEnabled === "boolean")
