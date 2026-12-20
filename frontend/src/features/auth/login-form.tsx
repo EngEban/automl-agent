@@ -159,7 +159,7 @@ export function LoginForm({
         </Button>
       </form>
 
-      <p className="auth-switch-copy">New to AutoML Agent? <Link href={`/register?next=${encodeURIComponent(destination)}`}>Create an account</Link></p>
+      <p className="auth-switch-copy">New to Melyron? <Link href={`/register?next=${encodeURIComponent(destination)}`}>Create an account</Link></p>
     </div>
   );
 }

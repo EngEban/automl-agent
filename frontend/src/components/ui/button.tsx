@@ -31,7 +31,7 @@ export function Button({
       disabled={disabled || loading}
       aria-busy={loading || undefined}
     >
-      {loading ? <Spinner size="sm" /> : leadingIcon}
+      {loading ? <Spinner size="sm" decorative /> : leadingIcon}
       <span>{children}</span>
     </button>
   );

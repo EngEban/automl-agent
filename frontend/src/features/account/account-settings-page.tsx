@@ -5,7 +5,7 @@ import type { FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/layout/app-shell";
-import { Alert } from "@/components/ui/feedback";
+import { Alert, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/surfaces";
@@ -22,6 +22,7 @@ import {
   updateAccountProfile,
 } from "./account-api";
 import type { AccountProfile, AccountSession } from "./account-api";
+import styles from "./account-settings-page.module.css";
 
 type Notice = { tone: "success" | "error" | "warning" | "info"; title: string; message: string };
 
@@ -36,6 +37,7 @@ export function AccountSettingsPage() {
   const [profile, setProfile] = useState<AccountProfile | null>(null);
   const [sessions, setSessions] = useState<AccountSession[]>([]);
   const [loadError, setLoadError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [email, setEmail] = useState("");
@@ -66,7 +68,7 @@ export function AccountSettingsPage() {
       if (!controller.signal.aborted) setLoadError(accountErrorMessage(error));
     });
     return () => controller.abort();
-  }, [accessToken]);
+  }, [accessToken, reloadKey]);
 
   async function submitProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -188,22 +190,33 @@ export function AccountSettingsPage() {
       activeItem="Account & Security"
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Settings" }, { label: "Account" }]}
     >
-      <div className="account-settings-page">
+      <div className={`account-settings-page ${styles.page}`} aria-busy={profile === null && !loadError}>
         <nav className="account-settings-nav" aria-label="Settings sections">
           <Link aria-current="page" href="/workspace/settings/account">Account & security</Link>
           <Link href="/workspace/settings/ai-providers">AI providers</Link>
         </nav>
         {notice && <Alert tone={notice.tone} title={notice.title}>{notice.message}</Alert>}
         {loadError && <Alert tone="error" title="Could not load account settings">{loadError}</Alert>}
+        {loadError && <Button className={styles.retryButton} type="button" variant="outline" onClick={() => { setLoadError(""); setReloadKey((key) => key + 1); }}>Retry loading account settings</Button>}
 
         <Card>
           <CardHeader><CardTitle>Profile</CardTitle><CardDescription>Only the email address is editable in the current account model.</CardDescription></CardHeader>
-          {profile && <p className="account-meta">Account ID <code>{profile.id}</code> · Created {dateLabel(profile.created_at)}</p>}
-          <form className="account-form" onSubmit={submitProfile}>
-            <TextInput label="Email address" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
-            <PasswordInput label="Current password" autoComplete="current-password" required value={profilePassword} onChange={(event) => setProfilePassword(event.target.value)} hint="Required to confirm an email change. Google-linked email addresses cannot be changed here; Google-only accounts cannot re-authenticate with a password." />
-            <Button type="submit" loading={pending === "profile"} disabled={!accessToken || Boolean(pending)}>Save email</Button>
-          </form>
+          {profile ? (
+            <>
+              <p className="account-meta">Account ID <code>{profile.id}</code> · Created {dateLabel(profile.created_at)}</p>
+              <form className="account-form" onSubmit={submitProfile}>
+                <TextInput label="Email address" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+                <PasswordInput label="Current password" autoComplete="current-password" required value={profilePassword} onChange={(event) => setProfilePassword(event.target.value)} hint="Required to confirm an email change. Google-linked email addresses cannot be changed here; Google-only accounts cannot re-authenticate with a password." />
+                <Button type="submit" loading={pending === "profile"} disabled={!accessToken || Boolean(pending)}>Save email</Button>
+              </form>
+            </>
+          ) : loadError ? (
+            <p className={styles.unavailableMessage}>Profile details are unavailable until the account settings request succeeds.</p>
+          ) : (
+            <div className={styles.loadingState} role="status" aria-label="Loading account profile">
+              <Skeleton /><Skeleton /><Skeleton />
+            </div>
+          )}
         </Card>
 
         <Card>
@@ -222,13 +235,15 @@ export function AccountSettingsPage() {
             <CardDescription>Review active sign-ins and revoke sessions you do not recognize. Raw tokens are never shown.</CardDescription>
           </CardHeader>
           <div className="account-session-list" aria-live="polite">
-            {sessions.map((session) => (
+            {profile === null && !loadError ? (
+              <div className={styles.loadingState} role="status" aria-label="Loading active sessions"><Skeleton /><Skeleton /></div>
+            ) : sessions.map((session) => (
               <div className="account-session" key={session.id}>
                 <div><strong>{session.is_current ? "This session" : "Active session"}</strong><span>Created {dateLabel(session.created_at)} · Last activity {dateLabel(session.last_activity_at)} · Expires {dateLabel(session.expires_at)}</span></div>
                 {!session.is_current && <Button type="button" variant="outline" loading={pending === session.id} disabled={Boolean(pending)} onClick={() => void revokeOne(session)}>Sign out</Button>}
               </div>
             ))}
-            {sessions.length === 0 && !loadError && <p>No active sessions found.</p>}
+            {sessions.length === 0 && profile !== null && !loadError && <p>No active sessions found.</p>}
           </div>
           <Button type="button" variant="secondary" loading={pending === "revoke-others"} disabled={!accessToken || Boolean(pending) || sessions.filter((session) => !session.is_current).length === 0} onClick={() => void revokeOthers()}>Sign out other sessions</Button>
         </Card>

@@ -25,22 +25,46 @@ function FieldMessages({ id, hint, error }: { id: string; hint?: string; error?:
   );
 }
 
+function combineDescribedBy(existing: string | undefined, generated: string | undefined) {
+  const ids = `${existing ?? ""} ${generated ?? ""}`
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  return Array.from(new Set(ids)).join(" ") || undefined;
+}
+
+function FieldLabel({ id, label, required }: { id: string; label: string; required?: boolean }) {
+  return (
+    <label className="field-label" htmlFor={id}>
+      {label}
+      {required && <span className="field-required" aria-hidden="true"> *</span>}
+    </label>
+  );
+}
+
 export interface TextInputProps extends FieldProps, Omit<InputHTMLAttributes<HTMLInputElement>, "id"> {}
 
 export function TextInput({ label, hint, error, id: providedId, className, ...props }: TextInputProps) {
   const generatedId = useId();
   const id = providedId ?? generatedId;
-  const describedBy = error ? `${id}-error` : hint ? `${id}-hint` : undefined;
+  const {
+    "aria-describedby": userDescribedBy,
+    "aria-invalid": userAriaInvalid,
+    required,
+    ...inputProps
+  } = props;
+  const describedBy = combineDescribedBy(userDescribedBy, error ? `${id}-error` : hint ? `${id}-hint` : undefined);
 
   return (
     <div className="field">
-      <label className="field-label" htmlFor={id}>{label}</label>
+      <FieldLabel id={id} label={label} required={required} />
       <input
+        {...inputProps}
         className={cn("input", error && "input-error", className)}
         id={id}
-        aria-invalid={Boolean(error)}
+        required={required}
+        aria-invalid={error ? true : userAriaInvalid ?? false}
         aria-describedby={describedBy}
-        {...props}
       />
       <FieldMessages id={id} hint={hint} error={error} />
     </div>
@@ -53,19 +77,26 @@ export function PasswordInput({ label, hint, error, id: providedId, className, .
   const generatedId = useId();
   const id = providedId ?? generatedId;
   const [visible, setVisible] = useState(false);
-  const describedBy = error ? `${id}-error` : hint ? `${id}-hint` : undefined;
+  const {
+    "aria-describedby": userDescribedBy,
+    "aria-invalid": userAriaInvalid,
+    required,
+    ...inputProps
+  } = props;
+  const describedBy = combineDescribedBy(userDescribedBy, error ? `${id}-error` : hint ? `${id}-hint` : undefined);
 
   return (
     <div className="field">
-      <label className="field-label" htmlFor={id}>{label}</label>
+      <FieldLabel id={id} label={label} required={required} />
       <div className="input-with-action">
         <input
+          {...inputProps}
           className={cn("input", error && "input-error", className)}
           id={id}
           type={visible ? "text" : "password"}
-          aria-invalid={Boolean(error)}
+          required={required}
+          aria-invalid={error ? true : userAriaInvalid ?? false}
           aria-describedby={describedBy}
-          {...props}
         />
         <button
           className="input-action"
@@ -83,26 +114,33 @@ export function PasswordInput({ label, hint, error, id: providedId, className, .
 }
 
 export interface SelectFieldProps extends FieldProps, Omit<SelectHTMLAttributes<HTMLSelectElement>, "id"> {
-  options: Array<{ label: string; value: string }>;
+  options: Array<{ label: string; value: string; disabled?: boolean }>;
 }
 
 export function SelectField({ label, hint, error, id: providedId, className, options, ...props }: SelectFieldProps) {
   const generatedId = useId();
   const id = providedId ?? generatedId;
-  const describedBy = error ? `${id}-error` : hint ? `${id}-hint` : undefined;
+  const {
+    "aria-describedby": userDescribedBy,
+    "aria-invalid": userAriaInvalid,
+    required,
+    ...selectProps
+  } = props;
+  const describedBy = combineDescribedBy(userDescribedBy, error ? `${id}-error` : hint ? `${id}-hint` : undefined);
 
   return (
     <div className="field">
-      <label className="field-label" htmlFor={id}>{label}</label>
+      <FieldLabel id={id} label={label} required={required} />
       <div className="select-wrap">
         <select
+          {...selectProps}
           className={cn("input select-input", error && "input-error", className)}
           id={id}
-          aria-invalid={Boolean(error)}
+          required={required}
+          aria-invalid={error ? true : userAriaInvalid ?? false}
           aria-describedby={describedBy}
-          {...props}
         >
-          {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          {options.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
         </select>
         <ChevronDown size={16} aria-hidden="true" />
       </div>
@@ -116,13 +154,27 @@ export interface CheckboxFieldProps extends FieldProps, Omit<InputHTMLAttributes
 export function CheckboxField({ label, hint, error, id: providedId, className, ...props }: CheckboxFieldProps) {
   const generatedId = useId();
   const id = providedId ?? generatedId;
-  const describedBy = error ? `${id}-error` : hint ? `${id}-hint` : undefined;
+  const {
+    "aria-describedby": userDescribedBy,
+    "aria-invalid": userAriaInvalid,
+    required,
+    ...inputProps
+  } = props;
+  const describedBy = combineDescribedBy(userDescribedBy, error ? `${id}-error` : hint ? `${id}-hint` : undefined);
 
   return (
     <div className="field">
       <label className="checkbox-field" htmlFor={id}>
-        <input className={cn("checkbox", className)} id={id} type="checkbox" aria-invalid={Boolean(error)} aria-describedby={describedBy} {...props} />
-        <span>{label}</span>
+        <input
+          {...inputProps}
+          className={cn("checkbox", className)}
+          id={id}
+          type="checkbox"
+          required={required}
+          aria-invalid={error ? true : userAriaInvalid ?? false}
+          aria-describedby={describedBy}
+        />
+        <span>{label}{required && <span className="field-required" aria-hidden="true"> *</span>}</span>
       </label>
       <FieldMessages id={id} hint={hint} error={error} />
     </div>

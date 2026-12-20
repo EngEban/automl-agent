@@ -69,23 +69,54 @@ export function dashboardContentState(
 }
 
 export function dashboardMetricValues(
-  summary: {
-    datasets_total: number;
-    runs_total: number;
-    runs_completed: number;
-    models_total: number;
-  } | null,
+  summary: Partial<Record<"datasets_total" | "runs_total" | "runs_completed" | "runs_failed" | "runs_active" | "models_total", number | null>> | null,
   state: DashboardLoadState,
-): { datasets: string; runs: string; completed: string; models: string } {
-  if (state === "loading") return { datasets: "—", runs: "—", completed: "—", models: "—" };
-  if (state === "error" || summary === null) {
-    return { datasets: "Unavailable", runs: "Unavailable", completed: "Unavailable", models: "Unavailable" };
-  }
-  const format = (value: number) => new Intl.NumberFormat().format(value);
+): { datasets: string; runs: string; completed: string; failed: string; active: string; models: string } {
+  const format = (value: number | null | undefined) => state === "loading" ? "—"
+    : state === "error" || summary === null ? "Unavailable"
+    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? new Intl.NumberFormat().format(value) : "—";
   return {
-    datasets: format(summary.datasets_total),
-    runs: format(summary.runs_total),
-    completed: format(summary.runs_completed),
-    models: format(summary.models_total),
+    datasets: format(summary?.datasets_total),
+    runs: format(summary?.runs_total),
+    completed: format(summary?.runs_completed),
+    failed: format(summary?.runs_failed),
+    active: format(summary?.runs_active),
+    models: format(summary?.models_total),
   };
+}
+
+export type DashboardStatusTone = "success" | "running" | "awaiting" | "partial" | "failed" | "neutral";
+
+export function dashboardRunStatus(status: string): { label: string; tone: DashboardStatusTone } {
+  const known: Record<string, { label: string; tone: DashboardStatusTone }> = {
+    queued: { label: "Queued", tone: "neutral" },
+    running: { label: "Running", tone: "running" },
+    cancelling: { label: "Cancelling", tone: "neutral" },
+    cancelled: { label: "Cancelled", tone: "neutral" },
+    awaiting_input: { label: "Awaiting input", tone: "awaiting" },
+    awaiting_approval: { label: "Awaiting approval", tone: "awaiting" },
+    succeeded: { label: "Succeeded", tone: "success" },
+    partially_completed: { label: "Partially completed", tone: "partial" },
+    failed: { label: "Failed", tone: "failed" },
+  };
+  const key = typeof status === "string" ? status.trim().toLowerCase() : "";
+  return Object.hasOwn(known, key) ? known[key] : { label: key ? key.replaceAll("_", " ") : "Status unavailable", tone: "neutral" };
+}
+
+export function dashboardStatusDistribution(counts: Record<string, number> | null | undefined) {
+  const entries = Object.entries(counts ?? {}).map(([key, value]) => ({
+    key, ...dashboardRunStatus(key), count: Number.isSafeInteger(value) && value >= 0 ? value : null,
+  }));
+  const total = entries.reduce((sum, entry) => sum + (entry.count ?? 0), 0);
+  let offset = 0;
+  return { total, entries: entries.map((entry) => {
+    const percent = total > 0 ? ((entry.count ?? 0) / total) * 100 : 0;
+    const segment = { ...entry, percent, offset };
+    offset += percent;
+    return segment;
+  }) };
+}
+
+export function dashboardProgress(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : null;
 }

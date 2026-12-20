@@ -1,34 +1,56 @@
 import type { ReactNode } from "react";
-import Image from "next/image";
 import Link from "next/link";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { cn } from "@/lib/utils";
+import styles from "./auth-layout.module.css";
 
 export function AuthLayout({ children, preview = false }: { children: ReactNode; preview?: boolean }) {
   return (
-    <div className={cn("auth-layout", preview && "auth-layout-preview")}>
-      <section className="auth-form-panel" aria-label="Authentication form layout">
-        <Link className="auth-brand" href="/" aria-label="AutoML Agent home"><BrandMark /></Link>
-        <div className="auth-form-content">{children}</div>
-        <p className="auth-footer">AutoML Agent · Intelligent Data Science Workspace</p>
+    <div className={cn(styles.layout, preview && styles.preview)}>
+      <section className={styles.formPanel} aria-label="Authentication form layout">
+        <Link className={styles.brand} href="/" aria-label="Melyron home"><BrandMark /></Link>
+        <div className={styles.formContent}>{children}</div>
+        <p className={styles.footer}>Melyron · From Data to Intelligence</p>
       </section>
-      <aside className="auth-visual-panel" aria-label="Workspace illustration">
-        <div className="auth-visual-orb auth-orb-one" aria-hidden="true" />
-        <div className="auth-visual-orb auth-orb-two" aria-hidden="true" />
-        <div className="auth-visual-copy">
-          <span className="auth-kicker"><span /> DATA SCIENCE, IN FOCUS</span>
+      <aside className={styles.visualPanel} aria-label="Melyron workspace overview">
+        <div className={styles.visualGlow} aria-hidden="true" />
+        <div className={styles.visualCopy}>
+          <span className={styles.eyebrow}><span aria-hidden="true" /> TABULAR DATA, MADE CLEAR</span>
           <h2>From raw data<br />to clear decisions.</h2>
-          <p>Your intelligent workspace for data science. Explore datasets, evaluate models, and understand every run.</p>
+          <p>Explore your data, review model results, and follow each analysis from setup to outcome.</p>
         </div>
-        <Image
-          className="auth-illustration"
-          src="/images/automl-agent-illustrations/06-authentication.png"
-          width={848}
-          height={317}
-          alt="Illustration of a secure sign-in form"
-          priority
-        />
-        <span className="auth-art-caption"><span /> An intelligent workspace for careful analysis</span>
+        <div className={styles.artwork} aria-hidden="true">
+          <svg viewBox="0 0 640 360" role="presentation" focusable="false">
+            <defs>
+              <linearGradient id="melyron-auth-curve" x1="0" x2="1">
+                <stop offset="0" stopColor="var(--brand-lemon)" />
+                <stop offset="1" stopColor="var(--brand-orange)" />
+              </linearGradient>
+              <radialGradient id="melyron-auth-glass">
+                <stop offset="0" stopColor="var(--brand-lemon)" stopOpacity=".15" />
+                <stop offset="1" stopColor="var(--brand-lemon)" stopOpacity="0" />
+              </radialGradient>
+            </defs>
+            <circle cx="326" cy="182" r="164" fill="url(#melyron-auth-glass)" />
+            <path className={styles.networkLine} d="M86 254 176 204 250 234 320 145 402 181 486 102 554 138" />
+            <path className={styles.networkLineMuted} d="M112 114 176 204 220 84 320 145 368 72 486 102 522 244 402 181 320 286 250 234" />
+            <path className={styles.fitCurve} d="M98 278C178 260 224 187 289 177S405 205 544 66" />
+            <g className={styles.dataPoints}>
+              <circle cx="86" cy="254" r="5" /><circle cx="112" cy="114" r="4" />
+              <circle cx="176" cy="204" r="6" /><circle cx="220" cy="84" r="4" />
+              <circle cx="250" cy="234" r="5" /><circle cx="320" cy="145" r="7" />
+              <circle cx="320" cy="286" r="4" /><circle cx="368" cy="72" r="5" />
+              <circle cx="402" cy="181" r="6" /><circle cx="486" cy="102" r="5" />
+              <circle cx="522" cy="244" r="4" /><circle cx="554" cy="138" r="6" />
+            </g>
+            <circle className={styles.resultNode} cx="544" cy="66" r="9" />
+            <circle className={styles.resultNodeRing} cx="544" cy="66" r="17" />
+          </svg>
+        </div>
+        <div className={styles.visualFootnote}>
+          <span aria-hidden="true" />
+          <span>Built for careful, reproducible analysis</span>
+        </div>
       </aside>
     </div>
   );

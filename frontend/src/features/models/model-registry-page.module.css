@@ -1,0 +1,373 @@
+.page {
+  --registry-highlight: color-mix(in srgb, var(--brand-lemon) 13%, var(--surface));
+  gap: var(--space-5);
+}
+
+.page :global(.model-registry-toolbar),
+.page :global(.model-registry-experiment),
+.page :global(.model-registry-targetless-artifacts),
+.page :global(.model-registry-comparison) {
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.model-registry-toolbar) {
+  gap: var(--space-4);
+  padding: var(--space-5);
+}
+
+.page :global(.model-registry-search) {
+  grid-template-columns: minmax(230px, 1fr) auto;
+  gap: var(--space-3);
+}
+
+.page :global(.model-registry-search .input),
+.page :global(.model-registry-filters .input) {
+  min-height: 42px;
+  font-size: var(--font-size-body);
+}
+
+.page :global(.model-registry-search > .button) {
+  min-height: 42px;
+  padding-inline: 15px;
+}
+
+.page :global(.model-registry-filters) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: var(--space-3);
+}
+
+.page :global(.model-registry-filters > .button) {
+  min-height: 42px;
+  justify-self: start;
+}
+
+.page :global(.model-registry-filters > .button[aria-pressed="true"]) {
+  border-color: var(--brand-lemon);
+  background: var(--brand-lemon);
+  color: var(--text-on-brand);
+}
+
+.page :global(.model-registry-count) {
+  color: var(--text-secondary);
+  font-size: var(--font-size-helper);
+  font-variant-numeric: tabular-nums;
+}
+
+.page :global(.model-registry-experiment),
+.page :global(.model-registry-targetless-artifacts) {
+  min-width: 0;
+  padding: var(--space-5);
+}
+
+.page :global(.model-registry-experiment-heading) {
+  align-items: flex-start;
+  margin-bottom: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.page :global(.model-registry-experiment-heading .section-overline) {
+  color: var(--accent-text);
+  font-family: var(--font-family-mono);
+}
+
+.page :global(.model-registry-experiment-heading h2) {
+  margin-top: 5px;
+  color: var(--text-primary);
+  font-family: var(--font-family-display);
+  font-size: var(--font-size-section-title);
+  font-weight: var(--font-weight-display);
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-registry-experiment-heading p),
+.page :global(.model-registry-experiment-heading > span) {
+  color: var(--text-secondary);
+  font-size: var(--font-size-helper);
+}
+
+.page :global(.model-registry-experiment-heading code) {
+  color: var(--text-muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-registry-table-scroll) {
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.page :global(.model-registry-table) {
+  width: 100%;
+  min-width: 1260px;
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.page :global(.model-registry-table th),
+.page :global(.model-registry-table td) {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.page :global(.model-registry-table thead th) {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  background: color-mix(in srgb, var(--surface-muted) 84%, var(--surface));
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.page :global(.model-registry-table tbody tr:hover),
+.page :global(.model-registry-table tbody tr:focus-within) {
+  background: color-mix(in srgb, var(--brand-lemon) 6%, var(--surface));
+}
+
+.page :global(.model-registry-table tbody th) {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.page :global(.model-registry-table tbody tr:last-child th),
+.page :global(.model-registry-table tbody tr:last-child td) {
+  border-bottom: 0;
+}
+
+.page :global(.model-registry-name) {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 680;
+  overflow-wrap: anywhere;
+  text-underline-offset: 3px;
+}
+
+.page :global(.model-registry-name:hover) {
+  color: var(--brand-orange);
+}
+
+.page :global(.model-registry-subline) {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.page :global(.model-registry-estimator) {
+  display: inline-block;
+  max-width: 190px;
+  color: var(--text-secondary);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-registry-artifact-status) {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+}
+
+.page :global(.model-registry-lifecycle-actions) {
+  display: flex;
+  min-width: 150px;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.page :global(.model-registry-lifecycle-actions .button),
+.page :global(.model-registry-table .button) {
+  min-height: 32px;
+  padding-inline: 9px;
+  border-radius: var(--radius-control-small);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.page :global(.model-comparison-checkbox) {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--brand-action);
+}
+
+.page :global(.model-registry-skeleton) {
+  gap: var(--space-3);
+  padding: var(--space-5);
+}
+
+.page :global(.model-registry-skeleton .skeleton) {
+  height: 48px;
+  border-radius: var(--radius-control);
+}
+
+.page :global(.model-registry-pagination) {
+  min-height: 42px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-helper);
+  font-variant-numeric: tabular-nums;
+}
+
+.page :global(.model-registry-pagination .button) {
+  min-height: 36px;
+  padding-inline: 13px;
+  font-size: 10px;
+}
+
+.page :global(.model-registry-error-row) {
+  align-items: flex-start;
+}
+
+.page :global(.model-registry-targetless-artifacts) {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.page :global(.results-artifact-list) {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.page :global(.results-artifact-list > li) {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface-muted) 34%, var(--surface));
+}
+
+.page :global(.results-artifact-list > li > div:first-of-type) {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.page :global(.results-artifact-list > li strong) {
+  color: var(--text-primary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.results-artifact-list > li small),
+.page :global(.results-artifact-list > li p) {
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.results-artifact-list details) {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.page :global(.results-artifact-list details summary) {
+  width: fit-content;
+  color: var(--text-primary);
+  cursor: pointer;
+  font-weight: 650;
+  text-underline-offset: 3px;
+}
+
+.page :global(.results-artifact-list details summary:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.page :global(.results-artifact-list details p) {
+  margin: 8px 0 0;
+}
+
+.page :global(.runs-history-row-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.page :global(.runs-history-row-actions .button) {
+  min-height: 32px;
+  padding-inline: 9px;
+  font-size: 10px;
+}
+
+@media (max-width: 900px) {
+  .page :global(.model-registry-toolbar) {
+    padding: var(--space-4);
+  }
+
+  .page :global(.results-artifact-list > li) {
+    grid-template-columns: 30px minmax(0, 1fr);
+  }
+
+  .page :global(.results-artifact-list > li > .button),
+  .page :global(.results-artifact-list > li > .runs-history-row-actions) {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 560px) {
+  .page :global(.model-registry-toolbar),
+  .page :global(.model-registry-experiment),
+  .page :global(.model-registry-targetless-artifacts) {
+    padding: 13px;
+  }
+
+  .page :global(.model-registry-search),
+  .page :global(.model-registry-filters) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page :global(.model-registry-search > .button),
+  .page :global(.model-registry-filters > .button) {
+    justify-self: start;
+  }
+
+  .page :global(.model-registry-experiment-heading) {
+    align-items: flex-start;
+  }
+
+  .page :global(.model-registry-experiment-heading > span) {
+    white-space: normal;
+  }
+
+  .page :global(.results-artifact-list > li) {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 11px;
+  }
+
+  .page :global(.results-artifact-list > li > .results-artifact-icon),
+  .page :global(.results-artifact-list > li > .button),
+  .page :global(.results-artifact-list > li > .runs-history-row-actions) {
+    grid-column: 1;
+  }
+
+  .page :global(.model-registry-pagination) {
+    justify-content: space-between;
+    gap: 7px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page :global(.model-registry-name) {
+    transition: none;
+  }
+}

@@ -1,0 +1,135 @@
+.page {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.page :global(.account-settings-nav),
+.page > :global(.alert),
+.retryButton { grid-column: 1 / -1; justify-self: start; }
+
+.page :global(.account-settings-nav) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface) 74%, var(--surface-muted));
+}
+
+.page :global(.account-settings-nav a) {
+  display: inline-flex;
+  min-height: 38px;
+  align-items: center;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control-small);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+  transition: background-color .2s ease, border-color .2s ease, color .2s ease;
+}
+
+.page :global(.account-settings-nav a:hover) { color: var(--text-primary); background: var(--surface-muted); }
+.page :global(.account-settings-nav a[aria-current="page"]) {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: inset 0 -2px 0 var(--brand-lemon);
+}
+
+.page > :global(.card) {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+  padding: clamp(16px, 2.2vw, 22px);
+  border-color: var(--border);
+  background: var(--surface);
+  backdrop-filter: blur(8px) saturate(1.12);
+}
+
+.page :global(.card-header) { display: grid; gap: 5px; }
+.page :global(.card-title) {
+  color: var(--text-primary);
+  font-family: var(--font-family-display);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.015em;
+}
+.page :global(.card-description) { max-width: 68ch; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.page :global(.account-form) { display: grid; width: 100%; max-width: 620px; gap: 14px; }
+.page :global(.account-form .field) { gap: 6px; }
+.page :global(.account-form .field-label) { color: var(--text-secondary); font-size: 11px; }
+.page :global(.account-form .input) { min-height: 42px; font-size: 13px; }
+.page :global(.account-form .field-hint) { max-width: 64ch; color: var(--text-muted); line-height: 1.55; }
+.page :global(.account-form > .button) { min-height: 40px; justify-self: start; margin-top: 1px; }
+.page :global(.account-meta),
+.page :global(.account-scope-note) { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.page :global(.account-meta code) { color: var(--accent-text); font-family: var(--font-family-mono); font-size: 11px; overflow-wrap: anywhere; }
+.loadingState { display: grid; max-width: 540px; gap: 11px; padding-block: 4px; }
+.loadingState > span { height: 14px; }
+.loadingState > span:first-child { width: 56%; height: 18px; }
+.unavailableMessage { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
+
+.page :global(.account-session-list) { display: grid; gap: 8px; }
+.page :global(.account-session) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface) 70%, var(--surface-muted));
+}
+
+.page :global(.account-session > div) { display: grid; gap: 5px; min-width: 0; }
+.page :global(.account-session strong) { color: var(--text-primary); font-size: 12px; font-weight: 600; }
+.page :global(.account-session span) { color: var(--text-muted); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.page :global(.account-session .button) { min-height: 36px; flex: 0 0 auto; }
+.page :global(.account-session-list > p) { margin: 0; color: var(--text-muted); font-size: 12px; }
+.page > :global(.card) > :global(.button) { min-height: 40px; justify-self: start; }
+
+.page :global(.account-retention-note) {
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--status-awaiting) 26%, var(--border));
+  border-left: 3px solid var(--status-awaiting);
+  border-radius: var(--radius-control-small);
+  background: color-mix(in srgb, var(--status-awaiting) 7%, var(--surface));
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.page :global(.account-retention-note strong) { color: var(--text-primary); }
+.page > :global(.account-deactivation-card) {
+  grid-column: 1 / -1;
+  border-color: color-mix(in srgb, var(--status-failed) 34%, var(--border));
+}
+
+@media (max-width: 900px) {
+  .page { grid-template-columns: minmax(0, 1fr); }
+  .page > :global(.account-settings-nav),
+  .page > :global(.account-deactivation-card) { grid-column: auto; }
+}
+
+@media (max-width: 560px) {
+  .page { gap: 12px; }
+  .page > :global(.card) { gap: 14px; padding: 16px; }
+  .page :global(.account-session) { align-items: flex-start; flex-direction: column; }
+  .page :global(.account-session .button) { min-height: 40px; }
+  .page :global(.account-form > .button),
+  .page > :global(.card) > :global(.button) { width: 100%; justify-self: stretch; }
+  .retryButton { width: 100%; }
+  .page :global(.account-settings-nav a) { flex: 1 1 auto; justify-content: center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page :global(.account-settings-nav a) { transition: none; }
+}

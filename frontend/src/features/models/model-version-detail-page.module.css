@@ -1,0 +1,327 @@
+.page {
+  --detail-highlight: color-mix(in srgb, var(--brand-lemon) 15%, var(--surface));
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.page :global(.model-version-detail) {
+  gap: var(--space-4);
+}
+
+.page :global(.model-detail-summary),
+.page :global(.model-detail-card) {
+  min-width: 0;
+  padding: var(--space-5);
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.model-detail-summary) {
+  padding: clamp(18px, 2.5vw, 28px);
+  border-color: color-mix(in srgb, var(--brand-lemon) 35%, var(--border));
+  background: linear-gradient(125deg, var(--detail-highlight), var(--surface) 58%);
+}
+
+.page :global(.model-detail-title-row) {
+  align-items: flex-start;
+  gap: 18px;
+  margin-bottom: var(--space-4);
+}
+
+.page :global(.model-detail-title-row .section-overline) {
+  color: var(--accent-text);
+  font-family: var(--font-family-mono);
+}
+
+.page :global(.model-detail-title-row h2) {
+  max-width: 900px;
+  color: var(--text-primary);
+  font-family: var(--font-family-display);
+  font-size: clamp(23px, 3vw, 34px);
+  font-weight: var(--font-weight-display);
+  letter-spacing: -0.04em;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-detail-title-row h2 span) {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--font-family-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  vertical-align: middle;
+}
+
+.page :global(.model-detail-title-row p) {
+  color: var(--text-secondary);
+  font-size: var(--font-size-body);
+}
+
+.page :global(.model-detail-metadata) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 18px;
+  margin-top: var(--space-4);
+}
+
+.page :global(.model-detail-metadata > div) {
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control-small);
+  background: color-mix(in srgb, var(--surface) 80%, var(--surface-muted));
+}
+
+.page :global(.model-detail-metadata dt) {
+  color: var(--text-muted);
+  font-family: var(--font-family-mono);
+  font-size: 9px;
+  letter-spacing: 0.025em;
+}
+
+.page :global(.model-detail-metadata dd) {
+  align-items: flex-start;
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-detail-metadata code),
+.page :global(.model-detail-contract-list code),
+.page :global(.model-detail-dependency-list code) {
+  color: var(--text-primary);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-detail-metadata a) {
+  color: var(--text-primary);
+  text-decoration-color: var(--brand-orange);
+  text-underline-offset: 3px;
+}
+
+.page :global(.model-detail-metadata a:hover) {
+  color: var(--brand-orange);
+}
+
+.page :global(.model-detail-download) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: var(--space-4) 0 0;
+}
+
+.page :global(.model-detail-download .button) {
+  min-height: 38px;
+  padding-inline: 14px;
+}
+
+.page :global(.model-detail-download [role="alert"]) {
+  color: var(--error);
+  font-size: var(--font-size-helper);
+}
+
+.page :global(.model-detail-card h2) {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-family-display);
+  font-size: var(--font-size-section-title);
+  font-weight: var(--font-weight-display);
+  letter-spacing: -0.02em;
+}
+
+.page :global(.model-detail-contract-card) {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.page :global(.model-detail-contract-card > .section-overline) {
+  margin-bottom: -10px;
+  color: var(--accent-text);
+  font-family: var(--font-family-mono);
+}
+
+.page :global(.model-detail-capability-metadata) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+}
+
+.page :global(.model-detail-contract-grid) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.page :global(.model-detail-contract-grid > section),
+.page :global(.model-detail-dependencies) {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.page :global(.model-detail-contract-grid h3),
+.page :global(.model-detail-dependencies h3) {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 680;
+}
+
+.page :global(.model-detail-contract-list),
+.page :global(.model-detail-dependency-list) {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.page :global(.model-detail-contract-list > div),
+.page :global(.model-detail-dependency-list > div) {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.45fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: var(--radius-control-small);
+  background: var(--surface);
+}
+
+.page :global(.model-detail-contract-list dt),
+.page :global(.model-detail-dependency-list dt) {
+  color: var(--text-muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+  text-transform: capitalize;
+}
+
+.page :global(.model-detail-contract-list dd),
+.page :global(.model-detail-dependency-list dd) {
+  min-width: 0;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.page :global(.model-detail-dependency-list) {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+.page :global(.model-detail-dependency-list > div) {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.page :global(.model-detail-unavailable) {
+  color: var(--text-secondary);
+  font-size: var(--font-size-helper);
+  line-height: 1.6;
+}
+
+.page :global(.model-registry-table-scroll) {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.page :global(.model-registry-table) {
+  min-width: 760px;
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.page :global(.model-registry-table th),
+.page :global(.model-registry-table td) {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.page :global(.model-registry-table thead th) {
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.page :global(.model-registry-table tbody th) {
+  color: var(--text-primary);
+}
+
+.page :global(.model-registry-table time) {
+  color: var(--text-secondary);
+}
+
+.page :global(.model-registry-table a) {
+  color: var(--text-primary);
+  text-decoration-color: var(--brand-orange);
+  text-underline-offset: 3px;
+}
+
+.page :global(.model-registry-table a:hover) {
+  color: var(--brand-orange);
+}
+
+.page :global(.model-registry-error-row) {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.page :global(.model-registry-error-row > .alert) {
+  flex: 1;
+}
+
+.page :global(.model-registry-skeleton) {
+  gap: var(--space-3);
+}
+
+@media (max-width: 760px) {
+  .page :global(.model-detail-capability-metadata) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .page :global(.model-detail-contract-grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .page :global(.model-detail-summary),
+  .page :global(.model-detail-card) {
+    padding: 13px;
+  }
+
+  .page :global(.model-detail-title-row) {
+    align-items: flex-start;
+  }
+
+  .page :global(.model-detail-metadata),
+  .page :global(.model-detail-capability-metadata) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page :global(.model-detail-contract-list > div) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .page :global(.model-registry-error-row) {
+    flex-direction: column;
+  }
+}

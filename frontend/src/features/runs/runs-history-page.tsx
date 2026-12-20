@@ -30,6 +30,7 @@ import {
 } from "@/features/runs/runs-history-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type { RunHistoryItem, RunHistoryPage } from "@/types/api";
+import styles from "./runs-history-page.module.css";
 
 const PAGE_SIZE = 25;
 
@@ -356,7 +357,20 @@ export function RunsHistoryPage() {
       statusLabel="Private workspace"
       actions={<Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} disabled={loadState === "loading"} onClick={() => setReloadGeneration((value) => value + 1)}>Refresh runs</Button>}
     >
-      <div className="runs-history-page">
+      <div className={`runs-history-page ${styles.page}`}>
+        <div className="runs-history-status-filter" role="group" aria-label="Filter runs by status">
+          {STATUS_OPTIONS.map((option) => (
+            <button
+              type="button"
+              key={option.value || "all"}
+              className="runs-history-status-option"
+              aria-pressed={filters.status === option.value}
+              onClick={() => updateFilter("status", option.value)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
         <Card className="runs-history-toolbar">
           <form className="runs-history-search" onSubmit={applySearch}>
             <TextInput
@@ -370,7 +384,6 @@ export function RunsHistoryPage() {
             <Button type="submit" leadingIcon={<Search size={14} aria-hidden="true" />}>Search</Button>
           </form>
           <div className="runs-history-filters">
-            <SelectField label="Status" value={filters.status} options={STATUS_OPTIONS} onChange={(event) => updateFilter("status", event.currentTarget.value)} />
             <SelectField label="Task type" value={filters.taskType ?? ""} options={TASK_OPTIONS} onChange={(event) => updateFilter("taskType", event.currentTarget.value)} />
             <TextInput label="Created from (UTC date)" type="date" value={filters.dateFrom} onChange={(event) => updateFilter("dateFrom", event.currentTarget.value)} />
             <TextInput label="Created through (UTC date)" type="date" value={filters.dateTo} onChange={(event) => updateFilter("dateTo", event.currentTarget.value)} />

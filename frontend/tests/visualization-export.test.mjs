@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { visualizationCsv } from "../src/features/results/visualization/export-utils.ts";
+import { resolveSvgCssVariables, visualizationCsv } from "../src/features/results/visualization/export-utils.ts";
+
+test("SVG export resolves semantic theme tokens including aliases", () => {
+  const source = '<svg><rect fill="var(--brand-violet)"/><path stroke="var(--chart-2)"/></svg>';
+  assert.equal(resolveSvgCssVariables(source, {
+    "--brand-violet": "var(--accent-text)",
+    "--accent-text": "#B84800",
+    "--chart-2": "#17756F",
+  }), '<svg><rect fill="#B84800"/><path stroke="#17756F"/></svg>');
+});
 
 test("CSV export uses first-seen column order and escapes commas, quotes, and newlines", () => {
   const csv = visualizationCsv([

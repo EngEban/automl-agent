@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ChevronLeft, ChevronRight, Play, RotateCcw } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleHelp, Play, RotateCcw } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,7 @@ import {
 import { modelRegistryFailureMessage } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse, SessionListItem } from "@/types/api";
+import styles from "./model-playground-page.module.css";
 
 const SELECTOR_PAGE_SIZE = 100;
 
@@ -567,7 +568,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       homeHref="/workspace"
       statusLabel="Private workspace"
     >
-      <div className="model-playground-page">
+      <div className={`model-playground-page ${styles.page}`}>
         <div className="playground-mode-switch" role="group" aria-label="Playground mode">
           <Button
             type="button"
@@ -674,8 +675,17 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                 <span className="section-overline">SELECTED MODEL</span>
                 <h2>{modelSelectionLabel(selectedModel)}</h2>
                 <p>{selectedModel.dataset_name ?? "Dataset name unavailable"} · {selectedModel.target_column ?? "Target unavailable"} · Created {formatDate(selectedModel.created_at)}</p>
+                {selectedModel.estimator_id && <code className="playground-selected-estimator">{selectedModel.estimator_id}</code>}
               </div>
-              <Badge tone={selectedModel.artifact_available ? "green" : "amber"}>{selectedModel.artifact_available ? "Artifact available" : "Artifact unavailable"}</Badge>
+              <div className="playground-selected-model-statuses">
+                <Badge tone={selectedModel.artifact_available ? "green" : "amber"}>{selectedModel.artifact_available ? "Artifact available" : "Artifact unavailable"}</Badge>
+                <Badge tone={selectedModel.lifecycle_status === "production" ? "green" : selectedModel.lifecycle_status === "archived" ? "amber" : "neutral"}>
+                  {selectedModel.lifecycle_status === "production" ? "Promoted" : selectedModel.lifecycle_status === "archived" ? "Archived" : "Candidate"}
+                </Badge>
+                <Badge tone={selectedModel.dependency_compatibility === "verified" ? "green" : selectedModel.dependency_compatibility === "incompatible" ? "red" : "amber"}>
+                  {selectedModel.dependency_compatibility === "verified" ? "Dependencies verified" : selectedModel.dependency_compatibility === "incompatible" ? "Incompatible" : "Compatibility unverified"}
+                </Badge>
+              </div>
             </Card>
 
             {!selectedModel.artifact_available && <Alert tone="warning" title="Model artifact unavailable">This registered version’s artifact is missing or outside its approved storage location. Select another version or restore the artifact.</Alert>}
@@ -684,6 +694,8 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
             {(selectedModel.task_type === "classification" || selectedModel.task_type === "regression") && !supportsNewRowPrediction(selectedModel) && <Alert tone="warning" title="Prediction is unavailable">This artifact does not support prediction for new rows.</Alert>}
             {featureForm && !featureForm.supported && <Alert tone="warning" title="Unsupported input schema">{featureForm.reason} Choose a model version with a supported stored feature schema.</Alert>}
 
+            <div className="playground-single-layout">
+            <div className="playground-single-input-column">
             {selectedModel.artifact_available && featureForm?.supported && (selectedModel.task_type === "classification" || selectedModel.task_type === "regression") && (
               <Card className="playground-input-card">
                 <div className="playground-section-heading">
@@ -720,8 +732,6 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                     ))}
                   </div>
                   {formError && <Alert tone="error" title="Input needs attention">{formError}</Alert>}
-                  {predictionCurrent.state === "cancelled" && <Alert tone="info" title="Prediction cancelled">The request was stopped. Submit again when ready.</Alert>}
-                  {predictionCurrent.state === "error" && <Alert tone="error" title="Prediction failed">{predictionCurrent.error ?? "Prediction could not be completed."}</Alert>}
                   <div className="playground-actions">
                     <Button type="submit" leadingIcon={<Play size={14} aria-hidden="true" />} disabled={!canPredict || predictionCurrent.state === "loading"} loading={predictionCurrent.state === "loading"}>Predict one record</Button>
                     <Button type="button" variant="outline" leadingIcon={<RotateCcw size={14} aria-hidden="true" />} disabled={predictionCurrent.state === "loading"} onClick={resetForm}>Reset input</Button>
@@ -729,7 +739,8 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                 </form>
               </Card>
             )}
-
+            </div>
+            <section className="playground-single-output-column" aria-label="Prediction output">
             {predictionCurrent.state === "success" && predictionCurrent.result && (
               <>
                 <PlaygroundResultCard
@@ -758,6 +769,19 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                 </div>
               </>
             )}
+            {predictionCurrent.state === "loading" && <Card className="playground-prediction-state" role="status">
+              <span className="section-overline">PREDICTION</span><h3>Running this model version</h3><p>Waiting for the authenticated inference service to return a result.</p><Skeleton /><Skeleton />
+            </Card>}
+            {predictionCurrent.state === "error" && <Alert tone="error" title="Prediction failed">{predictionCurrent.error ?? "Prediction could not be completed."}</Alert>}
+            {predictionCurrent.state === "cancelled" && <Alert tone="info" title="Prediction cancelled">The request was stopped. Submit again when ready.</Alert>}
+            {predictionCurrent.state === "idle" && <Card className="playground-prediction-state">
+              <span className="playground-prediction-state-icon"><CircleHelp size={18} aria-hidden="true" /></span>
+              <span className="section-overline">PREDICTION OUTPUT</span>
+              <h3>{canPredict ? "Your result will appear here" : "Prediction is unavailable"}</h3>
+              <p>{canPredict ? "Submit the feature values to run this saved model version. Results are returned by the inference service." : "Review the compatibility and capability notices above. This version cannot currently accept a new-row prediction."}</p>
+            </Card>}
+            </section>
+            </div>
           </>
         )}
         </> : playgroundMode === "comparison" ? (

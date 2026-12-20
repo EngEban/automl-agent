@@ -20,6 +20,7 @@ import {
   visualizationReadouts,
 } from "./visualization-state";
 import type { VisualizationChartType, VisualizationColumn, VisualizationResponse } from "./visualization-types";
+import styles from "./visualization-workspace.module.css";
 
 const chartLabels: Record<VisualizationChartType, string> = {
   histogram: "Histogram",
@@ -210,9 +211,9 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
   if (anomalyRun) return <AnomalyVisualizationPanel token={token} sessionId={sessionId} runId={anomalyRun.runId} onUnauthorized={onUnauthorized} />;
 
   return (
-    <Card className="results-section-card visualization-workspace-card">
+    <Card className={`results-section-card visualization-workspace-card ${styles.workspace}`}>
       <div className="results-section-heading">
-        <div><span className="section-overline">INTERACTIVE ANALYSIS</span><h2>Advanced Visualization Lab</h2></div>
+        <div><span className="section-overline">INTERACTIVE ANALYSIS</span><h2>Visualization Lab</h2></div>
         <span className="results-section-caption">Selected session · read-only analysis</span>
       </div>
       <p className="results-ranking-note">Charts use the selected Dataset Session. Only bounded chart results are sent to this page; visualization settings do not change saved data.</p>
@@ -226,84 +227,116 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
         onUnauthorized={onUnauthorized ?? (() => undefined)}
       />}
 
-      <div className="visualization-toolbar">
-        <SelectField label="Visualization" value={chart} options={chartOptions} onChange={(event) => changeChart(event.currentTarget.value as VisualizationChartType)} />
-        {canUseX && <SelectField label={chart === "category_frequency" ? "Category column" : chart === "scatter" ? "X feature" : "Value feature"} value={x} options={[{ label: "Choose a column", value: "" }, ...(chart === "category_frequency" ? allColumns : numericColumns)]} onChange={(event) => setX(event.currentTarget.value)} />}
-        {canUseY && <SelectField label="Y feature" value={y} options={[{ label: "Choose a numeric column", value: "" }, ...numericColumns]} onChange={(event) => setY(event.currentTarget.value)} />}
-        {canUseGroup && <SelectField label={chart === "scatter" ? "Color feature (optional)" : "Group by (optional)"} value={group} options={[{ label: "No grouping", value: "" }, ...allColumns]} onChange={(event) => { setGroup(event.currentTarget.value); setGroupA(""); setGroupB(""); }} />}
-
-        {chart === "histogram" && <SelectField label="Bin sizing" value={binSizing} options={[{ label: "Bin count", value: "count" }, { label: "Bin width", value: "width" }]} onChange={(event) => setBinSizing(event.currentTarget.value as "count" | "width")} />}
-        {chart === "histogram" && binSizing === "count" && <TextInput label="Bins (5–80)" type="number" min={5} max={80} value={bins} onChange={(event) => setBins(event.currentTarget.value)} />}
-        {chart === "histogram" && binSizing === "width" && <TextInput label="Bin width" type="number" min="0" step="any" value={binWidth} error={binWidthError} onChange={(event) => setBinWidth(event.currentTarget.value)} />}
-        {chart === "histogram" && <SelectField label="Measure" value={histogramMode} options={[{ label: "Count", value: "count" }, { label: "Density (area = 1)", value: "density" }]} onChange={(event) => setHistogramMode(event.currentTarget.value as "count" | "density")} />}
-        {chart === "density" && <SelectField label="Fitted curve" value={fit} options={[{ label: "No fit", value: "none" }, { label: "Normal fit", value: "normal" }]} onChange={(event) => setFit(event.currentTarget.value as "none" | "normal")} />}
-
-        {(chart === "histogram" || chart === "density") && <>
-          <TextInput label="Value minimum" type="number" step="any" value={valueMin} onChange={(event) => setValueMin(event.currentTarget.value)} />
-          <TextInput label="Value maximum" type="number" step="any" value={valueMax} onChange={(event) => setValueMax(event.currentTarget.value)} />
-        </>}
-        {chart === "scatter" && <>
-          <TextInput label="X minimum" type="number" step="any" value={xMin} onChange={(event) => setXMin(event.currentTarget.value)} />
-          <TextInput label="X maximum" type="number" step="any" value={xMax} onChange={(event) => setXMax(event.currentTarget.value)} />
-          <TextInput label="Y minimum" type="number" step="any" value={yMin} onChange={(event) => setYMin(event.currentTarget.value)} />
-          <TextInput label="Y maximum" type="number" step="any" value={yMax} onChange={(event) => setYMax(event.currentTarget.value)} />
-          <SelectField label="Point size (optional)" value={size} options={[{ label: "Fixed size", value: "" }, ...numericColumns]} onChange={(event) => setSize(event.currentTarget.value)} />
-        </>}
-        {hasCategoricalGroup && <>
-          <SelectField label="Group A (optional)" value={groupA} options={[{ label: "Choose category A", value: "" }, ...categories.map((value) => ({ label: value, value }))]} onChange={(event) => { const value = event.currentTarget.value; setGroupA(value); if (value === groupB) setGroupB(""); }} />
-          <SelectField label="Group B (optional)" value={groupB} options={[{ label: "Choose category B", value: "" }, ...categories.filter((value) => value !== groupA).map((value) => ({ label: value, value }))]} onChange={(event) => setGroupB(event.currentTarget.value)} />
-        </>}
+      <div className={styles.chartPicker}>
+        <div className={styles.chartPickerLabel}>
+          <strong>Choose a view</strong>
+          <span>Switch between supported dataset and evaluation charts.</span>
+        </div>
+        <div className={styles.chartOptions} role="group" aria-label="Visualization type">
+          {chartOptions.map(({ label, value }) => <Button
+            key={value}
+            type="button"
+            className={styles.chartOption}
+            variant={chart === value ? "primary" : "outline"}
+            aria-pressed={chart === value}
+            onClick={() => changeChart(value as VisualizationChartType)}
+          >{label}</Button>)}
+        </div>
       </div>
 
-      {chart === "correlation" && (
-        <fieldset className="visualization-feature-fieldset">
-          <legend>Numeric features · choose 2–12</legend>
-          <div className="visualization-feature-list">
-            {numericColumns.map((column) => <CheckboxField
-                key={column.value}
-                label={column.label}
-                checked={features.includes(column.value)}
-                disabled={!features.includes(column.value) && features.length >= 12}
-                onChange={() => setFeatures((current) => toggleCorrelationFeature(current, column.value))}
-              />)}
-          </div>
-        </fieldset>
-      )}
+      <div className={styles.labLayout}>
+        <section className={styles.plotColumn} aria-label={`${chartLabels[chart]} visualization`}>
+          {loading && <div className="visualization-loading" role="status">Updating chart…</div>}
+          {error && !binWidthError && <Alert tone="error" title="Visualization unavailable">{error}</Alert>}
+          {showResponse && response && (
+            <>
+              <div className="visualization-chart-header">
+                <span>{chart === "evaluation"
+                  ? `${response.data.length.toLocaleString("en-US")} holdout metrics`
+                  : `${response.row_count.toLocaleString("en-US")} rows · ${response.sample_count.toLocaleString("en-US")} represented${response.sampled ? " · sampled" : ""}`}</span>
+                <div className="visualization-export-actions">
+                  <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => downloadSvg(svgRef.current, `${fileStem}.svg`)}>SVG</Button>
+                  <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadPng(svgRef.current, `${fileStem}.png`); }}>PNG</Button>
+                  <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => downloadCsv(response.data, `${fileStem}.csv`)}>Chart CSV</Button>
+                  <Button type="button" variant="ghost" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={() => setRefreshNonce((value) => value + 1)}>Refresh</Button>
+                </div>
+              </div>
+              {readouts.length > 0 && <dl className="visualization-readouts" aria-label="Chart statistics">
+                {readouts.map((item) => <div key={`${item.label}:${item.value}`}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}
+              </dl>}
+              {response.data.length > 0 ? <VisualizationChart ref={svgRef} response={response} /> : <p className="results-unavailable-copy">{typeof response.meta.message === "string" ? response.meta.message : "No chart values were returned for this selection."}</p>}
+              {response.limitations.map((limitation) => <p className="visualization-limitation" key={limitation}>{limitation}</p>)}
+              {chart === "evaluation" && response.data.length === 0 && <p className="results-unavailable-copy">Evaluation charts are shown only when the selected run persisted structured holdout metrics.</p>}
+            </>
+          )}
+        </section>
 
-      <div className="visualization-actions">
-        <p className="visualization-chart-note">
-          {chart === "histogram" && (histogramMode === "density" ? "Density bars are normalized so their total area is 1." : "Count bars show observations in each selected value bin.")}
-          {chart === "density" && "The curve is a Gaussian KDE (Scott bandwidth). The 95% interval is for the mean, not a density confidence band."}
-          {chart === "scatter" && "Filters apply to the plotted X and Y ranges. A/B compares two levels of the selected categorical color feature."}
-          {chart === "box" && "Quartiles use linear percentiles; whiskers end at the furthest observation within 1.5×IQR and outliers are marked."}
-          {chart === "correlation" && "Pearson r uses pairwise finite values; cells need at least three paired observations and nonconstant features."}
-        </p>
-        <Button type="button" variant="ghost" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={resetChartControls}>Reset controls</Button>
+        <aside className={styles.optionsPanel} aria-label="Visualization options">
+          <div className={styles.optionsHeading}>
+            <h3>Chart options</h3>
+            <Button type="button" variant="ghost" leadingIcon={<RefreshCw size={13} aria-hidden="true" />} onClick={resetChartControls}>Reset</Button>
+          </div>
+          <div className="visualization-toolbar">
+            {canUseX && <SelectField label={chart === "category_frequency" ? "Category column" : chart === "scatter" ? "X feature" : "Value feature"} value={x} options={[{ label: "Choose a column", value: "" }, ...(chart === "category_frequency" ? allColumns : numericColumns)]} onChange={(event) => setX(event.currentTarget.value)} />}
+            {canUseY && <SelectField label="Y feature" value={y} options={[{ label: "Choose a numeric column", value: "" }, ...numericColumns]} onChange={(event) => setY(event.currentTarget.value)} />}
+            {canUseGroup && <SelectField label={chart === "scatter" ? "Color feature (optional)" : "Group by (optional)"} value={group} options={[{ label: "No grouping", value: "" }, ...allColumns]} onChange={(event) => { setGroup(event.currentTarget.value); setGroupA(""); setGroupB(""); }} />}
+            {chart === "histogram" && <SelectField label="Bin sizing" value={binSizing} options={[{ label: "Bin count", value: "count" }, { label: "Bin width", value: "width" }]} onChange={(event) => setBinSizing(event.currentTarget.value as "count" | "width")} />}
+            {chart === "histogram" && binSizing === "count" && <TextInput label="Bins (5–80)" type="number" min={5} max={80} value={bins} onChange={(event) => setBins(event.currentTarget.value)} />}
+            {chart === "histogram" && binSizing === "width" && <TextInput label="Bin width" type="number" min="0" step="any" value={binWidth} error={binWidthError} onChange={(event) => setBinWidth(event.currentTarget.value)} />}
+            {chart === "histogram" && <SelectField label="Measure" value={histogramMode} options={[{ label: "Count", value: "count" }, { label: "Density (area = 1)", value: "density" }]} onChange={(event) => setHistogramMode(event.currentTarget.value as "count" | "density")} />}
+            {chart === "density" && <SelectField label="Fitted curve" value={fit} options={[{ label: "No fit", value: "none" }, { label: "Normal fit", value: "normal" }]} onChange={(event) => setFit(event.currentTarget.value as "none" | "normal")} />}
+            {(chart === "histogram" || chart === "density") && <>
+              <TextInput label="Value minimum" type="number" step="any" value={valueMin} onChange={(event) => setValueMin(event.currentTarget.value)} />
+              <TextInput label="Value maximum" type="number" step="any" value={valueMax} onChange={(event) => setValueMax(event.currentTarget.value)} />
+            </>}
+            {chart === "scatter" && <>
+              <TextInput label="X minimum" type="number" step="any" value={xMin} onChange={(event) => setXMin(event.currentTarget.value)} />
+              <TextInput label="X maximum" type="number" step="any" value={xMax} onChange={(event) => setXMax(event.currentTarget.value)} />
+              <TextInput label="Y minimum" type="number" step="any" value={yMin} onChange={(event) => setYMin(event.currentTarget.value)} />
+              <TextInput label="Y maximum" type="number" step="any" value={yMax} onChange={(event) => setYMax(event.currentTarget.value)} />
+              <SelectField label="Point size (optional)" value={size} options={[{ label: "Fixed size", value: "" }, ...numericColumns]} onChange={(event) => setSize(event.currentTarget.value)} />
+            </>}
+            {hasCategoricalGroup && <>
+              <SelectField label="Group A (optional)" value={groupA} options={[{ label: "Choose category A", value: "" }, ...categories.map((value) => ({ label: value, value }))]} onChange={(event) => { const value = event.currentTarget.value; setGroupA(value); if (value === groupB) setGroupB(""); }} />
+              <SelectField label="Group B (optional)" value={groupB} options={[{ label: "Choose category B", value: "" }, ...categories.filter((value) => value !== groupA).map((value) => ({ label: value, value }))]} onChange={(event) => setGroupB(event.currentTarget.value)} />
+            </>}
+          </div>
+
+          {chart === "correlation" && (
+            <fieldset className="visualization-feature-fieldset">
+              <legend>Numeric features · choose 2–12</legend>
+              <div className="visualization-feature-list">
+                {numericColumns.map((column) => <CheckboxField
+                  key={column.value}
+                  label={column.label}
+                  checked={features.includes(column.value)}
+                  disabled={!features.includes(column.value) && features.length >= 12}
+                  onChange={() => setFeatures((current) => toggleCorrelationFeature(current, column.value))}
+                />)}
+              </div>
+            </fieldset>
+          )}
+
+          <div className="visualization-actions">
+            <p className="visualization-chart-note">
+              {chart === "histogram" && (histogramMode === "density" ? "Density bars are normalized so their total area is 1." : "Count bars show observations in each selected value bin.")}
+              {chart === "density" && "The curve is a Gaussian KDE (Scott bandwidth). The 95% interval is for the mean, not a density confidence band."}
+              {chart === "scatter" && "Filters apply to the plotted X and Y ranges. A/B compares two levels of the selected categorical color feature."}
+              {chart === "box" && "Quartiles use linear percentiles; whiskers end at the furthest observation within 1.5×IQR and outliers are marked."}
+              {chart === "correlation" && "Pearson r uses pairwise finite values; cells need at least three paired observations and nonconstant features."}
+            </p>
+          </div>
+
+          <div className={styles.sampleCard} aria-live="polite">
+            <span className={styles.sampleCardLabel}>DATA CONTEXT</span>
+            {showResponse && response
+              ? chart === "evaluation"
+                ? <><strong>{response.data.length.toLocaleString("en-US")} returned metrics</strong><p>Evaluation values are available only when the selected run persisted structured holdout metrics.</p></>
+                : <><strong>{response.sample_count.toLocaleString("en-US")} of {response.row_count.toLocaleString("en-US")} rows represented</strong><p>{response.sampled ? "A bounded sample was returned by the visualization service." : "The response indicates that no additional sampling was applied."}</p></>
+              : <p>Row count, sampling status, and chart limitations appear with the returned visualization.</p>}
+          </div>
+        </aside>
       </div>
-
-      {loading && <div className="visualization-loading" role="status">Updating chart…</div>}
-      {error && !binWidthError && <Alert tone="error" title="Visualization unavailable">{error}</Alert>}
-      {showResponse && response && (
-        <>
-          <div className="visualization-chart-header">
-            <span>{chart === "evaluation"
-              ? `${response.data.length.toLocaleString("en-US")} holdout metrics`
-              : `${response.row_count.toLocaleString("en-US")} rows · ${response.sample_count.toLocaleString("en-US")} represented${response.sampled ? " · sampled" : ""}`}</span>
-            <div className="visualization-export-actions">
-              <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => downloadSvg(svgRef.current, `${fileStem}.svg`)}>SVG</Button>
-              <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadPng(svgRef.current, `${fileStem}.png`); }}>PNG</Button>
-              <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => downloadCsv(response.data, `${fileStem}.csv`)}>Chart CSV</Button>
-              <Button type="button" variant="ghost" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={() => setRefreshNonce((value) => value + 1)}>Refresh</Button>
-            </div>
-          </div>
-          {readouts.length > 0 && <dl className="visualization-readouts" aria-label="Chart statistics">
-            {readouts.map((item) => <div key={`${item.label}:${item.value}`}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}
-          </dl>}
-          {response.data.length > 0 ? <VisualizationChart ref={svgRef} response={response} /> : <p className="results-unavailable-copy">{typeof response.meta.message === "string" ? response.meta.message : "No chart values were returned for this selection."}</p>}
-          {response.limitations.map((limitation) => <p className="visualization-limitation" key={limitation}>{limitation}</p>)}
-          {chart === "evaluation" && response.data.length === 0 && <p className="results-unavailable-copy">Evaluation charts are shown only when the selected run persisted structured holdout metrics.</p>}
-        </>
-      )}
     </Card>
   );
 }

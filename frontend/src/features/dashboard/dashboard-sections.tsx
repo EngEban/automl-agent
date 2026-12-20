@@ -1,162 +1,173 @@
 import Link from "next/link";
-import { Activity, ArrowRight, Boxes, CheckCircle2, Clock3, Database, FolderKanban } from "lucide-react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { Activity, ArrowRight, Boxes, CheckCircle2, CircleX, Clock3, Database, FlaskConical, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EmptyState, Skeleton } from "@/components/ui/feedback";
-import { Badge, Card, MetricCard } from "@/components/ui/surfaces";
+import { Badge, Card } from "@/components/ui/surfaces";
 import type { DashboardActivityItem, DashboardRecentRun, DashboardSession, DashboardSummary } from "@/types/api";
-import { dashboardContentState, dashboardMetricValues, dashboardWeeklyActivity, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
+import { dashboardContentState, dashboardMetricValues, dashboardProgress, dashboardRunStatus, dashboardStatusDistribution, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
 export type { DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
+export function DashboardHero({ onImport }: { onImport: () => void }) {
+  return (
+    <section className="card dashboard-hero" aria-labelledby="dashboard-title">
+      <div>
+        <p className="dashboard-eyebrow">Melyron workspace</p>
+        <h1 id="dashboard-title">From Data to <em>Intelligence.</em></h1>
+        <p className="dashboard-hero-description">Import a dataset, describe your goal, approve a plan, and follow your analysis as it runs.</p>
+        <div className="dashboard-hero-actions">
+          <Link className="button button-primary" href="/workspace/agent"><Sparkles size={16} aria-hidden="true" /> Ask the Agent</Link>
+          <Button variant="outline" leadingIcon={<Database size={16} aria-hidden="true" />} onClick={onImport}>Import dataset</Button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function DashboardMetrics({ summary, state }: { summary: DashboardSummary | null; state: DashboardLoadState }) {
   const metrics = dashboardMetricValues(summary, state);
-  const sessionDetail = state === "loading"
-    ? "Loading your account totals"
-    : state === "error" || !summary
-      ? "Dashboard statistics could not be loaded"
-      : "Total dataset sessions in your account";
-  const runDetail = state === "loading"
-    ? "Loading run history"
-    : state === "error" || !summary
-      ? "Run totals could not be loaded"
-      : `${summary.runs_active} active · ${summary.runs_failed} failed`;
-  const completedDetail = state === "loading"
-    ? "Loading completed runs"
-    : state === "error" || !summary
-      ? "Run totals could not be loaded"
-      : "Succeeded or partially completed";
-
-  return (
-    <section className="dashboard-metrics" aria-label="Workspace overview">
-      <MetricCard label="Dataset sessions" value={metrics.datasets} detail={sessionDetail} icon={<FolderKanban size={16} aria-hidden="true" />} />
-      <MetricCard label="Analysis runs" value={metrics.runs} detail={runDetail} icon={<Activity size={16} aria-hidden="true" />} />
-      <MetricCard label="Completed runs" value={metrics.completed} detail={completedDetail} icon={<CheckCircle2 size={16} aria-hidden="true" />} />
-      <MetricCard label="Registered model versions" value={metrics.models} detail={state === "ready" ? "Saved model versions from your runs" : sessionDetail} icon={<Boxes size={16} aria-hidden="true" />} />
-    </section>
-  );
+  const cards = [
+    { label: "Datasets", value: metrics.datasets, number: summary?.datasets_total, icon: <Database size={16} /> },
+    { label: "Total runs", value: metrics.runs, number: summary?.runs_total, icon: <Activity size={16} /> },
+    { label: "Completed", value: metrics.completed, number: summary?.runs_completed, icon: <CheckCircle2 size={16} /> },
+    { label: "Failed", value: metrics.failed, number: summary?.runs_failed, icon: <CircleX size={16} /> },
+    { label: "Active", value: metrics.active, number: summary?.runs_active, icon: <Clock3 size={16} /> },
+    { label: "Models", value: metrics.models, number: summary?.models_total, icon: <Boxes size={16} /> },
+  ];
+  return <section className="dashboard-metrics" aria-label="Workspace overview" aria-busy={state === "loading"}>
+    {cards.map((card) => <DashboardMetric key={card.label} {...card} animate={state === "ready"} />)}
+  </section>;
 }
 
-export function DashboardQuickActions({ onImport }: { onImport: () => void }) {
-  return (
-    <section className="dashboard-quick-actions" aria-labelledby="quick-actions-title">
-      <div className="dashboard-section-heading">
-        <div><span className="section-overline">GET STARTED</span><h2 id="quick-actions-title">Quick actions</h2></div>
-      </div>
-      <div className="dashboard-action-grid">
-        <Card className="dashboard-action-card">
-          <span className="dashboard-action-icon"><Database size={17} aria-hidden="true" /></span>
-          <div><h3>Import a dataset</h3><p>Create a dataset session from a file, URL, Kaggle, or UCI.</p></div>
-          <Button variant="outline" onClick={onImport}>Import dataset</Button>
-        </Card>
-        <Card className="dashboard-action-card">
-          <span className="dashboard-action-icon"><Activity size={17} aria-hidden="true" /></span>
-          <div><h3>Analysis workspace</h3><p>Open the Agent and choose a dataset session to continue.</p></div>
-          <Link className="button button-ghost" href="/workspace/agent">Open Agent Workspace <ArrowRight size={14} aria-hidden="true" /></Link>
-        </Card>
-        <Card className="dashboard-action-card">
-          <span className="dashboard-action-icon"><FolderKanban size={17} aria-hidden="true" /></span>
-          <div><h3>Recent datasets</h3><p>Review your latest dataset sessions.</p></div>
-          <Link className="button button-ghost" href="#recent-datasets">View datasets <ArrowRight size={14} aria-hidden="true" /></Link>
-        </Card>
-      </div>
-    </section>
-  );
-}
-
-export function WeeklyActivityHistogram({
-  activity,
-  referenceDate,
-}: {
-  activity: DashboardActivityItem[];
-  referenceDate: Date | null;
-}) {
-  const buckets = referenceDate
-    ? dashboardWeeklyActivity(activity, referenceDate)
-    : Array.from({ length: 7 }, (_, index) => ({ key: `pending-${index}`, label: "", value: 0 }));
-  const maximum = Math.max(1, ...buckets.map((bucket) => bucket.value));
-
-  return (
-    <Card className="dashboard-panel dashboard-weekly-panel">
-      <div className="dashboard-panel-heading">
-        <div><span className="section-overline">ACTIVITY RHYTHM</span><h2>Weekly activity</h2></div>
-        <span className="dashboard-count-note">Last 7 days</span>
-      </div>
-      <div className="dashboard-weekly-chart" role="img" aria-label="Activity events for the last seven days">
-        {buckets.map((bucket) => {
-          const height = bucket.value === 0 ? 0 : Math.max(8, Math.round((bucket.value / maximum) * 100));
-          return (
-            <div className="dashboard-weekly-day" key={bucket.key}>
-              <div className="dashboard-weekly-plot">
-                <span className="dashboard-weekly-value">{referenceDate ? bucket.value : "—"}</span>
-                <span className="dashboard-weekly-track" aria-hidden="true">
-                  <span className="dashboard-weekly-bar" style={{ height: `${height}%` }} />
-                </span>
-              </div>
-              <span className="dashboard-weekly-label">{bucket.label || "—"}</span>
-            </div>
-          );
-        })}
-      </div>
-      <p className="dashboard-weekly-note">Counts reflect the recent activity events returned for this workspace.</p>
-    </Card>
-  );
-}
-
-export function RecentActivity({ activity, state, onImport }: {
-  activity: DashboardActivityItem[];
-  state: DashboardLoadState;
-  onImport: () => void;
-}) {
-  const contentState = dashboardContentState(state, activity.length > 0);
-  return (
-    <Card className="dashboard-panel">
-      <div className="dashboard-panel-heading"><div><span className="section-overline">LATEST EVENTS</span><h2>Recent activity</h2></div></div>
-      {contentState === "loading" ? <ActivitySkeleton /> : contentState === "error" ? (
-        <EmptyState title="Activity is unavailable" description="Use the dashboard retry action to check your recent sessions again." />
-      ) : contentState === "empty" ? (
-        <EmptyState title="No activity yet" description="Create a dataset session to see activity here." action={<Button onClick={onImport}>Import dataset</Button>} />
-      ) : (
-        <ol className="dashboard-activity-list">
-          {activity.slice(0, 10).map((item) => (
-            <li key={`${item.kind}-${item.id}`}>
-              <span className="dashboard-activity-marker">
-                {item.kind === "run" ? <Activity size={14} aria-hidden="true" /> : item.kind === "model" ? <Boxes size={14} aria-hidden="true" /> : <Clock3 size={14} aria-hidden="true" />}
-              </span>
-              <div className="dashboard-activity-copy"><strong>{item.title}</strong><span>{item.detail}</span></div>
-              <time dateTime={item.created_at}>{formatTimestamp(item.created_at)}</time>
-            </li>
-          ))}
-        </ol>
-      )}
-    </Card>
-  );
+function DashboardMetric({ label, value, number, icon, animate }: { label: string; value: string; number?: number; icon: React.ReactNode; animate: boolean }) {
+  const [display, setDisplay] = useState<number | null>(null);
+  useEffect(() => {
+    if (!animate || number === undefined || !Number.isSafeInteger(number) || number < 0) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let frame = 0;
+    const start = performance.now();
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / 1100);
+      setDisplay(Math.round(number * (1 - (1 - progress) ** 3)));
+      if (progress < 1) frame = requestAnimationFrame(tick);
+    };
+    const finish = () => { cancelAnimationFrame(frame); setDisplay(number); };
+    if (motion.matches) finish();
+    else frame = requestAnimationFrame(tick);
+    const onMotion = () => { if (motion.matches) finish(); };
+    motion.addEventListener("change", onMotion);
+    return () => { cancelAnimationFrame(frame); motion.removeEventListener("change", onMotion); };
+  }, [number, animate]);
+  return <Card className="metric-card dashboard-metric">
+    <div className="metric-topline"><span>{icon}{label}</span></div>
+    <strong className="metric-value" aria-hidden="true">{animate && value !== "—" && display !== null ? new Intl.NumberFormat().format(display) : value}</strong>
+    <span className="sr-only">{value}</span>
+  </Card>;
 }
 
 export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; state: DashboardLoadState }) {
-  const contentState = dashboardContentState(state, runs.length > 0);
-  return (
-    <Card className="dashboard-panel">
-      <div className="dashboard-panel-heading"><div><span className="section-overline">RUN HISTORY</span><h2>Recent analyses</h2></div></div>
-      {contentState === "loading" ? <ActivitySkeleton /> : contentState === "error" ? (
-        <EmptyState title="Run history is unavailable" description="Use the dashboard retry action to check your recent runs again." />
-      ) : contentState === "empty" ? (
-        <EmptyState title="No analyses yet" description="Start an analysis from a dataset session to see it here." illustration="/assets/illustrations/workflow.svg" />
-      ) : (
-        <ol className="dashboard-activity-list">
-          {runs.slice(0, 5).map((run) => {
-            const status = runStatus(run.status);
-            return (
-              <li key={run.id}>
-                <span className="dashboard-activity-marker"><Activity size={14} aria-hidden="true" /></span>
-                <div className="dashboard-activity-copy"><strong>{run.session_name}</strong><span><Badge tone={status.tone}>{status.label}</Badge></span></div>
-                <time dateTime={run.updated_at}>{formatTimestamp(run.updated_at)}</time>
-              </li>
-            );
-          })}
-        </ol>
-      )}
-    </Card>
-  );
+  const content = dashboardContentState(state, runs.length > 0);
+  return <Card className="dashboard-panel dashboard-runs">
+    <div className="dashboard-panel-heading">
+      <div><h2>Recent runs</h2><p>Latest workspace runs</p></div>
+      <Link className="button button-ghost button-size-compact" href="/workspace/runs">View all <ArrowRight size={14} aria-hidden="true" /></Link>
+    </div>
+    {content === "loading" ? <ActivitySkeleton /> : content === "error" ? <EmptyState title="Run history unavailable" description="Retry the dashboard request to load recent runs." /> :
+      content === "empty" ? <EmptyState title="No runs yet" description="Start an analysis to see runs here." /> :
+      <div className="dashboard-table-scroll" role="region" aria-label="Recent runs table" tabIndex={0}>
+        <table className="dashboard-table">
+          <thead><tr><th scope="col">Dataset / run</th><th scope="col">Status</th><th scope="col">Progress</th><th scope="col">Time</th></tr></thead>
+          <tbody>{runs.map((run) => {
+            const status = dashboardRunStatus(run.status);
+            const progress = dashboardProgress(run.progress_percent);
+            return <tr key={run.id}>
+              <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"}</span>
+                <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)}>{run.id}</Link></th>
+              <td><StatusChip status={run.status} /></td>
+              <td><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
+                <span className="dashboard-progress-track" aria-hidden="true"><span style={{ width: (progress ?? 0) + "%" }} /></span>
+                <span>{progress === null ? "—" : Math.round(progress) + "%"}</span>
+              </div></td>
+              <td><time dateTime={validDate(run.created_at)}>{formatTimestamp(run.created_at)}</time>
+                <small>Updated {formatTimestamp(run.updated_at)}</small></td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>}
+  </Card>;
+}
+
+function StatusChip({ status }: { status: string }) {
+  const presentation = dashboardRunStatus(status);
+  return <span data-status={status} className={"dashboard-status dashboard-status-" + presentation.tone + (status === "running" ? " is-running" : "")}>
+    <i aria-hidden="true" />{presentation.label}
+  </span>;
+}
+
+export function RunsByStatus({ counts, state }: { counts: Record<string, number> | null; state: DashboardLoadState }) {
+  const { total, entries } = dashboardStatusDistribution(counts);
+  const [highlight, setHighlight] = useState<string | null>(null);
+  const [tooltip, setTooltip] = useState<{ text: string; x: number; y: number } | null>(null);
+  function showTooltip(entry: typeof entries[number], x: number, y: number) {
+    setHighlight(entry.key);
+    setTooltip({ text: entry.label + ": " + (entry.count ?? "Unavailable"), x, y });
+  }
+  function clearTooltip() { setHighlight(null); setTooltip(null); }
+  return <Card className="dashboard-panel dashboard-distribution">
+    <div className="dashboard-panel-heading"><div><h2>Runs by status</h2><p>{state === "ready" ? new Intl.NumberFormat().format(total) + " runs in total" : "Run distribution"}</p></div></div>
+    {state === "loading" ? <ActivitySkeleton /> : state === "error" ? <EmptyState title="Distribution unavailable" description="Retry the dashboard request to load statuses." /> :
+      <div className="dashboard-donut-layout">
+        <svg className="dashboard-donut" viewBox="0 0 140 140" role="img" aria-label={"Run status distribution, " + total + " runs. Counts are listed beside the chart."}>
+          <circle cx="70" cy="70" r="54" className="dashboard-donut-track" fill="none" strokeWidth="16" />
+          {entries.filter((entry) => entry.percent > 0).map((entry) => <circle key={entry.key} cx="70" cy="70" r="54" pathLength="100"
+            className={"dashboard-donut-segment dashboard-status-" + entry.tone} fill="none" strokeWidth="16"
+            strokeDasharray={entry.percent + " " + (100 - entry.percent)} strokeDashoffset={-entry.offset}
+            transform="rotate(-90 70 70)" opacity={highlight && highlight !== entry.key ? 0.3 : 1}
+            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip} />)}
+          <text x="70" y="69" textAnchor="middle" className="dashboard-donut-total">{new Intl.NumberFormat().format(total)}</text>
+          <text x="70" y="86" textAnchor="middle" className="dashboard-donut-label">RUNS</text>
+        </svg>
+        {entries.length ? <ul className="dashboard-legend">{entries.map((entry) => <li key={entry.key}>
+          <button type="button" className="dashboard-legend-item" onMouseEnter={(event) => showTooltip(entry, event.clientX, event.clientY)}
+            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip}
+            onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); showTooltip(entry, rect.left, rect.bottom); }} onBlur={clearTooltip}>
+            <span className={"dashboard-legend-dot dashboard-status-" + entry.tone} aria-hidden="true" />
+            <span>{entry.label}</span><b>{entry.count === null ? "—" : new Intl.NumberFormat().format(entry.count)}</b>
+          </button>
+        </li>)}</ul> : <p className="dashboard-muted">No run statuses yet.</p>}
+      </div>}
+    {tooltip && createPortal(<div className="dashboard-chart-tooltip" role="tooltip"
+      style={{ left: Math.max(8, Math.min(tooltip.x + 14, window.innerWidth - 180)), top: Math.max(8, Math.min(tooltip.y + 14, window.innerHeight - 42)) }}>
+      {tooltip.text}
+    </div>, document.body)}
+  </Card>;
+}
+
+export function RecentActivity({ activity, state, onImport }: { activity: DashboardActivityItem[]; state: DashboardLoadState; onImport: () => void }) {
+  const content = dashboardContentState(state, activity.length > 0);
+  return <Card className="dashboard-panel">
+    <div className="dashboard-panel-heading"><div><h2>Activity</h2><p>Datasets, runs and models</p></div></div>
+    {content === "loading" ? <ActivitySkeleton /> : content === "error" ? <EmptyState title="Activity unavailable" description="Retry the dashboard request to load activity." /> :
+      content === "empty" ? <EmptyState title="No activity yet" description="Import a dataset to get started." action={<Button onClick={onImport}>Import dataset</Button>} /> :
+      <ol className="dashboard-activity-list">{activity.slice(0, 10).map((item) => <li key={item.kind + "-" + item.id}>
+        <span className="dashboard-activity-marker" aria-hidden="true">{item.kind === "run" ? <Activity size={16} /> : item.kind === "model" ? <Boxes size={16} /> : <Database size={16} />}</span>
+        <div className="dashboard-activity-copy"><strong>{item.title}</strong><span>{item.detail}</span></div>
+        <time dateTime={validDate(item.created_at)}>{formatTimestamp(item.created_at)}</time>
+      </li>)}</ol>}
+  </Card>;
+}
+
+export function DashboardQuickActions({ onImport }: { onImport: () => void }) {
+  return <Card className="dashboard-panel">
+    <div className="dashboard-panel-heading"><div><h2>Start an analysis</h2><p>From dataset to prediction</p></div></div>
+    <ol className="dashboard-start-list">
+      <li><span className="dashboard-step">1</span><div><strong>Import a dataset</strong><p>Upload a file or import from a supported source.</p></div><Button size="compact" onClick={onImport}>Import</Button></li>
+      <li><span className="dashboard-step">2</span><div><strong>Choose how to run</strong><p>Configure Standard AutoML or use the Agent.</p></div><Link className="button button-outline button-size-compact" href="/workspace/agent">Open Agent</Link></li>
+      <li><span className="dashboard-step">3</span><div><strong>Predict with your model</strong><p>Open the Playground for a saved model.</p></div><Link className="button button-outline button-size-compact" href="/workspace/playground"><FlaskConical size={14} aria-hidden="true" /> Playground</Link></li>
+    </ol>
+  </Card>;
 }
 
 export function RecentDatasets({ sessions, state, onImport }: {
@@ -238,22 +249,12 @@ function sessionStatus(raw: string): { label: string; tone: "neutral" | "blue" |
   return { label: "Status unknown", tone: "neutral" };
 }
 
-function runStatus(raw: string): { label: string; tone: "neutral" | "blue" | "green" | "amber" | "red" } {
-  const labels: Record<string, { label: string; tone: "neutral" | "blue" | "green" | "amber" | "red" }> = {
-    queued: { label: "Queued", tone: "blue" },
-    running: { label: "Running", tone: "blue" },
-    cancelling: { label: "Cancelling", tone: "amber" },
-    awaiting_input: { label: "Awaiting input", tone: "amber" },
-    awaiting_approval: { label: "Awaiting approval", tone: "amber" },
-    succeeded: { label: "Succeeded", tone: "green" },
-    partially_completed: { label: "Partially completed", tone: "amber" },
-    failed: { label: "Failed", tone: "red" },
-    cancelled: { label: "Cancelled", tone: "neutral" },
-  };
-  return labels[raw.toLowerCase()] ?? { label: "Status unknown", tone: "neutral" };
+function validDate(value: string | null | undefined): string | undefined {
+  return value && !Number.isNaN(new Date(value).getTime()) ? value : undefined;
 }
 
-function formatTimestamp(value: string): string {
+function formatTimestamp(value: string | null | undefined): string {
+  if (!value) return "Date unavailable";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "Date unavailable";
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);

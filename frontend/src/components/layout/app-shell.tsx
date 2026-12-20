@@ -54,23 +54,45 @@ export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: 
 }
 
 function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null> }) {
+  const navigationRef = useRef<HTMLElement>(null);
+  const markerRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const navigation = navigationRef.current;
+    const marker = markerRef.current;
+    if (!navigation || !marker) return;
+    const positionMarker = () => {
+      const active = navigation.querySelector<HTMLElement>('[aria-current="page"]');
+      marker.style.visibility = active ? "visible" : "hidden";
+      if (active) {
+        const bounds = active.getBoundingClientRect();
+        marker.style.transform = `translateY(${bounds.top - navigation.getBoundingClientRect().top + navigation.scrollTop}px)`;
+        marker.style.height = bounds.height + "px";
+      }
+    };
+    positionMarker();
+    const observer = new ResizeObserver(positionMarker);
+    observer.observe(navigation);
+    window.addEventListener("resize", positionMarker);
+    return () => { observer.disconnect(); window.removeEventListener("resize", positionMarker); };
+  }, [activeItem, collapsed]);
   return (
     <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
       <div className="sidebar-brand-row">
-        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate} aria-label="AutoML Agent home">
+        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate} aria-label="Melyron home">
           <BrandMark compact={collapsed} />
-          {collapsed && <span className="sr-only">AutoML Agent</span>}
+          {collapsed && <span className="sr-only">Melyron</span>}
         </Link>
         <button className="icon-button sidebar-collapse" type="button" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} aria-expanded={!collapsed} onClick={onToggle}>
           {collapsed ? <ChevronRight size={17} /> : <PanelLeftClose size={17} />}
         </button>
       </div>
-      <div className="workspace-switcher" title="AutoML Agent workspace">
+      <div className="workspace-switcher" title="Melyron workspace">
         <span className="workspace-avatar"><Command size={16} aria-hidden="true" /></span>
-        <span className="workspace-copy"><strong>AutoML Workspace</strong><small>Personal workspace</small></span>
+        <span className="workspace-copy"><strong>Melyron Workspace</strong><small>Personal workspace</small></span>
         <ChevronRight className="workspace-chevron" size={15} aria-hidden="true" />
       </div>
-      <nav className="sidebar-navigation" aria-label="Primary navigation">
+      <nav ref={navigationRef} className="sidebar-navigation" aria-label="Primary navigation">
+        <span ref={markerRef} className="sidebar-active-marker" aria-hidden="true" />
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
             <p className="sidebar-group-label">{group.label}</p>
@@ -79,7 +101,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
         ))}
       </nav>
       <div className="sidebar-footer">
-        <div className="sidebar-build-note"><span className="sidebar-build-dot" /> <span>AutoML Agent</span></div>
+        <div className="sidebar-build-note"><span className="sidebar-build-dot" /> <span>Melyron</span></div>
       </div>
     </aside>
   );
@@ -205,13 +227,14 @@ export function AppShell({
   children,
   title = "Design system",
   eyebrow = "FOUNDATION PREVIEW",
-  description = "A shared visual language for the AutoML Agent workspace.",
+  description = "A shared visual language for the Melyron workspace.",
   breadcrumbs = [{ label: "Workspace", href: "/design-preview" }, { label: "Design system" }],
   activeItem,
   homeHref = "/",
   statusLabel = "Preview environment",
   actions,
   embedded = false,
+  hidePageHeader = false,
 }: {
   children: ReactNode;
   title?: string;
@@ -223,6 +246,7 @@ export function AppShell({
   statusLabel?: string;
   actions?: ReactNode;
   embedded?: boolean;
+  hidePageHeader?: boolean;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -282,7 +306,7 @@ export function AppShell({
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} statusLabel={statusLabel} />
         <main id="main-content" className="app-page-content" tabIndex={-1}>
-          <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />
+          {!hidePageHeader && <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />}
           <div className="app-content-inner">{children}</div>
         </main>
       </div>

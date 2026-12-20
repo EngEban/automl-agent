@@ -44,6 +44,7 @@ import type {
   SessionDetails,
   SessionListItem,
 } from "@/types/api";
+import styles from "./results-page.module.css";
 
 const SESSION_PAGE_SIZE = 50;
 const RESULT_IMAGE = "/images/automl-agent-illustrations/04-results-analytics.webp";
@@ -926,7 +927,7 @@ export function ResultsPage({
       statusLabel="Private workspace"
       embedded={embedded}
     >
-      <div className="results-page">
+      <div className={`results-page ${styles.page}`}>
         {selectionErrorMessage && <Alert tone="error" title="Invalid results link">{selectionErrorMessage}</Alert>}
         {sessionsError && <div className="results-error-row"><Alert tone="error" title="Sessions unavailable">{sessionsError}</Alert><Button variant="outline" onClick={retrySessions}>Retry</Button></div>}
 

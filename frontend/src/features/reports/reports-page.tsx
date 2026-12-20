@@ -40,6 +40,7 @@ import { reportGenerationState } from "@/features/reports/report-state";
 import type { ReportGenerationState } from "@/features/reports/report-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type { SessionListItem } from "@/types/api";
+import styles from "./reports-page.module.css";
 
 const SESSION_PAGE_SIZE = 20;
 const ARTIFACT_CONCURRENCY = 4;
@@ -656,7 +657,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
         statusLabel="Private workspace"
         embedded={embedded}
       >
-        <div className="reports-page">
+        <div className={`reports-page ${styles.page}`}>
           {selectionError && <Alert tone="warning" title="Invalid report link">{selectionError}</Alert>}
           <Card className="reports-intro-card">
             <span className="reports-intro-icon"><FileBarChart size={18} aria-hidden="true" /></span>

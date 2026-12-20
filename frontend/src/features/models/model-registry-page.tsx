@@ -44,6 +44,7 @@ import {
 } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryItem, ModelRegistryPage, SessionArtifact, SessionListItem } from "@/types/api";
+import styles from "./model-registry-page.module.css";
 
 const PAGE_SIZE = 20;
 
@@ -93,7 +94,11 @@ function ModelVersionRow({
         </Link>
         <span className="model-registry-subline">Version {model.version} · {model.version_count} total</span>
       </th>
-      <td>{model.model_name ?? "Algorithm unavailable"}</td>
+      <td>
+        <code className="model-registry-estimator" title={model.estimator_id ? "Estimator ID" : "Legacy model identity"}>
+          {model.estimator_id ?? model.legacy_model_name ?? "Estimator identity unavailable"}
+        </code>
+      </td>
       <td>{model.task_type ?? "Task type unavailable"}</td>
       <td>{model.target_column ?? "Target unavailable"}</td>
       <td><Link href={modelResultsHref(model)}>{model.run_id}</Link></td>
@@ -101,7 +106,20 @@ function ModelVersionRow({
       <td><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></td>
       <td><time dateTime={model.created_at}>{formatDate(model.created_at)}</time></td>
       <td>
-        <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
+        <div className="model-registry-artifact-status">
+          <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
+          <Badge tone={model.dependency_compatibility === "verified" ? "green" : model.dependency_compatibility === "incompatible" ? "red" : "amber"}>
+            {model.dependency_compatibility === "verified" ? "Dependencies verified" : model.dependency_compatibility === "incompatible" ? "Incompatible" : "Compatibility unverified"}
+          </Badge>
+          <Badge tone={model.new_row_inference ? "green" : "neutral"}>
+            {model.new_row_inference ? "New-row inference" : "New-row inference unavailable"}
+          </Badge>
+          {model.task_type === "classification" && model.probability_available !== null && (
+            <Badge tone={model.probability_available ? "green" : "neutral"}>
+              {model.probability_available ? "Probabilities available" : "No probability output"}
+            </Badge>
+          )}
+        </div>
       </td>
       <td><Link className="button button-ghost" href={modelVersionDetailHref(model.id)}>View version</Link></td>
       <td className="model-registry-lifecycle-actions">
@@ -138,6 +156,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
     pageSize: PAGE_SIZE,
     search: "",
     taskType: "",
+    activeOnly: false,
     ...(initialRunId ? { runId: initialRunId } : {}),
     sortBy: "created_at",
     sortOrder: "desc",
@@ -289,7 +308,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
       statusLabel="Private workspace"
       actions={<Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} disabled={loadState === "loading"} onClick={() => setReloadGeneration((value) => value + 1)}>Refresh models</Button>}
     >
-      <div className="model-registry-page">
+      <div className={`model-registry-page ${styles.page}`}>
         {filters.runId && (
           <Alert tone="info" title="Filtered to one analysis run">
             Only model versions related to run <code>{filters.runId}</code> are shown.
@@ -337,6 +356,12 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
                 }
               }}
             />
+            <Button
+              type="button"
+              variant={filters.activeOnly ? "primary" : "outline"}
+              aria-pressed={Boolean(filters.activeOnly)}
+              onClick={() => updateFilter("activeOnly", filters.activeOnly ? false : true)}
+            >Hide archived</Button>
           </div>
           <DatasetPicker
             accessToken={accessToken ?? ""}
@@ -393,11 +418,11 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
         {contentState === "loading" && <RegistrySkeleton />}
         {contentState === "empty" && (
           <Card><EmptyState
-            title={filters.search || filters.taskType || filters.sessionId ? "No models match these filters" : "No registered models yet"}
-            description={filters.search || filters.taskType || filters.sessionId
-              ? "Try a different search, task type, or dataset."
+            title={filters.search || filters.taskType || filters.sessionId || filters.activeOnly ? "No models match these filters" : "No registered models yet"}
+            description={filters.search || filters.taskType || filters.sessionId || filters.activeOnly
+              ? "Try a different search, task type, dataset, or archived-model setting."
               : "Models appear here after a training run registers a version."}
-            action={(filters.search || filters.taskType || filters.sessionId) ? <Button type="button" variant="outline" onClick={() => { setSearchDraft(""); setSelectedDataset(null); setFilters((current) => ({ ...current, page: 1, search: "", taskType: "", sessionId: undefined })); }}>Clear filters</Button> : undefined}
+            action={(filters.search || filters.taskType || filters.sessionId || filters.activeOnly) ? <Button type="button" variant="outline" onClick={() => { setSearchDraft(""); setSelectedDataset(null); setFilters((current) => ({ ...current, page: 1, search: "", taskType: "", sessionId: undefined, activeOnly: false })); }}>Clear filters</Button> : undefined}
           /></Card>
         )}
         {contentState === "ready" && data && (

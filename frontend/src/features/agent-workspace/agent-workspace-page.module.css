@@ -1,0 +1,372 @@
+.page {
+  --workspace-highlight: color-mix(in srgb, var(--brand-lemon) 16%, var(--surface));
+}
+
+.page :global(.agent-session-toolbar) {
+  align-items: center;
+  padding: 14px 17px;
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.agent-session-picker) {
+  width: min(390px, 100%);
+}
+
+.page :global(.agent-session-actions) {
+  justify-content: flex-end;
+}
+
+.page :global(.agent-workspace-grid) {
+  grid-template-columns: minmax(0, 1fr) minmax(330px, 420px);
+  align-items: start;
+  gap: 18px;
+}
+
+.page :global(.agent-conversation) {
+  order: 1;
+  min-height: min(720px, calc(100dvh - 185px));
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.agent-conversation-header) {
+  min-height: 68px;
+  padding: 13px 18px;
+  background: color-mix(in srgb, var(--surface-muted) 38%, var(--surface));
+}
+
+.page :global(.agent-avatar),
+.page :global(.agent-welcome-icon),
+.page :global(.agent-message-avatar) {
+  border-color: color-mix(in srgb, var(--brand-lemon) 36%, var(--border));
+  background: var(--workspace-highlight);
+  color: var(--text-primary);
+}
+
+.page :global(.agent-conversation-header > div > strong) {
+  font-size: 13px;
+}
+
+.page :global(.agent-conversation-header > div > span) {
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.page :global(.agent-conversation-header > a) {
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-underline-offset: 3px;
+}
+
+.page :global(.agent-conversation-scroll) {
+  min-height: 350px;
+  max-height: min(68dvh, 760px);
+  padding: clamp(20px, 3vw, 36px);
+}
+
+.page :global(.agent-welcome) {
+  gap: 13px;
+  min-height: 360px;
+}
+
+.page :global(.agent-welcome .section-overline) {
+  color: var(--text-secondary);
+}
+
+.page :global(.agent-welcome h2) {
+  font-size: clamp(22px, 2.3vw, 30px);
+  letter-spacing: -0.035em;
+}
+
+.page :global(.agent-welcome > p) {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.page :global(.agent-suggestions) {
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.page :global(.agent-suggestions button) {
+  min-height: 38px;
+  padding: 8px 11px;
+  border-radius: var(--radius-control);
+  font-size: 11px;
+  transition: border-color var(--duration-fast) var(--ease-standard), background var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.page :global(.agent-suggestions button:hover) {
+  transform: none;
+  border-color: var(--brand-lemon);
+  background: var(--workspace-highlight);
+  color: var(--text-primary);
+}
+
+.page :global(.agent-message-list) {
+  gap: 20px;
+}
+
+.page :global(.agent-message) {
+  max-width: min(92%, 760px);
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 11px;
+}
+
+.page :global(.agent-message-user) {
+  grid-template-columns: minmax(0, 1fr) 32px;
+}
+
+.page :global(.agent-message-avatar) {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+}
+
+.page :global(.agent-message-body) {
+  padding: 12px 14px;
+  border-radius: 4px var(--radius-card) var(--radius-card);
+  box-shadow: none;
+}
+
+.page :global(.agent-message-user .agent-message-body) {
+  border-color: color-mix(in srgb, var(--brand-lemon) 36%, var(--border));
+  background: var(--workspace-highlight);
+}
+
+.page :global(.agent-message-heading strong) {
+  font-size: 10px;
+}
+
+.page :global(.agent-message-heading time) {
+  font-size: 9px;
+}
+
+.page :global(.agent-message-content) {
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.75;
+}
+
+.page :global(.agent-composer) {
+  margin-inline: 18px;
+  padding: 12px 13px 10px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+.page :global(.agent-composer textarea) {
+  min-height: 64px;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.page :global(.agent-composer-footer > span),
+.page :global(.agent-safety-note) {
+  font-size: 9px;
+}
+
+.page :global(.agent-composer-footer .button) {
+  min-height: 36px;
+  font-size: 10px;
+}
+
+.page :global(.agent-safety-note) {
+  margin-block: 8px 12px;
+}
+
+.page :global(.agent-context-column) {
+  order: 2;
+  position: sticky;
+  top: 14px;
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  padding: 1px 3px 4px 0;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.page :global(.agent-context-card),
+.page :global(.analysis-studio-settings) {
+  gap: 14px;
+  padding: 16px;
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.agent-context-heading h2) {
+  font-size: 14px;
+}
+
+.page :global(.agent-context-stats > div) {
+  padding: 11px;
+  border-radius: var(--radius-control);
+}
+
+.page :global(.agent-context-stats strong) {
+  font-size: 20px;
+}
+
+.page :global(.agent-context-stats span),
+.page :global(.agent-context-details > div > span),
+.page :global(.agent-context-details > div > strong) {
+  font-size: 10px;
+}
+
+.page :global(.analysis-studio-heading h2) {
+  font-size: 15px;
+}
+
+.page :global(.analysis-studio-heading p) {
+  font-size: 10px;
+}
+
+.page :global(.analysis-studio-section) {
+  border-radius: var(--radius-control);
+}
+
+.page :global(.analysis-studio-section > summary) {
+  min-height: 50px;
+  padding: 9px 11px;
+}
+
+.page :global(.analysis-studio-section-copy strong),
+.page :global(.analysis-studio-model-options legend) {
+  font-size: 11px;
+}
+
+.page :global(.analysis-studio-section-copy small),
+.page :global(.analysis-studio-fields .field-hint),
+.page :global(.analysis-studio-note) {
+  font-size: 9px;
+}
+
+.page :global(.analysis-studio-fields .field-label) {
+  font-size: 10px;
+}
+
+.page :global(.analysis-studio-fields .input) {
+  height: 39px;
+  font-size: 11px;
+}
+
+.page :global(.analysis-studio-section-body > .button) {
+  min-height: 37px;
+  font-size: 10px;
+}
+
+.page :global(.run-monitor-panel) {
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.page :global(.run-monitor-header) {
+  padding: 14px;
+  background: color-mix(in srgb, var(--surface-muted) 38%, var(--surface));
+}
+
+.page :global(.run-monitor-title-copy h2) {
+  font-size: 14px;
+}
+
+.page :global(.run-monitor-runline) {
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.page :global(.run-monitor-body) {
+  gap: 12px;
+  padding: 14px;
+}
+
+@media (max-width: 1120px) {
+  .page :global(.agent-workspace-grid) {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 0.78fr);
+    gap: 14px;
+  }
+
+  .page :global(.agent-context-card),
+  .page :global(.analysis-studio-settings) {
+    padding: 13px;
+  }
+}
+
+@media (max-width: 900px) {
+  .page :global(.agent-workspace-grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page :global(.agent-context-column) {
+    grid-template-columns: minmax(0, 1fr);
+    position: static;
+    order: 2;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+  }
+
+  .page :global(.agent-conversation) {
+    min-height: 640px;
+  }
+}
+
+@media (max-width: 560px) {
+  .page :global(.agent-session-toolbar) {
+    align-items: stretch;
+    padding: 12px;
+  }
+
+  .page :global(.agent-session-actions) {
+    justify-content: flex-start;
+  }
+
+  .page :global(.agent-conversation) {
+    min-height: 580px;
+  }
+
+  .page :global(.agent-conversation-header) {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+
+  .page :global(.agent-conversation-header > div) {
+    flex-basis: calc(100% - 48px);
+  }
+
+  .page :global(.agent-conversation-header > a) {
+    margin-left: 44px;
+  }
+
+  .page :global(.agent-conversation-scroll) {
+    min-height: 280px;
+    padding: 16px 12px;
+  }
+
+  .page :global(.agent-message),
+  .page :global(.agent-message-user) {
+    max-width: 100%;
+  }
+
+  .page :global(.agent-composer) {
+    margin-inline: 10px;
+    padding-inline: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page :global(.agent-suggestions button) {
+    transition: none;
+  }
+}

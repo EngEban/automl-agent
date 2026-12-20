@@ -6,7 +6,16 @@ import type { VisualizationResponse } from "./visualization-types";
 const WIDTH = 760;
 const HEIGHT = 350;
 const PADDING = { top: 26, right: 28, bottom: 48, left: 64 };
-const palette = ["#7257d9", "#1aa6b8", "#3678d4", "#d28b24", "#b64f9b", "#438b63", "#d26447", "#5c7897"];
+const palette = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+  "color-mix(in srgb, var(--chart-1) 55%, var(--chart-2))",
+  "color-mix(in srgb, var(--chart-3) 55%, var(--chart-5))",
+  "color-mix(in srgb, var(--chart-4) 55%, var(--chart-2))",
+];
 
 function numberValue(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -95,8 +104,8 @@ function DensityChart({ response, svgRef }: { response: VisualizationResponse; s
     <ChartFrame svgRef={svgRef}>
       <line x1={PADDING.left} y1={HEIGHT - PADDING.bottom} x2={WIDTH - PADDING.right} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       <line x1={PADDING.left} y1={PADDING.top} x2={PADDING.left} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
-      <path d={linePath(estimated, xDomain, yDomain)} fill="none" stroke="#7257d9" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
-      {fitted.length > 1 && <path d={linePath(fitted, xDomain, yDomain)} fill="none" stroke="#1aa6b8" strokeWidth="2" strokeDasharray="6 5" />}
+      <path d={linePath(estimated, xDomain, yDomain)} fill="none" stroke="var(--chart-1)" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
+      {fitted.length > 1 && <path d={linePath(fitted, xDomain, yDomain)} fill="none" stroke="var(--chart-2)" strokeWidth="2" strokeDasharray="6 5" />}
       <text x={WIDTH - PADDING.right - 8} y={PADDING.top + 2} textAnchor="end" className="visualization-axis-label">Estimated KDE</text>
       {fitted.length > 1 && <text x={WIDTH - PADDING.right - 8} y={PADDING.top + 18} textAnchor="end" className="visualization-axis-label">Normal fit</text>}
       <AxisLabels xLabel={response.x} yLabel="Estimated density" />
@@ -117,7 +126,7 @@ function colorForNumeric(value: number, domain: [number, number]): string {
   const fraction = domain[0] === domain[1]
     ? 0.5
     : Math.max(0, Math.min(1, (scaledValue - scaledMinimum) / (scaledMaximum - scaledMinimum)));
-  return `hsl(${215 + (fraction * 65)} 68% ${48 - (fraction * 8)}%)`;
+  return `color-mix(in srgb, var(--chart-1) ${Math.round((1 - fraction) * 100)}%, var(--chart-2))`;
 }
 
 function ScatterChart({ response, svgRef }: { response: VisualizationResponse; svgRef?: Ref<SVGSVGElement> }) {
@@ -144,8 +153,8 @@ function ScatterChart({ response, svgRef }: { response: VisualizationResponse; s
       {numericColor && colorValues.length > 0 && <>
         <defs>
           <linearGradient id="scatter-numeric-color-gradient" x1="0" x2="1" y1="0" y2="0">
-            <stop offset="0%" stopColor="hsl(215 68% 48%)" />
-            <stop offset="100%" stopColor="hsl(280 68% 40%)" />
+            <stop offset="0%" stopColor="var(--chart-1)" />
+            <stop offset="100%" stopColor="var(--chart-2)" />
           </linearGradient>
         </defs>
         <rect x={PADDING.left} y="8" width="76" height="7" rx="3" fill="url(#scatter-numeric-color-gradient)" />
@@ -161,7 +170,7 @@ function ScatterChart({ response, svgRef }: { response: VisualizationResponse; s
         const colorNumber = numberValue(point.color);
         const fill = numericColor && colorNumber !== null
           ? colorForNumeric(colorNumber, colorDomain)
-          : numericColor ? "#8a8f98" : colorForCategorical(point.group, colors);
+          : numericColor ? "var(--chart-5)" : colorForCategorical(point.group, colors);
         const radius = point.size === null || sizeValues.length === 0
           ? 4
           : sizeValues.length === 1 || sizeDomain[0] === sizeDomain[1]
@@ -240,7 +249,7 @@ function CorrelationChart({ response, svgRef }: { response: VisualizationRespons
         const x = PADDING.left + 150 + columnIndex * cell;
         const y = PADDING.top + 5 + rowIndex * cell;
         if (value === null) return <g key={column}><rect x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill="var(--surface-muted)" stroke="var(--border)" strokeDasharray="3 2"><title>{`${row} × ${column}: unavailable (${String(item?.reason ?? "insufficient data")}; n=${String(item?.valid_count ?? 0)})`}</title></rect><text x={x + cell / 2 - 1} y={y + cell / 2 + 3} textAnchor="middle" className="visualization-tiny-label">×</text></g>;
-        return <rect key={column} x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill={value >= 0 ? "#7257d9" : "#1aa6b8"} fillOpacity={0.15 + Math.min(1, Math.abs(value)) * 0.8}><title>{`${row} × ${column}: r=${value.toFixed(3)}, n=${String(item?.valid_count ?? 0)}`}</title></rect>;
+        return <rect key={column} x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill={value >= 0 ? "var(--chart-1)" : "var(--chart-2)"} fillOpacity={0.15 + Math.min(1, Math.abs(value)) * 0.8}><title>{`${row} × ${column}: r=${value.toFixed(3)}, n=${String(item?.valid_count ?? 0)}`}</title></rect>;
       })}</g>)}
       <text x={WIDTH - 70} y={HEIGHT - 16} className="visualization-axis-label">-1 ← 0 → +1</text>
     </ChartFrame>

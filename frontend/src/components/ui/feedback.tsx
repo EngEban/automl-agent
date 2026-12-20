@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import Image from "next/image";
-import { Activity, Box, CircleAlert, Database, FileText, Search } from "lucide-react";
+import { Activity, Box, CircleAlert, CircleCheck, Database, FileText, Info, Search, TriangleAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 export { Spinner } from "./spinner";
 
@@ -20,7 +20,7 @@ export interface EmptyStateProps {
 }
 
 function EmptyStateIcon({ variant }: { variant: EmptyStateVariant }) {
-  const iconProps = { size: 28, strokeWidth: 1.7, "aria-hidden": true } as const;
+  const iconProps = { size: 30, strokeWidth: 1.7, "aria-hidden": true } as const;
   if (variant === "activity") return <Activity {...iconProps} />;
   if (variant === "model") return <Box {...iconProps} />;
   if (variant === "report") return <FileText {...iconProps} />;
@@ -58,10 +58,13 @@ export interface AlertProps {
   className?: string;
 }
 
+const alertIcons = { success: CircleCheck, warning: TriangleAlert, error: CircleAlert, info: Info };
+
 export function Alert({ tone, title, children, className }: AlertProps) {
+  const Icon = alertIcons[tone];
   return (
     <div className={cn("alert", `alert-${tone}`, className)} role={tone === "error" ? "alert" : "status"}>
-      <span className="alert-mark" aria-hidden="true">{tone === "success" ? "✓" : tone === "error" ? "!" : tone === "warning" ? "!" : "i"}</span>
+      <span className="alert-mark" aria-hidden="true"><Icon size={18} strokeWidth={1.7} /></span>
       <div><strong>{title}</strong><div className="alert-message">{children}</div></div>
     </div>
   );

@@ -38,6 +38,7 @@ import type {
   ProviderProfileUpdate,
   SettingsNotice,
 } from "./types";
+import styles from "./ai-provider-settings-page.module.css";
 
 interface SettingsData {
   catalog: ProviderCatalogEntry[];
@@ -375,7 +376,7 @@ export function AIProviderSettingsPage() {
       statusLabel="Provider configuration"
       actions={<Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={16} />} disabled={!data}>Add provider</Button>}
     >
-      <div className="provider-settings-page">
+      <div className={`provider-settings-page ${styles.page}`}>
         <nav className="account-settings-nav" aria-label="Settings sections">
           <Link href="/workspace/settings/account">Account &amp; security</Link>
           <Link aria-current="page" href="/workspace/settings/ai-providers">AI providers</Link>
@@ -486,7 +487,7 @@ export function AIProviderSettingsPage() {
                           </div>
                         )}
                         {testResult && (
-                          <div className="provider-test-result" role="status">
+                          <div className={`provider-test-result ${testResult.status === "connected" ? styles.testSuccess : styles.testFailure}`} role="status">
                             <strong>{testResult.status === "connected" ? "Connection test passed" : "Connection test did not pass"}</strong>
                             <p>{testResult.message}</p>
                             <small>Category: {testResult.category} · Checked {displayDate(testResult.checked_at)}</small>
@@ -543,7 +544,7 @@ export function AIProviderSettingsPage() {
       )}
 
       <Modal open={confirmation !== null} onClose={() => { if (pendingAction !== "confirm") setConfirmation(null); }} title={confirmationTitle ?? "Confirm action"}>
-        <div className="provider-confirmation">
+        <div className={`provider-confirmation ${styles.confirmation}`}>
           <p>
             {confirmation?.kind === "delete-profile" && "This removes the provider profile and its saved credential. Any active selection will be cleared. This action cannot be undone."}
             {confirmation?.kind === "remove-credential" && "The saved credential will be deleted. Add a valid credential and pass a new connection test before using this profile for analysis."}
@@ -654,7 +655,7 @@ function ProviderProfileForm({
 
   return (
     <Modal open onClose={onClose} title={profile ? "Edit provider profile" : "Add provider profile"}>
-      <form className="provider-form" onSubmit={submit}>
+      <form className={`provider-form ${styles.providerForm}`} onSubmit={submit}>
         {formNotice && <SessionNotice notice={formNotice} />}
         <div className="provider-form-intro">
           <p>{profile ? "Update the model settings or enter a new credential to replace the saved one." : "Add a provider profile, then test its connection. Testing does not change the Pipeline assignment; activate a different compatible profile explicitly. Model IDs are entered manually because available models vary by account."}</p>

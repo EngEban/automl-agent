@@ -12,7 +12,7 @@ function recordOf(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-const COLORS = { inlier: "#318b70", anomaly: "#c75252" };
+const COLORS = { inlier: "var(--status-success)", anomaly: "var(--status-failed)" };
 
 export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthorized }: {
   token: string;
@@ -114,7 +114,7 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
               const cy = 305 - ((yv - plotMinY) / (plotMaxY - plotMinY || 1)) * 275;
               return <circle key={point.row_index} cx={cx} cy={cy} r="3.4" fill={COLORS[point.normalized_label]} opacity=".72"><title>{point.normalized_label} · score {point.anomaly_score.toPrecision(4)} · source row {String(point.source_row_id)}</title></circle>;
             })}
-            {!y && thresholdScore !== null && thresholdScore >= plotMinY && thresholdScore <= plotMaxY && <line x1="58" x2="780" y1={305 - ((thresholdScore - plotMinY) / (plotMaxY - plotMinY || 1)) * 275} y2={305 - ((thresholdScore - plotMinY) / (plotMaxY - plotMinY || 1)) * 275} stroke="#c75252" strokeDasharray="5 4" strokeWidth="2"><title>Normalized anomaly score threshold</title></line>}
+            {!y && thresholdScore !== null && thresholdScore >= plotMinY && thresholdScore <= plotMaxY && <line x1="58" x2="780" y1={305 - ((thresholdScore - plotMinY) / (plotMaxY - plotMinY || 1)) * 275} y2={305 - ((thresholdScore - plotMinY) / (plotMaxY - plotMinY || 1)) * 275} stroke="var(--status-failed)" strokeDasharray="5 4" strokeWidth="2"><title>Normalized anomaly score threshold</title></line>}
           </svg></div>}
           <p className="results-ranking-note">{y ? `${x} vs ${y}; colors show model labels.` : `Horizontal axis: ${x}. Vertical position: normalized anomaly score.`} Green means normal observation; red means anomalous observation.</p>
         </section>

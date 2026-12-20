@@ -1,0 +1,130 @@
+.workspace {
+  gap: 18px;
+  padding: clamp(17px, 2vw, 24px);
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--brand-orange) 24%, var(--border));
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  backdrop-filter: blur(8px) saturate(1.2);
+  -webkit-backdrop-filter: blur(8px) saturate(1.2);
+}
+
+.workspace :global(.results-section-heading) { align-items: flex-start; gap: 14px; }
+.workspace :global(.results-section-heading h2) { font-family: var(--font-family-display); font-size: clamp(18px, 2vw, 24px); letter-spacing: -0.035em; }
+.workspace :global(.results-section-heading .section-overline) { font-size: 10px; }
+.workspace :global(.results-section-caption) { max-width: 34ch; font-size: 11px; line-height: 1.5; }
+.workspace > :global(.results-ranking-note) { max-width: 78ch; font-size: 12px; line-height: 1.65; }
+
+.chartPicker {
+  display: grid;
+  grid-template-columns: minmax(145px, 0.3fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 15px;
+  padding: 14px 0;
+  border-block: 1px solid var(--border);
+}
+
+.chartPickerLabel { display: grid; gap: 4px; min-width: 0; }
+.chartPickerLabel strong { color: var(--text-primary); font-family: var(--font-family-display); font-size: 13px; }
+.chartPickerLabel span { color: var(--text-muted); font-size: 11px; line-height: 1.45; }
+
+.chartOptions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface-muted) 76%, var(--surface));
+}
+
+.chartOption { min-width: 0; min-height: 35px; justify-content: center; padding: 6px 8px; border-radius: var(--radius-control-small); font-size: 11px; line-height: 1.3; text-align: center; white-space: normal; }
+.chartOption:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
+
+.labLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
+  align-items: start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.plotColumn { display: grid; gap: 13px; min-width: 0; }
+.optionsPanel { display: grid; gap: 13px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-card); background: color-mix(in srgb, var(--surface-muted) 56%, var(--surface)); }
+.optionsHeading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.optionsHeading h3 { margin: 0; color: var(--text-primary); font-family: var(--font-family-display); font-size: 15px; letter-spacing: -0.02em; }
+.optionsHeading button { min-height: 32px; padding-inline: 9px; font-size: 10px; }
+
+.optionsPanel :global(.visualization-toolbar) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.optionsPanel :global(.visualization-toolbar > .field) { min-width: 0; }
+.optionsPanel :global(.visualization-toolbar .field-label) { font-size: 11px; line-height: 1.35; }
+.optionsPanel :global(.visualization-toolbar .input) { min-height: 38px; font-size: 12px; }
+.optionsPanel :global(.visualization-toolbar > .field:first-child:last-child) { grid-column: 1 / -1; }
+
+.optionsPanel :global(.visualization-feature-fieldset) {
+  margin: 0;
+  padding: 12px;
+  border-color: var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.optionsPanel :global(.visualization-feature-fieldset legend) { font-size: 11px; }
+.optionsPanel :global(.visualization-feature-list) { grid-template-columns: minmax(0, 1fr); max-height: 220px; gap: 6px; }
+.optionsPanel :global(.visualization-feature-list .checkbox-field) { font-size: 11px; }
+
+.optionsPanel :global(.visualization-actions) { align-items: flex-start; flex-direction: column; gap: 10px; margin: 0; padding-top: 12px; border-top: 1px solid var(--border); }
+.optionsPanel :global(.visualization-chart-note) { color: var(--text-secondary); font-size: 11px; line-height: 1.55; }
+.optionsPanel :global(.visualization-actions .button) { min-height: 32px; padding-inline: 10px; font-size: 10px; }
+
+.sampleCard { display: grid; gap: 7px; padding: 13px; border: 1px solid color-mix(in srgb, var(--chart-2) 25%, var(--border)); border-radius: var(--radius-control); background: color-mix(in srgb, var(--chart-2) 7%, var(--surface)); }
+.sampleCardLabel { color: var(--accent-text); font-family: var(--font-family-mono); font-size: 10px; letter-spacing: 0.04em; }
+.sampleCard strong { color: var(--text-primary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.sampleCard p { margin: 0; color: var(--text-secondary); font-size: 11px; line-height: 1.5; }
+
+.plotColumn :global(.visualization-chart-header) { align-items: flex-start; gap: 12px; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }
+.plotColumn :global(.visualization-export-actions) { gap: 6px; }
+.plotColumn :global(.visualization-export-actions .button) { min-height: 34px; padding-inline: 10px; font-size: 10px; }
+.plotColumn :global(.visualization-readouts) { gap: 8px; margin: 0; }
+.plotColumn :global(.visualization-readouts > div) { min-width: 105px; padding: 9px 11px; border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--surface-muted) 80%, var(--surface)); }
+.plotColumn :global(.visualization-readouts dt) { font-size: 10px; }
+.plotColumn :global(.visualization-readouts dd) { color: var(--text-primary); font-size: 12px; }
+.plotColumn :global(.visualization-chart-host) { overflow-x: auto; border-radius: var(--radius-control); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-primary) 4%, transparent); }
+.plotColumn :global(.visualization-chart-svg) { min-width: 620px; min-height: 330px; }
+.plotColumn :global(.visualization-axis-label), .plotColumn :global(.visualization-value-label) { font-size: 11px; }
+.plotColumn :global(.visualization-category-label) { font-size: 11px; }
+.plotColumn :global(.visualization-tiny-label) { font-size: 9px; }
+.plotColumn :global(.visualization-limitation) { padding: 9px 11px; border-inline-start: 2px solid var(--chart-4); border-radius: 0 var(--radius-control-small) var(--radius-control-small) 0; background: color-mix(in srgb, var(--chart-4) 7%, var(--surface)); font-size: 11px; line-height: 1.55; }
+.plotColumn :global(.visualization-loading) { min-height: 240px; display: grid; place-content: center; border-radius: var(--radius-control); text-align: center; font-size: 12px; }
+
+@media (max-width: 1020px) {
+  .labLayout { grid-template-columns: minmax(0, 1fr); }
+  .optionsPanel { grid-row: 1; }
+  .chartPicker { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 650px) {
+  .workspace { gap: 15px; padding: 16px; }
+  .workspace :global(.results-section-heading) { flex-direction: column; }
+  .chartOptions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .labLayout { gap: 12px; }
+  .optionsPanel { padding: 13px; }
+  .optionsPanel :global(.visualization-toolbar) { grid-template-columns: minmax(0, 1fr); }
+  .optionsPanel :global(.visualization-toolbar > .field:first-child:last-child) { grid-column: 1; }
+  .plotColumn :global(.visualization-chart-header) { flex-direction: column; }
+  .plotColumn :global(.visualization-export-actions) { justify-content: flex-start; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace :global(*) { transition-duration: 0.01ms !important; }
+}

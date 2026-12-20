@@ -1,24 +1,23 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Image from "next/image";
-import Link from "next/link";
-import { ArrowUpRight, Database, Plus } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import { useAuth } from "@/features/auth/auth-provider";
 import { loadDashboard, type DashboardData } from "@/features/dashboard/dashboard-api";
-import { dashboardFailureState, dashboardGreeting, isCurrentDashboardRequest } from "@/features/dashboard/dashboard-state";
+import { dashboardFailureState, isCurrentDashboardRequest } from "@/features/dashboard/dashboard-state";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   DashboardMetrics,
+  DashboardHero,
   DashboardQuickActions,
   RecentActivity,
   RecentAnalyses,
   RecentDatasets,
-  WeeklyActivityHistogram,
+  RunsByStatus,
 } from "@/features/dashboard/dashboard-sections";
 import type { DashboardLoadState } from "@/features/dashboard/dashboard-sections";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
@@ -34,7 +33,7 @@ function dashboardErrorMessage(error: unknown): string {
 }
 
 function DashboardPageContent() {
-  const { accessToken, user, logout } = useAuth();
+  const { accessToken, logout } = useAuth();
   const [sessions, setSessions] = useState<DashboardSession[]>([]);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading");
@@ -43,31 +42,9 @@ function DashboardPageContent() {
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
-  const [greeting, setGreeting] = useState("Welcome back");
-  const [dashboardNow, setDashboardNow] = useState<Date | null>(null);
   const dashboardRequest = useRef<{ token: string; promise: Promise<DashboardData> } | null>(null);
   const dashboardLoadLock = useRef(false);
   const dashboardRevision = useRef(0);
-
-  const refreshGreeting = useCallback(() => {
-    const now = new Date();
-    setGreeting(dashboardGreeting(now.getHours()));
-    setDashboardNow(now);
-  }, []);
-
-  useEffect(() => {
-    const initialRefresh = window.requestAnimationFrame(refreshGreeting);
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") refreshGreeting();
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    window.addEventListener("focus", refreshGreeting);
-    return () => {
-      window.cancelAnimationFrame(initialRefresh);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-      window.removeEventListener("focus", refreshGreeting);
-    };
-  }, [refreshGreeting]);
 
   useEffect(() => {
     if (!accessToken) return;
@@ -123,37 +100,25 @@ function DashboardPageContent() {
     setDashboardReload((current) => current + 1);
   }, []);
 
-  const welcomeDescription = user?.email
-    ? `Signed in as ${user.email}. Review your recent dataset sessions and prepare your next analysis.`
-    : "Review your recent dataset sessions and prepare your next analysis.";
+  const openImport = () => { setUploadNotice(""); setImportDialogOpen(true); };
 
   return (
     <>
       <AppShell
-        title={greeting}
-        eyebrow="YOUR WORKSPACE"
-        description={welcomeDescription}
+        hidePageHeader
         breadcrumbs={[{ label: "Workspace" }, { label: "Overview" }]}
         activeItem="Overview"
         homeHref="/workspace"
         statusLabel="Signed in"
-        actions={(
-          <div className="dashboard-header-actions">
-            <Image
-              className="dashboard-header-illustration"
-              src="/images/automl-agent-illustrations/01-hero-ai-agent.png"
-              width={815}
-              height={306}
-              alt=""
-              aria-hidden="true"
-              priority
-            />
-            <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>New Analysis</Button>
-            <Link className="button button-outline" href="#recent-datasets"><Database size={14} aria-hidden="true" /> View datasets</Link>
-          </div>
-        )}
       >
-        <div className="dashboard-stack">
+        <div className="dashboard-stack" onPointerMove={(event) => {
+          const card = (event.target as Element).closest<HTMLElement>(".card");
+          if (!card || !event.currentTarget.contains(card)) return;
+          const bounds = card.getBoundingClientRect();
+          card.style.setProperty("--mx", (event.clientX - bounds.left) + "px");
+          card.style.setProperty("--my", (event.clientY - bounds.top) + "px");
+        }}>
+          <DashboardHero onImport={openImport} />
           {uploadNotice && <Alert tone="success" title="Dataset ready">{uploadNotice}</Alert>}
           {loadError && (
             <div className="dashboard-error-row">
@@ -163,22 +128,23 @@ function DashboardPageContent() {
           )}
 
           <DashboardMetrics summary={summary} state={loadState} />
-          <DashboardQuickActions onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }} />
-          <WeeklyActivityHistogram activity={summary?.activity ?? []} referenceDate={dashboardNow} />
-
+          <div className="dashboard-analysis-grid">
+            <RecentAnalyses runs={summary?.recent_runs ?? []} state={loadState} />
+            <RunsByStatus counts={summary?.run_status_counts ?? null} state={loadState} />
+          </div>
           <div className="dashboard-two-column">
             <RecentActivity
               activity={summary?.activity ?? []}
               state={loadState}
-              onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }}
+              onImport={openImport}
             />
-            <RecentAnalyses runs={summary?.recent_runs ?? []} state={loadState} />
+            <DashboardQuickActions onImport={openImport} />
           </div>
 
           <RecentDatasets
             sessions={sessions}
             state={loadState}
-            onImport={() => { setUploadNotice(""); setImportDialogOpen(true); }}
+            onImport={openImport}
           />
           <p className="dashboard-data-note"><ArrowUpRight size={13} aria-hidden="true" /> Only data available for your account is shown.</p>
         </div>

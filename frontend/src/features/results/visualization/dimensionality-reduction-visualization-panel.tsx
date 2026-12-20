@@ -25,7 +25,7 @@ function Diagnostics({ data }: { data: DimensionalityReductionVisualization }) {
     <p className="results-ranking-note">{diagnostics.centered ? "PCA centers the prepared input." : "Truncated SVD does not center the input like PCA."} Total ratio {format(diagnostics.ratio_total)}. Showing {ratios.length} of {format(diagnostics.ratio_count)} component ratios.</p>
     {ratios.length > 0 && <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 540 180" role="img" aria-label="Explained variance ratios by component">
       <path d="M 34 12 V 148 H 530" fill="none" stroke="currentColor" opacity=".55" />
-      {ratios.map((ratio, index) => <rect key={index} x={36 + index * 490 / ratios.length} y={148 - Math.max(0, Math.min(1, ratio)) * 130} width={0.8 * 490 / ratios.length} height={Math.max(0, Math.min(1, ratio)) * 130} fill="#2563eb"><title>{`Component ${index + 1}: ratio ${format(ratio)}, cumulative ${format(cumulative[index])}`}</title></rect>)}
+      {ratios.map((ratio, index) => <rect key={index} x={36 + index * 490 / ratios.length} y={148 - Math.max(0, Math.min(1, ratio)) * 130} width={0.8 * 490 / ratios.length} height={Math.max(0, Math.min(1, ratio)) * 130} fill="var(--chart-1)"><title>{`Component ${index + 1}: ratio ${format(ratio)}, cumulative ${format(cumulative[index])}`}</title></rect>)}
       <text x="270" y="172" textAnchor="middle">Component</text>
     </svg></div>}
     {ratios.length > 0 && <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>{ratios.map((ratio, index) => <tr key={index}><td>{index + 1}</td><td>{format(ratio)}</td><td>{format(cumulative[index])}</td></tr>)}</tbody></table></div>}
@@ -111,7 +111,7 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
             <text x={78 + fraction * 622} y="309" textAnchor="middle" fontSize="10">{format(minX + fraction * (maxX - minX))}</text>
             {data.y_index !== null && <text x="72" y={296 - fraction * 272} textAnchor="end" fontSize="10">{format(minY + fraction * (maxY - minY))}</text>}
           </g>)}
-          {points.map((point) => <circle key={point.row_index} cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "#2563eb"} fillOpacity=".7" onClick={() => setSelectedRow({ key, index: point.row_index })}>
+          {points.map((point) => <circle key={point.row_index} cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "var(--chart-1)"} fillOpacity=".7" onClick={() => setSelectedRow({ key, index: point.row_index })}>
             <title>{`Fitted row ${point.row_index + 1} · source ${String(point.source_row_id)} · X ${format(point.x)} · Y ${format(point.y)}${composition ? ` · cluster ${point.cluster_id}` : ""}`}</title>
           </circle>)}
           <text x="389" y="330" textAnchor="middle">{data.component_names[data.x_index]}</text>

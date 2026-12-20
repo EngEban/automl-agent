@@ -12,6 +12,7 @@ import { downloadModelRegistryArtifact, getModelRegistryDetail } from "@/feature
 import { hasRecordedMetadata, isCurrentModelRegistryRequest, modelArtifactLabel, modelLifecycleStatusLabel, modelLifecycleStatusTone, modelMetricSummary, modelRegistryFailureMessage, modelResultsHref } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail } from "@/types/api";
+import styles from "./model-version-detail-page.module.css";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -115,6 +116,9 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
     : currentResult?.state === "error"
       ? currentResult.error ?? "Model version details could not be loaded."
       : "";
+  const operationEntries = Object.entries(model?.supported_operations ?? {});
+  const outputSemanticsEntries = Object.entries(model?.output_semantics ?? {});
+  const dependencyEntries = Object.entries(model?.dependency_versions ?? {});
 
   return (
     <AppShell
@@ -127,6 +131,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
       statusLabel="Private workspace"
       actions={<div className="model-detail-actions"><Link className="button button-outline" href={`/workspace/playground?model_id=${encodeURIComponent(modelVersionId)}`}><WandSparkles size={14} aria-hidden="true" />Open in Playground</Link><Link className="button button-outline" href="/workspace/models"><ArrowLeft size={14} aria-hidden="true" />Back to models</Link></div>}
     >
+      <div className={styles.page}>
       {error && (
         <div className="model-registry-error-row">
           <Alert tone="error" title="Model version unavailable">{error}</Alert>
@@ -159,7 +164,6 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
               <div><dt>Associated run</dt><dd><Link href={modelResultsHref(model)}>{model.run_id}<ExternalLink size={13} aria-hidden="true" /></Link></dd></div>
               <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
               <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
-              <div><dt>Bundle format</dt><dd>{model.bundle_format_version === null ? "Not recorded in registry metadata" : `Version ${model.bundle_format_version}`}</dd></div>
             </dl>
             <p className="model-detail-download">
               {model.artifact_available && (
@@ -176,6 +180,43 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
               {downloadError && <span role="alert">{downloadError}</span>}
             </p>
             {!model.artifact_available && <p className="model-detail-unavailable">The registered model artifact is missing or unavailable. Prediction and download behavior are unchanged.</p>}
+          </Card>
+          <Card className="model-detail-card model-detail-contract-card">
+            <span className="section-overline">ARTIFACT CONTRACT</span>
+            <h2>Compatibility and capabilities</h2>
+            <dl className="model-detail-metadata model-detail-capability-metadata">
+              <div><dt>Estimator ID</dt><dd><code>{model.estimator_id ?? "Not recorded"}</code></dd></div>
+              <div><dt>Artifact format</dt><dd>{model.artifact_format_version === null ? "Not recorded" : `Version ${model.artifact_format_version}`}</dd></div>
+              <div><dt>Bundle format</dt><dd>{model.bundle_format_version === null ? "Not recorded" : `Version ${model.bundle_format_version}`}</dd></div>
+              <div><dt>Manifest schema</dt><dd>{model.manifest_schema_version === null ? "Not recorded" : `Version ${model.manifest_schema_version}`}</dd></div>
+              <div><dt>Dependency compatibility</dt><dd>
+                <Badge tone={model.dependency_compatibility === "verified" ? "green" : model.dependency_compatibility === "incompatible" ? "red" : "amber"}>
+                  {model.dependency_compatibility === "verified" ? "Verified" : model.dependency_compatibility === "incompatible" ? "Incompatible" : "Unverified"}
+                </Badge>
+              </dd></div>
+              <div><dt>New-row inference</dt><dd>{model.new_row_inference ? "Supported by the registered capability" : "Not declared"}</dd></div>
+              <div><dt>Class probabilities</dt><dd>{model.probability_available === null ? "Not recorded" : model.probability_available ? "Available" : "Not available"}</dd></div>
+            </dl>
+            <div className="model-detail-contract-grid">
+              <section>
+                <h3>Supported operations</h3>
+                {operationEntries.length ? <dl className="model-detail-contract-list">
+                  {operationEntries.map(([scope, operations]) => <div key={scope}><dt>{scope.replaceAll("_", " ")}</dt><dd>{operations.length ? operations.join(", ") : "None declared"}</dd></div>)}
+                </dl> : <p className="model-detail-unavailable">No operation capabilities were recorded.</p>}
+              </section>
+              <section>
+                <h3>Output semantics</h3>
+                {outputSemanticsEntries.length ? <dl className="model-detail-contract-list">
+                  {outputSemanticsEntries.map(([name, value]) => <div key={name}><dt>{name.replaceAll("_", " ")}</dt><dd>{value}</dd></div>)}
+                </dl> : <p className="model-detail-unavailable">No output semantics were recorded.</p>}
+              </section>
+            </div>
+            <section className="model-detail-dependencies">
+              <h3>Recorded dependency versions</h3>
+              {dependencyEntries.length ? <dl className="model-detail-dependency-list">
+                {dependencyEntries.map(([name, version]) => <div key={name}><dt>{name}</dt><dd><code>{version}</code></dd></div>)}
+              </dl> : <p className="model-detail-unavailable">No dependency versions were recorded.</p>}
+            </section>
           </Card>
           <Card className="model-detail-card">
             <h2>Version history</h2>
@@ -202,10 +243,11 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
             <h2>Input features</h2>
             {Object.keys(model.feature_schema).length === 0
               ? <p className="model-detail-unavailable">Feature metadata was not recorded for this version.</p>
-              : <div className="model-registry-table-scroll"><table className="model-registry-table"><thead><tr><th scope="col">Feature</th><th scope="col">Recorded type</th></tr></thead><tbody>{Object.entries(model.feature_schema).map(([name, type]) => <tr key={name}><th scope="row">{name}</th><td>{type}</td></tr>)}</tbody></table></div>}
+              : <div className="model-registry-table-scroll"><table className="model-registry-table"><thead><tr><th scope="col">Feature</th><th scope="col">Recorded type</th><th scope="col">Logical type</th></tr></thead><tbody>{Object.entries(model.feature_schema).map(([name, type]) => <tr key={name}><th scope="row">{name}</th><td>{type}</td><td>{model.feature_metadata?.[name]?.logical_type ?? "Not recorded"}</td></tr>)}</tbody></table></div>}
           </Card>
         </div>
       )}
+      </div>
     </AppShell>
   );
 }

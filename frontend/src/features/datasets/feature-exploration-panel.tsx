@@ -122,9 +122,8 @@ function errorMessage(error: unknown): string {
 function correlationColor(value: number | null): string | undefined {
   if (value === null) return undefined;
   const alpha = Math.min(0.7, Math.abs(value) * 0.55);
-  return value >= 0
-    ? `rgba(59, 130, 246, ${alpha})`
-    : `rgba(139, 92, 246, ${alpha})`;
+  const series = value >= 0 ? "var(--chart-1)" : "var(--chart-2)";
+  return `color-mix(in srgb, ${series} ${Math.round(alpha * 100)}%, transparent)`;
 }
 
 function FeatureOverview({ columns }: { columns: FeatureColumn[] }) {

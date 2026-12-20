@@ -1,4 +1,8 @@
 export const THEME_STORAGE_KEY = "automl-agent-theme";
+export const DEFAULT_THEME_PREFERENCE = "dark";
+
+// Applied in the document head before hydration to avoid a theme flash.
+export const THEME_BOOTSTRAP_SCRIPT = `try{var p=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});document.documentElement.dataset.theme=p==='light'||p==='dark'||p==='system'?p:'${DEFAULT_THEME_PREFERENCE}'}catch(e){document.documentElement.dataset.theme='${DEFAULT_THEME_PREFERENCE}'}`;
 
 export const THEME_PREFERENCES = ["light", "dark", "system"] as const;
 
@@ -12,9 +16,9 @@ export function isThemePreference(value: unknown): value is ThemePreference {
 export function readThemePreference(storage?: Pick<Storage, "getItem"> | null): ThemePreference {
   try {
     const value = storage?.getItem(THEME_STORAGE_KEY);
-    return isThemePreference(value) ? value : "system";
+    return isThemePreference(value) ? value : DEFAULT_THEME_PREFERENCE;
   } catch {
-    return "system";
+    return DEFAULT_THEME_PREFERENCE;
   }
 }
 

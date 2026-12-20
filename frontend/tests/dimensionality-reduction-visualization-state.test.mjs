@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { finiteValues, projectionDisplayState, projectionRange, selectComponent } from "../src/features/results/visualization/dimensionality-reduction-visualization-state.ts";
+import { clusterColor, finiteValues, projectionDisplayState, projectionRange, selectComponent } from "../src/features/results/visualization/dimensionality-reduction-visualization-state.ts";
+
+test("cluster colors use distinct Carbon & Citrus series tokens and a separate neutral for noise", () => {
+  const clusterColors = Array.from({ length: 8 }, (_, index) => clusterColor(index));
+  assert.equal(new Set(clusterColors).size, 8);
+  assert.equal(clusterColor(-1), "var(--text-muted)");
+  assert.ok(!clusterColors.includes(clusterColor(-1)));
+});
 
 test("component selection keeps axes distinct and supports a single component", () => {
   const initial = { x: 0, y: null };

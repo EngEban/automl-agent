@@ -1,0 +1,156 @@
+"use client";
+
+import { useEffect, useRef } from "react";
+
+type Node = { x: number; y: number; phase: number };
+type Pulse = { edge: number; progress: number; speed: number; color: string };
+
+export function NeuralBackground() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const scheme = window.matchMedia("(prefers-color-scheme: light)");
+    const colors = ["#F5E24A", "#FF7A1A", "#4DD0C4"];
+    let width = 0;
+    let height = 0;
+    let frame = 0;
+    let last = 0;
+    let time = 0;
+    let pointerX = -1000;
+    let pointerY = -1000;
+    let nodes: Node[] = [];
+    let edges: Array<[number, number]> = [];
+    let pulses: Pulse[] = [];
+
+    function resize() {
+      if (!canvas || !context) return;
+      width = window.innerWidth;
+      height = window.innerHeight;
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      nodes = [];
+      edges = [];
+      let previous: number[] = [];
+      [5, 7, 8, 7, 5].forEach((count, layer) => {
+        const current: number[] = [];
+        for (let index = 0; index < count; index++) {
+          current.push(nodes.length);
+          nodes.push({ x: width * (0.08 + layer / 4 * 0.86), y: height * (0.1 + 0.8 * (index + 1) / (count + 1)), phase: Math.random() * Math.PI * 2 });
+        }
+        previous.forEach((from) => current.forEach((to) => edges.push([from, to])));
+        previous = current;
+      });
+      pulses = Array.from({ length: 44 }, (_, index) => ({
+        edge: Math.floor(Math.random() * edges.length),
+        progress: Math.random(),
+        speed: 0.003 + Math.random() * 0.006,
+        color: colors[index % colors.length],
+      }));
+      draw();
+    }
+
+    function draw() {
+      if (!context) return;
+      const theme = document.documentElement.dataset.theme;
+      const light = theme === "light" || (theme === "system" && scheme.matches);
+      context.clearRect(0, 0, width, height);
+      const points = nodes.map((node) => ({
+        x: node.x + Math.sin(time + node.phase) * 7,
+        y: node.y + Math.cos(time + node.phase) * 8,
+      }));
+      context.globalAlpha = light ? 0.5 : 1;
+      context.strokeStyle = light ? "rgba(120,90,0,.20)" : "rgba(245,226,74,.17)";
+      context.lineWidth = 1;
+      context.beginPath();
+      edges.forEach(([from, to]) => {
+        context.moveTo(points[from].x, points[from].y);
+        context.lineTo(points[to].x, points[to].y);
+      });
+      context.stroke();
+      pulses.forEach((pulse) => {
+        const edge = edges[pulse.edge];
+        if (!edge) return;
+        const from = points[edge[0]];
+        const to = points[edge[1]];
+        context.fillStyle = pulse.color;
+        context.beginPath();
+        context.arc(from.x + (to.x - from.x) * pulse.progress, from.y + (to.y - from.y) * pulse.progress, 3, 0, Math.PI * 2);
+        context.fill();
+      });
+      points.forEach((point) => {
+        const proximity = Math.max(0, 1 - Math.hypot(point.x - pointerX, point.y - pointerY) / 150);
+        context.fillStyle = proximity > 0 ? "#FF7A1A" : "#F5E24A";
+        context.beginPath();
+        context.arc(point.x, point.y, 3.8 + proximity * 6, 0, Math.PI * 2);
+        context.fill();
+        if (proximity > 0) {
+          context.strokeStyle = "#FF7A1A";
+          context.beginPath();
+          context.arc(point.x, point.y, 10 + proximity * 12, 0, Math.PI * 2);
+          context.stroke();
+        }
+      });
+      context.globalAlpha = 1;
+    }
+
+    function tick(now: number) {
+      const step = last ? Math.min((now - last) / 16.67, 3) : 1;
+      last = now;
+      time += 0.01 * step;
+      pulses.forEach((pulse) => {
+        pulse.progress += pulse.speed * step;
+        if (pulse.progress >= 1) {
+          pulse.progress = 0;
+          pulse.edge = Math.floor(Math.random() * edges.length);
+        }
+      });
+      draw();
+      frame = requestAnimationFrame(tick);
+    }
+    function updateMotion() {
+      cancelAnimationFrame(frame);
+      last = 0;
+      pointerX = pointerY = -1000;
+      if (!motion.matches && !document.hidden) frame = requestAnimationFrame(tick);
+      else draw();
+    }
+    function move(event: PointerEvent) {
+      if (motion.matches) return;
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+    }
+    function leave() { pointerX = pointerY = -1000; }
+    const observer = new MutationObserver(draw);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    resize();
+    updateMotion();
+    window.addEventListener("resize", resize);
+    window.addEventListener("pointermove", move, { passive: true });
+    document.documentElement.addEventListener("pointerleave", leave);
+    document.addEventListener("visibilitychange", updateMotion);
+    motion.addEventListener("change", updateMotion);
+    scheme.addEventListener("change", draw);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+      window.removeEventListener("pointermove", move);
+      document.documentElement.removeEventListener("pointerleave", leave);
+      document.removeEventListener("visibilitychange", updateMotion);
+      motion.removeEventListener("change", updateMotion);
+      scheme.removeEventListener("change", draw);
+    };
+  }, []);
+
+  return <div className="neural-background" aria-hidden="true">
+    <span className="ambient-orb ambient-orb-lemon" />
+    <span className="ambient-orb ambient-orb-orange" />
+    <canvas ref={canvasRef} />
+  </div>;
+}

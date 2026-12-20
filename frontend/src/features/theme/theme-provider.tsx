@@ -2,6 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  DEFAULT_THEME_PREFERENCE,
   readThemePreference,
   resolveTheme,
   writeThemePreference,
@@ -22,11 +23,7 @@ function applyPreference(preference: ThemePreference): void {
   if (typeof document === "undefined") return;
 
   const root = document.documentElement;
-  if (preference === "system") {
-    root.removeAttribute("data-theme");
-  } else {
-    root.setAttribute("data-theme", preference);
-  }
+  root.setAttribute("data-theme", preference);
 }
 
 function getLocalStorage(): Storage | null {
@@ -38,7 +35,7 @@ function getLocalStorage(): Storage | null {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [preference, setPreferenceState] = useState<ThemePreference>("system");
+  const [preference, setPreferenceState] = useState<ThemePreference>(DEFAULT_THEME_PREFERENCE);
   const [prefersDark, setPrefersDark] = useState(false);
 
   useIsomorphicLayoutEffect(() => {
@@ -61,6 +58,11 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     writeThemePreference(getLocalStorage(), nextPreference);
     applyPreference(nextPreference);
   }, []);
+
+  useEffect(() => {
+    const resolved = resolveTheme(preference, prefersDark);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#0A0A09" : "#F3F1EA");
+  }, [preference, prefersDark]);
 
   const value = useMemo(() => ({
     preference,

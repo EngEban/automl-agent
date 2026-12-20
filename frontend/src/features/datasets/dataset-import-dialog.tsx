@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowLeft, BookOpen, FileUp, Link2, Database } from "lucide-react";
+import { BookOpen, FileUp, Link2, Database } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
@@ -287,6 +287,17 @@ export function DatasetImportDialog({
 
   const sourceLabel = source === "url" ? "URL" : source === "uci" ? "UCI" : "Kaggle";
   const busy = submitting || previewing;
+  function selectSource(nextSource: DatasetImportSource) {
+    if (busy) return;
+    setError("");
+    setSource(nextSource);
+  }
+  function openFileUpload() {
+    if (busy) return;
+    resetForm();
+    onClose();
+    onUpload();
+  }
   const urlPreviewReady = hasReusableDatasetURLPreview(
     preview,
     urlPreviewKey,
@@ -300,27 +311,32 @@ export function DatasetImportDialog({
   );
   return (
     <Modal open={open} onClose={closeDialog} title={source === "choose" ? "Import a dataset" : `Import from ${sourceLabel}`}>
+      <div className="dataset-import-tabs" role="group" aria-label="Import source">
+        <button type="button" aria-pressed={source === "choose"} onClick={openFileUpload} disabled={busy}>
+          <FileUp size={15} aria-hidden="true" /> Upload file
+        </button>
+        <button type="button" aria-pressed={source === "url"} onClick={() => selectSource("url")} disabled={busy}>
+          <Link2 size={15} aria-hidden="true" /> From URL
+        </button>
+        <button type="button" aria-pressed={source === "uci"} onClick={() => selectSource("uci")} disabled={busy}>
+          <BookOpen size={15} aria-hidden="true" /> UCI repository
+        </button>
+        <button type="button" aria-pressed={source === "kaggle"} onClick={() => selectSource("kaggle")} disabled={busy}>
+          <Database size={15} aria-hidden="true" /> Kaggle
+        </button>
+      </div>
       {source === "choose" ? (
-        <div className="dataset-import-choices">
-          <p>Choose how to add a dataset session to your library.</p>
-          <Button type="button" variant="outline" leadingIcon={<FileUp size={15} aria-hidden="true" />} onClick={() => { resetForm(); onClose(); onUpload(); }}>
-            Upload a file
-          </Button>
-          <Button type="button" variant="outline" leadingIcon={<Link2 size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("url"); }}>
-            Import from URL
-          </Button>
-          <Button type="button" variant="outline" leadingIcon={<BookOpen size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("uci"); }}>
-            Import from UCI Repository
-          </Button>
-          <Button type="button" variant="outline" leadingIcon={<Database size={15} aria-hidden="true" />} onClick={() => { setError(""); setSource("kaggle"); }}>
-            Import from Kaggle
+        <div className="dataset-import-file-panel">
+          <span className="section-overline">LOCAL FILE</span>
+          <h3>Select a tabular dataset</h3>
+          <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX to create a dataset session. This step does not start a run.</p>
+          <p className="dataset-import-idempotency">Uploads use an idempotency key so a retry can safely reuse the same operation.</p>
+          <Button type="button" leadingIcon={<FileUp size={15} aria-hidden="true" />} onClick={openFileUpload}>
+            Continue to file upload
           </Button>
         </div>
       ) : (
         <form className="dataset-source-import-form" onSubmit={submit} noValidate>
-          <Button type="button" variant="ghost" leadingIcon={<ArrowLeft size={14} aria-hidden="true" />} disabled={busy} onClick={() => { setSource("choose"); setError(""); }}>
-            Choose another source
-          </Button>
           <TextInput
             label="Dataset name"
             value={name}

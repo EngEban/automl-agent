@@ -6,6 +6,9 @@ import {
   dashboardContentState,
   dashboardFailureState,
   dashboardMetricValues,
+  dashboardProgress,
+  dashboardRunStatus,
+  dashboardStatusDistribution,
   dashboardWeeklyActivity,
   isCurrentDashboardRequest,
 } from "../src/features/dashboard/dashboard-state.ts";
@@ -21,20 +24,45 @@ test("dashboard metrics use account aggregates and settle loading and error stat
     datasets_total: 17,
     runs_total: 9,
     runs_completed: 4,
+    runs_failed: 2,
+    runs_active: 3,
     models_total: 6,
   };
   assert.deepEqual(dashboardMetricValues(null, "loading"), {
-    datasets: "—", runs: "—", completed: "—", models: "—",
+    datasets: "—", runs: "—", completed: "—", failed: "—", active: "—", models: "—",
   });
   assert.deepEqual(dashboardMetricValues(summary, "ready"), {
     datasets: new Intl.NumberFormat().format(17),
     runs: new Intl.NumberFormat().format(9),
     completed: new Intl.NumberFormat().format(4),
+    failed: new Intl.NumberFormat().format(2),
+    active: new Intl.NumberFormat().format(3),
     models: new Intl.NumberFormat().format(6),
   });
   assert.deepEqual(dashboardMetricValues(summary, "error"), {
-    datasets: "Unavailable", runs: "Unavailable", completed: "Unavailable", models: "Unavailable",
+    datasets: "Unavailable", runs: "Unavailable", completed: "Unavailable", failed: "Unavailable", active: "Unavailable", models: "Unavailable",
   });
+});
+
+test("status distribution preserves unknown statuses and handles empty counts", () => {
+  const distribution = dashboardStatusDistribution({ succeeded: 3, running: 1, custom_state: 0, invalid: -1 });
+  assert.equal(distribution.total, 4);
+  assert.deepEqual(distribution.entries.map(({ percent }) => percent), [75, 25, 0, 0]);
+  assert.deepEqual(distribution.entries.map(({ offset }) => offset), [0, 75, 100, 100]);
+  assert.equal(distribution.entries[2].label, "custom state");
+  assert.equal(distribution.entries[3].count, null);
+  assert.deepEqual(dashboardStatusDistribution(null), { total: 0, entries: [] });
+  assert.equal(dashboardStatusDistribution({ queued: 0 }).entries[0].percent, 0);
+  assert.equal(dashboardRunStatus("awaiting_approval").tone, "awaiting");
+  assert.equal(dashboardRunStatus("").label, "Status unavailable");
+});
+
+test("progress is bounded and missing values remain unavailable", () => {
+  assert.equal(dashboardProgress(null), null);
+  assert.equal(dashboardProgress(Number.NaN), null);
+  assert.equal(dashboardProgress(-5), 0);
+  assert.equal(dashboardProgress(110), 100);
+  assert.equal(dashboardProgress(32.5), 32.5);
 });
 
 test("dashboard activity and run sections distinguish loading, empty, error, and content", () => {

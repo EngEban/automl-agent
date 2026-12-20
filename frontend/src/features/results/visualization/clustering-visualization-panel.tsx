@@ -8,7 +8,16 @@ import { ApiError, isApiCancelled } from "@/lib/api/client";
 import { getClusteringVisualization } from "../results-api";
 import type { ClusteringVisualizationResponse } from "@/types/api";
 
-const COLORS = ["#2563eb", "#16a34a", "#ea580c", "#9333ea", "#0891b2", "#db2777", "#65a30d", "#d97706"];
+const COLORS = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+  "color-mix(in srgb, var(--chart-1) 55%, var(--chart-2))",
+  "color-mix(in srgb, var(--chart-3) 55%, var(--chart-5))",
+  "color-mix(in srgb, var(--chart-4) 55%, var(--chart-2))",
+];
 
 function numericFeatures(schema: Record<string, string>): string[] {
   return Object.entries(schema)
@@ -72,7 +81,7 @@ export function ClusteringVisualizationPanel({
     .flatMap(([cluster, size]) => typeof size === "number" && Number.isFinite(size) ? [[cluster, size] as [string, number]] : []);
   const colors = new Map<string, string>();
   distribution.filter(([cluster]) => cluster !== "-1").forEach(([cluster], index) => colors.set(cluster, COLORS[index % COLORS.length]));
-  colors.set("-1", "#64748b");
+  colors.set("-1", "var(--text-muted)");
 
   const points = result?.data ?? [];
   const rangeX = points.length ? [Math.min(...points.map((point) => point.x)), Math.max(...points.map((point) => point.x))] : [0, 1];

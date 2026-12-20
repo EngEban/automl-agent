@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import type { FormEvent } from "react";
-import { Archive, ArrowUpRight, Database, FileSearch, FolderKanban, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
+import { Archive, ArrowUpRight, Database, FileSearch, MoreHorizontal, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
@@ -573,34 +573,42 @@ function DatasetsPageContent() {
           )}
 
           <Card className="datasets-toolbar-card">
-            <div className="datasets-toolbar-copy">
-              <span className="datasets-toolbar-icon"><FolderKanban size={17} aria-hidden="true" /></span>
-              <div><strong>Your dataset sessions</strong><span>Search and sort the sessions currently loaded from your account.</span></div>
-            </div>
-            <SelectField
-              label="Dataset status"
-              value={archivedView ? "archived" : "active"}
-              onChange={(event) => {
-                const nextArchivedView = event.currentTarget.value === "archived";
-                if (nextArchivedView === archivedView) return;
-                setArchivedView(nextArchivedView);
-                requestPage(0);
-              }}
-              options={[
-                { label: "Active datasets", value: "active" },
-                { label: "Archived datasets", value: "archived" },
-              ]}
-            />
             <div className="datasets-search-wrap">
               <Search size={15} aria-hidden="true" />
               <TextInput
-                label={`Search loaded ${archivedView ? "archived" : "active"} sessions`}
+                label={`Search loaded ${archivedView ? "archived" : "active"} datasets`}
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
-                placeholder="Search by dataset or session name"
+                placeholder="Search datasets"
                 hint="Search covers loaded names, IDs, and sources. Load more to include older sessions."
               />
+            </div>
+            <div className="datasets-lifecycle-switch" role="group" aria-label="Dataset lifecycle filter">
+              <button
+                type="button"
+                aria-pressed={!archivedView}
+                onClick={() => {
+                  if (archivedView) {
+                    setArchivedView(false);
+                    requestPage(0);
+                  }
+                }}
+              >
+                Active
+              </button>
+              <button
+                type="button"
+                aria-pressed={archivedView}
+                onClick={() => {
+                  if (!archivedView) {
+                    setArchivedView(true);
+                    requestPage(0);
+                  }
+                }}
+              >
+                Archived
+              </button>
             </div>
             <SelectField
               label="Sort loaded sessions"
@@ -617,16 +625,26 @@ function DatasetsPageContent() {
 
           <section className="datasets-list-section" aria-labelledby="datasets-list-heading">
             <div className="datasets-list-heading">
-                  <div><span className="section-overline">YOUR DATA</span><h2 id="datasets-list-heading">{archivedView ? "Archived datasets" : "Active datasets"}</h2></div>
-              {!initialLoading && <span>{sessions.length.toLocaleString()} loaded</span>}
+              <div>
+                <span className="section-overline">{archivedView ? "ARCHIVE" : "DATA LIBRARY"}</span>
+                <h2 id="datasets-list-heading">{archivedView ? "Archived datasets" : "Active datasets"}</h2>
+              </div>
+              {!initialLoading && (
+                <span>
+                  {filteredSessions.length.toLocaleString()} shown · {sessions.length.toLocaleString()} loaded
+                </span>
+              )}
             </div>
 
             {initialLoading && sessions.length === 0 ? (
               <Card className="datasets-table-card"><SessionListSkeleton /></Card>
             ) : filteredSessions.length > 0 ? (
               <Card className="datasets-table-card">
-                <div className="datasets-table-scroll">
+                <div className="datasets-table-scroll" role="region" aria-label="Dataset sessions table" tabIndex={0}>
                   <table className="dashboard-table datasets-table">
+                    <caption className="sr-only">
+                      {archivedView ? "Archived" : "Active"} dataset sessions and available actions
+                    </caption>
                     <thead>
                       <tr>
                         <th scope="col">Dataset / session</th>
@@ -643,44 +661,52 @@ function DatasetsPageContent() {
                         <tr key={session.id}>
                           <th scope="row">
                             <span className="datasets-name" title={session.name}>{session.name}</span>
-                            <Badge tone={isArchivedDataset(session) ? "neutral" : "green"}>
-                              {isArchivedDataset(session) ? "Archived" : "Active"}
-                            </Badge>
-                            <span className="datasets-session-id" title={session.id}>Session · {session.id}</span>
+                            <code className="datasets-session-id" title={session.id}>{session.id}</code>
                           </th>
-                          <td>{session.source_type ?? "unknown"}</td>
-                          <td><Badge tone={statusTone(session.status)}>{session.status.replaceAll("_", " ")}</Badge></td>
+                          <td><Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge></td>
+                          <td><Badge tone={statusTone(session.status)} marker="dot">{session.status.replaceAll("_", " ")}</Badge></td>
                           <td>{session.target_column || <span className="datasets-muted">—</span>}</td>
                           <td>{session.task_type || <span className="datasets-muted">—</span>}</td>
                           <td><time dateTime={session.created_at}>{formatDate(session.created_at)}</time></td>
                           <td>
                             <div className="datasets-row-actions">
-                              <Button type="button" variant="outline" leadingIcon={<FileSearch size={13} aria-hidden="true" />} onClick={() => openSessionDetails(session.id)}>
-                                Details
-                              </Button>
-                              <Button type="button" variant="ghost" leadingIcon={<Pencil size={13} aria-hidden="true" />} aria-label={`Rename ${session.name}`} disabled={actionBusy} onClick={() => beginRename(session)}>
-                                Rename
-                              </Button>
-                              {isArchivedDataset(session) ? (
-                                <Button type="button" variant="ghost" leadingIcon={<RotateCcw size={13} aria-hidden="true" />} aria-label={`Restore ${session.name}`} disabled={actionBusy} onClick={() => beginLifecycleAction(session, "restore")}>
-                                  Restore
-                                </Button>
-                              ) : (
-                                <Button type="button" variant="ghost" leadingIcon={<Archive size={13} aria-hidden="true" />} aria-label={`Archive ${session.name}`} disabled={actionBusy} onClick={() => beginLifecycleAction(session, "archive")}>
-                                  Archive
-                                </Button>
-                              )}
-                              <Button type="button" variant="ghost" leadingIcon={<Trash2 size={13} aria-hidden="true" />} aria-label={`Delete ${session.name}`} disabled={actionBusy} onClick={() => beginDelete(session)}>
-                                Permanently delete
-                              </Button>
                               {!isArchivedDataset(session) && (
-                                <Link className="button button-ghost" href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}>
-                                  Open session
+                                <Link
+                                  className="button button-primary datasets-use-action"
+                                  href={`/workspace/agent?session_id=${encodeURIComponent(session.id)}`}
+                                >
+                                  Use dataset <ArrowUpRight size={14} aria-hidden="true" />
                                 </Link>
                               )}
-                              <Link className="button button-ghost" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
-                                Results
-                              </Link>
+                              <Button type="button" variant="outline" leadingIcon={<FileSearch size={14} aria-hidden="true" />} onClick={() => openSessionDetails(session.id)}>
+                                Details
+                              </Button>
+                              <details className="datasets-row-more">
+                                <summary aria-label={`More actions for ${session.name}`}>
+                                  <MoreHorizontal size={17} aria-hidden="true" />
+                                  <span>More</span>
+                                </summary>
+                                <div className="datasets-row-more-actions">
+                                  <Button type="button" variant="ghost" leadingIcon={<Pencil size={14} aria-hidden="true" />} disabled={actionBusy} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); beginRename(session); }}>
+                                    Rename
+                                  </Button>
+                                  {isArchivedDataset(session) ? (
+                                    <Button type="button" variant="ghost" leadingIcon={<RotateCcw size={14} aria-hidden="true" />} disabled={actionBusy} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); beginLifecycleAction(session, "restore"); }}>
+                                      Restore
+                                    </Button>
+                                  ) : (
+                                    <Button type="button" variant="ghost" leadingIcon={<Archive size={14} aria-hidden="true" />} disabled={actionBusy} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); beginLifecycleAction(session, "archive"); }}>
+                                      Archive
+                                    </Button>
+                                  )}
+                                  <Link className="button button-ghost" href={`/workspace/results?session_id=${encodeURIComponent(session.id)}`}>
+                                    Results
+                                  </Link>
+                                  <Button type="button" variant="destructive" leadingIcon={<Trash2 size={14} aria-hidden="true" />} disabled={actionBusy} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); beginDelete(session); }}>
+                                    Permanently delete
+                                  </Button>
+                                </div>
+                              </details>
                             </div>
                           </td>
                         </tr>

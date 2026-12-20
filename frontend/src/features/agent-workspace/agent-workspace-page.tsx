@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { ProtectedRoute } from "@/features/auth/protected-route";
 import { useAuth } from "@/features/auth/auth-provider";
+import styles from "./agent-workspace-page.module.css";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
@@ -973,7 +974,7 @@ function AgentWorkspacePageContent() {
         homeHref="/workspace"
         statusLabel="Agent workspace"
       >
-        <div className="agent-workspace">
+        <div className={`agent-workspace ${styles.page}`}>
           {sessionsError && <Alert tone="error" title="Sessions unavailable">{sessionsError}</Alert>}
           {sessionsMoreError && <Alert tone="warning" title="Older sessions unavailable">{sessionsMoreError} You can retry loading them below.</Alert>}
           {workspacePersistenceError && <Alert tone="warning" title="Workspace draft not saved">{workspacePersistenceError}</Alert>}
@@ -1042,6 +1043,25 @@ function AgentWorkspacePageContent() {
                   </div>
                 )}
               </Card>
+
+              {runMonitor.runId && session && (
+                <RunMonitorPanel
+                  accessToken={accessToken}
+                  run={runMonitor.run}
+                  runId={runMonitor.runId}
+                  sessionName={session.name}
+                  events={runMonitor.events}
+                  streamState={runMonitor.streamState}
+                  isLoading={runMonitor.isLoading}
+                  error={runMonitor.error}
+                  historyWarning={runMonitor.historyWarning}
+                  cancelNotice={runMonitor.cancelNotice}
+                  isCancelling={runMonitor.isCancelling}
+                  canCancel={runMonitor.canCancel}
+                  onReconnect={runMonitor.retry}
+                  onCancel={() => { void runMonitor.cancelRun(); }}
+                />
+              )}
 
               <AnalysisStudioSettings
                 session={session}
@@ -1188,24 +1208,6 @@ function AgentWorkspacePageContent() {
             </section>
           </div>
 
-          {runMonitor.runId && session && (
-            <RunMonitorPanel
-              accessToken={accessToken}
-              run={runMonitor.run}
-              runId={runMonitor.runId}
-              sessionName={session.name}
-              events={runMonitor.events}
-              streamState={runMonitor.streamState}
-              isLoading={runMonitor.isLoading}
-              error={runMonitor.error}
-              historyWarning={runMonitor.historyWarning}
-              cancelNotice={runMonitor.cancelNotice}
-              isCancelling={runMonitor.isCancelling}
-              canCancel={runMonitor.canCancel}
-              onReconnect={runMonitor.retry}
-              onCancel={() => { void runMonitor.cancelRun(); }}
-            />
-          )}
         </div>
       </AppShell>
 

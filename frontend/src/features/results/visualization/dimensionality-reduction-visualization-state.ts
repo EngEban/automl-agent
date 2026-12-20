@@ -3,9 +3,20 @@ export interface ComponentSelection {
   y: number | null;
 }
 
+const COMPOSITION_PALETTE = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+  "color-mix(in srgb, var(--chart-1) 55%, var(--chart-2))",
+  "color-mix(in srgb, var(--chart-3) 55%, var(--chart-5))",
+  "color-mix(in srgb, var(--chart-4) 55%, var(--chart-2))",
+];
+
 export function clusterColor(id: number): string {
-  if (id === -1) return "#64748b";
-  return `hsl(${Math.round(Math.abs(id) * 137.508) % 360} 68% 42%)`;
+  if (id === -1) return "var(--text-muted)";
+  return COMPOSITION_PALETTE[Math.abs(id) % COMPOSITION_PALETTE.length];
 }
 
 export function compositeProjectionMatches(

@@ -8,15 +8,18 @@ export function Modal({
   open,
   onClose,
   title,
+  description,
   children,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
+  description?: string;
   children: ReactNode;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const descriptionId = useId();
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const restoreFocus = useCallback(() => {
@@ -45,12 +48,15 @@ export function Modal({
   }, [open]);
 
   return (
-    <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); dialogRef.current?.close(); }} onClose={handleDialogClose}>
+    <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} onCancel={(event) => { event.preventDefault(); dialogRef.current?.close(); }} onClose={handleDialogClose}>
       <div className="modal-header">
         <h2 id={titleId}>{title}</h2>
         <button className="icon-button" type="button" onClick={() => dialogRef.current?.close()} aria-label="Close dialog"><X size={18} /></button>
       </div>
-      <div className="modal-content">{children}</div>
+      <div className="modal-content">
+        {description && <p className="modal-description" id={descriptionId}>{description}</p>}
+        {children}
+      </div>
     </dialog>
   );
 }

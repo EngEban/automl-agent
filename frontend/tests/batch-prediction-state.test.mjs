@@ -51,7 +51,7 @@ test("CSV export appends collision-safe result columns and preserves failed row 
 });
 
 test("batch classification output maps probabilities to backend class labels", () => {
-  const formatted = formatPlaygroundResult({ task_type: "classification" }, {
+  const formatted = formatPlaygroundResult({ task_type: "classification", probability_available: true }, {
     predictions: ["approved"],
     class_labels: ["rejected", "approved"],
     probabilities: [[0.125, 0.875]],
