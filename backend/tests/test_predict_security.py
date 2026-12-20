@@ -160,7 +160,10 @@ def _patch_inference(monkeypatch, storage_root: Path, artifact_path: Path):
     monkeypatch.setattr(
         inference_service,
         "get_model_version",
-        lambda *_: _model_version(artifact_uri=str(artifact_path)),
+        lambda *_: _model_version(
+            artifact_uri=str(artifact_path),
+            experiment=SimpleNamespace(config_json={"task_type": "classification"}),
+        ),
     )
 
 
