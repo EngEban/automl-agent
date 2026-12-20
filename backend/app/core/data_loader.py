@@ -642,7 +642,9 @@ def _validate_remote_url(url: str) -> str:
         raise DataLoadError("URL hostname is not allowed.")
 
     try:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        # Accessing .port validates malformed ports; requests use a separately
+        # pinned URL below.
+        _ = parsed.port
     except ValueError as exc:
         raise DataLoadError("URL contains an invalid port.") from exc
 
