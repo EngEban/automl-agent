@@ -12,15 +12,18 @@ from typing import Any
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 import pandas as pd
 import seaborn as sns
 
 from app.core.data_profiler import is_date_like_series, profile_dataset
+from app.core.report_generator import CHART_PALETTE, report_chart_style
 
 logger = logging.getLogger(__name__)
 
 sns.set_style("whitegrid")
+plt.rcParams.update(report_chart_style())
 plt.rcParams["figure.dpi"] = 100
 plt.rcParams["savefig.bbox"] = "tight"
 
@@ -40,7 +43,7 @@ def _plot_missing(df: pd.DataFrame) -> str | None:
     if m.empty:
         return None
     fig, ax = plt.subplots(figsize=(10, max(3, len(m) * 0.35)))
-    sns.barplot(x=m.values, y=m.index, ax=ax, color="#e74c3c")
+    sns.barplot(x=m.values, y=m.index, ax=ax, color=CHART_PALETTE[0], saturation=1)
     ax.set_title("Missing values per column", fontsize=13)
     ax.set_xlabel("Count")
     return _to_b64(fig)
@@ -57,7 +60,7 @@ def _plot_numeric(df: pd.DataFrame, max_cols: int = 12) -> str | None:
     for ax, col in zip(axes, cols):
         values = df[col].replace([np.inf, -np.inf], np.nan).dropna()
         if not values.empty:
-            sns.histplot(values, kde=True, ax=ax, color="#3498db")
+            sns.histplot(values, kde=True, ax=ax, color=CHART_PALETTE[1])
         ax.set_title(f"Distribution of {col}")
     for ax in axes[n:]:
         ax.set_visible(False)
@@ -76,7 +79,13 @@ def _plot_categorical(df: pd.DataFrame, max_cols: int = 9) -> str | None:
     axes = np.array(axes).reshape(-1)
     for ax, col in zip(axes, cols):
         vc = df[col].value_counts().head(10)
-        sns.barplot(x=vc.values, y=vc.index.astype(str), ax=ax, color="#9b59b6")
+        sns.barplot(
+            x=vc.values,
+            y=vc.index.astype(str),
+            ax=ax,
+            color=CHART_PALETTE[2],
+            saturation=1,
+        )
         ax.set_title(f"Distribution of {col}")
     for ax in axes[n:]:
         ax.set_visible(False)
@@ -92,8 +101,12 @@ def _plot_correlation(df: pd.DataFrame) -> str | None:
     corr = numeric.corr()
     size = min(12, 2 + corr.shape[0] * 0.6)
     fig, ax = plt.subplots(figsize=(size, size * 0.85))
+    correlation_palette = LinearSegmentedColormap.from_list(
+        "melyron_correlation",
+        [CHART_PALETTE[1], "#F8F6EF", CHART_PALETTE[0]],
+    )
     sns.heatmap(corr, annot=corr.shape[0] <= 15, fmt=".2f",
-                cmap="coolwarm", center=0, ax=ax, square=True)
+                cmap=correlation_palette, center=0, ax=ax, square=True)
     ax.set_title("Correlation matrix", fontsize=13)
     return _to_b64(fig)
 
@@ -109,7 +122,7 @@ def _plot_outliers(df: pd.DataFrame, max_cols: int = 9) -> str | None:
     for ax, col in zip(axes, cols):
         values = df[col].replace([np.inf, -np.inf], np.nan).dropna()
         if not values.empty:
-            sns.boxplot(x=values, ax=ax, color="#f39c12")
+            sns.boxplot(x=values, ax=ax, color=CHART_PALETTE[3], saturation=1)
         ax.set_title(col)
     for ax in axes[n:]:
         ax.set_visible(False)
@@ -134,14 +147,20 @@ def _plot_target(
     )
     if is_classification:
         vc = df[target].value_counts().head(20)
-        sns.barplot(x=vc.index.astype(str), y=vc.values, ax=ax, color="#2ecc71")
+        sns.barplot(
+            x=vc.index.astype(str),
+            y=vc.values,
+            ax=ax,
+            color=CHART_PALETTE[1],
+            saturation=1,
+        )
         ax.set_title(f"Target distribution: {target}", fontsize=13)
         plt.xticks(rotation=45, ha="right")
     else:
         values = df[target]
         if pd.api.types.is_numeric_dtype(values.dtype):
             values = values.replace([np.inf, -np.inf], np.nan)
-        sns.histplot(values.dropna(), kde=True, ax=ax, color="#2ecc71")
+        sns.histplot(values.dropna(), kde=True, ax=ax, color=CHART_PALETTE[1])
         ax.set_title(f"Target distribution: {target}", fontsize=13)
     return _to_b64(fig)
 

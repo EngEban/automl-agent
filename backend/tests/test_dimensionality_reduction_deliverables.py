@@ -125,7 +125,11 @@ def test_report_and_executable_notebook_reproduce_catalog_run(tmp_path, monkeypa
 
     monkeypatch.setattr(settings, "STORAGE_DIR", tmp_path / "storage")
     monkeypatch.setattr(settings, "REPORT_DIR", tmp_path / "storage" / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda _html, path: path.write_bytes(b"%PDF-test"))
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda _html, path, **_kwargs: path.write_bytes(b"%PDF-test"),
+    )
     pdf, html = report_generator.generate_dimensionality_reduction_report("run", {
         "dataset_name": "original.csv", "overview": {"fitted_rows": 40, "source_row_scope": outcome.source_row_scope},
         "estimator": {"display_name": spec.display_name, "estimator_id": spec.id, "parameters": config.estimator_parameters},

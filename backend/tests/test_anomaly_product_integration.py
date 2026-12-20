@@ -112,7 +112,9 @@ def test_anomaly_report_has_anomaly_sections_without_supervised_or_clustering_me
     monkeypatch.setattr(report_generator.settings, "REPORT_DIR", tmp_path)
     captured = []
 
-    def render_pdf(html, output_path):
+    def render_pdf(html, output_path, *, report_label, reference):
+        assert report_label == "Anomaly detection report"
+        assert reference == "anomaly-report-run"
         captured.append(html)
         output_path.write_bytes(b"%PDF-anomaly")
 
@@ -121,6 +123,8 @@ def test_anomaly_report_has_anomaly_sections_without_supervised_or_clustering_me
     html = html_path.read_text(encoding="utf-8")
 
     assert pdf_path.is_file()
+    assert "--chart-1: #D8691A" in html
+    assert 'class="banner"' in html
     assert "Anomaly detection results" in html
     assert "Higher normalized anomaly scores mean more anomalous" in html
     assert "offset_" in html
@@ -137,7 +141,9 @@ def test_anomaly_report_separates_in_sample_evaluation_and_keeps_html_fallback(t
     monkeypatch.setattr(
         report_generator,
         "_render_pdf_in_worker",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("browser unavailable")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            report_generator.PdfRenderError("browser unavailable")
+        ),
     )
     pdf_path, html_path = report_generator.generate_anomaly_report(
         "anomaly-report-evaluation", _payload(with_evaluation=True)

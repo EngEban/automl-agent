@@ -14,16 +14,38 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
+from matplotlib import pyplot as plt
+from matplotlib.colors import to_hex
 
 from app.agents.pipeline_agent import executor
 from app.core import trainer
 from app.core import code_generator
 from app.core.memory import DenseConversionLimitError
 from app.core.preprocessing import build_preprocessor
-from app.core.report_generator import _normalize_training
+from app.core.report_generator import CHART_PALETTE, _normalize_training
 
 
 _EVENTS = []
+
+
+def test_model_comparison_chart_uses_carbon_and_citrus_series(monkeypatch):
+    captured = {}
+
+    def capture_figure(fig):
+        captured["bar_colors"] = [to_hex(patch.get_facecolor()) for patch in fig.axes[0].patches]
+        captured["label_color"] = fig.axes[0].xaxis.label.get_color()
+        plt.close(fig)
+        return "figure-data"
+
+    monkeypatch.setattr(trainer, "_to_b64", capture_figure)
+    result = trainer._comparison_chart(
+        [{"model": "First", "score": 0.7}, {"model": "Second", "score": 0.8}],
+        "score",
+    )
+
+    assert result == "figure-data"
+    assert captured["bar_colors"] == [color.lower() for color in CHART_PALETTE[:2]]
+    assert captured["label_color"] == "#5E5A4E"
 
 
 class _RecordingPreprocessor(BaseEstimator, TransformerMixin):

@@ -5,9 +5,24 @@ Missing metadata is displayed as "N/A" rather than being silently converted to
 zero, and recommendations never claim that an operation was performed unless
 that operation is explicitly represented in the run data.
 
-Public API compatibility:
+Public API compatibility (unchanged):
     generate_report(task_id, data, eda, operations, training, task_type,
                     target_column) -> pathlib.Path
+    generate_clustering_report(task_id, payload) -> (pdf_path | None, html_path)
+    generate_anomaly_report(task_id, payload) -> (pdf_path | None, html_path)
+    generate_dimensionality_reduction_report(task_id, payload) -> (pdf_path | None, html_path)
+
+Design (v2.0, "Carbon & Citrus"):
+    * One design system (tokens, components, Jinja macros) shared by all four
+      report types. See the "Melyron report design system" block below.
+    * Numbered sections, a contents list, KPI cards, figure numbering and a
+      framed cover. Section numbers come from a single outline built in Python.
+    * Optional self-hosted fonts: put BricolageGrotesque.ttf, Geist.ttf and
+      GeistMono.ttf in the directory named by ``MELYRON_REPORT_FONT_DIR``.
+      Without them the reports use system fonts, so rendering never depends on
+      the network.
+    * ``report_chart_style()`` returns matplotlib rcParams so the figures that
+      the pipeline embeds can share the report palette.
 """
 from __future__ import annotations
 
@@ -15,6 +30,8 @@ import asyncio
 import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from html import escape as _escape_html
 import logging
 import math
 import os
@@ -31,6 +48,10 @@ from jinja2 import Environment, select_autoescape
 from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
+
+
+class PdfRenderError(RuntimeError):
+    """The PDF renderer could not produce a usable PDF document."""
 
 TASK_TYPE_LABELS = {
     "classification": "Classification",
@@ -65,99 +86,943 @@ FIGURE_LABELS = {
     "residuals": "Residual Distribution",
 }
 
-CLUSTERING_REPORT_TEMPLATE = r"""
-<!DOCTYPE html>
-<html lang="en" dir="ltr">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Melyron | Clustering Report</title>
-  <style>
-    :root { --ink:#172033; --muted:#64748b; --line:#e2e8f0; --soft:#f5f8fc; --primary:#2563eb; --dark:#173b73; --accent:#0f766e; --warning:#b45309; }
-    @page { size:A4; margin:18mm 16mm; }
-    * { box-sizing:border-box; }
-    body { font-family:Inter,"Segoe UI",Arial,sans-serif; color:var(--ink); font-size:9.5pt; line-height:1.55; }
-    h1 { color:var(--dark); font-size:27pt; margin:28mm 0 4mm; }
-    h2 { color:var(--dark); font-size:15pt; margin:20px 0 8px; padding-bottom:6px; border-bottom:1px solid var(--line); page-break-after:avoid; }
-    h3 { color:var(--dark); font-size:11pt; margin-bottom:5px; }
-    p { margin:5px 0 10px; }
-    .brand { color:var(--dark); font-size:12pt; font-weight:850; letter-spacing:2px; }
-    .kicker { color:var(--accent); font-size:8pt; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; }
-    .muted { color:var(--muted); }
-    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin:14px 0; }
-    .card { background:var(--soft); border:1px solid var(--line); border-radius:7px; padding:11px 13px; page-break-inside:avoid; }
-    .label { display:block; color:var(--muted); font-size:7.5pt; text-transform:uppercase; letter-spacing:.4px; }
-    .value { display:block; color:var(--dark); font-size:13pt; font-weight:750; overflow-wrap:anywhere; }
-    .callout { border-left:4px solid var(--primary); background:#eff6ff; padding:10px 13px; margin:13px 0; }
-    .warning { border-left-color:var(--warning); background:#fffbeb; }
-    table { width:100%; border-collapse:collapse; margin:9px 0 15px; font-size:8.5pt; }
-    th { text-align:left; color:white; background:var(--dark); padding:7px 8px; }
-    td { border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; overflow-wrap:anywhere; }
-    tr:nth-child(even) { background:#f8fafc; }
-    code { overflow-wrap:anywhere; }
-    ul { padding-left:20px; }
-    li { margin:4px 0; }
-    .footer { margin-top:26px; border-top:1px solid var(--line); padding-top:9px; color:var(--muted); font-size:8pt; }
-  </style>
-</head>
-<body>
-  <div class="brand">MELYRON</div>
-  <p class="kicker">Targetless clustering report · {{ timestamp }}</p>
-  <h1>Clustering results</h1>
-  <p class="muted">Dataset: <strong>{{ dataset_name }}</strong></p>
-  <div class="grid">
-    <div class="card"><span class="label">Estimator</span><span class="value">{{ estimator.display_name }}</span><code>{{ estimator.estimator_id }}</code></div>
-    <div class="card"><span class="label">Processed rows</span><span class="value">{{ data.processed_rows|number }}</span><span class="muted">{{ data.source_row_scope|replace('_',' ')|title }} scope</span></div>
-    <div class="card"><span class="label">Clusters</span><span class="value">{{ clustering.cluster_count|number }}</span><span class="muted">Noise rows: {{ clustering.noise_count|number }} ({{ clustering.noise_ratio|fraction_percent }})</span></div>
-    <div class="card"><span class="label">Fitted duration</span><span class="value">{{ duration_seconds|number }} s</span><span class="muted">Feature representation: {{ preprocessing.representation }}</span></div>
-  </div>
-  <div class="callout"><strong>How to read this report.</strong> Clustering groups the selected feature rows without using an outcome label. Cluster identifiers are arbitrary labels, not ranked classes. The quality scores below are internal clustering diagnostics and are not supervised prediction scores.</div>
+# ---------------------------------------------------------------------------
+# Melyron report design system (v2.0, "Carbon & Citrus")
+#
+# One set of tokens, components and Jinja macros is shared by every report
+# type. Change the look of all reports here, not in the individual templates.
+# ---------------------------------------------------------------------------
+REPORT_DESIGN_VERSION = "2.0"
 
-  <h2>Dataset and feature scope</h2>
+BRAND = {
+    "carbon": "#14130F",
+    "ink": "#1B1A17",
+    "muted": "#5E5A4E",
+    "line": "#E3DFD2",
+    "ivory": "#F8F6EF",
+    "lemon": "#F5E24A",
+    "orange": "#FF7A1A",
+    "orange_ink": "#B84800",
+    "teal": "#146D67",
+}
+
+# Series colours for charts. Pass report_chart_style() to matplotlib so the
+# figures supplied to this module match the report (see its docstring).
+CHART_PALETTE = ("#D8691A", "#17756F", "#7A4A78", "#8A7A00", "#55697A")
+
+
+def report_chart_style() -> dict[str, Any]:
+    """Return matplotlib rcParams that match the report design.
+
+    Optional helper for the code that produces the figures embedded in the
+    report::
+
+        import matplotlib as mpl
+        with mpl.rc_context(report_chart_style()):
+            fig, ax = plt.subplots(figsize=(7, 4))
+    """
+    return {
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+        "axes.edgecolor": "#8A8576",
+        "axes.labelcolor": BRAND["muted"],
+        "axes.titlecolor": BRAND["ink"],
+        "axes.titleweight": "bold",
+        "axes.grid": True,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "grid.color": BRAND["line"],
+        "grid.linewidth": 0.8,
+        "xtick.color": BRAND["muted"],
+        "ytick.color": BRAND["muted"],
+        "text.color": BRAND["ink"],
+        "font.family": ["Geist", "Inter", "DejaVu Sans"],
+        "axes.prop_cycle": f"cycler('color', {list(CHART_PALETTE)!r})",
+    }
+
+
+# Logo: a hexagon (the model) holding data points and a fitted curve that ends
+# in the result node. Self-contained SVG, no external references.
+_LOGO_MARK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Melyron">'
+    '<defs><linearGradient id="mlg" x1="0" x2="1"><stop offset="0" stop-color="#F5E24A"/>'
+    '<stop offset="1" stop-color="#FF7A1A"/></linearGradient></defs>'
+    '<path d="M32 3L57.1 17.5L57.1 46.5L32 61L6.9 46.5L6.9 17.5Z" fill="#0A0A0B" stroke="#FF7A1A" '
+    'stroke-width="2.6" stroke-linejoin="round"/>'
+    '<g fill="#F5E24A" opacity=".75"><circle cx="17" cy="17" r="1.9"/><circle cx="22" cy="30" r="1.9"/>'
+    '<circle cx="24" cy="22" r="1.9"/><circle cx="28" cy="38" r="1.9"/><circle cx="34" cy="36" r="1.9"/>'
+    '<circle cx="38" cy="43" r="1.9"/><circle cx="43" cy="41" r="1.9"/><circle cx="47" cy="46" r="1.9"/>'
+    '<circle cx="31" cy="31" r="1.9"/><circle cx="21" cy="40" r="1.9"/></g>'
+    '<path d="M14 21C20 40 30 44 49 45" fill="none" stroke="url(#mlg)" stroke-width="3.2" stroke-linecap="round"/>'
+    '<circle cx="49" cy="45" r="4.4" fill="#FF7A1A"/></svg>'
+)
+
+
+def _cover_art_svg() -> str:
+    """Deterministic neural-network motif used on the cover and banners."""
+    layers = (3, 5, 6, 5, 3)
+    width, height = 520, 420
+    nodes: list[list[tuple[float, float]]] = []
+    for i, count in enumerate(layers):
+        x = 40 + i * (width - 80) / (len(layers) - 1)
+        column = []
+        for j in range(count):
+            y = height * (j + 1) / (count + 1) + (14 if (i + j) % 2 else -14)
+            column.append((round(x, 1), round(y, 1)))
+        nodes.append(column)
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" aria-hidden="true">']
+    parts.append('<g stroke="#F5E24A" stroke-opacity=".16" stroke-width="1" fill="none">')
+    for left, right in zip(nodes, nodes[1:]):
+        for ax, ay in left:
+            for bx, by in right:
+                parts.append(f'<path d="M{ax} {ay}L{bx} {by}"/>')
+    parts.append("</g>")
+    signal = [column[len(column) // 2] for column in nodes]
+    path = "M" + "L".join(f"{x} {y}" for x, y in signal)
+    parts.append(f'<path d="{path}" stroke="#FF7A1A" stroke-width="2.2" stroke-opacity=".9" fill="none" stroke-linejoin="round"/>')
+    for column in nodes:
+        for x, y in column:
+            parts.append(f'<circle cx="{x}" cy="{y}" r="3.4" fill="#F5E24A" fill-opacity=".85"/>')
+    for x, y in signal:
+        parts.append(f'<circle cx="{x}" cy="{y}" r="5.2" fill="#FF7A1A"/>')
+    lx, ly = signal[-1]
+    parts.append(f'<circle cx="{lx}" cy="{ly}" r="13" fill="none" stroke="#FF7A1A" stroke-opacity=".55"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+# Optional self-hosted fonts. Put BricolageGrotesque.ttf, Geist.ttf and
+# GeistMono.ttf in $MELYRON_REPORT_FONT_DIR and
+# they are embedded in every report. Without them the reports fall back to the
+# system fonts named in the CSS, so rendering never depends on the network.
+_FONT_FILES = (
+    ("Bricolage Grotesque", "BricolageGrotesque.ttf", "200 800"),
+    ("Geist", "Geist.ttf", "100 900"),
+    ("Geist Mono", "GeistMono.ttf", "100 900"),
+)
+_MAX_FONT_BYTES = 3 * 1024 * 1024
+
+
+@lru_cache(maxsize=1)
+def _font_face_css() -> str:
+    directory = os.environ.get("MELYRON_REPORT_FONT_DIR")
+    if not directory:
+        return ""
+    rules = []
+    for family, filename, weight in _FONT_FILES:
+        path = Path(directory) / filename
+        try:
+            if path.is_file() and path.stat().st_size <= _MAX_FONT_BYTES:
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                rules.append(
+                    f'@font-face{{font-family:"{family}";font-style:normal;font-weight:{weight};'
+                    f'src:url(data:font/ttf;base64,{encoded}) format("truetype");}}'
+                )
+        except OSError:
+            logger.warning("Could not read report font %s", path)
+    return "\n".join(rules)
+
+
+_BASE_CSS = r"""
+:root {
+  --carbon: #14130F; --ink: #1B1A17; --muted: #5E5A4E; --faint: #8A8576;
+  --line: #E3DFD2; --paper: #FFFFFF; --ivory: #F8F6EF; --ivory-2: #F0EDE2;
+  --lemon: #F5E24A; --lemon-soft: #FBF6C9; --orange: #FF7A1A; --orange-ink: #B84800; --orange-soft: #FDEBDD;
+  --teal: #146D67; --teal-soft: #E2F1EF;
+  --chart-1: #D8691A; --chart-2: #17756F; --chart-3: #7A4A78; --chart-4: #8A7A00; --chart-5: #55697A;
+  --ok: #1C7142; --ok-soft: #E4F2EA; --warn: #9A5400; --warn-soft: #FBEFD9; --bad: #B3261E; --bad-soft: #FBE7E4;
+  --font-display: "Bricolage Grotesque", "Inter", "Segoe UI", Arial, sans-serif;
+  --font-body: "Geist", "Inter", "Segoe UI", Arial, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", Consolas, "SFMono-Regular", "Courier New", monospace;
+}
+@page { size: A4; margin: 21mm 16mm 19mm; }
+* { box-sizing: border-box; }
+html, body { padding: 0; margin: 0; }
+body {
+  font-family: var(--font-body); color: var(--ink); background: var(--paper);
+  font-size: 9.4pt; line-height: 1.55;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+h1, h2, h3, p { margin-top: 0; }
+p { margin: 1.4mm 0 3mm; }
+a { color: inherit; }
+code, .mono { font-family: var(--font-mono); }
+code { font-size: 8pt; background: var(--ivory-2); padding: .3mm 1.4mm; border-radius: 1mm; overflow-wrap: anywhere; }
+.muted { color: var(--muted); font-size: 8pt; }
+.small { font-size: 8pt; }
+
+/* --- section headings --------------------------------------------------- */
+h2 {
+  position: relative; display: flex; align-items: baseline; gap: 3mm;
+  font: 800 15.5pt/1.2 var(--font-display); letter-spacing: -.015em; color: var(--ink);
+  margin: 9mm 0 3.5mm; padding-bottom: 2.6mm; border-bottom: 1px solid var(--line);
+  break-after: avoid; page-break-after: avoid;
+}
+h2::after { content: ""; position: absolute; left: 0; bottom: -1px; width: 30mm; height: 2px; background: linear-gradient(90deg, var(--lemon), var(--orange)); }
+.sec-num { font: 500 7.6pt var(--font-mono); letter-spacing: .08em; background: var(--carbon); color: var(--lemon); padding: .6mm 2.4mm; border-radius: 99px; transform: translateY(-.6mm); }
+h3 { font: 700 10.5pt var(--font-display); color: var(--ink); margin: 5mm 0 1.6mm; break-after: avoid; }
+.section-intro { color: var(--muted); margin: -.6mm 0 3.4mm; }
+.section-block { break-inside: auto; }
+.eda-section, .correlation-section { break-before: page; page-break-before: always; }
+
+/* --- cover (full report) ------------------------------------------------ */
+.cover {
+  position: relative; overflow: hidden; display: flex; flex-direction: column;
+  height: 254mm; max-height: 254mm; padding: 14mm 13mm 11mm; border-radius: 4mm;
+  background: var(--carbon); color: #F4F1E8; break-after: page; page-break-after: always;
+}
+.cover-art { position: absolute; right: -14mm; top: 46mm; width: 158mm; opacity: .95; }
+.cover-art svg, .banner-art svg { display: block; width: 100%; height: auto; }
+.cover-top, .banner-top { position: relative; display: flex; align-items: center; gap: 3.2mm; }
+.logo svg { display: block; width: 11mm; height: 11mm; }
+.brand { font: 800 15pt var(--font-display); letter-spacing: -.01em; color: #fff; }
+.pill { margin-left: auto; font: 500 6.6pt var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--lemon); border: 1px solid rgba(245,226,74,.45); border-radius: 99px; padding: 1.5mm 3.4mm; }
+.cover-main { position: relative; margin-top: 30mm; max-width: 130mm; }
+.cover-kicker { font: 500 7.8pt var(--font-mono); letter-spacing: .16em; text-transform: uppercase; color: var(--lemon); }
+.cover h1 { font: 800 40pt/1.0 var(--font-display); letter-spacing: -.035em; color: #fff; margin: 5mm 0 5mm; }
+.cover h1 em { font-style: normal; color: var(--lemon); }
+.cover-sub { color: #CFCBBD; font-size: 11pt; line-height: 1.5; max-width: 118mm; }
+.cover-dataset { margin-top: 11mm; font: 700 17pt/1.2 var(--font-display); color: #fff; overflow-wrap: anywhere; }
+.cover-dataset span { display: block; font: 500 6.8pt var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--lemon); margin-bottom: 1.6mm; }
+.cover-meta { position: relative; margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6mm 7mm; }
+.meta-item { border-top: 1px solid rgba(255,255,255,.2); padding-top: 2.4mm; min-width: 0; }
+.meta-label { display: block; font: 500 6.4pt var(--font-mono); letter-spacing: .13em; text-transform: uppercase; color: #A9A598; margin-bottom: .8mm; }
+.meta-value { display: block; font-weight: 600; font-size: 9.4pt; color: #fff; overflow-wrap: anywhere; }
+.meta-value.mono { font-size: 8pt; }
+.cover-foot { position: relative; margin-top: 9mm; font-size: 7.4pt; color: #A9A598; }
+
+/* --- banner (single-page reports) -------------------------------------- */
+.banner { position: relative; overflow: hidden; background: var(--carbon); color: #F4F1E8; border-radius: 3.4mm; padding: 7mm 8mm 6mm; margin-bottom: 5mm; }
+.banner-art { position: absolute; right: -10mm; top: -4mm; width: 92mm; opacity: .8; }
+.banner h1 { position: relative; font: 800 25pt/1.04 var(--font-display); letter-spacing: -.03em; color: #fff; margin: 7mm 0 1.6mm; }
+.banner-sub { position: relative; color: #CFCBBD; margin: 0 0 5mm; max-width: 112mm; }
+.banner-meta { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4mm 6mm; }
+.banner .meta-item { padding-top: 2mm; }
+
+/* --- KPI cards ---------------------------------------------------------- */
+.kpis { display: grid; gap: 3mm; margin: 3.4mm 0 4mm; }
+.kpis-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.kpis-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kpis-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpi { position: relative; break-inside: avoid; page-break-inside: avoid; background: var(--ivory); border: 1px solid var(--line); border-radius: 2.6mm; padding: 3.2mm 3.4mm 3.2mm 4.8mm; min-width: 0; }
+.kpi::before { content: ""; position: absolute; left: 0; top: 3mm; bottom: 3mm; width: 1.1mm; border-radius: 0 1mm 1mm 0; background: var(--lemon); }
+.kpi-label { display: block; font: 500 6.4pt var(--font-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.kpi-value { display: block; margin-top: 1mm; font: 800 14.5pt/1.15 var(--font-display); letter-spacing: -.02em; color: var(--ink); overflow-wrap: anywhere; }
+.kpi-sub { display: block; margin-top: .6mm; font-size: 7.4pt; color: var(--muted); overflow-wrap: anywhere; }
+.kpi-hero { background: var(--carbon); border-color: var(--carbon); }
+.kpi-hero .kpi-value { color: var(--lemon); }
+.kpi-hero .kpi-label, .kpi-hero .kpi-sub { color: #B9B5A6; }
+.kpi-warn::before { background: var(--orange); }
+.kpi-bad::before { background: var(--bad); }
+
+/* --- callouts ----------------------------------------------------------- */
+.callout { break-inside: avoid; page-break-inside: avoid; margin: 4mm 0 5mm; padding: 3.2mm 4mm; background: var(--ivory); border: 1px solid var(--line); border-left: 1.3mm solid var(--lemon); border-radius: 0 2.4mm 2.4mm 0; }
+.callout-title { font: 700 9.2pt var(--font-display); margin-bottom: .8mm; }
+.callout-body p { margin: 0; }
+.callout-body p + p { margin-top: 1.4mm; }
+.callout-ok { border-left-color: var(--ok); background: var(--ok-soft); }
+.callout-warn { border-left-color: var(--orange); background: var(--orange-soft); }
+.callout-bad { border-left-color: var(--bad); background: var(--bad-soft); }
+
+/* --- tables ------------------------------------------------------------- */
+table { width: 100%; border-collapse: collapse; margin: 2.6mm 0 5mm; font-size: 8.4pt; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; page-break-inside: avoid; }
+th { text-align: left; padding: 2.1mm 2.6mm; font: 500 6.6pt var(--font-mono); letter-spacing: .09em; text-transform: uppercase; color: var(--muted); border-bottom: 1.4px solid var(--ink); }
+tbody th { font: 500 8.4pt var(--font-body); letter-spacing: 0; text-transform: none; color: var(--muted); border-bottom: 1px solid var(--line); vertical-align: top; }
+td { padding: 2.1mm 2.6mm; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+th.num, td.num { text-align: right; font-family: var(--font-mono); font-size: 8pt; white-space: nowrap; }
+table.kv td:first-child, table.kv th:first-child { width: 36%; color: var(--muted); }
+tr.is-best td { background: var(--lemon-soft); }
+tr.is-best td:first-child { box-shadow: inset 1.2mm 0 0 var(--lemon); font-weight: 700; }
+td .k { font: 500 7.2pt var(--font-mono); color: var(--muted); }
+.bar { display: inline-block; width: 22mm; height: 1.7mm; margin-left: 2mm; border-radius: 1mm; background: var(--ivory-2); vertical-align: middle; overflow: hidden; }
+.bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--lemon), var(--orange)); }
+.empty-state { color: var(--muted); font-style: italic; padding: 3mm 3.6mm; background: var(--ivory); border: 1px dashed var(--line); border-radius: 2mm; }
+
+/* --- badges ------------------------------------------------------------- */
+.badge { display: inline-flex; align-items: center; gap: 1.4mm; font: 600 7pt var(--font-body); border-radius: 99px; padding: .6mm 2.4mm; background: var(--ivory-2); color: var(--muted); white-space: nowrap; }
+.badge::before { content: ""; width: 1.7mm; height: 1.7mm; border-radius: 50%; background: currentColor; }
+.badge-ok { color: var(--ok); background: var(--ok-soft); }
+.badge-warn { color: var(--warn); background: var(--warn-soft); }
+.badge-best { color: #1B1A17; background: var(--lemon); margin-left: 1.6mm; }
+
+/* --- lists -------------------------------------------------------------- */
+ul.rec { list-style: none; padding: 0; margin: 2mm 0 4mm; counter-reset: rec; }
+ul.rec li { position: relative; counter-increment: rec; padding: 2.4mm 2mm 2.4mm 9mm; border-bottom: 1px solid var(--line); break-inside: avoid; }
+ul.rec li::before { content: counter(rec); position: absolute; left: 0; top: 2.5mm; width: 5.6mm; height: 5.6mm; display: grid; place-items: center; border-radius: 50%; background: var(--carbon); color: var(--lemon); font: 500 7pt var(--font-mono); }
+ul.rec.flag li::before { content: "!"; background: var(--orange); color: #1B1A17; font-weight: 700; }
+ul.plain { padding-left: 5mm; margin: 2mm 0 4mm; } ul.plain li { margin: 1mm 0; }
+.toc { columns: 2; column-gap: 9mm; margin: 2mm 0 4mm; }
+.toc a { display: flex; gap: 3mm; padding: 1.6mm 0; border-bottom: 1px solid var(--line); text-decoration: none; break-inside: avoid; }
+.toc .n { width: 6mm; font: 500 7.4pt var(--font-mono); color: var(--orange-ink); }
+
+/* --- figures ------------------------------------------------------------ */
+.figure { width: 100%; margin: 4mm 0 6mm; padding: 3.4mm; border: 1px solid var(--line); border-radius: 2.6mm; background: #fff; text-align: center; break-inside: avoid-page; page-break-inside: avoid; }
+.figure figcaption { display: flex; align-items: baseline; gap: 2.6mm; text-align: left; margin-bottom: 2.6mm; }
+.fig-no { font: 500 6.6pt var(--font-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--orange-ink); }
+.fig-title { font: 700 9pt var(--font-display); color: var(--ink); }
+.figure img { display: block; max-width: 100%; max-height: 218mm; height: auto; margin: 0 auto; object-fit: contain; image-rendering: auto; }
+.figure svg { max-width: 100%; height: auto; }
+.figure-correlation { margin-top: 5mm; }
+.figure-correlation img { max-height: 210mm; }
+.figure-quality-note { color: var(--muted); font-size: 7pt; text-align: left; margin: 2mm 0 0; }
+.s-axis { stroke: var(--faint); fill: none; } .s-bar { fill: var(--chart-1); } .s-dot { fill: var(--chart-2); opacity: .7; }
+.s-text { font: 500 7pt var(--font-mono); fill: var(--muted); }
+
+.method-note { margin-top: 7mm; padding-top: 3mm; border-top: 1px solid var(--line); color: var(--muted); font-size: 7.6pt; }
+.footer { margin-top: 8mm; padding-top: 3mm; border-top: 1px solid var(--line); color: var(--muted); font-size: 7.6pt; }
+
+@media screen {
+  body { max-width: 196mm; margin: 0 auto; padding: 8mm; background: #EFECE2; }
+  .cover, .banner { box-shadow: 0 12px 40px -18px rgba(0,0,0,.45); }
+}
+@media screen and (max-width: 720px) {
+  .kpis-3, .kpis-4, .cover-meta, .banner-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .toc { columns: 1; }
+}
+"""
+
+# Jinja macros shared by every report.
+_MACROS = r"""
+{% set sec = namespace(n=0) %}
+{% macro section_head(key, title) -%}
+  {%- set found = (outline or {}).get(key) -%}
+  {%- if found -%}{%- set num = found.num -%}{%- else -%}{%- set sec.n = sec.n + 1 -%}{%- set num = "%02d"|format(sec.n) -%}{%- endif -%}
+  <h2 id="sec-{{ key }}"><span class="sec-num">{{ num }}</span><span>{{ title }}</span></h2>
+{%- endmacro %}
+{% macro kpi(label, value, sub=none, tone='') -%}
+  <div class="kpi{% if tone %} kpi-{{ tone }}{% endif %}"><span class="kpi-label">{{ label }}</span><span class="kpi-value">{{ value }}</span>{% if sub %}<span class="kpi-sub">{{ sub }}</span>{% endif %}</div>
+{%- endmacro %}
+{% macro callout(title, tone='info') -%}
+  <div class="callout callout-{{ tone }}"><div class="callout-title">{{ title }}</div><div class="callout-body">{{ caller() }}</div></div>
+{%- endmacro %}
+{% macro cover(kicker, title_a, title_b, subtitle, dataset, meta, pill) -%}
+<section class="cover">
+  <div class="cover-art">{{ cover_art_svg|safe }}</div>
+  <div class="cover-top"><span class="logo">{{ logo_svg|safe }}</span><span class="brand">Melyron</span><span class="pill">{{ pill }}</span></div>
+  <div class="cover-main">
+    <div class="cover-kicker">{{ kicker }}</div>
+    <h1>{{ title_a }}<br><em>{{ title_b }}</em></h1>
+    <p class="cover-sub">{{ subtitle }}</p>
+    <div class="cover-dataset"><span>Dataset</span>{{ dataset }}</div>
+  </div>
+  <div class="cover-meta">{% for label, value, mono in meta %}<div class="meta-item"><span class="meta-label">{{ label }}</span><span class="meta-value{% if mono %} mono{% endif %}">{{ value }}</span></div>{% endfor %}</div>
+  <div class="cover-foot">Generated by Melyron AutoML · Results reflect the data and configuration recorded for this run.</div>
+</section>
+{%- endmacro %}
+{% macro banner(kicker, title, subtitle, meta) -%}
+<header class="banner">
+  <div class="banner-art">{{ cover_art_svg|safe }}</div>
+  <div class="banner-top"><span class="logo">{{ logo_svg|safe }}</span><span class="brand">Melyron</span><span class="pill">{{ kicker }}</span></div>
+  <h1>{{ title }}</h1>
+  <p class="banner-sub">{{ subtitle }}</p>
+  <div class="banner-meta">{% for label, value, mono in meta %}<div class="meta-item"><span class="meta-label">{{ label }}</span><span class="meta-value{% if mono %} mono{% endif %}">{{ value }}</span></div>{% endfor %}</div>
+</header>
+{%- endmacro %}
+"""
+
+
+def _document(title: str, body: str) -> str:
+    """Wrap a report body with the shared head, CSS and macros."""
+    assert "{{" not in _BASE_CSS and "{%" not in _BASE_CSS and "{#" not in _BASE_CSS
+    return (
+        '<!DOCTYPE html>\n<html lang="en" dir="ltr">\n<head>\n'
+        '  <meta charset="UTF-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '  <meta name="generator" content="Melyron report design ' + REPORT_DESIGN_VERSION + '">\n'
+        '  <title>Melyron | ' + title + '</title>\n'
+        '  <style>\n{{ font_face_css|safe }}\n' + _BASE_CSS + '\n  </style>\n</head>\n<body>\n'
+        + _MACROS + body + '\n</body>\n</html>\n'
+    )
+
+
+
+HTML_TEMPLATE = _document("Automated Analysis Report", r"""
+{% set fig = namespace(n=0) %}
+{% macro report_figure(name, alt) -%}
+  {% set asset = figure_assets.get(name) %}
+  {% if asset %}
+    {% set fig.n = fig.n + 1 %}
+    <figure class="figure{% if name == 'correlation' or name.startswith('correlation_tile_') %} figure-correlation{% endif %}">
+      <figcaption><span class="fig-no">Figure {{ "%02d"|format(fig.n) }}</span><span class="fig-title">{{ figure_labels.get(name, name|replace('_', ' ')|title) }}</span></figcaption>
+      <img src="{{ asset.src }}" alt="{{ alt }}" style="width: {{ asset.width_mm }}mm; max-width: 100%;">
+      {% if asset.quality_note %}<p class="figure-quality-note">{{ asset.quality_note }}</p>{% endif %}
+    </figure>
+  {% endif %}
+{%- endmacro %}
+
+{{ cover(
+  kicker='Automated Machine Learning',
+  title_a='Data Analysis', title_b='Report',
+  subtitle='A structured review of dataset quality, exploratory analysis, model selection, and independent evaluation.',
+  dataset=dataset_name|display,
+  pill='Automated analysis',
+  meta=[
+    ('Target feature', target_column|display, false),
+    ('Task type', task_type_label|display, false),
+    ('Best model', training.best_model_name|display, false),
+    ('Dataset size', data.n_rows|display ~ ' rows · ' ~ data.n_columns|display ~ ' columns', false),
+    ('Generated', timestamp, false),
+    ('Report reference', report_reference, true)
+  ]) }}
+
+<section class="section-block">
+  {{ section_head('summary', 'Executive Summary') }}
+  <p class="section-intro">A concise overview of the dataset and the model evaluation recorded for this run.</p>
+  {% set hold = training.evaluation.metrics.items()|list %}
+  <div class="kpis kpis-3">
+    {{ kpi('Selected model', training.best_model_name|display, tone='hero') }}
+    {{ kpi('CV selection score', training.cv_selection_score|number, training.selection_metric|display) }}
+    {% if training.evaluation.available is sameas true and hold %}
+      {{ kpi('Holdout · ' ~ hold[0][0], hold[0][1]|number, 'Independent partition') }}
+    {% elif training.evaluation.available is sameas false %}
+      {{ kpi('Holdout evaluation', 'Unavailable', training.evaluation.reason|display, tone='warn') }}
+    {% else %}
+      {{ kpi('Holdout evaluation', 'Not stated') }}
+    {% endif %}
+  </div>
+  <div class="kpis kpis-4">
+    {{ kpi('Rows', data.n_rows|display) }}
+    {{ kpi('Columns', data.n_columns|display) }}
+    {{ kpi('Missing values', data.missing_total|display, missing_share) }}
+    {{ kpi('Duplicate rows', data.duplicate_rows|display) }}
+  </div>
+  {% if training.evaluation.available is sameas true %}
+    {% call callout('Independent holdout evaluation available', 'ok') %}<p>The report includes final metrics calculated on the recorded holdout partition. These results estimate performance for this run and do not guarantee performance on future data.</p>{% endcall %}
+  {% elif training.evaluation.available is sameas false %}
+    {% call callout('Independent holdout evaluation unavailable', 'warn') %}<p>{{ training.evaluation.reason|display }}. Interpret model performance with this limitation in mind.</p>{% endcall %}
+  {% else %}
+    {% call callout('Evaluation status not provided') %}<p>The run metadata does not specify whether an independent holdout evaluation was completed.</p>{% endcall %}
+  {% endif %}
+  {% if outline_items %}
+    <h3>Contents</h3>
+    <nav class="toc">{% for item in outline_items %}<a href="#sec-{{ item.key }}"><span class="n">{{ item.num }}</span><span>{{ item.title }}</span></a>{% endfor %}</nav>
+  {% endif %}
+</section>
+
+<section class="section-block">
+  {{ section_head('dataset', 'Dataset Overview') }}
+  <table class="kv">
+    <thead><tr><th>Property</th><th>Recorded value</th></tr></thead>
+    <tbody>
+      <tr><td>Rows</td><td>{{ data.n_rows|display }}</td></tr>
+      <tr><td>Columns</td><td>{{ data.n_columns|display }}</td></tr>
+      <tr><td>Feature names</td><td>{{ data.columns_display|display }}</td></tr>
+      <tr><td>Missing values</td><td>{{ data.missing_total|display }}</td></tr>
+      <tr><td>Duplicate rows</td><td>{{ data.duplicate_rows|display }}</td></tr>
+      <tr><td>Numeric columns</td><td>{{ data.numeric_columns_count|display }}</td></tr>
+      <tr><td>Categorical columns</td><td>{{ data.categorical_columns_count|display }}</td></tr>
+    </tbody>
+  </table>
+
+  {% if data.loading_metadata.available %}
+    <h3>Dataset Loading and Sampling</h3>
+    <table class="kv">
+      <thead><tr><th>Loading detail</th><th>Recorded value</th></tr></thead>
+      <tbody>
+        <tr><td>Source rows</td><td>{{ data.loading_metadata.original_row_count|display }}</td></tr>
+        <tr><td>Loaded rows</td><td>{{ data.loading_metadata.loaded_row_count|display }}</td></tr>
+        <tr><td>Sampling applied</td><td>{{ data.loading_metadata.sampling_applied|display }}</td></tr>
+        {% if data.loading_metadata.sampling_applied is sameas true %}
+          <tr><td>Sampling method</td><td>{{ data.loading_metadata.sampling_method|display }}</td></tr>
+          <tr><td>Sampling limit</td><td>{{ data.loading_metadata.sampling_limit|display }}</td></tr>
+          <tr><td>Sampling seed</td><td>{{ data.loading_metadata.sampling_seed|display }}</td></tr>
+        {% endif %}
+        <tr><td>CSV chunk size</td><td>{{ data.loading_metadata.chunk_size|display }}</td></tr>
+      </tbody>
+    </table>
+    {% if data.loading_metadata.sampling_applied is sameas true %}
+      {% call callout('Sampled data', 'warn') %}<p>Profiling and exploratory analysis describe the loaded sample, not necessarily the full source dataset. Rare categories or target classes may be absent from a sample.</p>{% endcall %}
+    {% elif data.loading_metadata.sampling_applied is sameas false %}
+      <p class="muted">The loading metadata indicates that no sampling was applied.</p>
+    {% endif %}
+  {% endif %}
+</section>
+
+{% if readiness %}
+<section class="section-block">
+  {{ section_head('readiness', 'Data Readiness Assessment') }}
+  <table class="kv">
+    <thead><tr><th>Check</th><th>Recorded status</th></tr></thead>
+    <tbody>
+      {% for key, value in readiness.items() %}
+        <tr><td>{{ key|humanize }}</td><td>
+          {% if value is sameas true %}<span class="badge badge-ok">Yes</span>
+          {% elif value is sameas false %}<span class="badge badge-warn">No</span>
+          {% else %}{{ value|display }}{% endif %}
+        </td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+{% if important_findings %}
+<section class="section-block">
+  {{ section_head('quality', 'Data Quality Findings') }}
+  <ul class="rec flag">{% for finding in important_findings %}<li>{{ finding }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+{% if eda_figures %}
+<section class="section-block eda-section">
+  {{ section_head('eda', 'Exploratory Data Analysis') }}
+  <p class="section-intro">The following visualizations were supplied by the analysis pipeline.</p>
+  {% for figure in eda_figures %}
+    {{ report_figure(figure.name, figure.label) }}
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if correlation_figure_names %}
+  {% for correlation_name in correlation_figure_names %}
+  <section class="section-block correlation-section">
+    {{ section_head('correlation', 'Feature Correlation Matrix' ~ (' · Part ' ~ loop.index ~ ' of ' ~ (correlation_figure_names|length) if correlation_figure_names|length > 1 else '')) }}
+    <p class="section-intro">{% if correlation_figure_names|length > 1 %}The full matrix is divided into labeled vector tiles so feature names and values remain readable. Each tile shows a row-feature block against a column-feature block.{% else %}This matrix is presented on its own page to preserve label size and visual clarity.{% endif %}</p>
+    {{ report_figure(correlation_name, 'Feature correlation matrix') }}
+  </section>
+  {% endfor %}
+{% endif %}
+
+{% if target_profile %}
+<section class="section-block">
+  {{ section_head('target', 'Target Variable Analysis') }}
+  {% if target_profile.task_type == 'classification' %}
+    <table class="kv">
+      <thead><tr><th>Target characteristic</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>Number of classes</td><td>{{ target_profile.class_count|display }}</td></tr>
+        <tr><td>Majority class share</td><td>{{ target_profile.majority_class_percentage|percentage }}{% if target_profile.majority_class_percentage is not none %}%{% endif %}</td></tr>
+        <tr><td>Minority class share</td><td>{{ target_profile.minority_class_percentage|percentage }}{% if target_profile.minority_class_percentage is not none %}%{% endif %}</td></tr>
+        <tr><td>Class imbalance detected</td><td>{% if target_profile.is_imbalanced is sameas true %}<span class="badge badge-warn">Yes</span>{% elif target_profile.is_imbalanced is sameas false %}<span class="badge badge-ok">No</span>{% else %}{{ target_profile.is_imbalanced|display }}{% endif %}</td></tr>
+      </tbody>
+    </table>
+    {% if target_profile.class_distribution %}
+      <h3>Class Distribution</h3>
+      <table>
+        <thead><tr><th>Class</th><th class="num">Rows</th><th>Share</th></tr></thead>
+        <tbody>{% for item in target_profile.class_distribution %}<tr><td>{{ item.label|display }}</td><td class="num">{{ item.count|display }}</td><td>{{ item.percentage|percentage }}{% if item.percentage is not none %}%{% endif %}{% if item.percentage is number %}<span class="bar"><i style="width: {{ [[item.percentage, 0]|max, 100]|min }}%"></i></span>{% endif %}</td></tr>{% endfor %}</tbody>
+      </table>
+    {% endif %}
+  {% elif target_profile.task_type == 'regression' %}
+    <table class="kv">
+      <thead><tr><th>Target characteristic</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>Missing target values</td><td>{{ target_profile.missing_count|display }}</td></tr>
+        <tr><td>Potential outliers (1.5 × IQR rule)</td><td>{{ target_profile.outlier_count|display }}</td></tr>
+        {% if target_profile.distribution_statistics %}
+          <tr><td>Minimum</td><td>{{ target_profile.distribution_statistics.minimum|number }}</td></tr>
+          <tr><td>Maximum</td><td>{{ target_profile.distribution_statistics.maximum|number }}</td></tr>
+          <tr><td>Mean</td><td>{{ target_profile.distribution_statistics.mean|number }}</td></tr>
+          <tr><td>Median</td><td>{{ target_profile.distribution_statistics.median|number }}</td></tr>
+          <tr><td>Standard deviation</td><td>{{ target_profile.distribution_statistics.standard_deviation|number }}</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="section-block">
+  {{ section_head('operations', 'Applied Data Operations') }}
+  {% if operations %}
+    <table>
+      <thead><tr><th style="width: 30%">Operation</th><th>Recorded details</th></tr></thead>
+      <tbody>
+        {% for operation in operations %}
+          <tr><td><strong>{{ operation.type }}</strong></td><td>
+            {% if operation.details %}
+              {% for key, value in operation.details.items() %}
+                <span class="k">{{ key }}</span> {{ value|display }}{% if not loop.last %}<br>{% endif %}
+              {% endfor %}
+            {% else %}No additional details were supplied.{% endif %}
+          </td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty-state">No data operations were recorded for this run.</p>
+  {% endif %}
+</section>
+
+<section class="section-block">
+  {{ section_head('models', 'Cross-validation Model Comparison') }}
+  {% if training.results and training.metric_names %}
+    <p class="section-intro">The comparison scores below are the values recorded for the training-partition cross-validation process.</p>
+    <table>
+      <thead><tr><th>Model</th>{% for metric in training.metric_names %}<th class="num">{{ metric }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for result in training.results %}
+          <tr{% if result.model == training.best_model_name %} class="is-best"{% endif %}><td>{{ result.model }}{% if result.model == training.best_model_name %}<span class="badge badge-best">Selected</span>{% endif %}</td>{% for metric in training.metric_names %}<td class="num">{{ result[metric]|number }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% elif training.results %}
+    <p class="empty-state">Model results were supplied, but metric names were not available. The comparison table cannot be constructed reliably.</p>
+  {% else %}
+    <p class="empty-state">No cross-validation comparison results were supplied for this run.</p>
+  {% endif %}
+  {% if 'model_comparison' in figures %}
+    {{ report_figure('model_comparison', 'Cross-validation model comparison') }}
+  {% endif %}
+  {% call callout('Selected model: ' ~ (training.best_model_name|display)) %}<p>Selection metric: {{ training.selection_metric|display }} · Mean CV score: <span class="mono">{{ training.cv_selection_score|number }}</span></p>{% endcall %}
+</section>
+
+<section class="section-block">
+  {{ section_head('holdout', 'Independent Holdout Evaluation') }}
+  {% if training.evaluation.available is sameas true %}
+    <table class="kv">
+      <thead><tr><th>Evaluation detail</th><th>Recorded value</th></tr></thead>
+      <tbody>
+        <tr><td>Method</td><td>{{ training.evaluation.method|display }}</td></tr>
+        <tr><td>Holdout rows</td><td>{{ training.evaluation.test_rows|display }}</td></tr>
+        <tr><td>Configured test fraction</td><td>{{ training.evaluation.test_size|fraction_percent }}</td></tr>
+        <tr><td>Random state</td><td>{{ training.evaluation.random_state|display }}</td></tr>
+      </tbody>
+    </table>
+    {% if training.evaluation.metrics %}
+      <div class="kpis kpis-4">
+        {% for metric, value in training.evaluation.metrics.items() %}{{ kpi(metric, value|number) }}{% endfor %}
+      </div>
+    {% else %}
+      <p class="empty-state">The evaluation is marked available, but no holdout metric values were supplied.</p>
+    {% endif %}
+    <p class="muted">Holdout metrics are an estimate for this run. They do not guarantee performance on future or unseen production data.</p>
+  {% elif training.evaluation.available is sameas false %}
+    <p class="empty-state">Independent holdout evaluation was not available. {{ training.evaluation.reason|display }}</p>
+  {% else %}
+    <p class="empty-state">The run metadata does not state whether an independent holdout evaluation was completed.</p>
+  {% endif %}
+
+  {% if 'confusion_matrix' in figures %}
+    {{ report_figure('confusion_matrix', 'Confusion matrix') }}
+  {% endif %}
+  {% if 'predicted_vs_actual' in figures %}
+    {{ report_figure('predicted_vs_actual', 'Predicted versus actual values') }}
+  {% endif %}
+  {% if 'residuals' in figures %}
+    {{ report_figure('residuals', 'Residual distribution') }}
+  {% endif %}
+</section>
+
+{% if 'feature_importance' in figures %}
+<section class="section-block">
+  {{ section_head('explain', 'Model Explainability') }}
+  {{ report_figure('feature_importance', 'Feature importance') }}
+  <p class="muted">Feature importance describes how the fitted model uses the available features. It does not establish that a feature causes the target outcome. Interpret the chart according to the importance method used by the analysis pipeline.</p>
+</section>
+{% endif %}
+
+{% if training.memory_summary.available or training.failures %}
+<section class="section-block">
+  {{ section_head('resources', 'Execution and Resource Notes') }}
+  {% if training.memory_summary.available %}
+    <table class="kv">
+      <thead><tr><th>Resource detail</th><th>Recorded value</th></tr></thead>
+      <tbody>
+        <tr><td>Source dataset memory</td><td>{{ training.memory_summary.source_dataset.megabytes|display }} MiB</td></tr>
+        <tr><td>Source dataset shape</td><td>{{ training.memory_summary.source_dataset.rows|display }} rows × {{ training.memory_summary.source_dataset.columns|display }} columns</td></tr>
+        <tr><td>Encoded matrix format</td><td>{{ training.memory_summary.encoded_matrix_format|display }}</td></tr>
+        <tr><td>Dense conversion limit</td><td>{{ training.memory_summary.dense_conversion_limit_mb|display }} MiB</td></tr>
+        <tr><td>Prediction batch size</td><td>{{ training.memory_summary.prediction_batch_size|display }}</td></tr>
+        <tr><td>Dense-only estimator</td><td>{{ training.memory_summary.dense_only_estimator|display }}</td></tr>
+        <tr><td>Dataset memory warning</td><td>{{ training.memory_summary.dataset_warning|display }}</td></tr>
+        <tr><td>Warning threshold</td><td>{{ training.memory_summary.dataset_warning_threshold_mb|display }} MiB</td></tr>
+        <tr><td>Feature-frame warning</td><td>{{ training.memory_summary.feature_frame_warning|display }}</td></tr>
+      </tbody>
+    </table>
+    <p class="muted">These values describe the processing metadata recorded for this run. They are not a live measurement of current machine resources.</p>
+  {% endif %}
+  {% if training.failures %}
+    <h3>Candidate Model Failures</h3>
+    {% call callout('Failed candidates are not part of the comparison', 'bad') %}<p>The following candidate-model failures were recorded. A failed candidate is not included as a successful evaluation result.</p>{% endcall %}
+    <table>
+      <thead><tr><th>Model</th><th>Recorded error</th></tr></thead>
+      <tbody>{% for failure in training.failures %}<tr><td><strong>{{ failure.model }}</strong></td><td>{{ failure.error }}</td></tr>{% endfor %}</tbody>
+    </table>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="section-block">
+  {{ section_head('recommendations', 'Recommendations and Limitations') }}
+  {% if recommendations %}
+    <ul class="rec">{% for recommendation in recommendations %}<li>{{ recommendation }}</li>{% endfor %}</ul>
+  {% else %}
+    <p class="empty-state">No additional recommendations could be derived from the metadata supplied for this run.</p>
+  {% endif %}
+  <div class="method-note">
+    <strong>Interpretation note:</strong> This report is generated from recorded pipeline outputs. A missing value in the report means that the corresponding metadata was not supplied; it must not be interpreted as zero, false, or proof that an operation was or was not performed. Model metrics describe this experiment and should be validated against the intended deployment context.
+  </div>
+</section>
+""")
+
+
+CLUSTERING_REPORT_TEMPLATE = _document("Clustering Report", r"""
+{{ banner(
+  kicker='Clustering report',
+  title='Clustering results',
+  subtitle='Targetless grouping of the selected feature rows. No outcome label was used.',
+  meta=[('Dataset', dataset_name, false), ('Run reference', report_reference, true), ('Generated', timestamp, false)]) }}
+
+<div class="kpis kpis-4">
+  {{ kpi('Estimator', estimator.display_name, estimator.estimator_id, tone='hero') }}
+  {{ kpi('Processed rows', data.processed_rows|number, (data.source_row_scope|replace('_',' ')|title) ~ ' scope') }}
+  {{ kpi('Clusters', clustering.cluster_count|number, 'Noise rows: ' ~ (clustering.noise_count|number) ~ ' (' ~ (clustering.noise_ratio|fraction_percent) ~ ')') }}
+  {{ kpi('Fitted duration', (duration_seconds|number) ~ ' s', 'Representation: ' ~ preprocessing.representation) }}
+</div>
+{% call callout('How to read this report') %}<p>Clustering groups the selected feature rows without using an outcome label. Cluster identifiers are arbitrary labels, not ranked classes. The quality scores below are internal clustering diagnostics and are not supervised prediction scores.</p>{% endcall %}
+
+<section class="section-block">
+  {{ section_head('scope', 'Dataset and feature scope') }}
   <p>{{ data.input_rows|number }} rows were loaded; {{ data.processed_rows|number }} rows were fitted from {{ data.input_columns|number }} input columns. {{ data.missing_values|number }} missing selected-feature values were present before preprocessing. Duplicate observations were retained during preprocessing; the report does not recount them.</p>
   <p>Selected features (in training order): {% if data.selected_features %}<code>{{ data.selected_features|join(', ') }}</code>{% else %}Unavailable{% endif %}{% if data.selected_features_truncated %} <span class="muted">(first {{ data.selected_features|length }} shown)</span>{% endif %}.</p>
   <p>Source-row scope: <strong>{{ data.source_row_scope|replace('_',' ')|title }}</strong>.{% if data.source_row_scope == 'loaded_sample' %} The run processed {{ data.processed_rows|number }} loaded rows out of {{ data.source_row_count|number }} source rows; these results do not describe rows omitted during sampling.{% else %} The recorded source contained {{ data.source_row_count|number }} rows.{% endif %}</p>
   <p>No target values were used in feature preparation or fitting. The optional evaluation label, if configured, was excluded.</p>
+</section>
 
-  <h2>Estimator and effective parameters</h2>
+<section class="section-block">
+  {{ section_head('estimator', 'Estimator and effective parameters') }}
   <p><strong>{{ estimator.display_name }}</strong> · stable ID <code>{{ estimator.estimator_id }}</code></p>
-  <table><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
+  <table class="kv"><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
     {% for key, value in estimator.parameters.items() %}<tr><td>{{ key }}</td><td>{{ value|display }}</td></tr>{% endfor %}
   </tbody></table>
+</section>
 
-  <h2>Cluster assignment summary</h2>
+<section class="section-block">
+  {{ section_head('assignment', 'Cluster assignment summary') }}
   <p>Cluster quality evaluation scope: <strong>{{ clustering.evaluation_scope|replace('_',' ')|title }}</strong>; {{ clustering.metric_sample_rows|number }} rows were used for metric calculations.</p>
-  <table><thead><tr><th>Cluster label</th><th>Rows</th></tr></thead><tbody>
-    {% for label, count in clustering.cluster_size_distribution.items() %}<tr><td>{% if label == '-1' %}Noise (-1){% else %}{{ label }}{% endif %}</td><td>{{ count|number }}</td></tr>{% endfor %}
+  <table><thead><tr><th>Cluster label</th><th class="num">Rows</th></tr></thead><tbody>
+    {% for label, count in clustering.cluster_size_distribution.items() %}<tr><td>{% if label == '-1' %}Noise (-1){% else %}{{ label }}{% endif %}</td><td class="num">{{ count|number }}</td></tr>{% endfor %}
   </tbody></table>
   {% if clustering.distribution_truncated %}<p class="muted">The size distribution is capped at 50 labels; the complete output remains in the fitted-dataset result artifact.</p>{% endif %}
-  <table><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>
-    {% for key, label in metric_labels.items() %}{% if key in clustering.metrics %}<tr><td>{{ label }}</td><td>{{ clustering.metrics[key]|number }}</td></tr>{% endif %}{% endfor %}
+  <table class="kv"><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>
+    {% for key, label in metric_labels.items() %}{% if key in clustering.metrics %}<tr><td>{{ label }}</td><td class="mono">{{ clustering.metrics[key]|number }}</td></tr>{% endif %}{% endfor %}
     {% if not clustering.metrics %}<tr><td colspan="2">No cluster-quality metric was available for this run.</td></tr>{% endif %}
   </tbody></table>
   {% if center_summary.available %}<p>Cluster centers are available: {{ center_summary.count|number }} center(s) across {{ center_summary.dimensions|number }} processed features. Center arrays remain in the fitted-dataset result artifact.</p>{% endif %}
+</section>
 
-  <h2>Preprocessing and transformation</h2>
+<section class="section-block">
+  {{ section_head('preprocessing', 'Preprocessing and transformation') }}
   <p>The feature-only Melyron <strong>{{ preprocessing.method }}</strong> transformed {{ data.selected_feature_count|number }} selected input features to {{ preprocessing.output_feature_count|number }} output features using a {{ preprocessing.representation }} matrix.</p>
-  <table><thead><tr><th>Setting</th><th>Effective configuration</th></tr></thead><tbody>
+  <table class="kv"><thead><tr><th>Setting</th><th>Effective configuration</th></tr></thead><tbody>
     {% for key, value in preprocessing.configuration.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
     {% if preprocessing.feature_selection %}<tr><td>Feature selection</td><td>{{ preprocessing.feature_selection|display }}</td></tr>{% endif %}
   </tbody></table>
   {% if preprocessing.dropped_features %}<p>Dropped features (first {{ preprocessing.dropped_features|length }}): {% for item in preprocessing.dropped_features %}<code>{{ item.name }}</code> — {{ item.reason }}{% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+</section>
 
-  <h2>Duration and resources</h2>
-  <table><thead><tr><th>Resource measurement</th><th>Value</th></tr></thead><tbody>
-    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}
+<section class="section-block">
+  {{ section_head('resources', 'Duration and resources') }}
+  <table class="kv"><thead><tr><th>Resource measurement</th><th>Value</th></tr></thead><tbody>
+    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td class="mono">{{ value|number }}</td></tr>{% endfor %}
   </tbody></table>
+</section>
 
-  <h2>Warnings and limitations</h2>
-  {% if warnings %}<ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% else %}<p>No warnings were recorded by preprocessing or clustering evaluation.</p>{% endif %}
-  {% if limitations %}<ul>{% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>{% endif %}
-  <div class="callout warning"><strong>Interpretation.</strong> Cluster labels depend on the selected features, transformations, estimator settings, and data scope. These exploratory groupings do not establish causal relationships or predictive performance.</div>
+<section class="section-block">
+  {{ section_head('warnings', 'Warnings and limitations') }}
+  {% if warnings %}<ul class="rec flag">{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% else %}<p>No warnings were recorded by preprocessing or clustering evaluation.</p>{% endif %}
+  {% if limitations %}<ul class="plain">{% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>{% endif %}
+  {% call callout('Interpretation', 'warn') %}<p>Cluster labels depend on the selected features, transformations, estimator settings, and data scope. These exploratory groupings do not establish causal relationships or predictive performance.</p>{% endcall %}
   <p class="footer">Run reference {{ report_reference }} · This clustering report contains no target-based scores or supervised model comparison.</p>
-</body>
-</html>
-"""
+</section>
+""")
+
+
+ANOMALY_REPORT_TEMPLATE = _document("Anomaly Detection Report", r"""
+{{ banner(
+  kicker='Anomaly detection report',
+  title='Anomaly detection results',
+  subtitle='Targetless scoring of unusual observations. Scores are not probabilities.',
+  meta=[('Dataset', dataset_name, false), ('Run reference', report_reference, true), ('Generated', timestamp, false)]) }}
+
+<div class="kpis kpis-4">
+  {{ kpi('Estimator', estimator.display_name, estimator.estimator_id, tone='hero') }}
+  {{ kpi('Rows analyzed', data.processed_rows|number, (data.source_row_scope|replace('_',' ')|title) ~ ' scope') }}
+  {{ kpi('Anomalous observations', (anomaly.anomaly_count|number) ~ ' · ' ~ (anomaly.anomaly_percentage|number) ~ '%', (anomaly.inlier_count|number) ~ ' inliers', tone='warn') }}
+  {{ kpi('Execution duration', (duration_seconds|number) ~ ' s', (preprocessing.output_feature_count|number) ~ ' transformed features') }}
+</div>
+{% call callout('Score interpretation') %}<p>Higher normalized anomaly scores mean more anomalous. Scores are not probabilities and are not directly comparable across estimator families or score methods. Model labels and the estimator decision threshold remain authoritative for their own fitted operation.</p>{% endcall %}
+
+<section class="section-block">
+  {{ section_head('scope', 'Dataset and feature scope') }}
+  <p>{{ data.input_rows|number }} rows were loaded from {{ data.input_columns|number }} input columns; {{ data.processed_rows|number }} rows were processed. Selected features preserve their configured order: {% if data.selected_features %}<code>{{ data.selected_features|join(', ') }}</code>{% else %}unavailable{% endif %}.</p>
+  <p>Source-row scope: <strong>{{ data.source_row_scope|replace('_',' ')|title }}</strong>.{% if data.source_row_scope == 'loaded_sample' %} The fitted outputs cover the loaded sample only; omitted source rows were not scored.{% endif %} The optional evaluation label, when supplied, was excluded from feature preparation and fitting.</p>
+</section>
+
+<section class="section-block">
+  {{ section_head('estimator', 'Estimator configuration') }}
+  <p><strong>{{ estimator.display_name }}</strong> · stable ID <code>{{ estimator.estimator_id }}</code>{% if anomaly.novelty is not none %} · LOF novelty={{ anomaly.novelty }}{% endif %}</p>
+  <table class="kv"><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
+    {% for key, value in estimator.parameters.items() %}<tr><td>{{ key }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+  </tbody></table>
+  <p>New-row operations declared by the saved manifest: {% if new_row_operations %}<code>{{ new_row_operations|join(', ') }}</code>{% else %}none{% endif %}.</p>
+</section>
+
+<section class="section-block">
+  {{ section_head('scores', 'Labels, scores, and threshold') }}
+  {% if anomaly.fitted_row_outputs_available %}
+  <p>Model labels: {{ anomaly.inlier_count|number }} inliers (+1), {{ anomaly.anomaly_count|number }} anomalies (-1), or {{ anomaly.anomaly_percentage|number }}% anomalous.</p>
+  <p>Raw score method: <code>{{ anomaly.raw_score_method|display }}</code> · raw direction: <code>{{ anomaly.raw_score_direction|display }}</code> · normalized direction: higher means more anomalous.</p>
+  {% if anomaly.raw_score_summary %}<table class="kv"><thead><tr><th>Raw score summary</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.raw_score_summary.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td class="mono">{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+  {% if anomaly.score_quantiles %}<table class="kv"><thead><tr><th>Normalized anomaly-score quantile</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.score_quantiles.items() %}<tr><td>{{ key }}</td><td class="mono">{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
+  {% else %}{% call callout('Fitted-row scores are unavailable', 'warn') %}<p>LOF novelty mode fits a reference model without scoring its training rows. Use supported new-row operations for unseen records.</p>{% endcall %}{% endif %}
+  <table class="kv"><thead><tr><th>Threshold detail</th><th>Value</th></tr></thead><tbody>
+    {% for key, value in threshold.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+    {% if not threshold %}<tr><td colspan="2">The fitted estimator did not provide a supported threshold for this score method.</td></tr>{% endif %}
+  </tbody></table>
+</section>
+
+{% if diagnostics %}
+<section class="section-block">
+  {{ section_head('diagnostics', 'Algorithm diagnostics') }}
+  <table class="kv"><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>{% for key, value in diagnostics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
+</section>
+{% endif %}
+
+{% if evaluation %}
+<section class="section-block">
+  {{ section_head('evaluation', 'Optional external evaluation · in-sample') }}
+  {% call callout('This is in-sample evaluation', 'warn') %}<p>The supplied anomaly-label mapping was applied after fitting and scoring. These values are not independent test-set performance.</p>{% endcall %}
+  <p>Label column: <code>{{ evaluation.target_column }}</code> · configured value meaning anomaly: <code>{{ evaluation.anomaly_label_value|display }}</code> · evaluated rows: {{ evaluation.evaluated_rows|number }} · excluded missing labels: {{ evaluation.excluded_rows|number }}.</p>
+  {% if evaluation.metrics %}<table class="kv"><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{% for key, value in evaluation.metrics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td class="mono">{{ value|display }}</td></tr>{% endfor %}</tbody></table>{% else %}<p>No external evaluation metrics were available.</p>{% endif %}
+  {% if evaluation.warnings %}<ul class="plain">{% for warning in evaluation.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+</section>
+{% endif %}
+
+<section class="section-block">
+  {{ section_head('preprocessing', 'Preprocessing and resources') }}
+  <p>Melyron feature-only preprocessing transformed {{ data.selected_feature_count|number }} selected input features to {{ preprocessing.output_feature_count|number }} output features using {{ preprocessing.representation }} representation.</p>
+  <table class="kv"><thead><tr><th>Setting or resource</th><th>Recorded value</th></tr></thead><tbody>
+    {% for key, value in preprocessing.configuration.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td class="mono">{{ value|number }}</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+
+{% if warnings or limitations %}
+<section class="section-block">
+  {{ section_head('warnings', 'Warnings and limitations') }}
+  {% if warnings %}<ul class="rec flag">{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+  {% if limitations %}<ul class="plain">{% for item in limitations %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+</section>
+{% endif %}
+<div class="footer">Generated by Melyron from recorded run metadata. Row-level labels and scores remain in the owner-scoped result artifact.</div>
+""")
+
+
+DIMENSIONALITY_REDUCTION_REPORT_TEMPLATE = _document("Dimensionality Reduction Report", r"""
+{{ banner(
+  kicker='Dimensionality reduction report',
+  title='Dimensionality reduction results',
+  subtitle='Targetless projection of the prepared features into fewer components.',
+  meta=[('Dataset', dataset_name, false), ('Run reference', run_id, true), ('Status', status|display, false), ('Generated', timestamp, false)]) }}
+
+<div class="kpis kpis-4">
+  {{ kpi('Estimator', estimator.display_name, estimator.estimator_id, tone='hero') }}
+  {{ kpi('Fitted rows', overview.fitted_rows|number) }}
+  {{ kpi('Components', overview.components|number, (overview.prepared_features|number) ~ ' prepared features') }}
+  {{ kpi('Duration', (duration|number) ~ ' s', (overview.input_shape|display) ~ ' → ' ~ (overview.output_shape|display)) }}
+</div>
+
+<section class="section-block">
+  {{ section_head('overview', 'Execution overview') }}
+  <table class="kv"><tbody>
+    <tr><th>Estimator</th><td>{{ estimator.display_name }} · <code>{{ estimator.estimator_id }}</code></td></tr>
+    <tr><th>Fitted rows</th><td>{{ overview.fitted_rows|number }}</td></tr>
+    <tr><th>Raw selected features</th><td>{{ overview.raw_features|number }}</td></tr>
+    <tr><th>Prepared features</th><td>{{ overview.prepared_features|number }}</td></tr>
+    <tr><th>Output components</th><td>{{ overview.components|number }}</td></tr>
+    <tr><th>Input / output shapes</th><td>{{ overview.input_shape|display }} / {{ overview.output_shape|display }}</td></tr>
+    <tr><th>Duration</th><td>{{ duration|number }} s</td></tr>
+  </tbody></table>
+</section>
+
+<section class="section-block">
+  {{ section_head('configuration', 'Estimator configuration') }}
+  <table class="kv"><tbody>{% for key, value in estimator.parameters.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
+</section>
+
+<section class="section-block">
+  {{ section_head('preprocessing', 'Preprocessing and input') }}
+  <p>Selected input order: <code>{{ input_features|join(', ') }}</code>{% if input_truncated %} (truncated){% endif %}.</p>
+  {% if input_schema %}<table><thead><tr><th>Input feature</th><th>Type</th></tr></thead><tbody>
+  {% for name, dtype in input_schema.items() %}<tr><td>{{ name }}</td><td class="mono">{{ dtype }}</td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+  <p>Prepared feature schema: <code>{{ prepared_features|join(', ') }}</code>{% if prepared_truncated %} (truncated){% endif %}.</p>
+  <p>Source-row scope {{ overview.source_row_scope }}. Explicit non-negative scaling for NMF {{ nonnegative }}.</p>
+  <table class="kv"><tbody>{% for key, value in preprocessing.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
+</section>
+
+<section class="section-block">
+  {{ section_head('diagnostics', 'Estimator diagnostics') }}
+  {% if diagnostic.centered is defined %}
+  <p>{% if diagnostic.centered %}PCA centers the prepared input.{% else %}Truncated SVD does not center the input like PCA.{% endif %}
+  Explained variance ratio total {{ diagnostic.ratio_total|display }}. The table and chart show up to 100 components.</p>
+  {% if diagnostic.explained_variance_ratio %}
+  <figure class="figure"><figcaption><span class="fig-no">Chart</span><span class="fig-title">Explained variance ratio by component</span></figcaption>
+  <svg viewBox="0 0 540 150" role="img" aria-label="Explained variance ratios">
+  <path class="s-axis" d="M 35 10 V 125 H 530"/>
+  {% for ratio in diagnostic.explained_variance_ratio %}<rect class="s-bar" x="{{ 36 + loop.index0 * (490 / diagnostic.explained_variance_ratio|length) }}" y="{{ 125 - 110 * ratio }}" width="{{ 0.8 * 490 / diagnostic.explained_variance_ratio|length }}" height="{{ 110 * ratio }}"/>{% endfor %}
+  </svg></figure>
+  <table><thead><tr><th>Component</th><th class="num">Ratio</th><th class="num">Cumulative</th></tr></thead><tbody>
+  {% for ratio in diagnostic.explained_variance_ratio %}<tr><td>{{ loop.index }}</td><td class="num">{{ ratio|number }}</td><td class="num">{{ diagnostic.cumulative_explained_variance[loop.index0]|number }}</td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+  {% elif diagnostic.kernel_eigenvalues is defined %}
+  <p>Kernel eigenvalues describe the centered kernel representation. Standard PCA explained variance is unavailable.</p>
+  <table class="kv"><tbody>{% for value in diagnostic.kernel_eigenvalues %}<tr><th>Eigenvalue {{ loop.index }}</th><td class="mono">{{ value|number }}</td></tr>{% endfor %}</tbody></table>
+  {% elif diagnostic.reconstruction_error is defined %}
+  <p>NMF reconstruction error {{ diagnostic.reconstruction_error|display }}. NMF requires non-negative input. Its factors do not have PCA explained variance.</p>
+  {% elif diagnostic.converged is defined %}
+  <p>FastICA convergence {{ diagnostic.converged|display }} · iterations {{ diagnostic.n_iter|display }}.
+  Component matrix shape {{ diagnostic.components_shape|display }} · mixing matrix shape {{ diagnostic.mixing_shape|display }}.
+  ICA component signs and order can change between fits.</p>
+  {% else %}<p>No estimator diagnostics were recorded.</p>{% endif %}
+</section>
+
+{% if component_preview %}
+<section class="section-block">
+  {{ section_head('components', component_preview.label) }}
+  <p>Showing up to five components and ten prepared features of a {{ component_preview.shape|display }} matrix.</p>
+  <table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th class="num">{{ name }}</th>{% endfor %}</tr></thead><tbody>
+  {% for row in component_preview["values"] %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td class="num">{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody></table>
+  {% if component_preview.mixing_values %}
+  <p>ICA mixing coefficients map component values to prepared features.</p>
+  <table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th class="num">{{ name }}</th>{% endfor %}</tr></thead><tbody>
+  {% for row in component_preview.mixing_values %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td class="num">{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody></table>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if plot %}
+<section class="section-block">
+  {{ section_head('projection', 'Fitted component projection') }}
+  <figure class="figure"><figcaption><span class="fig-no">Chart</span><span class="fig-title">{{ plot.sample_count }} of {{ plot.row_count }} fitted rows, evenly spaced in fitted order</span></figcaption>
+  <svg viewBox="0 0 550 270" role="img" aria-label="Bounded fitted component sample">
+  <path class="s-axis" d="M 48 18 V 228 H 528"/>
+  {% for point in plot.points %}<circle class="s-dot" cx="{{ point[0] }}" cy="{{ point[1] }}" r="2.5"/>{% endfor %}
+  <text class="s-text" x="288" y="254" text-anchor="middle">{{ plot.x_label }}</text>
+  <text class="s-text" x="13" y="123" text-anchor="middle" transform="rotate(-90 13 123)">{{ plot.y_label or 'Distribution' }}</text>
+  </svg></figure>
+</section>
+{% endif %}
+
+<section class="section-block">
+  {{ section_head('resources', 'Resources and warnings') }}
+  <table class="kv"><tbody>{% for key, value in resources.items() %}<tr><th>{{ key }}</th><td class="mono">{{ value|number }}</td></tr>{% endfor %}</tbody></table>
+  {% if warnings %}<ul class="rec flag">{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+</section>
+
+<section class="section-block">
+  {{ section_head('interpretation', 'Interpretation and limitations') }}
+  {% call callout('Read the components with care', 'warn') %}<p>Components are transformed representations of prepared features. Reducing dimensions can lose information. Inverse transformation, when supported, reconstructs prepared-feature-space values and need not recover raw dataset values.</p><p>Kernel PCA eigenvalues, NMF factors and ICA components have different meanings from PCA explained variance. ICA component signs and order do not establish stable feature rankings.</p>{% endcall %}
+</section>
+""")
+
+
 
 # Avoid embedding accidentally oversized or malformed payloads into the HTML.
 MAX_FIGURE_BYTES = 12 * 1024 * 1024
@@ -169,568 +1034,6 @@ CORRELATION_FIGURE_MAX_HEIGHT_MM = 210.0
 RASTER_TARGET_DPI = 165.0
 CORRELATION_TARGET_DPI = 180.0
 
-HTML_TEMPLATE = r"""
-<!DOCTYPE html>
-<html lang="en" dir="ltr">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Melyron | Automated Analysis Report</title>
-  <style>
-    :root {
-      --ink: #172033;
-      --muted: #64748b;
-      --line: #e2e8f0;
-      --soft: #f5f8fc;
-      --primary: #2563eb;
-      --primary-dark: #173b73;
-      --accent: #0f766e;
-      --warning: #b45309;
-      --success: #047857;
-      --danger: #b91c1c;
-    }
-    @page { size: A4; margin: 21mm 16mm 19mm; }
-    * { box-sizing: border-box; }
-    html, body { padding: 0; margin: 0; }
-    body {
-      font-family: Inter, "Segoe UI", Arial, sans-serif;
-      color: var(--ink);
-      font-size: 9.5pt;
-      line-height: 1.55;
-      background: #fff;
-      -webkit-print-color-adjust: exact;
-      print-color-adjust: exact;
-    }
-    h1, h2, h3, p { margin-top: 0; }
-    h1 { font-size: 29pt; line-height: 1.12; letter-spacing: -0.8px; }
-    h2 {
-      color: var(--primary-dark);
-      font-size: 16pt;
-      line-height: 1.25;
-      margin: 25px 0 11px;
-      padding-bottom: 7px;
-      border-bottom: 1px solid var(--line);
-      page-break-after: avoid;
-    }
-    h3 { font-size: 11pt; color: var(--primary-dark); margin-bottom: 8px; }
-    p { margin: 5px 0 10px; }
-    /* The printable A4 content box is 257mm high (297 - 21 - 19). */
-    .cover {
-      height: 257mm;
-      min-height: 257mm;
-      max-height: 257mm;
-      display: grid;
-      grid-template-rows: auto 1fr auto;
-      gap: 12mm;
-      page-break-after: always;
-      break-after: page;
-      padding: 8mm 5mm 5mm;
-      overflow: hidden;
-    }
-    .brand-row { display: flex; align-items: center; gap: 10px; }
-    .brand-mark {
-      width: 10mm;
-      height: 10mm;
-      display: grid;
-      place-items: center;
-      border-radius: 3mm;
-      color: #fff;
-      background: var(--primary);
-      font-size: 16pt;
-      font-weight: 850;
-      letter-spacing: -1px;
-    }
-    .brand {
-      color: var(--primary-dark);
-      font-size: 13pt;
-      font-weight: 850;
-      letter-spacing: 2.4px;
-      text-transform: uppercase;
-    }
-    .brand-pill {
-      margin-left: auto;
-      padding: 5px 10px;
-      border: 1px solid var(--line);
-      border-radius: 99px;
-      color: var(--muted);
-      font-size: 7pt;
-      font-weight: 750;
-      letter-spacing: 1px;
-    }
-    .cover-main { align-self: start; margin: 12mm 0 0; padding: 0; max-width: 158mm; }
-    .cover-kicker {
-      color: var(--accent);
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 1.5px;
-      font-size: 8pt;
-      margin-bottom: 16px;
-    }
-    .cover h1 { max-width: 145mm; color: var(--primary-dark); margin-bottom: 14px; }
-    .cover-subtitle { color: var(--muted); font-size: 12pt; max-width: 145mm; margin-bottom: 8px; }
-    .cover-dataset { color: var(--primary); font-size: 15pt; font-weight: 750; overflow-wrap: anywhere; margin: 2mm 0 3mm; }
-    .cover-rule { width: 42mm; height: 4px; background: var(--primary); margin: 24px 0; }
-    .cover-meta {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 11px 22px;
-      max-width: 150mm;
-      margin-top: 24px;
-    }
-    .meta-item { border-top: 1px solid var(--line); padding-top: 7px; min-width: 0; }
-    .meta-label {
-      display: block;
-      color: var(--muted);
-      text-transform: uppercase;
-      font-size: 7pt;
-      letter-spacing: .8px;
-      margin-bottom: 3px;
-    }
-    .meta-value { font-size: 10pt; font-weight: 650; overflow-wrap: anywhere; }
-    .cover-bottom {
-      border-top: 1px solid var(--line);
-      padding-top: 10px;
-      color: var(--muted);
-      font-size: 8pt;
-      line-height: 1.45;
-    }
-    .section-intro { color: var(--muted); margin-top: -4px; margin-bottom: 12px; }
-    .summary-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 9px;
-      margin: 12px 0 20px;
-    }
-    .summary-card {
-      background: var(--soft);
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      padding: 11px 13px;
-      page-break-inside: avoid;
-    }
-    .summary-card .label {
-      display: block;
-      font-size: 7.5pt;
-      color: var(--muted);
-      margin-bottom: 4px;
-      text-transform: uppercase;
-      letter-spacing: .45px;
-    }
-    .summary-card .value { font-size: 13pt; font-weight: 750; color: var(--primary-dark); overflow-wrap: anywhere; }
-    .summary-card .subvalue { display: block; color: var(--muted); font-size: 8pt; margin-top: 3px; }
-    .callout {
-      border-left: 4px solid var(--primary);
-      background: #eff6ff;
-      padding: 12px 15px;
-      border-radius: 0 6px 6px 0;
-      margin: 12px 0 18px;
-      page-break-inside: avoid;
-    }
-    .callout-title { font-weight: 750; color: var(--primary-dark); margin-bottom: 4px; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 10px 0 17px;
-      font-size: 8.5pt;
-      page-break-inside: auto;
-    }
-    thead { display: table-header-group; }
-    tr { page-break-inside: avoid; }
-    th {
-      text-align: left;
-      color: #fff;
-      background: var(--primary-dark);
-      padding: 8px 9px;
-      font-weight: 700;
-    }
-    td {
-      border-bottom: 1px solid var(--line);
-      padding: 7px 9px;
-      vertical-align: top;
-      overflow-wrap: anywhere;
-    }
-    tbody tr:nth-child(even) { background: #f8fafc; }
-    .empty-state {
-      color: var(--muted);
-      font-style: italic;
-      padding: 10px 12px;
-      background: var(--soft);
-      border-radius: 5px;
-    }
-    .status {
-      display: inline-block;
-      font-size: 7.5pt;
-      font-weight: 700;
-      border-radius: 20px;
-      padding: 2px 8px;
-      background: #f1f5f9;
-      color: #475569;
-    }
-    .status-yes { color: var(--success); background: #ecfdf5; }
-    .status-no { color: var(--warning); background: #fffbeb; }
-    .figure {
-      width: 100%;
-      margin: 12px 0 16px;
-      padding: 10px;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      text-align: center;
-      page-break-inside: avoid;
-      break-inside: avoid-page;
-      background: #fff;
-    }
-    .figure img {
-      display: block;
-      max-width: 100%;
-      max-height: 218mm;
-      height: auto;
-      margin: 0 auto;
-      object-fit: contain;
-      image-rendering: auto;
-    }
-    .correlation-section { page-break-before: always; break-before: page; }
-    .eda-section { page-break-before: always; break-before: page; }
-    .figure-correlation { margin-top: 5mm; }
-    .figure-correlation img { max-height: 210mm; }
-    .figure figcaption { color: var(--primary-dark); font-size: 9pt; font-weight: 750; text-align: left; margin-bottom: 9px; }
-    .figure-quality-note { color: var(--muted); font-size: 7pt; text-align: left; margin: 7px 0 0; }
-    .muted { color: var(--muted); font-size: 8pt; }
-    .recommendation-list { padding-left: 19px; }
-    .recommendation-list li { margin: 0 0 9px; padding-left: 3px; }
-    .method-note {
-      margin-top: 22px;
-      padding-top: 10px;
-      border-top: 1px solid var(--line);
-      color: var(--muted);
-      font-size: 7.5pt;
-    }
-    .section-block { page-break-inside: auto; }
-    .no-break { page-break-inside: avoid; }
-    .small { font-size: 8pt; }
-    .mono { font-family: Consolas, "Courier New", monospace; }
-  </style>
-</head>
-<body>
-  {% macro report_figure(name, alt) -%}
-    {% set asset = figure_assets.get(name) %}
-    {% if asset %}
-      <figure class="figure{% if name == 'correlation' or name.startswith('correlation_tile_') %} figure-correlation{% endif %}">
-        <figcaption>{{ figure_labels.get(name, name|replace('_', ' ')|title) }}</figcaption>
-        <img src="{{ asset.src }}" alt="{{ alt }}" style="width: {{ asset.width_mm }}mm; max-width: 100%;">
-        {% if asset.quality_note %}<p class="figure-quality-note">{{ asset.quality_note }}</p>{% endif %}
-      </figure>
-    {% endif %}
-  {%- endmacro %}
-  <section class="cover">
-    <div class="brand-row">
-      <div class="brand-mark">M</div>
-      <div class="brand">Melyron</div>
-      <div class="brand-pill">AUTOMATED ANALYSIS</div>
-    </div>
-    <div class="cover-main">
-      <div class="cover-kicker">Automated Machine Learning</div>
-      <h1>Data Analysis<br>Report</h1>
-      <p class="cover-subtitle">A structured review of dataset quality, exploratory analysis, model selection, and independent evaluation.</p>
-      <div class="cover-dataset">{{ dataset_name|display }}</div>
-      <div class="cover-rule"></div>
-      <div class="cover-meta">
-        <div class="meta-item"><span class="meta-label">Dataset</span><span class="meta-value">{{ dataset_name|display }}</span></div>
-        <div class="meta-item"><span class="meta-label">Target feature</span><span class="meta-value">{{ target_column|display }}</span></div>
-        <div class="meta-item"><span class="meta-label">Task type</span><span class="meta-value">{{ task_type_label|display }}</span></div>
-        <div class="meta-item"><span class="meta-label">Best model</span><span class="meta-value">{{ training.best_model_name|display }}</span></div>
-        <div class="meta-item"><span class="meta-label">Generated</span><span class="meta-value">{{ timestamp }}</span></div>
-        <div class="meta-item"><span class="meta-label">Report reference</span><span class="meta-value mono">{{ report_reference }}</span></div>
-        <div class="meta-item"><span class="meta-label">Dataset size</span><span class="meta-value">{{ data.n_rows|display }} rows · {{ data.n_columns|display }} columns</span></div>
-      </div>
-    </div>
-    <div class="cover-bottom">Generated by Melyron AutoML · Results reflect the data and configuration recorded for this run.</div>
-  </section>
-
-  <section class="section-block">
-    <h2>Executive Summary</h2>
-    <p class="section-intro">A concise overview of the dataset and the model evaluation recorded for this run.</p>
-    <div class="summary-grid">
-      <div class="summary-card"><span class="label">Dataset rows</span><span class="value">{{ data.n_rows|display }}</span></div>
-      <div class="summary-card"><span class="label">Dataset columns</span><span class="value">{{ data.n_columns|display }}</span></div>
-      <div class="summary-card"><span class="label">Missing values</span><span class="value">{{ data.missing_total|display }}</span></div>
-      <div class="summary-card"><span class="label">Duplicate rows</span><span class="value">{{ data.duplicate_rows|display }}</span></div>
-      <div class="summary-card"><span class="label">Selected model</span><span class="value">{{ training.best_model_name|display }}</span></div>
-      <div class="summary-card"><span class="label">CV selection score</span><span class="value">{{ training.cv_selection_score|number }}</span><span class="subvalue">{{ training.selection_metric|display }}</span></div>
-    </div>
-    {% if training.evaluation.available is sameas true %}
-      <div class="callout"><div class="callout-title">Independent holdout evaluation available</div><p>The report includes final metrics calculated on the recorded holdout partition. These results estimate performance for this run and do not guarantee performance on future data.</p></div>
-    {% elif training.evaluation.available is sameas false %}
-      <div class="callout"><div class="callout-title">Independent holdout evaluation unavailable</div><p>{{ training.evaluation.reason|display }}. Interpret model performance with this limitation in mind.</p></div>
-    {% else %}
-      <div class="callout"><div class="callout-title">Evaluation status not provided</div><p>The run metadata does not specify whether an independent holdout evaluation was completed.</p></div>
-    {% endif %}
-  </section>
-
-  <section class="section-block">
-    <h2>Dataset Overview</h2>
-    <table>
-      <thead><tr><th>Property</th><th>Recorded value</th></tr></thead>
-      <tbody>
-        <tr><td>Rows</td><td>{{ data.n_rows|display }}</td></tr>
-        <tr><td>Columns</td><td>{{ data.n_columns|display }}</td></tr>
-        <tr><td>Feature names</td><td>{{ data.columns_display|display }}</td></tr>
-        <tr><td>Missing values</td><td>{{ data.missing_total|display }}</td></tr>
-        <tr><td>Duplicate rows</td><td>{{ data.duplicate_rows|display }}</td></tr>
-        <tr><td>Numeric columns</td><td>{{ data.numeric_columns_count|display }}</td></tr>
-        <tr><td>Categorical columns</td><td>{{ data.categorical_columns_count|display }}</td></tr>
-      </tbody>
-    </table>
-
-    {% if data.loading_metadata.available %}
-      <h3>Dataset Loading and Sampling</h3>
-      <table>
-        <thead><tr><th>Loading detail</th><th>Recorded value</th></tr></thead>
-        <tbody>
-          <tr><td>Source rows</td><td>{{ data.loading_metadata.original_row_count|display }}</td></tr>
-          <tr><td>Loaded rows</td><td>{{ data.loading_metadata.loaded_row_count|display }}</td></tr>
-          <tr><td>Sampling applied</td><td>{{ data.loading_metadata.sampling_applied|display }}</td></tr>
-          {% if data.loading_metadata.sampling_applied is sameas true %}
-            <tr><td>Sampling method</td><td>{{ data.loading_metadata.sampling_method|display }}</td></tr>
-            <tr><td>Sampling limit</td><td>{{ data.loading_metadata.sampling_limit|display }}</td></tr>
-            <tr><td>Sampling seed</td><td>{{ data.loading_metadata.sampling_seed|display }}</td></tr>
-          {% endif %}
-          <tr><td>CSV chunk size</td><td>{{ data.loading_metadata.chunk_size|display }}</td></tr>
-        </tbody>
-      </table>
-      {% if data.loading_metadata.sampling_applied is sameas true %}
-        <p class="muted">Profiling and exploratory analysis describe the loaded sample, not necessarily the full source dataset. Rare categories or target classes may be absent from a sample.</p>
-      {% elif data.loading_metadata.sampling_applied is sameas false %}
-        <p class="muted">The loading metadata indicates that no sampling was applied.</p>
-      {% endif %}
-    {% endif %}
-  </section>
-
-  {% if readiness %}
-  <section class="section-block">
-    <h2>Data Readiness Assessment</h2>
-    <table>
-      <thead><tr><th>Check</th><th>Recorded status</th></tr></thead>
-      <tbody>
-        {% for key, value in readiness.items() %}
-          <tr><td>{{ key }}</td><td>
-            {% if value is sameas true %}<span class="status status-yes">Yes</span>
-            {% elif value is sameas false %}<span class="status status-no">No</span>
-            {% else %}{{ value|display }}{% endif %}
-          </td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </section>
-  {% endif %}
-
-  {% if important_findings %}
-  <section class="section-block">
-    <h2>Data Quality Findings</h2>
-    <ul class="recommendation-list">
-      {% for finding in important_findings %}<li>{{ finding }}</li>{% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-
-  {% if eda_figures %}
-  <section class="section-block eda-section">
-    <h2>Exploratory Data Analysis</h2>
-    <p class="section-intro">The following visualizations were supplied by the analysis pipeline.</p>
-    {% for figure in eda_figures %}
-      {{ report_figure(figure.name, figure.label) }}
-    {% endfor %}
-  </section>
-  {% endif %}
-
-  {% if correlation_figure_names %}
-    {% for correlation_name in correlation_figure_names %}
-    <section class="section-block correlation-section">
-      <h2>Feature Correlation Matrix{% if correlation_figure_names|length > 1 %} - Part {{ loop.index }} of {{ correlation_figure_names|length }}{% endif %}</h2>
-      <p class="section-intro">{% if correlation_figure_names|length > 1 %}The full matrix is divided into labeled vector tiles so feature names and values remain readable. Each tile shows a row-feature block against a column-feature block.{% else %}This matrix is presented on its own page to preserve label size and visual clarity.{% endif %}</p>
-      {{ report_figure(correlation_name, 'Feature correlation matrix') }}
-    </section>
-    {% endfor %}
-  {% endif %}
-
-  {% if target_profile %}
-  <section class="section-block">
-    <h2>Target Variable Analysis</h2>
-    {% if target_profile.task_type == 'classification' %}
-      <table>
-        <thead><tr><th>Target characteristic</th><th>Value</th></tr></thead>
-        <tbody>
-          <tr><td>Number of classes</td><td>{{ target_profile.class_count|display }}</td></tr>
-          <tr><td>Majority class share</td><td>{{ target_profile.majority_class_percentage|percentage }}{% if target_profile.majority_class_percentage is not none %}%{% endif %}</td></tr>
-          <tr><td>Minority class share</td><td>{{ target_profile.minority_class_percentage|percentage }}{% if target_profile.minority_class_percentage is not none %}%{% endif %}</td></tr>
-          <tr><td>Class imbalance detected</td><td>{{ target_profile.is_imbalanced|display }}</td></tr>
-        </tbody>
-      </table>
-      {% if target_profile.class_distribution %}
-        <h3>Class Distribution</h3>
-        <table>
-          <thead><tr><th>Class</th><th>Rows</th><th>Share</th></tr></thead>
-          <tbody>{% for item in target_profile.class_distribution %}<tr><td>{{ item.label|display }}</td><td>{{ item.count|display }}</td><td>{{ item.percentage|percentage }}{% if item.percentage is not none %}%{% endif %}</td></tr>{% endfor %}</tbody>
-        </table>
-      {% endif %}
-    {% elif target_profile.task_type == 'regression' %}
-      <table>
-        <thead><tr><th>Target characteristic</th><th>Value</th></tr></thead>
-        <tbody>
-          <tr><td>Missing target values</td><td>{{ target_profile.missing_count|display }}</td></tr>
-          <tr><td>Potential outliers (1.5 × IQR rule)</td><td>{{ target_profile.outlier_count|display }}</td></tr>
-          {% if target_profile.distribution_statistics %}
-            <tr><td>Minimum</td><td>{{ target_profile.distribution_statistics.minimum|number }}</td></tr>
-            <tr><td>Maximum</td><td>{{ target_profile.distribution_statistics.maximum|number }}</td></tr>
-            <tr><td>Mean</td><td>{{ target_profile.distribution_statistics.mean|number }}</td></tr>
-            <tr><td>Median</td><td>{{ target_profile.distribution_statistics.median|number }}</td></tr>
-            <tr><td>Standard deviation</td><td>{{ target_profile.distribution_statistics.standard_deviation|number }}</td></tr>
-          {% endif %}
-        </tbody>
-      </table>
-    {% endif %}
-  </section>
-  {% endif %}
-
-  <section class="section-block">
-    <h2>Applied Data Operations</h2>
-    {% if operations %}
-      <table>
-        <thead><tr><th style="width: 30%">Operation</th><th>Recorded details</th></tr></thead>
-        <tbody>
-          {% for operation in operations %}
-            <tr><td>{{ operation.type }}</td><td>
-              {% if operation.details %}
-                {% for key, value in operation.details.items() %}
-                  <strong>{{ key }}:</strong> {{ value|display }}{% if not loop.last %}<br>{% endif %}
-                {% endfor %}
-              {% else %}No additional details were supplied.{% endif %}
-            </td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    {% else %}
-      <p class="empty-state">No data operations were recorded for this run.</p>
-    {% endif %}
-  </section>
-
-  <section class="section-block">
-    <h2>Cross-validation Model Comparison</h2>
-    {% if training.results and training.metric_names %}
-      <p class="section-intro">The comparison scores below are the values recorded for the training-partition cross-validation process.</p>
-      <table>
-        <thead><tr><th>Model</th>{% for metric in training.metric_names %}<th>{{ metric }}</th>{% endfor %}</tr></thead>
-        <tbody>
-          {% for result in training.results %}
-            <tr><td>{{ result.model }}</td>{% for metric in training.metric_names %}<td>{{ result[metric]|number }}</td>{% endfor %}</tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    {% elif training.results %}
-      <p class="empty-state">Model results were supplied, but metric names were not available. The comparison table cannot be constructed reliably.</p>
-    {% else %}
-      <p class="empty-state">No cross-validation comparison results were supplied for this run.</p>
-    {% endif %}
-    {% if 'model_comparison' in figures %}
-      {{ report_figure('model_comparison', 'Cross-validation model comparison') }}
-    {% endif %}
-
-    <div class="callout">
-      <div class="callout-title">Selected model: {{ training.best_model_name|display }}</div>
-      <p>Selection metric: {{ training.selection_metric|display }} · Mean CV score: {{ training.cv_selection_score|number }}</p>
-    </div>
-  </section>
-
-  <section class="section-block">
-    <h2>Independent Holdout Evaluation</h2>
-    {% if training.evaluation.available is sameas true %}
-      <table>
-        <thead><tr><th>Evaluation detail</th><th>Recorded value</th></tr></thead>
-        <tbody>
-          <tr><td>Method</td><td>{{ training.evaluation.method|display }}</td></tr>
-          <tr><td>Holdout rows</td><td>{{ training.evaluation.test_rows|display }}</td></tr>
-          <tr><td>Configured test fraction</td><td>{{ training.evaluation.test_size|fraction_percent }}</td></tr>
-          <tr><td>Random state</td><td>{{ training.evaluation.random_state|display }}</td></tr>
-        </tbody>
-      </table>
-      {% if training.evaluation.metrics %}
-        <table>
-          <thead><tr><th>Holdout metric</th><th>Score</th></tr></thead>
-          <tbody>{% for metric, value in training.evaluation.metrics.items() %}<tr><td>{{ metric }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody>
-        </table>
-      {% else %}
-        <p class="empty-state">The evaluation is marked available, but no holdout metric values were supplied.</p>
-      {% endif %}
-      <p class="muted">Holdout metrics are an estimate for this run. They do not guarantee performance on future or unseen production data.</p>
-    {% elif training.evaluation.available is sameas false %}
-      <p class="empty-state">Independent holdout evaluation was not available. {{ training.evaluation.reason|display }}</p>
-    {% else %}
-      <p class="empty-state">The run metadata does not state whether an independent holdout evaluation was completed.</p>
-    {% endif %}
-
-    {% if 'confusion_matrix' in figures %}
-      {{ report_figure('confusion_matrix', 'Confusion matrix') }}
-    {% endif %}
-    {% if 'predicted_vs_actual' in figures %}
-      {{ report_figure('predicted_vs_actual', 'Predicted versus actual values') }}
-    {% endif %}
-    {% if 'residuals' in figures %}
-      {{ report_figure('residuals', 'Residual distribution') }}
-    {% endif %}
-  </section>
-
-  {% if 'feature_importance' in figures %}
-  <section class="section-block">
-    <h2>Model Explainability</h2>
-    {{ report_figure('feature_importance', 'Feature importance') }}
-    <p class="muted">Feature importance describes how the fitted model uses the available features. It does not establish that a feature causes the target outcome. Interpret the chart according to the importance method used by the analysis pipeline.</p>
-  </section>
-  {% endif %}
-
-  {% if training.memory_summary.available or training.failures %}
-  <section class="section-block">
-    <h2>Execution and Resource Notes</h2>
-    {% if training.memory_summary.available %}
-      <table>
-        <thead><tr><th>Resource detail</th><th>Recorded value</th></tr></thead>
-        <tbody>
-          <tr><td>Source dataset memory</td><td>{{ training.memory_summary.source_dataset.megabytes|display }} MiB</td></tr>
-          <tr><td>Source dataset shape</td><td>{{ training.memory_summary.source_dataset.rows|display }} rows × {{ training.memory_summary.source_dataset.columns|display }} columns</td></tr>
-          <tr><td>Encoded matrix format</td><td>{{ training.memory_summary.encoded_matrix_format|display }}</td></tr>
-          <tr><td>Dense conversion limit</td><td>{{ training.memory_summary.dense_conversion_limit_mb|display }} MiB</td></tr>
-          <tr><td>Prediction batch size</td><td>{{ training.memory_summary.prediction_batch_size|display }}</td></tr>
-          <tr><td>Dense-only estimator</td><td>{{ training.memory_summary.dense_only_estimator|display }}</td></tr>
-          <tr><td>Dataset memory warning</td><td>{{ training.memory_summary.dataset_warning|display }}</td></tr>
-          <tr><td>Warning threshold</td><td>{{ training.memory_summary.dataset_warning_threshold_mb|display }} MiB</td></tr>
-          <tr><td>Feature-frame warning</td><td>{{ training.memory_summary.feature_frame_warning|display }}</td></tr>
-        </tbody>
-      </table>
-      <p class="muted">These values describe the processing metadata recorded for this run. They are not a live measurement of current machine resources.</p>
-    {% endif %}
-    {% if training.failures %}
-      <h3>Candidate Model Failures</h3>
-      <p class="muted">The following candidate-model failures were recorded. A failed candidate is not included as a successful evaluation result.</p>
-      <table>
-        <thead><tr><th>Model</th><th>Recorded error</th></tr></thead>
-        <tbody>{% for failure in training.failures %}<tr><td>{{ failure.model }}</td><td>{{ failure.error }}</td></tr>{% endfor %}</tbody>
-      </table>
-    {% endif %}
-  </section>
-  {% endif %}
-
-  <section class="section-block">
-    <h2>Recommendations and Limitations</h2>
-    {% if recommendations %}
-      <ul class="recommendation-list">{% for recommendation in recommendations %}<li>{{ recommendation }}</li>{% endfor %}</ul>
-    {% else %}
-      <p class="empty-state">No additional recommendations could be derived from the metadata supplied for this run.</p>
-    {% endif %}
-    <div class="method-note">
-      <strong>Interpretation note:</strong> This report is generated from recorded pipeline outputs. A missing value in the report means that the corresponding metadata was not supplied; it must not be interpreted as zero, false, or proof that an operation was or was not performed. Model metrics describe this experiment and should be validated against the intended deployment context.
-    </div>
-  </section>
-</body>
-</html>
-"""
 
 
 def generate_report(
@@ -813,16 +1116,17 @@ def generate_report(
         str(task_type or "").strip().lower(),
     )
 
-    environment = Environment(
-        autoescape=select_autoescape(["html", "xml"], default_for_string=True),
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    environment.filters["number"] = _format_number
-    environment.filters["display"] = _display_value
-    environment.filters["percentage"] = _format_percentage
-    environment.filters["fraction_percent"] = _format_fraction_percent
+    environment = _make_environment()
 
+    outline_items = _build_outline(
+        readiness=readiness,
+        important_findings=important_findings,
+        eda_figures=eda_figures,
+        correlation_figure_names=correlation_figure_names,
+        target_profile=target_profile,
+        figures=figures,
+        training=normalized_training,
+    )
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     safe_reference = _safe_report_reference(task_id)
     html = environment.from_string(HTML_TEMPLATE).render(
@@ -846,6 +1150,9 @@ def generate_report(
         correlation_figure_names=correlation_figure_names,
         figure_labels=FIGURE_LABELS,
         recommendations=recommendations,
+        outline_items=outline_items,
+        outline={item["key"]: item for item in outline_items},
+        missing_share=_missing_share(normalized_data),
     )
 
     report_dir = Path(settings.REPORT_DIR)
@@ -856,7 +1163,7 @@ def generate_report(
     temporary_path = report_dir / f".{safe_reference}.{uuid.uuid4().hex}.tmp.pdf"
 
     try:
-        _render_pdf_in_worker(html, temporary_path)
+        _render_pdf_in_worker(html, temporary_path, report_label="Automated analysis report", reference=safe_reference)
 
         if not temporary_path.is_file() or temporary_path.stat().st_size < 5:
             raise RuntimeError("PDF generation completed without producing a valid output file.")
@@ -984,15 +1291,7 @@ def generate_clustering_report(
         "dimensions": _optional_non_negative_int(centers.get("dimensions")) or 0,
     }
 
-    environment = Environment(
-        autoescape=select_autoescape(["html", "xml"], default_for_string=True),
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    environment.filters["number"] = _format_number
-    environment.filters["display"] = _display_value
-    environment.filters["percentage"] = _format_percentage
-    environment.filters["fraction_percent"] = _format_fraction_percent
+    environment = _make_environment()
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     safe_reference = _safe_report_reference(task_id)
     html = environment.from_string(CLUSTERING_REPORT_TEMPLATE).render(
@@ -1014,85 +1313,6 @@ def generate_clustering_report(
     return _write_targetless_report(safe_reference, "clustering", html)
 
 
-ANOMALY_REPORT_TEMPLATE = r"""
-<!DOCTYPE html>
-<html lang="en" dir="ltr">
-<head>
-  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Melyron | Anomaly Detection Report</title>
-  <style>
-    :root { --ink:#172033; --muted:#64748b; --line:#e2e8f0; --soft:#f5f8fc; --primary:#2563eb; --dark:#173b73; --accent:#0f766e; --warning:#b45309; }
-    @page { size:A4; margin:18mm 16mm; } * { box-sizing:border-box; }
-    body { font-family:Inter,"Segoe UI",Arial,sans-serif; color:var(--ink); font-size:9.5pt; line-height:1.55; }
-    h1 { color:var(--dark); font-size:27pt; margin:24mm 0 4mm; } h2 { color:var(--dark); font-size:15pt; margin:20px 0 8px; padding-bottom:6px; border-bottom:1px solid var(--line); page-break-after:avoid; }
-    p { margin:5px 0 10px; } .brand { color:var(--dark); font-size:12pt; font-weight:850; letter-spacing:2px; }
-    .kicker { color:var(--accent); font-size:8pt; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; }
-    .muted { color:var(--muted); } .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin:14px 0; }
-    .card { background:var(--soft); border:1px solid var(--line); border-radius:7px; padding:11px 13px; page-break-inside:avoid; }
-    .label { display:block; color:var(--muted); font-size:7.5pt; text-transform:uppercase; letter-spacing:.4px; }
-    .value { display:block; color:var(--dark); font-size:13pt; font-weight:750; overflow-wrap:anywhere; }
-    .callout { border-left:4px solid var(--primary); background:#eff6ff; padding:10px 13px; margin:13px 0; }
-    .warning { border-left-color:var(--warning); background:#fffbeb; }
-    table { width:100%; border-collapse:collapse; margin:9px 0 15px; font-size:8.5pt; }
-    th { text-align:left; color:white; background:var(--dark); padding:7px 8px; }
-    td { border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; overflow-wrap:anywhere; }
-    tr:nth-child(even) { background:#f8fafc; } code { overflow-wrap:anywhere; } ul { padding-left:20px; } li { margin:4px 0; }
-    .footer { margin-top:26px; border-top:1px solid var(--line); padding-top:9px; color:var(--muted); font-size:8pt; }
-  </style>
-</head>
-<body>
-  <div class="brand">MELYRON</div>
-  <p class="kicker">Targetless anomaly detection report · {{ timestamp }}</p>
-  <h1>Anomaly detection results</h1>
-  <p class="muted">Dataset: <strong>{{ dataset_name }}</strong> · run <code>{{ report_reference }}</code></p>
-  <div class="grid">
-    <div class="card"><span class="label">Estimator</span><span class="value">{{ estimator.display_name }}</span><code>{{ estimator.estimator_id }}</code></div>
-    <div class="card"><span class="label">Rows analyzed</span><span class="value">{{ data.processed_rows|number }}</span><span class="muted">{{ data.source_row_scope|replace('_',' ')|title }} scope</span></div>
-    <div class="card"><span class="label">Anomalous observations</span><span class="value">{{ anomaly.anomaly_count|number }} · {{ anomaly.anomaly_percentage|number }}%</span><span class="muted">{{ anomaly.inlier_count|number }} inliers</span></div>
-    <div class="card"><span class="label">Execution duration</span><span class="value">{{ duration_seconds|number }} s</span><span class="muted">{{ preprocessing.output_feature_count|number }} transformed features</span></div>
-  </div>
-  <div class="callout"><strong>Score interpretation.</strong> Higher normalized anomaly scores mean more anomalous. Scores are not probabilities and are not directly comparable across estimator families or score methods. Model labels and the estimator decision threshold remain authoritative for their own fitted operation.</div>
-
-  <h2>Dataset and feature scope</h2>
-  <p>{{ data.input_rows|number }} rows were loaded from {{ data.input_columns|number }} input columns; {{ data.processed_rows|number }} rows were processed. Selected features preserve their configured order: {% if data.selected_features %}<code>{{ data.selected_features|join(', ') }}</code>{% else %}unavailable{% endif %}.</p>
-  <p>Source-row scope: <strong>{{ data.source_row_scope|replace('_',' ')|title }}</strong>.{% if data.source_row_scope == 'loaded_sample' %} The fitted outputs cover the loaded sample only; omitted source rows were not scored.{% endif %} The optional evaluation label, when supplied, was excluded from feature preparation and fitting.</p>
-
-  <h2>Estimator configuration</h2>
-  <p><strong>{{ estimator.display_name }}</strong> · stable ID <code>{{ estimator.estimator_id }}</code>{% if anomaly.novelty is not none %} · LOF novelty={{ anomaly.novelty }}{% endif %}</p>
-  <table><thead><tr><th>Parameter</th><th>Effective value</th></tr></thead><tbody>
-    {% for key, value in estimator.parameters.items() %}<tr><td>{{ key }}</td><td>{{ value|display }}</td></tr>{% endfor %}
-  </tbody></table>
-  <p>New-row operations declared by the saved manifest: {% if new_row_operations %}<code>{{ new_row_operations|join(', ') }}</code>{% else %}none{% endif %}.</p>
-
-  <h2>Labels, scores, and threshold</h2>
-  {% if anomaly.fitted_row_outputs_available %}
-  <p>Model labels: {{ anomaly.inlier_count|number }} inliers (+1), {{ anomaly.anomaly_count|number }} anomalies (-1), or {{ anomaly.anomaly_percentage|number }}% anomalous.</p>
-  <p>Raw score method: <code>{{ anomaly.raw_score_method|display }}</code> · raw direction: <code>{{ anomaly.raw_score_direction|display }}</code> · normalized direction: higher means more anomalous.</p>
-  {% if anomaly.raw_score_summary %}<table><thead><tr><th>Raw score summary</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.raw_score_summary.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
-  {% if anomaly.score_quantiles %}<table><thead><tr><th>Normalized anomaly-score quantile</th><th>Value</th></tr></thead><tbody>{% for key, value in anomaly.score_quantiles.items() %}<tr><td>{{ key }}</td><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>{% endif %}
-  {% else %}<div class="callout warning"><strong>Fitted-row scores are unavailable.</strong> LOF novelty mode fits a reference model without scoring its training rows. Use supported new-row operations for unseen records.</div>{% endif %}
-  <table><thead><tr><th>Threshold detail</th><th>Value</th></tr></thead><tbody>
-    {% for key, value in threshold.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
-    {% if not threshold %}<tr><td colspan="2">The fitted estimator did not provide a supported threshold for this score method.</td></tr>{% endif %}
-  </tbody></table>
-  {% if diagnostics %}<h2>Algorithm diagnostics</h2><table><thead><tr><th>Diagnostic</th><th>Value</th></tr></thead><tbody>{% for key, value in diagnostics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>{% endif %}
-
-  {% if evaluation %}<h2>Optional external evaluation · in-sample</h2>
-  <div class="callout warning"><strong>This is in-sample evaluation.</strong> The supplied anomaly-label mapping was applied after fitting and scoring. These values are not independent test-set performance.</div>
-  <p>Label column: <code>{{ evaluation.target_column }}</code> · configured value meaning anomaly: <code>{{ evaluation.anomaly_label_value|display }}</code> · evaluated rows: {{ evaluation.evaluated_rows|number }} · excluded missing labels: {{ evaluation.excluded_rows|number }}.</p>
-  {% if evaluation.metrics %}<table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{% for key, value in evaluation.metrics.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>{% else %}<p>No external evaluation metrics were available.</p>{% endif %}
-  {% if evaluation.warnings %}<ul>{% for warning in evaluation.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}{% endif %}
-
-  <h2>Preprocessing and resources</h2>
-  <p>Melyron feature-only preprocessing transformed {{ data.selected_feature_count|number }} selected input features to {{ preprocessing.output_feature_count|number }} output features using {{ preprocessing.representation }} representation.</p>
-  <table><thead><tr><th>Setting or resource</th><th>Recorded value</th></tr></thead><tbody>
-    {% for key, value in preprocessing.configuration.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
-    {% for key, value in resources.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|number }}</td></tr>{% endfor %}
-  </tbody></table>
-  {% if warnings or limitations %}<h2>Warnings and limitations</h2><ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}{% for item in limitations %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
-  <div class="footer">Generated by Melyron from recorded run metadata. Row-level labels and scores remain in the owner-scoped result artifact.</div>
-</body></html>
-"""
 
 
 def generate_anomaly_report(task_id: str, payload: dict[str, Any]) -> tuple[Path | None, Path]:
@@ -1189,9 +1409,7 @@ def generate_anomaly_report(task_id: str, payload: dict[str, Any]) -> tuple[Path
         "estimator_id": str(raw_estimator.get("estimator_id") or "unknown")[:160],
         "parameters": parameters,
     }
-    environment = Environment(autoescape=select_autoescape(["html", "xml"], default_for_string=True), trim_blocks=True, lstrip_blocks=True)
-    environment.filters["number"] = _format_number
-    environment.filters["display"] = _display_value
+    environment = _make_environment()
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     safe_reference = _safe_report_reference(task_id)
     html = environment.from_string(ANOMALY_REPORT_TEMPLATE).render(
@@ -1214,102 +1432,11 @@ def generate_anomaly_report(task_id: str, payload: dict[str, Any]) -> tuple[Path
     return _write_targetless_report(safe_reference, "anomaly", html)
 
 
-DIMENSIONALITY_REDUCTION_REPORT_TEMPLATE = r"""
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8">
-<title>Melyron | Dimensionality Reduction Report</title>
-<style>
-@page { size:A4; margin:18mm 16mm; }
-body { font: 10pt/1.5 "Segoe UI",Arial,sans-serif; color:#172033; }
-h1,h2 { color:#173b73; } h1 { font-size:25pt; } h2 { font-size:15pt; border-bottom:1px solid #dbe3ef; }
-table { border-collapse:collapse; width:100%; margin:8px 0; } th,td { text-align:left; padding:6px; border-bottom:1px solid #dbe3ef; overflow-wrap:anywhere; }
-th { background:#eaf1fb; } .note { background:#f3f7fc; padding:10px; } figure { margin:12px 0; break-inside:avoid; }
-svg { max-width:100%; } code { overflow-wrap:anywhere; }
-</style></head><body>
-<strong>MELYRON</strong><p>Dimensionality reduction report · {{ timestamp }}</p>
-<h1>Dimensionality reduction results</h1>
-<p>Dataset {{ dataset_name }} · run <code>{{ run_id }}</code> · {{ status }}</p>
-<h2>Execution overview</h2>
-<table><tbody>
-<tr><th>Estimator</th><td>{{ estimator.display_name }} · {{ estimator.estimator_id }}</td></tr>
-<tr><th>Fitted rows</th><td>{{ overview.fitted_rows|number }}</td></tr>
-<tr><th>Raw selected features</th><td>{{ overview.raw_features|number }}</td></tr>
-<tr><th>Prepared features</th><td>{{ overview.prepared_features|number }}</td></tr>
-<tr><th>Output components</th><td>{{ overview.components|number }}</td></tr>
-<tr><th>Input / output shapes</th><td>{{ overview.input_shape|display }} / {{ overview.output_shape|display }}</td></tr>
-<tr><th>Duration</th><td>{{ duration|number }} s</td></tr>
-</tbody></table>
-<h2>Estimator configuration</h2>
-<table><tbody>{% for key, value in estimator.parameters.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
-<h2>Preprocessing and input</h2>
-<p>Selected input order: <code>{{ input_features|join(', ') }}</code>{% if input_truncated %} (truncated){% endif %}.</p>
-{% if input_schema %}<table><thead><tr><th>Input feature</th><th>Type</th></tr></thead><tbody>
-{% for name, dtype in input_schema.items() %}<tr><td>{{ name }}</td><td>{{ dtype }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}
-<p>Prepared feature schema: <code>{{ prepared_features|join(', ') }}</code>{% if prepared_truncated %} (truncated){% endif %}.</p>
-<p>Source-row scope {{ overview.source_row_scope }}. Explicit non-negative scaling for NMF {{ nonnegative }}.</p>
-<table><tbody>{% for key, value in preprocessing.items() %}<tr><th>{{ key }}</th><td>{{ value|display }}</td></tr>{% endfor %}</tbody></table>
-<h2>Estimator diagnostics</h2>
-{% if diagnostic.centered is defined %}
-<p>{% if diagnostic.centered %}PCA centers the prepared input.{% else %}Truncated SVD does not center the input like PCA.{% endif %}
-Explained variance ratio total {{ diagnostic.ratio_total|display }}. The table and chart show up to 100 components.</p>
-{% if diagnostic.explained_variance_ratio %}
-<figure><svg viewBox="0 0 540 150" role="img" aria-label="Explained variance ratios">
-<path d="M 35 10 V 125 H 530" fill="none" stroke="#64748b"/>
-{% for ratio in diagnostic.explained_variance_ratio %}<rect x="{{ 36 + loop.index0 * (490 / diagnostic.explained_variance_ratio|length) }}" y="{{ 125 - 110 * ratio }}" width="{{ 0.8 * 490 / diagnostic.explained_variance_ratio|length }}" height="{{ 110 * ratio }}" fill="#2563eb"/>{% endfor %}
-</svg><figcaption>Explained variance ratio by component</figcaption></figure>
-<table><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>
-{% for ratio in diagnostic.explained_variance_ratio %}<tr><td>{{ loop.index }}</td><td>{{ ratio|number }}</td><td>{{ diagnostic.cumulative_explained_variance[loop.index0]|number }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}
-{% elif diagnostic.kernel_eigenvalues is defined %}
-<p>Kernel eigenvalues describe the centered kernel representation. Standard PCA explained variance is unavailable.</p>
-<table><tbody>{% for value in diagnostic.kernel_eigenvalues %}<tr><th>Eigenvalue {{ loop.index }}</th><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>
-{% elif diagnostic.reconstruction_error is defined %}
-<p>NMF reconstruction error {{ diagnostic.reconstruction_error|display }}. NMF requires non-negative input. Its factors do not have PCA explained variance.</p>
-{% elif diagnostic.converged is defined %}
-<p>FastICA convergence {{ diagnostic.converged|display }} · iterations {{ diagnostic.n_iter|display }}.
-Component matrix shape {{ diagnostic.components_shape|display }} · mixing matrix shape {{ diagnostic.mixing_shape|display }}.
-ICA component signs and order can change between fits.</p>
-{% else %}<p>No estimator diagnostics were recorded.</p>{% endif %}
-{% if component_preview %}
-<h2>{{ component_preview.label }}</h2>
-<p>Showing up to five components and ten prepared features of a {{ component_preview.shape|display }} matrix.</p>
-<table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th>{{ name }}</th>{% endfor %}</tr></thead><tbody>
-{% for row in component_preview["values"] %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td>{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
-</tbody></table>
-{% if component_preview.mixing_values %}
-<p>ICA mixing coefficients map component values to prepared features.</p>
-<table><thead><tr><th>Component</th>{% for name in component_preview.feature_names %}<th>{{ name }}</th>{% endfor %}</tr></thead><tbody>
-{% for row in component_preview.mixing_values %}<tr><th>{{ loop.index }}</th>{% for value in row %}<td>{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
-</tbody></table>
-{% endif %}
-{% endif %}
-{% if plot %}
-<h2>Fitted component projection</h2>
-<figure><svg viewBox="0 0 550 270" role="img" aria-label="Bounded fitted component sample">
-<path d="M 48 18 V 228 H 528" fill="none" stroke="#64748b"/>
-{% for point in plot.points %}<circle cx="{{ point[0] }}" cy="{{ point[1] }}" r="2.5" fill="#2563eb" opacity=".65"/>{% endfor %}
-<text x="288" y="254" text-anchor="middle">{{ plot.x_label }}</text>
-<text x="13" y="123" text-anchor="middle" transform="rotate(-90 13 123)">{{ plot.y_label or 'Distribution' }}</text>
-</svg><figcaption>{{ plot.sample_count }} of {{ plot.row_count }} fitted rows, evenly spaced in fitted order.</figcaption></figure>
-{% endif %}
-<h2>Resources and warnings</h2>
-<table><tbody>{% for key, value in resources.items() %}<tr><th>{{ key }}</th><td>{{ value|number }}</td></tr>{% endfor %}</tbody></table>
-{% if warnings %}<ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
-<h2>Interpretation and limitations</h2>
-<p>Components are transformed representations of prepared features. Reducing dimensions can lose information.
-Inverse transformation, when supported, reconstructs prepared-feature-space values and need not recover raw dataset values.
-Kernel PCA eigenvalues, NMF factors and ICA components have different meanings from PCA explained variance.
-ICA component signs and order do not establish stable feature rankings.</p>
-</body></html>
-"""
 
 
 def generate_dimensionality_reduction_report(task_id: str, payload: dict[str, Any]) -> tuple[Path | None, Path]:
     """Render a DR report through the shared HTML and PDF report service."""
-    environment = Environment(autoescape=select_autoescape(["html", "xml"], default_for_string=True), trim_blocks=True, lstrip_blocks=True)
-    environment.filters["number"] = _format_number
-    environment.filters["display"] = _display_value
+    environment = _make_environment()
     reference = _safe_report_reference(task_id)
     overview = {key: None for key in (
         "fitted_rows", "raw_features", "prepared_features", "components",
@@ -1349,61 +1476,106 @@ def _write_targetless_report(reference: str, kind: str, html: str) -> tuple[Path
         temporary_html.unlink(missing_ok=True)
     rendered_pdf = None
     try:
-        _render_pdf_in_worker(html, temporary_pdf)
+        _render_pdf_in_worker(
+            html,
+            temporary_pdf,
+            report_label=_TARGETLESS_REPORT_LABELS.get(kind, "Analysis report"),
+            reference=reference,
+        )
         if not temporary_pdf.is_file() or temporary_pdf.stat().st_size < 5:
-            raise RuntimeError("PDF renderer produced no valid output.")
+            raise PdfRenderError("PDF renderer produced no valid output.")
         with temporary_pdf.open("rb") as pdf_file:
             if pdf_file.read(5) != b"%PDF-":
-                raise RuntimeError("PDF renderer produced an invalid PDF signature.")
+                raise PdfRenderError("PDF renderer produced an invalid PDF signature.")
         os.replace(temporary_pdf, pdf_path)
         rendered_pdf = pdf_path
-    except Exception:
+    except PdfRenderError:
         logger.warning("PDF rendering failed for %s report %s; HTML remains available", kind, reference, exc_info=True)
-        temporary_pdf.unlink(missing_ok=True)
-        if pdf_path.is_file():
-            rendered_pdf = pdf_path
+        try:
+            temporary_pdf.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove an incomplete temporary report: %s", temporary_pdf)
     return rendered_pdf, html_path
 
 
-async def _render_pdf_async(html: str, output_path: Path) -> None:
-    from playwright.async_api import async_playwright
+_TARGETLESS_REPORT_LABELS = {
+    "clustering": "Clustering report",
+    "anomaly": "Anomaly detection report",
+    "dimensionality_reduction": "Dimensionality reduction report",
+}
 
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        try:
-            page = await browser.new_page()
+
+def _pdf_header_footer(report_label: str, reference: str) -> tuple[str, str]:
+    """Header and footer templates for Chromium's PDF printer.
+
+    These run in an isolated context: inline styles only, system fonts, and the
+    logo as a data URI. Text is escaped because the reference comes from a task id.
+    """
+    logo = base64.b64encode(_LOGO_MARK_SVG.encode("utf-8")).decode("ascii")
+    label = _escape_html(str(report_label or "").upper())
+    ref = _escape_html(str(reference or ""))
+    base = (
+        "width:100%;padding:0 16mm;display:flex;align-items:center;gap:6px;"
+        "font-family:Arial,sans-serif;font-size:7.5px;color:#5E5A4E;"
+    )
+    header = (
+        f'<div style="{base}">'
+        f'<img src="data:image/svg+xml;base64,{logo}" style="width:11px;height:11px;">'
+        '<span style="font-weight:700;letter-spacing:1.6px;color:#14130F;">MELYRON</span>'
+        f'<span style="letter-spacing:1px;">· {label}</span>'
+        f'<span style="margin-left:auto;font-family:\'Courier New\',monospace;">{ref}</span></div>'
+    )
+    footer = (
+        f'<div style="{base}justify-content:space-between;">'
+        '<span>Generated by Melyron AutoML</span>'
+        '<span style="font-weight:700;color:#14130F;">Page <span class="pageNumber"></span>'
+        ' / <span class="totalPages"></span></span></div>'
+    )
+    return header, footer
+
+
+async def _render_pdf_async(
+    html: str,
+    output_path: Path,
+    report_label: str = "Automated analysis report",
+    reference: str = "",
+) -> None:
+    from playwright.async_api import Error as PlaywrightError, async_playwright
+
+    header_template, footer_template = _pdf_header_footer(report_label, reference)
+    try:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
             try:
-                await page.set_content(html, wait_until="load")
-                await page.evaluate("document.fonts.ready")
-                await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
-                await page.pdf(
-                    path=str(output_path),
-                    format="A4",
-                    print_background=True,
-                    prefer_css_page_size=True,
-                    display_header_footer=True,
-                    margin={"top": "21mm", "bottom": "19mm", "left": "16mm", "right": "16mm"},
-                    header_template=(
-                        '<div style="width:100%;padding:0 16mm;font-size:8px;'
-                        'color:#64748b;font-family:Arial,sans-serif;">'
-                        'MELYRON · AUTOMATED ANALYSIS REPORT</div>'
-                    ),
-                    footer_template=(
-                        '<div style="width:100%;padding:0 16mm;font-size:8px;'
-                        'color:#64748b;font-family:Arial,sans-serif;display:flex;'
-                        'justify-content:space-between;">'
-                        '<span>Generated by Melyron AutoML</span>'
-                        '<span>Page <span class="pageNumber"></span> of '
-                        '<span class="totalPages"></span></span></div>'
-                    ),
-                )
+                page = await browser.new_page()
+                try:
+                    await page.set_content(html, wait_until="load")
+                    await page.evaluate("document.fonts.ready")
+                    await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
+                    await page.pdf(
+                        path=str(output_path),
+                        format="A4",
+                        print_background=True,
+                        prefer_css_page_size=True,
+                        display_header_footer=True,
+                        margin={"top": "21mm", "bottom": "19mm", "left": "16mm", "right": "16mm"},
+                        header_template=header_template,
+                        footer_template=footer_template,
+                    )
+                finally:
+                    await page.close()
             finally:
-                await page.close()
-        finally:
-            await browser.close()
+                await browser.close()
+    except PlaywrightError as exc:
+        raise PdfRenderError(f"PDF rendering failed: {exc}") from exc
 
 
-def _render_pdf_in_worker(html: str, output_path: Path) -> None:
+def _render_pdf_in_worker(
+    html: str,
+    output_path: Path,
+    report_label: str = "Automated analysis report",
+    reference: str = "",
+) -> None:
     def run_with_subprocess_loop() -> None:
         loop = (
             asyncio.ProactorEventLoop()
@@ -1411,7 +1583,7 @@ def _render_pdf_in_worker(html: str, output_path: Path) -> None:
             else asyncio.new_event_loop()
         )
         try:
-            loop.run_until_complete(_render_pdf_async(html, output_path))
+            loop.run_until_complete(_render_pdf_async(html, output_path, report_label, reference))
         finally:
             try:
                 loop.run_until_complete(loop.shutdown_asyncgens())
@@ -1420,6 +1592,85 @@ def _render_pdf_in_worker(html: str, output_path: Path) -> None:
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="report-playwright") as worker:
         worker.submit(run_with_subprocess_loop).result()
+
+
+def _make_environment() -> Environment:
+    """One Jinja environment for every report type."""
+    environment = Environment(
+        autoescape=select_autoescape(["html", "xml"], default_for_string=True),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    environment.filters.update(
+        number=_format_number,
+        display=_display_value,
+        percentage=_format_percentage,
+        fraction_percent=_format_fraction_percent,
+        humanize=_humanize,
+    )
+    environment.globals.update(
+        logo_svg=_LOGO_MARK_SVG,
+        cover_art_svg=_cover_art_svg(),
+        font_face_css=_font_face_css(),
+        design_version=REPORT_DESIGN_VERSION,
+    )
+    return environment
+
+
+def _build_outline(
+    *,
+    readiness: Any,
+    important_findings: Any,
+    eda_figures: Any,
+    correlation_figure_names: Any,
+    target_profile: Any,
+    figures: Any,
+    training: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Single source of truth for section numbers and the contents list.
+
+    The conditions mirror the ones in HTML_TEMPLATE; a section that is missing
+    from the outline is simply rendered with an automatic number.
+    """
+    memory = training.get("memory_summary")
+    memory = memory if isinstance(memory, dict) else {}
+    sections = [("summary", "Executive Summary"), ("dataset", "Dataset Overview")]
+    if readiness:
+        sections.append(("readiness", "Data Readiness Assessment"))
+    if important_findings:
+        sections.append(("quality", "Data Quality Findings"))
+    if eda_figures:
+        sections.append(("eda", "Exploratory Data Analysis"))
+    if correlation_figure_names:
+        sections.append(("correlation", "Feature Correlation Matrix"))
+    if target_profile:
+        sections.append(("target", "Target Variable Analysis"))
+    sections += [
+        ("operations", "Applied Data Operations"),
+        ("models", "Cross-validation Model Comparison"),
+        ("holdout", "Independent Holdout Evaluation"),
+    ]
+    if "feature_importance" in figures:
+        sections.append(("explain", "Model Explainability"))
+    if memory.get("available") or training.get("failures"):
+        sections.append(("resources", "Execution and Resource Notes"))
+    sections.append(("recommendations", "Recommendations and Limitations"))
+    return [
+        {"key": key, "title": title, "num": f"{index:02d}"}
+        for index, (key, title) in enumerate(sections, start=1)
+    ]
+
+
+def _missing_share(data: dict[str, Any]) -> str | None:
+    """Missing cells as a share of all cells, only when every input is known."""
+    values = (data.get("n_rows"), data.get("n_columns"), data.get("missing_total"))
+    if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in values):
+        return None
+    rows, columns, missing = values
+    cells = rows * columns
+    if cells <= 0 or missing > cells:
+        return None
+    return f"{missing / cells * 100:.2f}% of all cells"
 
 
 def _normalize_data(data: Any) -> dict[str, Any]:

@@ -334,7 +334,7 @@ def test_production_clusterers_use_targetless_api_worker_and_artifact_lifecycle(
     storage = tmp_path / "storage"
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args: None)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: frame)
     task_module = _install_fake_lease(monkeypatch)
     monkeypatch.setattr(task_module, "SessionLocal", targetless_store.factory)
@@ -521,7 +521,7 @@ def test_worker_executes_feature_only_pipeline_and_persists_aligned_outputs(
     storage = tmp_path / "storage"
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args: None)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: _frame())
     monkeypatch.setattr(
         preprocessing,
@@ -629,7 +629,7 @@ def test_targetless_api_worker_and_artifact_retrieval_share_one_run(
     storage = tmp_path / "storage"
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args: None)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args, **_kwargs: None)
     duplicated_frame = _frame()
     duplicated_frame.loc[1, ["signal", "aux"]] = duplicated_frame.loc[0, ["signal", "aux"]]
     duplicated_frame["evaluation_label"] = "PRIVATE_ROW_SENTINEL"
@@ -1642,7 +1642,7 @@ def test_anomaly_models_use_targetless_worker_artifacts_and_scoring_contract(
     storage = tmp_path / "storage"
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args: None)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: frame)
     task_module = _install_fake_lease(monkeypatch)
     monkeypatch.setattr(task_module, "SessionLocal", targetless_store.factory)
@@ -2008,7 +2008,11 @@ def test_dimensionality_reduction_persists_v3_model_and_mmap_results(
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     from app.core import report_generator
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda _html, path: path.write_bytes(b"%PDF-test"))
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda _html, path, **_kwargs: path.write_bytes(b"%PDF-test"),
+    )
     monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: frame)
     with targetless_store.factory() as db:
         result = targetless_execution_service.execute_targetless_configuration(
@@ -2111,7 +2115,11 @@ def test_dimensionality_reduction_celery_run_registers_artifacts_and_typed_summa
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     from app.core import report_generator
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda _html, path: path.write_bytes(b"%PDF-test"))
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda _html, path, **_kwargs: path.write_bytes(b"%PDF-test"),
+    )
     monkeypatch.setattr(runs, "lock_active_user", lambda *_args: None)
     monkeypatch.setattr(runs, "load_dataset", lambda *_args: frame)
     monkeypatch.setattr(runs.run_targetless_task, "apply_async", lambda **_kwargs: None)
@@ -2175,7 +2183,11 @@ def test_dimensionality_reduction_deliverable_failure_keeps_result(targetless_st
     storage.mkdir()
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda _html, path: path.write_bytes(b"%PDF-test"))
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda _html, path, **_kwargs: path.write_bytes(b"%PDF-test"),
+    )
     def fail(*_args, **_kwargs):
         raise RuntimeError("simulated generation failure")
     if failed == "report":

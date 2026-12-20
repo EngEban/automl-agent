@@ -116,7 +116,11 @@ def test_approved_plan_and_run_artifact_surfaces(dr_store, monkeypatch, tmp_path
     storage.mkdir()
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
-    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", lambda _html, path: path.write_bytes(b"%PDF-test"))
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda _html, path, **_kwargs: path.write_bytes(b"%PDF-test"),
+    )
     monkeypatch.setattr(executor.core_execution_service, "load_dataset", lambda *_args: frame)
     monkeypatch.setattr(executor, "_check_run_cancellation", lambda *_args: None)
     monkeypatch.setattr(executor, "is_cancellation_requested", lambda *_args: False)

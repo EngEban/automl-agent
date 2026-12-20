@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import pandas as pd
+import pytest
 
 from app.core import report_generator
 from app.core.code_generator import generate_clustering_notebook
@@ -78,7 +79,9 @@ def test_clustering_report_contains_cluster_details_without_supervised_metrics(
 ):
     monkeypatch.setattr(report_generator.settings, "REPORT_DIR", tmp_path)
 
-    def render_pdf(html, output_path):
+    def render_pdf(html, output_path, *, report_label, reference):
+        assert report_label == "Clustering report"
+        assert reference == "run-report-test"
         assert "DBSCAN" in html
         output_path.write_bytes(b"%PDF-test")
 
@@ -89,6 +92,9 @@ def test_clustering_report_contains_cluster_details_without_supervised_metrics(
 
     html = html_path.read_text(encoding="utf-8")
     assert pdf_path.is_file()
+    assert "Melyron" in html
+    assert "--chart-1: #D8691A" in html
+    assert 'class="banner"' in html
     assert "clustering.dbscan" in html
     assert "Loaded Sample" in html
     assert "Noise rows" in html
@@ -108,7 +114,9 @@ def test_clustering_report_remains_available_as_html_when_pdf_rendering_fails(
     monkeypatch.setattr(
         report_generator,
         "_render_pdf_in_worker",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("browser unavailable")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            report_generator.PdfRenderError("browser unavailable")
+        ),
     )
 
     pdf_path, html_path = report_generator.generate_clustering_report(
@@ -120,11 +128,48 @@ def test_clustering_report_remains_available_as_html_when_pdf_rendering_fails(
     assert "Warnings and limitations" in html_path.read_text(encoding="utf-8")
 
 
+def test_clustering_report_does_not_hide_renderer_programming_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_generator.settings, "REPORT_DIR", tmp_path)
+
+    def invalid_renderer(_html, _output_path, **_kwargs):
+        raise TypeError("unexpected renderer programming error")
+
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", invalid_renderer)
+
+    with pytest.raises(TypeError, match="unexpected renderer programming error"):
+        report_generator.generate_clustering_report("run-renderer-error", _report_payload())
+
+    assert (tmp_path / "run-renderer-error.clustering.html").is_file()
+
+
+def test_clustering_html_fallback_does_not_return_a_stale_pdf(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_generator.settings, "REPORT_DIR", tmp_path)
+    old_pdf = tmp_path / "run-stale.clustering.pdf"
+    old_pdf.write_bytes(b"%PDF-old-report")
+    monkeypatch.setattr(
+        report_generator,
+        "_render_pdf_in_worker",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            report_generator.PdfRenderError("browser unavailable")
+        ),
+    )
+
+    pdf_path, html_path = report_generator.generate_clustering_report(
+        "run-stale", _report_payload()
+    )
+
+    assert pdf_path is None
+    assert html_path.is_file()
+    assert old_pdf.read_bytes() == b"%PDF-old-report"
+
+
 def test_supervised_report_contract_still_renders_with_existing_generator(tmp_path, monkeypatch):
     captured_html = []
     monkeypatch.setattr(report_generator.settings, "REPORT_DIR", tmp_path)
 
-    def render_pdf(html, output_path):
+    def render_pdf(html, output_path, *, report_label, reference):
+        assert report_label == "Automated analysis report"
+        assert reference == "supervised-report-regression"
         captured_html.append(html)
         output_path.write_bytes(b"%PDF-supervised")
 
@@ -147,6 +192,8 @@ def test_supervised_report_contract_still_renders_with_existing_generator(tmp_pa
 
     assert path.is_file()
     assert path.read_bytes().startswith(b"%PDF-")
+    assert "--chart-1: #D8691A" in captured_html[0]
+    assert 'class="cover"' in captured_html[0]
     assert "Classification" in captured_html[0]
     assert "Accuracy" in captured_html[0]
     assert "label" in captured_html[0]

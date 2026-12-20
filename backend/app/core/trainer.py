@@ -15,6 +15,7 @@ from typing import Any
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 import optuna
 import pandas as pd
@@ -46,6 +47,7 @@ from app.core.preprocessing import (
     normalize_preprocessing_config,
     validate_preprocessing_compatibility,
 )
+from app.core.report_generator import BRAND, CHART_PALETTE, report_chart_style
 from app.core.feature_selection import (
     FeatureSelectionError,
     TrainingFeatureSelector,
@@ -53,6 +55,7 @@ from app.core.feature_selection import (
 )
 
 logger = logging.getLogger(__name__)
+plt.rcParams.update(report_chart_style())
 
 
 class TrainingCancelled(RuntimeError):
@@ -675,7 +678,11 @@ def _plot_confusion_matrix(y_true, y_pred) -> str:
     cm = confusion_matrix(y_true, y_pred)
     fig, ax = plt.subplots(figsize=(6, 5))
     disp = ConfusionMatrixDisplay(confusion_matrix=cm)
-    disp.plot(ax=ax, cmap="Blues", colorbar=False)
+    confusion_palette = LinearSegmentedColormap.from_list(
+        "melyron_confusion",
+        ["#F8F6EF", CHART_PALETTE[0]],
+    )
+    disp.plot(ax=ax, cmap=confusion_palette, colorbar=False)
     ax.set_title("Confusion Matrix (Independent Holdout)")
     return _to_b64(fig)
 
@@ -683,8 +690,8 @@ def _plot_confusion_matrix(y_true, y_pred) -> str:
 def _plot_regression_eval(y_true, y_pred) -> tuple[str, str]:
     # 1. Predicted vs Actual
     fig1, ax1 = plt.subplots(figsize=(6, 5))
-    ax1.scatter(y_true, y_pred, alpha=0.5, color="#3498db")
-    ax1.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], 'r--', lw=2)
+    ax1.scatter(y_true, y_pred, alpha=0.5, color=CHART_PALETTE[0])
+    ax1.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], "--", lw=2, color=CHART_PALETTE[4])
     ax1.set_xlabel("Actual")
     ax1.set_ylabel("Predicted")
     ax1.set_title("Predicted vs Actual (Independent Holdout)")
@@ -693,8 +700,8 @@ def _plot_regression_eval(y_true, y_pred) -> tuple[str, str]:
     # 2. Residuals
     residuals = y_true - y_pred
     fig2, ax2 = plt.subplots(figsize=(6, 4))
-    ax2.scatter(y_pred, residuals, alpha=0.5, color="#e74c3c")
-    ax2.axhline(0, color="black", linestyle="--")
+    ax2.scatter(y_pred, residuals, alpha=0.5, color=CHART_PALETTE[1])
+    ax2.axhline(0, color=BRAND["muted"], linestyle="--")
     ax2.set_xlabel("Predicted")
     ax2.set_ylabel("Residuals")
     ax2.set_title("Residual Plot (Independent Holdout)")
@@ -1117,7 +1124,7 @@ def _importance_chart(importances: dict[str, float]) -> str:
     names = [str(i[0]) for i in top_items][::-1]
     values = [float(i[1]) for i in top_items][::-1]
     fig, ax = plt.subplots(figsize=(9, 5))
-    ax.barh(names, values, color="#2ecc71")
+    ax.barh(names, values, color=CHART_PALETTE[1])
     ax.set_xlabel("Mean decrease in model score")
     ax.set_title("Permutation Importance (Independent Holdout)")
     for i, v in enumerate(values): ax.text(v, i, f" {v:.3f}", va="center")
@@ -1128,7 +1135,8 @@ def _comparison_chart(results: list[dict[str, Any]], metric: str) -> str:
     names = [str(r["model"]) for r in results]
     values = [float(r.get(metric, 0.0)) for r in results]
     fig, ax = plt.subplots(figsize=(9, 4))
-    ax.barh(names, values, color="#3498db")
+    colors = [CHART_PALETTE[index % len(CHART_PALETTE)] for index in range(len(names))]
+    ax.barh(names, values, color=colors)
     ax.set_xlabel(metric)
     ax.set_title(f"Cross-validation model comparison by {metric}")
     for index, value in enumerate(values): ax.text(value, index, f" {value:.3f}", va="center")
