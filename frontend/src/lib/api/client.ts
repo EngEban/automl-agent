@@ -347,15 +347,42 @@ export async function apiDownloadFile(
   else externalSignal?.addEventListener("abort", forwardAbort, { once: true });
 
   const headers = new Headers({ Accept: "application/octet-stream" });
-  headers.set("Authorization", `Bearer ${token}`);
   const routePath = path.replace(/^\/+/, "").replace(/^api(?:\/|$)/, "");
+  const requestUrl = `${API_BASE_URL}/${routePath}`;
 
-  try {
-    const response = await fetch(`${API_BASE_URL}/${routePath}`, {
-      headers,
+  const sendDownloadRequest = (accessToken: string): Promise<Response> => {
+    const requestHeaders = new Headers(headers);
+    requestHeaders.set("Authorization", `Bearer ${accessToken}`);
+    return fetch(requestUrl, {
+      headers: requestHeaders,
       signal: controller.signal,
       credentials: "include",
     });
+  };
+
+  try {
+    const accessToken = latestRefreshedAccessToken ?? token;
+    let response = await sendDownloadRequest(accessToken);
+
+    if (response.status === 401 && token) {
+      // Another request may already have refreshed the session while this
+      // download was in flight. Reuse that token before starting another
+      // refresh operation.
+      let retryToken = latestRefreshedAccessToken !== accessToken
+        ? latestRefreshedAccessToken
+        : null;
+      if (!retryToken) {
+        const refreshed = await refreshApiSession();
+        if (refreshed.status === "authenticated") {
+          retryToken = refreshed.access_token;
+        }
+      }
+
+      if (retryToken) {
+        response = await sendDownloadRequest(retryToken);
+      }
+    }
+
     if (!response.ok) throw await readError(response);
     return {
       blob: await response.blob(),
