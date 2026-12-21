@@ -10,6 +10,7 @@ import { getModelRegistryDetail, listModelRegistry } from "@/features/models/mod
 import { predictSingleRecord } from "@/features/models/model-playground-api";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
 import { buildComparisonHistoryInput, historyErrorCodeFrom, historyResultFromPlayground } from "@/features/models/prediction-history-state";
+import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
 import {
   compareModelCompatibility,
   createSharedPredictionJobs,
@@ -126,15 +127,18 @@ export function ModelComparisonPanel({
 
   useEffect(() => {
     mounted.current = true;
+    const mountedDetailControllers = detailControllers.current;
+    const mountedPredictionControllers = predictionControllers.current;
+    const mountedPredictionGate = predictionGate.current;
     return () => {
       mounted.current = false;
       listGeneration.current += 1;
       selectionGeneration.current += 1;
       comparisonGeneration.current += 1;
-      detailControllers.current.forEach((controller) => controller.abort());
-      predictionControllers.current.forEach((controller) => controller.abort());
-      predictionControllers.current.clear();
-      predictionGate.current.release();
+      mountedDetailControllers.forEach((controller) => controller.abort());
+      mountedPredictionControllers.forEach((controller) => controller.abort());
+      mountedPredictionControllers.clear();
+      mountedPredictionGate.release();
     };
   }, []);
 
@@ -373,7 +377,7 @@ export function ModelComparisonPanel({
 
     const requestModelIds = [...selectedIdsRef.current];
     const generation = ++comparisonGeneration.current;
-    const operationStartedAt = performance.now();
+    const operationStartedAt = startPredictionTimer();
     const historyRows = new Map<string, PredictionRow>();
     cancelRequested.current = false;
     onHistorySaveError("");
@@ -387,19 +391,19 @@ export function ModelComparisonPanel({
       async (modelId, record) => {
         const controller = new AbortController();
         predictionControllers.current.set(modelId, controller);
-        const startedAt = performance.now();
+        const startedAt = startPredictionTimer();
         try {
           const response = await predictSingleRecord(accessToken, modelId, record, controller.signal);
           const model = details[modelId];
           if (model?.state !== "ready") throw new Error("Selected model schema is unavailable.");
           if (response.model_version_id !== modelId) throw new Error("Prediction response model did not match the selected version.");
           const result = formatPlaygroundResult(model.model, response);
-          const requestMs = Math.max(0, performance.now() - startedAt);
+          const requestMs = elapsedPredictionMilliseconds(startedAt);
           return result.kind === "invalid"
             ? { state: "error" as const, error: result.message, errorCode: "invalid_result" as const, requestMs }
             : { state: "success" as const, result, requestMs };
         } catch (error: unknown) {
-          const requestMs = Math.max(0, performance.now() - startedAt);
+          const requestMs = elapsedPredictionMilliseconds(startedAt);
           return isApiCancelled(error)
             ? { state: "cancelled" as const, requestMs }
             : { state: "error" as const, error: playgroundFailureMessage(error), errorCode: historyErrorCodeFrom(error), requestMs };
@@ -462,7 +466,7 @@ export function ModelComparisonPanel({
     });
     const historyPayload = buildComparisonHistoryInput(
       historyModels,
-      Math.round(Math.max(0, performance.now() - operationStartedAt)),
+      Math.round(elapsedPredictionMilliseconds(operationStartedAt)),
     );
     if (historyPayload) {
       try {

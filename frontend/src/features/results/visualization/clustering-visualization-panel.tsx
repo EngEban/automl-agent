@@ -19,9 +19,14 @@ const COLORS = [
   "color-mix(in srgb, var(--chart-4) 55%, var(--chart-2))",
 ];
 
+type VisualizationRequestState =
+  | { key: string; state: "ready"; result: ClusteringVisualizationResponse }
+  | { key: string; state: "error"; error: string }
+  | { key: string; state: "cancelled" };
+
 function numericFeatures(schema: Record<string, string>): string[] {
   return Object.entries(schema)
-    .filter(([_, dtype]) => /^(u?int|float|double|decimal|number)/i.test(dtype) && !/^bool/i.test(dtype))
+    .filter(([, dtype]) => /^(u?int|float|double|decimal|number)/i.test(dtype) && !/^bool/i.test(dtype))
     .map(([name]) => name);
 }
 
@@ -45,37 +50,53 @@ export function ClusteringVisualizationPanel({
   onUnauthorized: () => void;
 }) {
   const numeric = useMemo(() => numericFeatures(featureSchema), [featureSchema]);
-  const [x, setX] = useState("");
-  const [y, setY] = useState("");
-  const [result, setResult] = useState<ClusteringVisualizationResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (numeric.length >= 2) {
-      setX((current) => numeric.includes(current) ? current : numeric[0]);
-      setY((current) => numeric.includes(current) && current !== numeric[0] ? current : numeric[1]);
-    } else {
-      setX("");
-      setY("");
-    }
-  }, [numeric]);
+  const featureKey = JSON.stringify(numeric);
+  const [axisSelection, setAxisSelection] = useState<{ featureKey: string; x: string; y: string }>({
+    featureKey: "",
+    x: "",
+    y: "",
+  });
+  const axesMatchFeatures = axisSelection.featureKey === featureKey;
+  const x = axesMatchFeatures && numeric.includes(axisSelection.x) ? axisSelection.x : numeric[0] ?? "";
+  const defaultY = numeric.find((name) => name !== x) ?? "";
+  const y = axesMatchFeatures && numeric.includes(axisSelection.y) && axisSelection.y !== x
+    ? axisSelection.y
+    : defaultY;
+  const [visualizationState, setVisualizationState] = useState<VisualizationRequestState | null>(null);
+  const requestKey = JSON.stringify([token, sessionId, runId, x, y]);
+  const currentVisualizationState = visualizationState?.key === requestKey ? visualizationState : null;
+  const result = currentVisualizationState?.state === "ready" ? currentVisualizationState.result : null;
+  const loading = Boolean(x && y && x !== y) && currentVisualizationState === null;
+  const error = currentVisualizationState?.state === "error" ? currentVisualizationState.error : "";
 
   useEffect(() => {
     if (!x || !y || x === y) return;
     const controller = new AbortController();
-    setLoading(true);
-    setError("");
     getClusteringVisualization(token, sessionId, runId, x, y, controller.signal)
-      .then(setResult)
-      .catch((reason: unknown) => {
-        if (isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
-        else setError(reason instanceof ApiError ? reason.message : "Clustering visualization could not be loaded.");
+      .then((nextResult) => {
+        if (!controller.signal.aborted) {
+          setVisualizationState({ key: requestKey, state: "ready", result: nextResult });
+        }
       })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (isApiCancelled(reason)) {
+          setVisualizationState({ key: requestKey, state: "cancelled" });
+          return;
+        }
+        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+          setVisualizationState({ key: requestKey, state: "cancelled" });
+          onUnauthorized();
+        } else {
+          setVisualizationState({
+            key: requestKey,
+            state: "error",
+            error: reason instanceof ApiError ? reason.message : "Clustering visualization could not be loaded.",
+          });
+        }
+      });
     return () => controller.abort();
-  }, [onUnauthorized, runId, sessionId, token, x, y]);
+  }, [onUnauthorized, requestKey, runId, sessionId, token, x, y]);
 
   const distribution = Object.entries(record(summary.cluster_size_distribution))
     .flatMap(([cluster, size]) => typeof size === "number" && Number.isFinite(size) ? [[cluster, size] as [string, number]] : []);
@@ -120,8 +141,13 @@ export function ClusteringVisualizationPanel({
       </div>
       {numeric.length < 2 ? <Alert tone="info" title="Scatter plot unavailable">This fitted run has fewer than two numeric input features. The cluster distribution remains available above.</Alert> : <>
         <div className="visualization-toolbar">
-          <SelectField label="X feature" value={x} options={numeric.map((name) => ({ label: name, value: name }))} onChange={(event) => setX(event.currentTarget.value)} />
-          <SelectField label="Y feature" value={y} options={numeric.filter((name) => name !== x).map((name) => ({ label: name, value: name }))} onChange={(event) => setY(event.currentTarget.value)} />
+          <SelectField label="X feature" value={x} options={numeric.map((name) => ({ label: name, value: name }))} onChange={(event) => {
+            const nextX = event.currentTarget.value;
+            setAxisSelection({ featureKey, x: nextX, y: y === nextX ? numeric.find((name) => name !== nextX) ?? "" : y });
+          }} />
+          <SelectField label="Y feature" value={y} options={numeric.filter((name) => name !== x).map((name) => ({ label: name, value: name }))} onChange={(event) => {
+            setAxisSelection({ featureKey, x, y: event.currentTarget.value });
+          }} />
         </div>
         {error && <Alert tone="error" title="Scatter data unavailable">{error}</Alert>}
         {loading && <p role="status">Preparing a bounded, source-aligned sample…</p>}

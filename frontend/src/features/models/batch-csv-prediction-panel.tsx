@@ -10,6 +10,7 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { getModelRegistryDetail, listModelRegistry } from "@/features/models/model-registry-api";
 import { predictCsvBatch, type BatchCsvPredictionResponse, type BatchCsvPredictionRow } from "@/features/models/batch-prediction-api";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
+import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
 import { buildBatchPredictionCsv, MAX_BATCH_CSV_ROWS, parseBatchCsvFile, type BatchCsvExportRow, type ParsedBatchCsv } from "@/features/models/batch-prediction-state";
 import {
   formatPlaygroundResult,
@@ -21,7 +22,7 @@ import {
   validatePlaygroundInput,
   type PlaygroundResult,
 } from "@/features/models/model-playground-state";
-import { buildModelRegistryQuery, modelRegistryFailureMessage } from "@/features/models/model-registry-state";
+import { modelRegistryFailureMessage } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse } from "@/types/api";
 
@@ -184,7 +185,6 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
     if (!accessToken || !selectedModelId) return;
     const requestId = ++detailGeneration.current;
     const controller = new AbortController();
-    setDetailState({ key: detailKey, state: "loading" });
     getModelRegistryDetail(accessToken, selectedModelId, controller.signal)
       .then((data) => {
         if (requestId === detailGeneration.current) setDetailState({ key: detailKey, state: "ready", data });
@@ -341,7 +341,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
     const requestId = ++predictionGeneration.current;
     const modelId = selectedModel.id;
     const controller = new AbortController();
-    const requestStartedAt = performance.now();
+    const requestStartedAt = startPredictionTimer();
     predictionController.current = controller;
     setRequestError("");
     onHistorySaveError("");
@@ -364,7 +364,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
       if (response.model_version_id !== modelId || response.total_rows !== parsedCsv?.rows.length) {
         throw new Error("The batch response did not match the selected file and model.");
       }
-      const durationMs = Math.round(Math.max(0, performance.now() - requestStartedAt));
+      const durationMs = Math.round(elapsedPredictionMilliseconds(requestStartedAt));
       const batchStatus = response.failed_rows === 0
         ? "success"
         : response.successful_rows === 0

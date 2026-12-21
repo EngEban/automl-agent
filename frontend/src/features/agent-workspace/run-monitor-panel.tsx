@@ -229,7 +229,7 @@ export function RunMonitorPanel({
   onCancel: () => void;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
-  const [clockNow, setClockNow] = useState(0);
+  const [clockReading, setClockReading] = useState<{ runKey: string; now: number } | null>(null);
   const [approving, setApproving] = useState(false);
   const [approvalError, setApprovalError] = useState("");
   const status = run ? runStatusPresentation(run.status) : null;
@@ -266,13 +266,20 @@ export function RunMonitorPanel({
     && !result.href.includes("\\"),
   ) ?? [];
   const isActive = run !== null && ["queued", "running", "cancelling", "awaiting_input", "awaiting_approval"].includes(run.status);
+  const runKey = run ? `${run.id}:${run.started_at ?? ""}` : "";
+  const clockNow = clockReading?.runKey === runKey ? clockReading.now : 0;
 
   useEffect(() => {
     if (!isActive || !run?.started_at) return;
-    setClockNow(Date.now());
-    const interval = window.setInterval(() => setClockNow(Date.now()), 1_000);
-    return () => window.clearInterval(interval);
-  }, [isActive, run?.started_at]);
+    const activeRunKey = `${run.id}:${run.started_at}`;
+    const updateClock = () => setClockReading({ runKey: activeRunKey, now: Date.now() });
+    const initialTick = window.setTimeout(updateClock, 0);
+    const interval = window.setInterval(updateClock, 1_000);
+    return () => {
+      window.clearTimeout(initialTick);
+      window.clearInterval(interval);
+    };
+  }, [isActive, run?.id, run?.started_at]);
 
   const duration = run
     ? runDurationMilliseconds(run.started_at, run.finished_at, isActive && clockNow > 0 ? clockNow : undefined)

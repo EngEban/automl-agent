@@ -27,6 +27,7 @@ import { CompositePlaygroundPanel } from "@/features/models/composite-playground
 import { PredictionHistoryPanel } from "@/features/models/prediction-history-panel";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
 import { buildSingleHistoryInput, historyErrorCodeFrom } from "@/features/models/prediction-history-state";
+import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
 import {
   emptyPlaygroundValues,
   formatPlaygroundResult,
@@ -440,7 +441,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
     const requestModelId = selectedModel.id;
     clearExplanation(requestModelId);
     const controller = new AbortController();
-    const requestStartedAt = performance.now();
+    const requestStartedAt = startPredictionTimer();
     predictionController.current = controller;
     setFormError("");
     setHistorySaveError("");
@@ -449,7 +450,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       const response: PredictResponse = await predictSingleRecord(accessToken, requestModelId, validation.record, controller.signal);
       if (!isCurrentPlaygroundRequest(true, requestId, predictionGeneration.current, requestModelId, selectedModelId)) return;
       const formatted = formatPlaygroundResult(selectedModel, response);
-      const elapsedMs = Math.max(0, performance.now() - requestStartedAt);
+      const elapsedMs = elapsedPredictionMilliseconds(requestStartedAt);
       if (formatted.kind === "invalid") {
         setPrediction({ state: "error", modelId: requestModelId, error: formatted.message });
         try {
@@ -480,7 +481,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       } else {
         setPrediction({ state: "error", modelId: requestModelId, error: playgroundFailureMessage(error) });
         if (error instanceof ApiError && error.status !== 401 && error.status !== 403) {
-          const durationMs = Math.round(Math.max(0, performance.now() - requestStartedAt));
+          const durationMs = Math.round(elapsedPredictionMilliseconds(requestStartedAt));
           try {
             await createPredictionHistory(accessToken, buildSingleHistoryInput(
               requestModelId,

@@ -60,7 +60,6 @@ function HistogramChart({ response, svgRef }: { response: VisualizationResponse;
   const values = rows.map((row) => numberValue(row[mode]) ?? 0);
   const max = Math.max(1e-12, ...values);
   const xDomain = extent(rows.flatMap((row) => [numberValue(row.bin_start) ?? 0, numberValue(row.bin_end) ?? 0]));
-  const innerWidth = WIDTH - PADDING.left - PADDING.right;
   const innerHeight = HEIGHT - PADDING.top - PADDING.bottom;
   return (
     <ChartFrame svgRef={svgRef}>

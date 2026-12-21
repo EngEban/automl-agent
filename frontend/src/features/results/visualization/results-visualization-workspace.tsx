@@ -48,13 +48,6 @@ function numberFromInput(value: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function metadataGroups(response: VisualizationResponse | null): Record<string, unknown> {
-  const groups = response?.meta.group_statistics;
-  return typeof groups === "object" && groups !== null && !Array.isArray(groups)
-    ? groups as Record<string, unknown>
-    : {};
-}
-
 function metadataCategories(response: VisualizationResponse | null): string[] {
   const values = response?.meta.group_categories;
   return Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : [];
@@ -93,7 +86,6 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
   const selectedGroupColumn = columns.find((column) => column.name === group);
   const responseMatchesGroup = response?.chart_type === "scatter" && response.group === group;
   const categories = responseMatchesGroup ? metadataCategories(response) : [];
-  const groupStatistics = responseMatchesGroup ? metadataGroups(response) : {};
   const hasCategoricalGroup = chart === "scatter" && selectedGroupColumn?.kind === "categorical";
   const parsedBinWidth = parsePositiveBinWidth(binWidth);
   const binWidthError = chart === "histogram" && binSizing === "width" && parsedBinWidth === undefined

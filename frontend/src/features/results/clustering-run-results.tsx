@@ -10,6 +10,10 @@ import { getTargetlessFittedRows } from "./results-api";
 import type { AnalysisRunStatus, TargetlessFittedRowsPage } from "@/types/api";
 
 const PAGE_SIZE = 100;
+type FittedRowsState =
+  | { key: string; state: "ready"; page: TargetlessFittedRowsPage }
+  | { key: string; state: "error"; error: string }
+  | { key: string; state: "cancelled" };
 const METRIC_LABELS: Record<string, string> = {
   silhouette_score: "Silhouette Score",
   calinski_harabasz_score: "Calinski–Harabasz Index",
@@ -49,7 +53,7 @@ export function ClusteringRunResults({
   onUnauthorized: () => void;
 }) {
   const result = run.targetless_result;
-  const summary = result?.clustering_summary ?? {};
+  const summary = useMemo(() => result?.clustering_summary ?? {}, [result?.clustering_summary]);
   const distribution = useMemo(() => {
     const raw = summary.cluster_size_distribution;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
@@ -60,9 +64,12 @@ export function ClusteringRunResults({
   const metrics = metricSummary(summary);
   const resultArtifactId = result?.result_artifact_id ?? null;
   const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<TargetlessFittedRowsPage | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [fittedRowsState, setFittedRowsState] = useState<FittedRowsState | null>(null);
+  const requestKey = `${token}:${sessionId}:${resultArtifactId ?? ""}:${offset}`;
+  const currentFittedRowsState = fittedRowsState?.key === requestKey ? fittedRowsState : null;
+  const page = currentFittedRowsState?.state === "ready" ? currentFittedRowsState.page : null;
+  const error = currentFittedRowsState?.state === "error" ? currentFittedRowsState.error : "";
+  const loading = Boolean(resultArtifactId) && currentFittedRowsState === null;
   const noiseCount = numberValue(summary.noise_count) ?? 0;
   const processedRows = result?.processed_row_count ?? 0;
   const noiseRatio = numberValue(summary.noise_ratio);
@@ -71,18 +78,29 @@ export function ClusteringRunResults({
   useEffect(() => {
     if (!resultArtifactId) return;
     const controller = new AbortController();
-    setLoading(true);
-    setError("");
     getTargetlessFittedRows(token, sessionId, resultArtifactId, offset, controller.signal)
-      .then(setPage)
-      .catch((reason: unknown) => {
-        if (isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
-        else setError(reason instanceof ApiError ? reason.message : "Fitted-row cluster outputs could not be loaded.");
+      .then((nextPage) => {
+        if (!controller.signal.aborted) {
+          setFittedRowsState({ key: requestKey, state: "ready", page: nextPage });
+        }
       })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (isApiCancelled(reason)) {
+          setFittedRowsState({ key: requestKey, state: "cancelled" });
+          return;
+        }
+        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+          setFittedRowsState({ key: requestKey, state: "cancelled" });
+          onUnauthorized();
+        } else setFittedRowsState({
+          key: requestKey,
+          state: "error",
+          error: reason instanceof ApiError ? reason.message : "Fitted-row cluster outputs could not be loaded.",
+        });
+      });
     return () => controller.abort();
-  }, [offset, onUnauthorized, resultArtifactId, sessionId, token]);
+  }, [offset, onUnauthorized, requestKey, resultArtifactId, sessionId, token]);
 
   if (!result || result.task_type !== "clustering") return null;
   const largestCluster = distribution.filter(([cluster]) => cluster !== "-1").reduce<[string, number] | null>((largest, current) => !largest || current[1] > largest[1] ? current : largest, null);

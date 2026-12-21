@@ -11,35 +11,57 @@ import { canAssignNewClusters, parseClusterAssignmentInput } from "./cluster-ass
 import { assignTargetlessClusters, listTargetlessArtifacts } from "./model-playground-api";
 import type { SessionArtifact, TargetlessClusterAssignmentResponse } from "@/types/api";
 
+type ArtifactListState =
+  | { key: string; state: "ready"; artifacts: SessionArtifact[] }
+  | { key: string; state: "error"; error: string }
+  | { key: string; state: "cancelled" };
+
 export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { token: string; sessionId: string | null; onUnauthorized: () => void }) {
-  const [artifacts, setArtifacts] = useState<SessionArtifact[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [artifactListState, setArtifactListState] = useState<ArtifactListState | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [recordsText, setRecordsText] = useState("[]");
   const [assignments, setAssignments] = useState<TargetlessClusterAssignmentResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [inputError, setInputError] = useState("");
+  const requestKey = `${token}:${sessionId ?? ""}`;
+  const currentArtifactListState = artifactListState?.key === requestKey ? artifactListState : null;
+  const artifacts = useMemo(
+    () => currentArtifactListState?.state === "ready" ? currentArtifactListState.artifacts : [],
+    [currentArtifactListState],
+  );
+  const error = currentArtifactListState?.state === "error" ? currentArtifactListState.error : "";
+  const loading = Boolean(sessionId && token) && currentArtifactListState === null;
 
   useEffect(() => {
-    if (!sessionId || !token) {
-      setArtifacts([]);
-      setSelectedId("");
-      return;
-    }
+    if (!sessionId || !token) return;
     const controller = new AbortController();
-    setLoading(true);
-    setError("");
     listTargetlessArtifacts(token, sessionId, controller.signal)
-      .then((items) => setArtifacts(items.filter((item) => item.artifact_kind === "fitted_model" && item.task_type === "clustering")))
-      .catch((reason: unknown) => {
-        if (isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
-        else setError(reason instanceof ApiError ? reason.message : "Clustering artifacts could not be loaded.");
+      .then((items) => {
+        if (!controller.signal.aborted) {
+          setArtifactListState({
+            key: requestKey,
+            state: "ready",
+            artifacts: items.filter((item) => item.artifact_kind === "fitted_model" && item.task_type === "clustering"),
+          });
+        }
       })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (isApiCancelled(reason)) {
+          setArtifactListState({ key: requestKey, state: "cancelled" });
+          return;
+        }
+        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+          setArtifactListState({ key: requestKey, state: "cancelled" });
+          onUnauthorized();
+        } else setArtifactListState({
+          key: requestKey,
+          state: "error",
+          error: reason instanceof ApiError ? reason.message : "Clustering artifacts could not be loaded.",
+        });
+      });
     return () => controller.abort();
-  }, [onUnauthorized, sessionId, token]);
+  }, [onUnauthorized, requestKey, sessionId, token]);
 
   const selectedArtifact = useMemo(() => artifacts.find((item) => item.id === selectedId) ?? artifacts[0] ?? null, [artifacts, selectedId]);
   const canAssign = Boolean(selectedArtifact && canAssignNewClusters(selectedArtifact));

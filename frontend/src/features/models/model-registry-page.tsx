@@ -55,6 +55,11 @@ interface RegistryResult {
   error?: string;
 }
 
+type TargetlessArtifactState =
+  | { key: string; state: "ready"; items: SessionArtifact[] }
+  | { key: string; state: "error"; error: string }
+  | { key: string; state: "cancelled" }
+
 interface ModelVersionRowProps {
   model: ModelRegistryItem;
   selected: boolean;
@@ -169,13 +174,22 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
   const [pendingLifecycleId, setPendingLifecycleId] = useState<string | null>(null);
   const [lifecycleError, setLifecycleError] = useState("");
   const [lifecycleNotice, setLifecycleNotice] = useState("");
-  const [targetlessArtifacts, setTargetlessArtifacts] = useState<SessionArtifact[]>([]);
-  const [targetlessArtifactsError, setTargetlessArtifactsError] = useState("");
-  const [targetlessArtifactsLoading, setTargetlessArtifactsLoading] = useState(false);
+  const [targetlessArtifactState, setTargetlessArtifactState] = useState<TargetlessArtifactState | null>(null);
   const requestGeneration = useRef(0);
   const query = useMemo(() => filters, [filters]);
   const requestKey = `${user?.id ?? ""}:${reloadGeneration}:${JSON.stringify(query)}`;
   const currentResult = result?.key === requestKey ? result : null;
+  const targetlessArtifactKey = `${accessToken ?? ""}:${filters.sessionId ?? ""}`;
+  const currentTargetlessArtifactState = targetlessArtifactState?.key === targetlessArtifactKey
+    ? targetlessArtifactState
+    : null;
+  const targetlessArtifacts = currentTargetlessArtifactState?.state === "ready"
+    ? currentTargetlessArtifactState.items
+    : [];
+  const targetlessArtifactsError = currentTargetlessArtifactState?.state === "error"
+    ? currentTargetlessArtifactState.error
+    : "";
+  const targetlessArtifactsLoading = Boolean(accessToken && filters.sessionId) && currentTargetlessArtifactState === null;
   const data = currentResult?.state === "ready" ? currentResult.data ?? null : null;
   const loadState: ModelRegistryLoadState = currentResult?.state ?? "loading";
   const contentState = modelRegistryContentState(loadState, Boolean(data?.items.length));
@@ -214,25 +228,34 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
   }, [accessToken, logout, query, requestKey]);
 
   useEffect(() => {
-    if (!accessToken || !filters.sessionId) {
-      setTargetlessArtifacts([]);
-      setTargetlessArtifactsError("");
-      setTargetlessArtifactsLoading(false);
-      return;
-    }
+    if (!accessToken || !filters.sessionId) return;
     const controller = new AbortController();
-    setTargetlessArtifactsLoading(true);
-    setTargetlessArtifactsError("");
     listSessionArtifacts(accessToken, filters.sessionId, controller.signal)
-      .then((items) => setTargetlessArtifacts(items.filter((item) => item.operation_kind === "targetless" && item.artifact_kind != null && item.task_type !== "dimensionality_reduction" && !item.composition_stage)))
-      .catch((error: unknown) => {
-        if (isApiCancelled(error)) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
-        else setTargetlessArtifactsError(error instanceof ApiError ? error.message : "Clustering artifacts could not be loaded.");
+      .then((items) => {
+        if (controller.signal.aborted) return;
+        setTargetlessArtifactState({
+          key: targetlessArtifactKey,
+          state: "ready",
+          items: items.filter((item) => item.operation_kind === "targetless" && item.artifact_kind != null && item.task_type !== "dimensionality_reduction" && !item.composition_stage),
+        });
       })
-      .finally(() => { if (!controller.signal.aborted) setTargetlessArtifactsLoading(false); });
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (isApiCancelled(error)) {
+          setTargetlessArtifactState({ key: targetlessArtifactKey, state: "cancelled" });
+          return;
+        }
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          setTargetlessArtifactState({ key: targetlessArtifactKey, state: "cancelled" });
+          logout();
+        } else setTargetlessArtifactState({
+          key: targetlessArtifactKey,
+          state: "error",
+          error: error instanceof ApiError ? error.message : "Clustering artifacts could not be loaded.",
+        });
+      });
     return () => controller.abort();
-  }, [accessToken, filters.sessionId, logout]);
+  }, [accessToken, filters.sessionId, logout, targetlessArtifactKey]);
 
   const groups = useMemo(() => groupModelVersionsByExperiment(data?.items ?? []), [data?.items]);
   const pageCount = Math.max(1, data?.total_pages ?? 1);

@@ -54,6 +54,13 @@ interface AnalysisStudioSettingsProps {
   onStartTargetless: (configuration: TargetlessExecutionOptions | TargetlessCompositionOptions) => void;
 }
 
+interface ModelCatalogState {
+  accessToken: string;
+  reload: number;
+  items: ModelCatalogEntry[];
+  error: boolean;
+}
+
 type Workflow = "supervised" | "clustering" | "anomaly_detection" | "dimensionality_reduction" | "composition";
 
 function CatalogStageFields({ model, values, disabled, onChange }: {
@@ -117,16 +124,14 @@ export function AnalysisStudioSettings({
   onStartStandard,
   onStartTargetless,
 }: AnalysisStudioSettingsProps) {
-  const [modelCatalog, setModelCatalog] = useState<ModelCatalogEntry[]>([]);
-  const [modelCatalogLoading, setModelCatalogLoading] = useState(true);
-  const [modelCatalogError, setModelCatalogError] = useState(false);
+  const [modelCatalogState, setModelCatalogState] = useState<ModelCatalogState | null>(null);
   const [modelCatalogReload, setModelCatalogReload] = useState(0);
   const [operation, setOperation] = useState<Workflow>("supervised");
   const [compositionFeatures, setCompositionFeatures] = useState<Record<string, string[]>>({});
   const [compositionMetricRows, setCompositionMetricRows] = useState("2000");
   const [clusterModelId, setClusterModelId] = useState("");
   const [clusterParameters, setClusterParameters] = useState<Record<string, Record<string, string>>>({});
-  const [clusterFeatures, setClusterFeatures] = useState<string[]>([]);
+  const [clusterFeatureSelection, setClusterFeatureSelection] = useState<string[]>([]);
   const [evaluationLabel, setEvaluationLabel] = useState("");
   const [anomalyModelId, setAnomalyModelId] = useState("");
   const [anomalyParameters, setAnomalyParameters] = useState<Record<string, Record<string, string>>>({});
@@ -138,22 +143,27 @@ export function AnalysisStudioSettings({
   const [reductionParameters, setReductionParameters] = useState<Record<string, Record<string, string>>>({});
   const [reductionFeaturesBySession, setReductionFeaturesBySession] = useState<Record<string, string[]>>({});
   const [nmfNonnegativeTransform, setNmfNonnegativeTransform] = useState<"" | "minmax">("");
+  const currentModelCatalogState = modelCatalogState?.accessToken === accessToken
+    && modelCatalogState.reload === modelCatalogReload
+    ? modelCatalogState
+    : null;
+  const modelCatalog = currentModelCatalogState?.items ?? [];
+  const modelCatalogLoading = Boolean(accessToken) && currentModelCatalogState === null;
+  const modelCatalogError = currentModelCatalogState?.error ?? false;
+
   useEffect(() => {
+    if (!accessToken) return;
     const controller = new AbortController();
-    setModelCatalogLoading(true);
-    setModelCatalogError(false);
-    if (!accessToken) {
-      setModelCatalog([]);
-      setModelCatalogLoading(false);
-      return () => controller.abort();
-    }
     getModelCatalog(accessToken, controller.signal)
-      .then(setModelCatalog)
-      .catch(() => {
-        if (!controller.signal.aborted) setModelCatalogError(true);
+      .then((items) => {
+        if (!controller.signal.aborted) {
+          setModelCatalogState({ accessToken, reload: modelCatalogReload, items, error: false });
+        }
       })
-      .finally(() => {
-        if (!controller.signal.aborted) setModelCatalogLoading(false);
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setModelCatalogState({ accessToken, reload: modelCatalogReload, items: [], error: true });
+        }
       });
     return () => controller.abort();
   }, [accessToken, modelCatalogReload]);
@@ -166,6 +176,11 @@ export function AnalysisStudioSettings({
   const reductionFeatures = session
     ? (reductionFeaturesBySession[session.id] ?? columns).filter((column) => columns.includes(column))
     : [];
+  const clusterFeatures = (() => {
+    const kept = clusterFeatureSelection.filter((column) => columns.includes(column));
+    if (!columns.length || kept.length === clusterFeatureSelection.length) return kept;
+    return kept.length ? kept : columns.filter((column) => column !== evaluationLabel);
+  })();
   const anomalyFeatures = session
     ? anomalyFeaturesBySession[session.id] ?? columns.filter((column) => column !== anomalyEvaluationLabel)
     : [];
@@ -242,18 +257,6 @@ export function AnalysisStudioSettings({
     sharedFeatures, selectedReductionParameters, selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : ""));
   const compositionClusterValid = Boolean(buildClusteringExecutionOptions(selectedClusterModel ?? null, sharedFeatures, "", selectedClusterParameters));
   const methodLabel = featureSelection.method.replaceAll("_", " ");
-
-  useEffect(() => {
-    if (!clusterModelId && clusteringModels.length) setClusterModelId(clusteringModels[0].id);
-  }, [clusterModelId, clusteringModels]);
-
-  useEffect(() => {
-    setClusterFeatures((current) => {
-      const kept = current.filter((column) => columns.includes(column));
-      if (!columns.length || kept.length === current.length) return current;
-      return kept.length ? kept : columns.filter((column) => column !== evaluationLabel);
-    });
-  }, [columns, evaluationLabel, session?.id]);
 
   function updateAnomalyFeatures(update: string[] | ((current: string[]) => string[])) {
     if (!session) return;
@@ -402,13 +405,13 @@ export function AnalysisStudioSettings({
           <Section title="Dataset and features" description="Clustering has no prediction target. Choose the columns used to group the fitted rows." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. The selected feature order is preserved in the run configuration.</p>
             <div className="analysis-studio-fields">
-              <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatures(columns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
-              <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatures((current) => current.filter((column) => column !== label)); }} />
+              <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatureSelection(columns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
+              <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatureSelection((current) => current.filter((column) => column !== label)); }} />
             </div>
             <fieldset className="analysis-studio-model-options">
               <legend>Feature columns · {clusterFeatures.length} selected</legend>
               {columns.map((column) => (
-                <CheckboxField key={column} label={column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel} onChange={(event) => setClusterFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />
+                <CheckboxField key={column} label={column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel} onChange={(event) => setClusterFeatureSelection(event.currentTarget.checked ? [...clusterFeatures, column] : clusterFeatures.filter((item) => item !== column))} />
               ))}
             </fieldset>
           </Section>

@@ -14,7 +14,6 @@ import {
   registryEvaluationContextsMatch,
   registryEvaluationMetrics,
   registryMetricNames,
-  removeRegistryComparisonSelection,
   type RegistryEvaluationSource,
 } from "@/features/models/registry-comparison-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";

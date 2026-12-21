@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -431,12 +431,8 @@ export function ResultsPage({
   const [selectionErrorMessage, setSelectionErrorMessage] = useState(selectionError);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
-  const [sessionsLoadingMore, setSessionsLoadingMore] = useState(false);
-  const [sessionsHasMore, setSessionsHasMore] = useState(false);
-  const [sessionsOffset, setSessionsOffset] = useState(0);
   const [sessionsError, setSessionsError] = useState("");
-  const [sessionRequest, setSessionRequest] = useState({ offset: 0, generation: 0 });
-  const sessionRequestGeneration = useRef(0);
+  const [sessionReloadVersion, setSessionReloadVersion] = useState(0);
   const [resultData, setResultData] = useState<ResultData | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const [modelSearch, setModelSearch] = useState("");
@@ -453,27 +449,18 @@ export function ResultsPage({
   useEffect(() => {
     if (!accessToken) return;
     const controller = new AbortController();
-    const { offset } = sessionRequest;
-    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal)
+    listAgentSessions(accessToken, SESSION_PAGE_SIZE, 0, controller.signal)
       .then((page) => {
         if (controller.signal.aborted) return;
-        setSessions((current) => {
-          if (offset === 0) return page;
-          const ids = new Set(current.map((item) => item.id));
-          return [...current, ...page.filter((item) => !ids.has(item.id))];
-        });
-        setSessionsOffset(offset + page.length);
-        setSessionsHasMore(page.length === SESSION_PAGE_SIZE);
+        setSessions(page);
         setSessionsError("");
         setSessionsLoading(false);
-        setSessionsLoadingMore(false);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (isApiCancelled(error)) {
           setSessionsError("");
           setSessionsLoading(false);
-          setSessionsLoadingMore(false);
           return;
         }
         if (isAuthorizationError(error)) {
@@ -482,10 +469,9 @@ export function ResultsPage({
         }
         setSessionsError(safeErrorMessage(error, "session"));
         setSessionsLoading(false);
-        setSessionsLoadingMore(false);
       });
     return () => controller.abort();
-  }, [accessToken, logout, sessionRequest]);
+  }, [accessToken, logout, sessionReloadVersion]);
 
   const currentRequestKey = selectionKey(selectedSessionId, selectedRunId, reloadGeneration);
   useEffect(() => {
@@ -773,20 +759,11 @@ export function ResultsPage({
     replaceResultsUrl(selectedSessionId, null);
   }
 
-  function loadMoreSessions() {
-    if (!sessionsHasMore || sessionsLoading || sessionsLoadingMore) return;
-    setSessionsLoadingMore(true);
-    setSessionRequest({ offset: sessionsOffset, generation: ++sessionRequestGeneration.current });
-  }
-
   function retrySessions() {
     setSessionsError("");
     setSessionsLoading(true);
-    setSessionsLoadingMore(false);
     setSessions([]);
-    setSessionsOffset(0);
-    setSessionsHasMore(false);
-    setSessionRequest({ offset: 0, generation: ++sessionRequestGeneration.current });
+    setSessionReloadVersion((current) => current + 1);
   }
 
   function retryResults() {

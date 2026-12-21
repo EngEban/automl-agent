@@ -10,7 +10,7 @@ import {
   dismissDatasetRecent,
   listDatasetRecents,
   searchDatasetSessions,
-  useDatasetSession,
+  recordDatasetSessionUse,
 } from "./dataset-picker-api";
 import {
   filterDatasetPickerResults,
@@ -21,6 +21,19 @@ import {
 } from "./dataset-picker-state";
 
 const SEARCH_PAGE_SIZE = 50;
+
+type RecentState =
+  | { token: string; state: "ready"; sessions: SessionListItem[] }
+  | { token: string; state: "error" | "cancelled"; sessions: SessionListItem[] };
+
+interface SearchPageState {
+  token: string;
+  query: string;
+  results: SessionListItem[];
+  offset: number;
+  hasMore: boolean;
+  loadingMore: boolean;
+}
 
 function pickerError(error: unknown): string {
   if (isApiCancelled(error)) return "";
@@ -55,86 +68,106 @@ export function DatasetPicker({
   className,
 }: DatasetPickerProps) {
   const [search, setSearch] = useState("");
-  const [recent, setRecent] = useState<SessionListItem[]>([]);
-  const [searchResults, setSearchResults] = useState<SessionListItem[]>([]);
-  const [searchOffset, setSearchOffset] = useState(0);
-  const [searchHasMore, setSearchHasMore] = useState(false);
-  const [recentLoading, setRecentLoading] = useState(true);
-  const [searchLoading, setSearchLoading] = useState(false);
+  const [recentState, setRecentState] = useState<RecentState | null>(null);
+  const [searchPageState, setSearchPageState] = useState<SearchPageState | null>(null);
   const [actionSessionId, setActionSessionId] = useState("");
   const [error, setError] = useState("");
+  const searchQuery = search.trim();
+  const currentRecentState = recentState?.token === accessToken ? recentState : null;
+  const recent = useMemo(() => currentRecentState?.sessions ?? [], [currentRecentState]);
+  const recentLoading = Boolean(accessToken) && currentRecentState === null;
+  const currentSearchPage = searchPageState?.token === accessToken && searchPageState.query === searchQuery
+    ? searchPageState
+    : null;
+  const searchResults = useMemo(() => currentSearchPage?.results ?? [], [currentSearchPage]);
+  const searchOffset = currentSearchPage?.offset ?? 0;
+  const searchHasMore = currentSearchPage?.hasMore ?? false;
+  const searchLoading = Boolean(accessToken && searchQuery)
+    && (currentSearchPage === null || currentSearchPage.loadingMore);
 
   const refreshRecent = useCallback(async (signal?: AbortSignal) => {
     try {
       const sessions = await listDatasetRecents(accessToken, signal);
       if (signal?.aborted) return;
-      setRecent(recentDatasetSuggestions(sessions));
+      setRecentState({ token: accessToken, state: "ready", sessions: recentDatasetSuggestions(sessions) });
       setError("");
     } catch (requestError) {
-      if (signal?.aborted || isApiCancelled(requestError)) return;
+      if (signal?.aborted) return;
+      if (isApiCancelled(requestError)) {
+        setRecentState({ token: accessToken, state: "cancelled", sessions: [] });
+        return;
+      }
+      setRecentState({ token: accessToken, state: "error", sessions: [] });
       setError(pickerError(requestError));
-    } finally {
-      if (!signal?.aborted) setRecentLoading(false);
     }
   }, [accessToken]);
 
   useEffect(() => {
-    if (!accessToken) {
-      setRecent([]);
-      setRecentLoading(false);
-      return;
-    }
+    if (!accessToken) return;
     const controller = new AbortController();
-    setRecentLoading(true);
-    void refreshRecent(controller.signal);
-    return () => controller.abort();
-  }, [refreshRecent]);
-
-  useEffect(() => {
-    const query = search.trim();
-    if (!accessToken || !query) {
-      setSearchResults([]);
-      setSearchOffset(0);
-      setSearchHasMore(false);
-      setSearchLoading(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setSearchLoading(true);
-    void searchDatasetSessions(accessToken, query, SEARCH_PAGE_SIZE, 0, controller.signal)
+    listDatasetRecents(accessToken, controller.signal)
       .then((sessions) => {
         if (controller.signal.aborted) return;
-        setSearchResults(uniqueDatasetSessions(filterDatasetPickerResults(sessions, query)));
-        setSearchOffset(sessions.length);
-        setSearchHasMore(sessions.length === SEARCH_PAGE_SIZE);
+        setRecentState({ token: accessToken, state: "ready", sessions: recentDatasetSuggestions(sessions) });
         setError("");
       })
       .catch((requestError: unknown) => {
-        if (controller.signal.aborted || isApiCancelled(requestError)) return;
-        setSearchResults([]);
-        setSearchOffset(0);
-        setSearchHasMore(false);
+        if (controller.signal.aborted) return;
+        if (isApiCancelled(requestError)) {
+          setRecentState({ token: accessToken, state: "cancelled", sessions: [] });
+          return;
+        }
+        setRecentState({ token: accessToken, state: "error", sessions: [] });
         setError(pickerError(requestError));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setSearchLoading(false);
       });
     return () => controller.abort();
-  }, [accessToken, search]);
+  }, [accessToken]);
+
+  useEffect(() => {
+    if (!accessToken || !searchQuery) return;
+
+    const controller = new AbortController();
+    void searchDatasetSessions(accessToken, searchQuery, SEARCH_PAGE_SIZE, 0, controller.signal)
+      .then((sessions) => {
+        if (controller.signal.aborted) return;
+        setSearchPageState({
+          token: accessToken,
+          query: searchQuery,
+          results: uniqueDatasetSessions(filterDatasetPickerResults(sessions, searchQuery)),
+          offset: sessions.length,
+          hasMore: sessions.length === SEARCH_PAGE_SIZE,
+          loadingMore: false,
+        });
+        setError("");
+      })
+      .catch((requestError: unknown) => {
+        if (controller.signal.aborted) return;
+        setSearchPageState({
+          token: accessToken,
+          query: searchQuery,
+          results: [],
+          offset: 0,
+          hasMore: false,
+          loadingMore: false,
+        });
+        if (isApiCancelled(requestError)) return;
+        setError(pickerError(requestError));
+      });
+    return () => controller.abort();
+  }, [accessToken, searchQuery]);
 
   const displayedSessions = useMemo(() => {
-    const source = search.trim() ? searchResults : recent;
+    const source = searchQuery ? searchResults : recent;
     const current = selectedSession && selectedSession.id === value ? [selectedSession] : [];
     return uniqueDatasetSessions([...current, ...source]);
-  }, [recent, search, searchResults, selectedSession, value]);
+  }, [recent, searchQuery, searchResults, selectedSession, value]);
 
   async function selectSession(session: SessionListItem) {
     if (!accessToken || disabled || actionSessionId || !isNewDatasetSelection(value, session.id)) return;
     setActionSessionId(session.id);
     setError("");
     try {
-      const used = await useDatasetSession(accessToken, session.id);
+      const used = await recordDatasetSessionUse(accessToken, session.id);
       onChange(used);
       await refreshRecent();
     } catch (requestError) {
@@ -155,7 +188,11 @@ export function DatasetPicker({
     setError("");
     try {
       const result = await dismissDatasetRecent(accessToken, session.id);
-      if (result.dismissed) setRecent((current) => removeDatasetSuggestion(current, session.id));
+      if (result.dismissed) {
+        setRecentState((current) => current?.token === accessToken && current.state === "ready"
+          ? { ...current, sessions: removeDatasetSuggestion(current.sessions, session.id) }
+          : current);
+      }
       await refreshRecent();
     } catch (requestError) {
       if (!isApiCancelled(requestError)) setError(pickerError(requestError));
@@ -165,24 +202,33 @@ export function DatasetPicker({
   }
 
   async function loadMoreSearchResults() {
-    const query = search.trim();
+    const query = searchQuery;
     if (!accessToken || !query || searchLoading || !searchHasMore || actionSessionId) return;
-    setSearchLoading(true);
+    const requestToken = accessToken;
+    setSearchPageState((current) => current?.token === requestToken && current.query === query
+      ? { ...current, loadingMore: true }
+      : current);
     try {
       const sessions = await searchDatasetSessions(accessToken, query, SEARCH_PAGE_SIZE, searchOffset);
-      setSearchResults((current) => uniqueDatasetSessions(
-        filterDatasetPickerResults([...current, ...sessions], query),
-      ));
-      setSearchOffset((current) => current + sessions.length);
-      setSearchHasMore(sessions.length === SEARCH_PAGE_SIZE);
+      setSearchPageState((current) => current?.token === requestToken && current.query === query
+        ? {
+          ...current,
+          results: uniqueDatasetSessions(filterDatasetPickerResults([...current.results, ...sessions], query)),
+          offset: current.offset + sessions.length,
+          hasMore: sessions.length === SEARCH_PAGE_SIZE,
+          loadingMore: false,
+        }
+        : current);
     } catch (requestError) {
       if (!isApiCancelled(requestError)) setError(pickerError(requestError));
     } finally {
-      setSearchLoading(false);
+      setSearchPageState((current) => current?.token === requestToken && current.query === query
+        ? { ...current, loadingMore: false }
+        : current);
     }
   }
 
-  const loading = search.trim() ? searchLoading : recentLoading;
+  const loading = searchQuery ? searchLoading : recentLoading;
 
   return (
     <div className={`dataset-picker${className ? ` ${className}` : ""}`}>

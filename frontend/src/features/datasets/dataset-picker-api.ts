@@ -23,7 +23,7 @@ export function searchDatasetSessions(
   return apiRequest<SessionListItem[]>(`/sessions?${query.toString()}`, { token, signal });
 }
 
-export function useDatasetSession(
+export function recordDatasetSessionUse(
   token: string,
   sessionId: string,
   signal?: AbortSignal,
