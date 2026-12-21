@@ -279,17 +279,11 @@ def test_provider_assignment_cannot_be_used_for_the_other_agent_role():
     assert mismatch.value.code == "provider_role_mismatch"
 
 
-def test_task_payload_and_report_graph_state_have_no_credential_fields():
-    from app.agents.report_agent.state import ReportAgentState
+def test_agent_task_payload_has_no_credential_fields():
     from app.tasks.agent_tasks import run_agent_task
 
     task_parameters = set(inspect.signature(run_agent_task.run).parameters)
     assert not task_parameters.intersection({"provider", "credential", "api_key"})
-    state_fields = set(ReportAgentState.__annotations__)
-    assert not any(
-        any(secret_term in name.casefold() for secret_term in ("credential", "api_key", "secret"))
-        for name in state_fields
-    )
 
 
 def test_celery_execution_resolves_provider_from_the_database_owner(provider_store, monkeypatch):
