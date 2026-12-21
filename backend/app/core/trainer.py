@@ -1127,7 +1127,8 @@ def _importance_chart(importances: dict[str, float]) -> str:
     ax.barh(names, values, color=CHART_PALETTE[1])
     ax.set_xlabel("Mean decrease in model score")
     ax.set_title("Permutation Importance (Independent Holdout)")
-    for i, v in enumerate(values): ax.text(v, i, f" {v:.3f}", va="center")
+    for i, v in enumerate(values):
+        ax.text(v, i, f" {v:.3f}", va="center")
     return _to_b64(fig)
 
 
@@ -1139,5 +1140,6 @@ def _comparison_chart(results: list[dict[str, Any]], metric: str) -> str:
     ax.barh(names, values, color=colors)
     ax.set_xlabel(metric)
     ax.set_title(f"Cross-validation model comparison by {metric}")
-    for index, value in enumerate(values): ax.text(value, index, f" {value:.3f}", va="center")
+    for index, value in enumerate(values):
+        ax.text(value, index, f" {value:.3f}", va="center")
     return _to_b64(fig)

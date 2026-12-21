@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest

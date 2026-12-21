@@ -402,7 +402,8 @@ def _execute_training(
         progress_callback = None
         cancel_callback = None
         if run_id is not None:
-            cancel_callback = lambda: cancellation_requested(run_id)
+            def cancel_callback() -> bool:
+                return cancellation_requested(run_id)
 
             def progress_callback(event_type: str, details: dict[str, Any]) -> None:
                 event_db = _port(context, "session_factory", SessionLocal)()

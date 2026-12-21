@@ -499,7 +499,7 @@ else:
         },
         {
             "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
-            "source": _source_lines(f'''# Configure local paths; keep the input file unchanged.\nDATASET_PATH = Path("replace/with/dataset.csv")\nOUTPUT_PATH = Path("clustering_fitted_rows.csv")\n'''),
+            "source": _source_lines('''# Configure local paths; keep the input file unchanged.\nDATASET_PATH = Path("replace/with/dataset.csv")\nOUTPUT_PATH = Path("clustering_fitted_rows.csv")\n'''),
         },
         {
             "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
@@ -523,15 +523,15 @@ else:
         },
         {
             "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
-            "source": _source_lines(f'''# Export labels beside their exact source-row identifiers; raw source columns are not copied.\nlabels = np.asarray(labels).reshape(-1)\nif len(labels) != len(prepared.source_row_mapping):\n    raise ValueError("Fitted labels and source-row mapping are misaligned.")\noutput = pd.DataFrame({{\n    "source_row_id": list(prepared.source_row_mapping),\n    "cluster_label": labels,\n}})\noutput.to_csv(OUTPUT_PATH, index=False)\nprint(f"Saved {{OUTPUT_PATH}} ({{len(output)}} fitted rows; source scope={{prepared.source_row_scope}})")\ndisplay(output.head())\n'''),
+            "source": _source_lines('''# Export labels beside their exact source-row identifiers; raw source columns are not copied.\nlabels = np.asarray(labels).reshape(-1)\nif len(labels) != len(prepared.source_row_mapping):\n    raise ValueError("Fitted labels and source-row mapping are misaligned.")\noutput = pd.DataFrame({\n    "source_row_id": list(prepared.source_row_mapping),\n    "cluster_label": labels,\n})\noutput.to_csv(OUTPUT_PATH, index=False)\nprint(f"Saved {OUTPUT_PATH} ({len(output)} fitted rows; source scope={prepared.source_row_scope})")\ndisplay(output.head())\n'''),
         },
         {
             "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
-            "source": _source_lines(f'''# Plot a deterministic bounded sample from the first two transformed features.\nimport matplotlib.pyplot as plt\nplot_rows = np.linspace(0, prepared.output_row_count - 1, min(5000, prepared.output_row_count), dtype=int)\nplot_width = min(2, prepared.output_feature_count)\nplot_values = prepared.matrix[plot_rows, :plot_width]\nif sparse.issparse(plot_values):\n    plot_values = plot_values.toarray()\nelse:\n    plot_values = np.asarray(plot_values)\nplot_labels = labels[plot_rows]\nplt.figure(figsize=(8, 6))\nif plot_width >= 2:\n    plt.scatter(plot_values[:, 0], plot_values[:, 1], c=plot_labels, s=18, alpha=0.75, cmap="tab20")\n    plt.xlabel(prepared.output_feature_names[0])\n    plt.ylabel(prepared.output_feature_names[1])\nelse:\n    plt.scatter(plot_rows, plot_values[:, 0], c=plot_labels, s=18, alpha=0.75, cmap="tab20")\n    plt.xlabel("Fitted-row position")\n    plt.ylabel(prepared.output_feature_names[0])\nplt.title("Fitted-row cluster assignments (bounded display sample)")\nplt.colorbar(label="Cluster label")\nplt.tight_layout()\nplt.show()\n'''),
+            "source": _source_lines('''# Plot a deterministic bounded sample from the first two transformed features.\nimport matplotlib.pyplot as plt\nplot_rows = np.linspace(0, prepared.output_row_count - 1, min(5000, prepared.output_row_count), dtype=int)\nplot_width = min(2, prepared.output_feature_count)\nplot_values = prepared.matrix[plot_rows, :plot_width]\nif sparse.issparse(plot_values):\n    plot_values = plot_values.toarray()\nelse:\n    plot_values = np.asarray(plot_values)\nplot_labels = labels[plot_rows]\nplt.figure(figsize=(8, 6))\nif plot_width >= 2:\n    plt.scatter(plot_values[:, 0], plot_values[:, 1], c=plot_labels, s=18, alpha=0.75, cmap="tab20")\n    plt.xlabel(prepared.output_feature_names[0])\n    plt.ylabel(prepared.output_feature_names[1])\nelse:\n    plt.scatter(plot_rows, plot_values[:, 0], c=plot_labels, s=18, alpha=0.75, cmap="tab20")\n    plt.xlabel("Fitted-row position")\n    plt.ylabel(prepared.output_feature_names[0])\nplt.title("Fitted-row cluster assignments (bounded display sample)")\nplt.colorbar(label="Cluster label")\nplt.tight_layout()\nplt.show()\n'''),
         },
         {
             "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
-            "source": _source_lines(f'''# Cluster centers are aggregate outputs when the estimator supplies them.\ncenters = getattr(estimator, "cluster_centers_", None)\nif centers is not None:\n    centers = np.asarray(centers)\n    print(f"Cluster centers shape: {{centers.shape}}")\n    display(pd.DataFrame(centers[:100], columns=prepared.output_feature_names[:centers.shape[1]]))\nif hasattr(estimator, "inertia_"):\n    print(f"Inertia: {{float(estimator.inertia_)}}")\n'''),
+            "source": _source_lines('''# Cluster centers are aggregate outputs when the estimator supplies them.\ncenters = getattr(estimator, "cluster_centers_", None)\nif centers is not None:\n    centers = np.asarray(centers)\n    print(f"Cluster centers shape: {centers.shape}")\n    display(pd.DataFrame(centers[:100], columns=prepared.output_feature_names[:centers.shape[1]]))\nif hasattr(estimator, "inertia_"):\n    print(f"Inertia: {float(estimator.inertia_)}")\n'''),
         },
     ]
     if supports_predict:

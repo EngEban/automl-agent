@@ -1,4 +1,3 @@
-import logging
 from logging.config import fileConfig
 
 from alembic import context
@@ -21,7 +20,6 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
     context.configure(
         url=settings.DATABASE_URL,
         target_metadata=target_metadata,

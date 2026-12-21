@@ -1703,9 +1703,6 @@ def _create_session_from_upload_locked(
         _remove_upload_manifest(manifest_path)
         raise
 
-    _remove_upload_manifest(manifest_path)
-    return obj
-
 
 def _clear_committed_upload_manifest(
     *,

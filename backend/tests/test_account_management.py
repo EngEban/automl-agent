@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool

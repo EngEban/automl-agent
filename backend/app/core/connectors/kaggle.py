@@ -8,7 +8,6 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from app.core.connectors.base import DataSourceConnector
-from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
 

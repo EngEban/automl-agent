@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -232,7 +231,7 @@ def test_postgresql_archive_and_new_run_requests_serialize_on_session_lock():
     import threading
     from uuid import uuid4
 
-    from sqlalchemy import create_engine, func, select, text
+    from sqlalchemy import create_engine, select, text
     from sqlalchemy.engine import make_url
     from sqlalchemy.orm import sessionmaker
 

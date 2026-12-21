@@ -12,6 +12,13 @@ from typing import Any
 import litellm
 from litellm.utils import token_counter as original_token_counter
 
+from app.config.settings import settings
+from app.services.provider_runtime import (
+    ProviderRuntimeError,
+    RuntimeProvider,
+    complete_async,
+)
+
 # ==============================================================================
 # MONKEY PATCH: Fix LiteLLM internal crash when using Ollama tool calls.
 # LiteLLM converts arguments to dict internally and crashes in token_counter.
@@ -56,13 +63,6 @@ def _safe_token_counter(*args, **kwargs):
 
 litellm.token_counter = _safe_token_counter
 # ==============================================================================
-
-from app.config.settings import settings
-from app.services.provider_runtime import (
-    ProviderRuntimeError,
-    RuntimeProvider,
-    complete_async,
-)
 
 logger = logging.getLogger(__name__)
 

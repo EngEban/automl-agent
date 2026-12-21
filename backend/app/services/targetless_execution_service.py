@@ -404,11 +404,6 @@ def _persist_dimensionality_reduction_artifacts(
         preprocessing=preprocessing,
         estimator_statistics=compact_statistics,
     )
-    capabilities = {
-        "training_operations": manifest["training_operations"],
-        "new_row_operations": manifest["new_row_operations"],
-        "output_semantics": manifest["output_semantics"],
-    }
     source_mapping_digest = outcome.source_row_mapping_sha256
     targetless_metadata = {
         "operation_kind": "targetless",
@@ -831,8 +826,6 @@ def execute_targetless_configuration(
     anomaly_outputs: dict[str, Any] | None = None
     anomaly_summary: dict[str, Any] | None = None
     anomaly_warnings: list[str] = []
-    cluster_centers: np.ndarray | None = None
-    subcluster_centers: np.ndarray | None = None
 
     def keep_fitted_output(operation: str, output_value: Any) -> None:
         nonlocal output_bytes
@@ -974,10 +967,7 @@ def execute_targetless_configuration(
         clustering_evaluation_result = clustering_outcome.evaluation
         clustering_fit_warnings = clustering_outcome.fitting_warnings
         resource_estimates = clustering_outcome.resource_estimates
-        for attribute, destination in (
-            ("cluster_centers_", "cluster_centers"),
-            ("subcluster_centers_", "subcluster_centers"),
-        ):
+        for attribute in ("cluster_centers_", "subcluster_centers_"):
             centers = getattr(estimator, attribute, None)
             if centers is None:
                 continue
@@ -985,10 +975,6 @@ def execute_targetless_configuration(
             if normalized_centers.ndim != 2 or not np.isfinite(normalized_centers).all():
                 continue
             cluster_centers_bytes += int(normalized_centers.nbytes)
-            if destination == "cluster_centers":
-                cluster_centers = normalized_centers
-            else:
-                subcluster_centers = normalized_centers
     elif "fit_predict" in methods:
         fit_predict = getattr(estimator, "fit_predict", None)
         if not callable(fit_predict):

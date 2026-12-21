@@ -440,7 +440,7 @@ def test_profiles_and_credentials_are_isolated_by_owner(provider_context):
 def test_profile_validation_rejects_missing_model_secret_options_and_bad_values(
     provider_context,
 ):
-    db, user = provider_context["db"], provider_context["users"][0]
+    db = provider_context["db"]
     with pytest.raises(ValueError):
         _payload(model_identifier="")
     for configuration in (

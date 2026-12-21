@@ -515,7 +515,7 @@ def test_worker_executes_feature_only_pipeline_and_persists_aligned_outputs(
     from app.core import preprocessing, trainer
     from app.config.settings import settings
     from app.core import report_generator
-    from app.services import core_execution_service, targetless_execution_service
+    from app.services import core_execution_service
 
     run_id = _create_run(targetless_store, _canonical(targetless_store))
     storage = tmp_path / "storage"

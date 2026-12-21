@@ -1,7 +1,6 @@
 """Focused local-database tests for run state, event history, SSE, and tasks."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import threading
@@ -30,7 +29,6 @@ from app.db.models import (
     AIProviderProfile,
     Experiment,
     ModelVersion,
-    RunEvent,
     Session as UserSession,
     User,
 )

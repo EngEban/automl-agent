@@ -23,7 +23,6 @@ from app.core.code_generator import generate_notebook
 from app.core.data_loader import describe, load_from_path, load_from_url
 from app.core.data_profiler import profile_dataset
 from app.core.memory import estimate_dataframe_memory
-from app.core.model_feature_schema import make_stored_feature_schema
 from app.core.model_selector import (
     auto_detect_target,
     is_categorical_target_schema,
@@ -52,7 +51,7 @@ from app.db.crud import (
 )
 from app.db.session import SessionLocal
 from app.services.notification_service import send_completion_email
-from app.services.report_training_state import load_report_training_state, save_report_training_state
+from app.services.report_training_state import load_report_training_state
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.provider_runtime import ProviderRuntimeError
 from app.workflows.tabular_workflow import TabularWorkflow
@@ -954,7 +953,6 @@ def _tool_generate_report(
         cancellation_check=_check_run_cancellation,
     )
     pdf_path = report_result.get("pdf_path")
-    html_path = report_result.get("html_path")
     report_status = report_result.get("status")
     session = get_session(db, session_id)
     notebook_path = None
@@ -1320,7 +1318,8 @@ def _tool_rerun_pipeline(
     )
     if train_result.get("status") == "cancelled":
         return train_result
-    if "error" in train_result: return {"step": "training", "error": train_result["error"]}
+    if "error" in train_result:
+        return {"step": "training", "error": train_result["error"]}
     _check_run_cancellation(run_id)
     report_result = _tool_generate_report(
         session_id,

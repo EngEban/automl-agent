@@ -3,16 +3,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_targetless_composition_execution import (
-    targetless_store as targetless_store,
-    frame as frame,
-)
+from tests import test_targetless_composition_execution as composition_tests
 from app.agents.pipeline_agent import executor
 from app.agents.pipeline_agent.planning import prepare_request_plan
 from app.agents.pipeline_agent.tools import get_tool_schemas, validate_tool_arguments
 from app.db.models import AnalysisRun, Artifact
 from app.services.composition_history import composition_summary
 from app.services.run_history import list_run_history
+
+frame = composition_tests.frame
+targetless_store = composition_tests.targetless_store
 
 
 def proposal():

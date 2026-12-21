@@ -13,7 +13,6 @@ from starlette.requests import Request
 from fastapi import Response
 
 from app.api.routes import auth as auth_route
-from app.db.base import Base
 from app.db.models import RefreshSession, User
 from app.services import auth_service
 

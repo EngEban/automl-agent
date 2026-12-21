@@ -5,7 +5,6 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
-from typing import Any
 
 from app.config.settings import settings
 

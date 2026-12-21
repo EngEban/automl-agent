@@ -61,7 +61,6 @@ def _patch_training(monkeypatch, tmp_path, *, run):
     db.training_result = _training_result()
     X = pd.DataFrame({"feature": [float(value) for value in range(60)]})
     y = pd.Series([0, 1] * 30, name="target")
-    target_encoder = LabelEncoder().fit(["class-a", "class-b"])
 
     monkeypatch.setattr(executor, "_session_dir", lambda _: tmp_path)
     monkeypatch.setattr(

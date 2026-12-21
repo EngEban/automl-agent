@@ -22,7 +22,7 @@ from app.api.routes import artifacts as artifact_routes
 from app.config.settings import settings
 from app.db.base import Base
 from app.db.models import AnalysisRun, Artifact, Session as UserSession, User
-from app.api.deps import get_current_user, security_scheme
+from app.api.deps import get_current_user
 from app.schemas.reports import ReportGenerationRequest
 from app.schemas.session import SessionRead
 
@@ -481,13 +481,15 @@ def test_artifact_download_rejects_unsafe_or_missing_paths(
         )
         db.commit()
         if api == "legacy":
-            call = lambda: analysis_routes.download_report(
-                task_id, db, _user(security_store.owner_id)
-            )
+            def call():
+                return analysis_routes.download_report(
+                    task_id, db, _user(security_store.owner_id)
+                )
         else:
-            call = lambda: artifact_routes.download_report(
-                session_id, db, _user(security_store.owner_id)
-            )
+            def call():
+                return artifact_routes.download_report(
+                    session_id, db, _user(security_store.owner_id)
+                )
         with pytest.raises(HTTPException) as error:
             response = call()
             if hasattr(response, "send"):

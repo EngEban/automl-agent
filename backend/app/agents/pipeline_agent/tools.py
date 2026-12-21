@@ -701,11 +701,12 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
                     return False
                 return "enum" not in candidate or item in candidate["enum"]
 
-            valid_type = lambda item: any(
-                matches_any_of(item, candidate)
-                for candidate in alternatives
-                if isinstance(candidate, dict)
-            )
+            def valid_type(item: Any) -> bool:
+                return any(
+                    matches_any_of(item, candidate)
+                    for candidate in alternatives
+                    if isinstance(candidate, dict)
+                )
         if valid_type is None or not valid_type(value):
             raise ToolValidationError(
                 f"Argument '{name}' for '{tool_name}' must be {expected or 'valid'}."
