@@ -44,6 +44,7 @@ from app.schemas.execution_configuration import (
     ExecutionNeedsInput,
     ExecutionOptions,
 )
+from app.schemas.reports import ReportMode
 from app.services.execution_configuration import (
     adapt_tool_arguments,
     options_from_execution_configuration,
@@ -749,7 +750,7 @@ def generate_and_register_report(
     *,
     session_id: str,
     run_id: str | None,
-    report_mode: str,
+    report_mode: ReportMode,
     storage_id: str,
     report_inputs: Mapping[str, Any],
     emit_events: bool,
@@ -763,8 +764,8 @@ def generate_and_register_report(
     cancellation_check: Callable[[str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Generate a report, validate its file, and register its run-scoped row."""
-    if report_mode not in {"standard", "ai"}:
-        raise ValueError("A report mode must be standard or ai.")
+    if report_mode != "standard":
+        raise ValueError("Only standard report generation is supported.")
     (cancellation_check or _check_run_cancellation)(run_id)
     session = (session_getter or get_session)(db, session_id)
     if session is None:
@@ -844,7 +845,7 @@ def generate_and_register_report(
                     "model": report_result.get("model"),
                     "report_type": report_result.get("report_type"),
                     "language": report_result.get("language"),
-                    "report_mode": report_result.get("report_mode", report_mode),
+                    "report_mode": report_mode,
                     "generator": report_result.get("generator"),
                     "generation_status": report_status,
                     "validation_status": report_result.get("validation_status"),
@@ -893,4 +894,5 @@ def generate_and_register_report(
             ),
             payload={"report_status": report_result.get("status", "failed")},
         )
+    report_result["report_mode"] = report_mode
     return report_result

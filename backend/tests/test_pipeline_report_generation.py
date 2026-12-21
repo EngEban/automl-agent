@@ -99,7 +99,7 @@ def _setup_report_tool(
             "pdf_path": str(pdf_path),
             "html_path": None,
             "report_mode": kwargs["report_mode"],
-            "generator": "report_agent" if kwargs["report_mode"] == "ai" else "standard_report_generator",
+            "generator": "standard_report_generator",
         }
 
     monkeypatch.setattr(executor, "generate_report_safely", generate_report)
@@ -264,15 +264,14 @@ def test_invalid_standard_pdf_does_not_register_a_successful_report(
     assert ("event", "report.completed") not in timeline
 
 
-@pytest.mark.parametrize("report_mode", ["standard", "ai"])
-def test_completed_run_report_does_not_emit_pipeline_events(monkeypatch, tmp_path, report_mode):
+def test_completed_run_report_does_not_emit_pipeline_events(monkeypatch, tmp_path):
     db, timeline, registered, _status_updates, _report_requests, run = _setup_report_tool(
         monkeypatch, tmp_path, run_status="succeeded",
     )
 
     result = executor._tool_generate_report(
         "session-1",
-        {"report_mode": report_mode},
+        {"report_mode": "standard"},
         db,
         run_id="run-1",
         user_id="owner-1",
@@ -352,19 +351,15 @@ def test_eda_only_request_does_not_reuse_stale_session_training(monkeypatch, tmp
     assert report_requests[0]["training"]["best_model_name"] is None
 
 
-def test_pipeline_report_tool_ignores_ai_mode_without_training_results(monkeypatch, tmp_path):
+def test_pipeline_report_tool_rejects_unsupported_ai_mode(monkeypatch, tmp_path):
     db, _timeline, _registered, _status_updates, report_requests, _run = _setup_report_tool(
         monkeypatch, tmp_path,
     )
     monkeypatch.setattr(executor, "_load_state", lambda _session_id: {})
 
-    result = executor._tool_generate_report(
-        "session-1", {"report_mode": "ai"}, db,
-    )
-
-    assert result["status"] == "success"
-    assert report_requests[0]["report_mode"] == "standard"
-    assert report_requests[0]["training"]["results"] == []
+    with pytest.raises(ValueError, match="Only standard report generation is supported"):
+        executor._tool_generate_report("session-1", {}, db, report_mode="ai")
+    assert report_requests == []
 
 
 def test_standard_report_does_not_use_training_state_from_another_run(monkeypatch, tmp_path):

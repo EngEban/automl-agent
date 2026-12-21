@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
-ReportMode = Literal["standard", "ai"]
+ReportMode = Literal["standard"]
+StoredReportMode = Literal["standard", "ai"]
 ReportFormat = Literal["pdf", "html"]
 
 

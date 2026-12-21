@@ -98,7 +98,7 @@ def _user(user_id: str):
     return SimpleNamespace(id=user_id)
 
 
-def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, security_store):
+def test_standard_report_generation_is_owner_scoped(monkeypatch, security_store):
     from app.agents.pipeline_agent import executor
 
     with security_store.factory() as db:
@@ -125,12 +125,6 @@ def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, secur
                     "error_code": "standard_report_failed",
                     "message": "The standard report could not be generated.",
                 }
-            if args["report_mode"] == "ai":
-                return {
-                    "status": "failed",
-                    "error_code": "report_provider_unavailable",
-                    "message": "The assigned Report Agent provider is unavailable.",
-                }
             return {
                 "status": "success",
                 "artifact_registered": True,
@@ -141,20 +135,6 @@ def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, secur
             }
 
         monkeypatch.setattr(executor, "_tool_generate_report", generate_report)
-        ai_http_response = Response()
-        ai_result = artifact_routes.create_report(
-            security_store.owner_session_id,
-            ReportGenerationRequest(report_mode="ai", run_id=run_id),
-            db,
-            _user(security_store.owner_id),
-            ai_http_response,
-        )
-        assert ai_result.status == "failed"
-        assert ai_result.report_mode == "ai"
-        assert ai_result.error_code == "report_provider_unavailable"
-        assert ai_http_response.status_code == 200
-        assert len(calls) == 1
-
         standard_http_response = Response()
         standard_result = artifact_routes.create_report(
             security_store.owner_session_id,
@@ -170,7 +150,6 @@ def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, secur
         assert run_id not in standard_result.download_filenames["pdf"]
         assert standard_http_response.status_code == 200
         assert calls == [
-            (security_store.owner_session_id, "ai", run_id, security_store.owner_id, False),
             (security_store.owner_session_id, "standard", run_id, security_store.owner_id, False),
         ]
 
@@ -183,7 +162,7 @@ def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, secur
                 Response(),
             )
         assert other_owner.value.status_code == 404
-        assert len(calls) == 2
+        assert len(calls) == 1
 
         active_run = AnalysisRun(
             session_id=security_store.owner_session_id,
@@ -204,7 +183,7 @@ def test_report_generation_mode_is_validated_and_owner_scoped(monkeypatch, secur
                 Response(),
             )
         assert incomplete_run.value.status_code == 409
-        assert len(calls) == 2
+        assert len(calls) == 1
 
         monkeypatch.setattr(
             executor,
@@ -1156,20 +1135,20 @@ def test_url_submission_creates_owner_record_before_queueing(
                 SimpleNamespace(
                     url="https://example.test/synthetic.csv",
                     target_column="target",
-                    report_mode="ai",
+                    report_mode="standard",
                 ),
                 db,
                 _user(security_store.owner_id),
             )
         )
         enqueue.assert_called_once_with(
-            args=["url", "https://example.test/synthetic.csv", "target", "ai"],
+            args=["url", "https://example.test/synthetic.csv", "target", "standard"],
             task_id=result.task_id,
         )
         run = db.scalar(select(AnalysisRun).where(AnalysisRun.task_id == result.task_id))
         assert run is not None
         assert run.requested_by == security_store.owner_id
-        assert run.config_json["report_mode"] == "ai"
+        assert run.config_json["report_mode"] == "standard"
         session = db.get(UserSession, run.session_id)
         assert session.user_id == security_store.owner_id
         assert session.source_type == "url"

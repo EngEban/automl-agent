@@ -290,7 +290,7 @@ export interface ChatRequest {
   message: string;
   mode?: "simple" | "advanced";
   analysis_options?: AnalysisOptions;
-  report_mode?: "standard" | "ai";
+  report_mode?: "standard";
 }
 
 export interface ChatAcceptedResponse {
@@ -315,7 +315,7 @@ export interface ExecutionConfiguration extends AnalysisOptions {
   task_type: "classification" | "regression";
   task_type_source: "explicit" | "inferred";
   effective_training: EffectiveTrainingSettings;
-  report_mode: "standard" | "ai";
+  report_mode: "standard";
 }
 
 export type TargetlessTaskType =
@@ -877,6 +877,7 @@ export interface SessionArtifact {
   artifact_type: string;
   formats?: Array<"pdf" | "html">;
   created_at?: string | null;
+  /** The AI value is retained only when reading historical artifact metadata. */
   report_mode?: "standard" | "ai" | null;
   report_type?: string | null;
   generator?: string | null;

@@ -95,7 +95,22 @@ function safeGenerationError(error: unknown): string {
     if (error.status === 401) return "Your sign-in has expired. Sign in again to generate this report.";
     if (error.status === 403) return "You do not have permission to generate a report for this session.";
     if (error.status === 404) return "The selected session or run is unavailable to your account.";
-    if (error.status === 422) return "The report request was not accepted. Review the selected session and try again.";
+    if (error.status === 422) {
+      const details = error.body && typeof error.body === "object" && "detail" in error.body
+        ? error.body.detail
+        : null;
+      if (
+        Array.isArray(details)
+        && details.some((detail) =>
+          detail
+          && typeof detail === "object"
+          && "msg" in detail
+          && detail.msg === "Only standard report generation is supported.")
+      ) {
+        return "Only standard reports are supported.";
+      }
+      return "The report request is invalid. Review the selected session and try again.";
+    }
     if (error.status === 502) return "The Standard Report PDF could not be generated. Your analysis results remain available; try again.";
     if (error.status >= 500) return "Report generation is temporarily unavailable. Your analysis results remain available.";
   }
@@ -201,7 +216,15 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
   const [sessionsScanned, setSessionsScanned] = useState(0);
   const [search, setSearch] = useState("");
   const [sessionFilter, setSessionFilter] = useState(initialSessionId ?? "");
-  const [generationSession, setGenerationSession] = useState<SessionListItem | null>(null);
+  const [generationSessionState, setGenerationSessionState] = useState<{
+    accessToken: string | null;
+    initialSessionId: string | null;
+    session: SessionListItem | null;
+  }>({ accessToken: null, initialSessionId: null, session: null });
+  const generationSession = generationSessionState.accessToken === accessToken
+    && generationSessionState.initialSessionId === initialSessionId
+    ? generationSessionState.session
+    : null;
   const [generationSessionId, setGenerationSessionId] = useState(initialSessionId ?? "");
   const [generationState, setGenerationState] = useState<"idle" | "generating" | "success" | "failed">("idle");
   const [generationError, setGenerationError] = useState("");
@@ -246,19 +269,18 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
   }, []);
 
   useEffect(() => {
-    if (!accessToken || !initialSessionId) {
-      setGenerationSession(null);
-      return;
-    }
+    if (!accessToken || !initialSessionId) return;
     const controller = new AbortController();
     getAgentSession(accessToken, initialSessionId, controller.signal)
       .then((session) => {
-        if (!controller.signal.aborted) setGenerationSession(session);
+        if (!controller.signal.aborted) {
+          setGenerationSessionState({ accessToken, initialSessionId, session });
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || isApiCancelled(error)) return;
         if (isAuthorizationError(error)) logout();
-        setGenerationSession(null);
+        setGenerationSessionState({ accessToken, initialSessionId, session: null });
       });
     return () => controller.abort();
   }, [accessToken, initialSessionId, logout]);
@@ -681,7 +703,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
                 disabled={!accessToken || generationState === "generating"}
                 onChange={(nextSession) => {
                   setGenerationSessionId(nextSession.id);
-                  setGenerationSession(nextSession);
+                  setGenerationSessionState({ accessToken, initialSessionId, session: nextSession });
                   setGenerationState("idle");
                   setGenerationError("");
                   if (nextSession.id !== initialSessionId) {

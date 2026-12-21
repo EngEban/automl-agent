@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+import httpx
 import pandas as pd
 import pytest
 from fastapi import HTTPException
@@ -936,28 +938,68 @@ def test_standard_request_rejects_conflicting_options_and_canonical_configuratio
         )
 
 
-def test_standard_route_rejects_nonstandard_report_mode_on_approved_config(
-    standard_store, monkeypatch
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="The ASGI route request blocks under the Windows test event loop; run in the isolated Docker test environment.",
+)
+async def test_standard_route_rejects_nonstandard_report_mode_on_approved_config(
+    standard_store,
 ):
-    from app.api.routes import runs
-    from app.schemas.execution_configuration import ExecutionConfiguration
+    from app.api.deps import get_current_user
+    from app.db.session import get_db
+    from app.main import app
 
-    monkeypatch.setattr(runs, "lock_active_user", lambda *_args: None)
-    monkeypatch.setattr(runs, "load_dataset", lambda *_args: _frame())
     canonical_data = _canonical(standard_store)
-    canonical_data["report_mode"] = "ai"
-    payload = runs.StandardRunRequest(
-        session_id=standard_store.session_id,
-        execution_configuration=ExecutionConfiguration.model_validate(canonical_data),
-        planning_approval_token=_planning_receipt(standard_store, canonical_data),
-    )
+    approval_token = _planning_receipt(standard_store, canonical_data)
+    request_configuration = {**canonical_data, "report_mode": "ai"}
     with standard_store.factory() as db:
-        with pytest.raises(HTTPException) as rejected:
-            runs.start_standard_run(
-                payload, db, SimpleNamespace(id=standard_store.owner_id), None
+        session_before = crud.get_session(db, standard_store.session_id)
+        session_state_before = (
+            session_before.status,
+            session_before.target_column,
+            session_before.dataset_meta,
+            session_before.archived_at,
+        )
+
+    def override_get_db():
+        with standard_store.factory() as db:
+            yield db
+
+    def override_current_user():
+        return SimpleNamespace(id=standard_store.owner_id)
+
+    previous_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = override_current_user
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            response = await client.post(
+                "/api/runs/standard",
+                json={
+                    "session_id": standard_store.session_id,
+                    "execution_configuration": request_configuration,
+                    "planning_approval_token": approval_token,
+                },
             )
-        assert rejected.value.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+
+    assert response.status_code == 422
+    assert any("report_mode" in str(error) for error in response.json()["detail"])
+    with standard_store.factory() as db:
         assert db.scalar(select(AnalysisRun)) is None
+        session_after = crud.get_session(db, standard_store.session_id)
+        assert (
+            session_after.status,
+            session_after.target_column,
+            session_after.dataset_meta,
+            session_after.archived_at,
+        ) == session_state_before
 
 
 def test_standard_route_rejects_ambiguous_target_without_creating_run(

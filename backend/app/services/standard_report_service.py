@@ -9,6 +9,7 @@ from typing import Any
 
 from app.config.settings import settings
 from app.core.report_generator import generate_report
+from app.schemas.reports import ReportMode
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ def generate_report_safely(
     report_id: str | None = None,
     storage_id: str | None = None,
     analysis_id: str | None = None,
-    report_mode: str = "standard",
+    report_mode: ReportMode = "standard",
     report_type: str = "machine_learning_analysis",
     language: str = "English",
     data: dict[str, Any],
@@ -39,6 +40,9 @@ def generate_report_safely(
     former report service. The standard generator consumes only the recorded
     dataset, EDA, preprocessing, and training facts and does not create HTML.
     """
+    if report_mode != "standard":
+        raise ValueError("Only standard report generation is supported.")
+
     del expected_user_id, experiment, model_registry, language
     generated_at = datetime.now(timezone.utc).isoformat()
     resolved_storage_id = storage_id or uuid.uuid4().hex

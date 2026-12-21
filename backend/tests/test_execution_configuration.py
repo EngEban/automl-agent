@@ -302,14 +302,16 @@ def test_inferred_task_does_not_reinterpret_task_specific_stable_model_ids():
     assert compatible.effective_training.model_candidates == ["DecisionTree"]
 
 
-def test_legacy_adapter_preserves_target_and_report_mode():
+def test_legacy_adapter_preserves_target_and_rejects_unsupported_report_mode():
     options = adapt_legacy_analysis_options(
-        {"target_column": "label", "report_mode": "ai"}
+        {"target_column": "label", "report_mode": "standard"}
     )
 
     assert options.target_column == "label"
-    assert options.report_mode == "ai"
+    assert options.report_mode == "standard"
     assert not hasattr(options, "task_type")
+    with pytest.raises(ValidationError):
+        adapt_legacy_analysis_options({"target_column": "label", "report_mode": "ai"})
     with pytest.raises(ValidationError):
         adapt_legacy_analysis_options({"task_type": "classification"})
 

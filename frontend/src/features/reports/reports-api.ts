@@ -20,7 +20,7 @@ export interface ReportRecord {
   createdAt: string | null;
 }
 
-export type ReportMode = "standard" | "ai";
+export type ReportMode = "standard";
 
 export interface ReportGenerationResult {
   report_id: string;

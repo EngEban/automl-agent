@@ -230,6 +230,7 @@ _VALIDATION_MESSAGES = {
     "extra_forbidden": "An unsupported field was included.",
     "float_parsing": "Enter a number.",
     "int_parsing": "Enter a whole number.",
+    "literal_error": "Choose one of the supported options.",
     "missing": "A required field is missing.",
     "string_too_long": "The value is too long.",
     "string_too_short": "The value is too short.",
@@ -303,9 +304,14 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if part in {"body", "query", "path", "header", "cookie"}
         ]
         error_type = error.get("type")
+        message = (
+            "Only standard report generation is supported."
+            if location and location[-1] == "report_mode"
+            else _VALIDATION_MESSAGES.get(error_type, "Invalid value.")
+        )
         safe_errors.append({
             "loc": safe_location,
-            "msg": _VALIDATION_MESSAGES.get(error_type, "Invalid value."),
+            "msg": message,
             "type": error_type if error_type in _VALIDATION_MESSAGES else "value_error",
         })
     return safe_errors

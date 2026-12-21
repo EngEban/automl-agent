@@ -13,7 +13,7 @@ def _generate(**overrides):
         "report_id": "session-1",
         "storage_id": "report-attempt-1",
         "analysis_id": "run-1",
-        "report_mode": "ai",
+        "report_mode": "standard",
         "data": {"dataset_name": "fixture"},
         "eda": {"summary": {}, "figures": {}},
         "operations": [],
@@ -78,6 +78,33 @@ def test_failed_or_invalid_pdf_is_not_reported_as_success(monkeypatch, tmp_path)
     assert result["html_path"] is None
 
 
+def test_generator_exception_is_returned_as_a_safe_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(standard_report_service.settings, "REPORT_DIR", tmp_path / "reports")
+    monkeypatch.setattr(
+        standard_report_service,
+        "generate_report",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("private renderer detail")),
+    )
+
+    result = _generate()
+
+    assert result["status"] == "failed"
+    assert result["error_code"] == "report_generation_failed"
+    assert result["pdf_path"] is None
+    assert "private renderer detail" not in result["message"]
+
+
+def test_service_rejects_unsupported_report_modes(monkeypatch, tmp_path):
+    monkeypatch.setattr(standard_report_service.settings, "REPORT_DIR", tmp_path / "reports")
+
+    try:
+        _generate(report_mode="ai")
+    except ValueError as exc:
+        assert str(exc) == "Only standard report generation is supported."
+    else:
+        raise AssertionError("the standard report service accepted an unsupported mode")
+
+
 def _run_python(code: str) -> subprocess.CompletedProcess[str]:
     backend_dir = Path(__file__).resolve().parents[1]
     environment = {
@@ -96,27 +123,25 @@ def _run_python(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_backend_import_registers_routes_without_report_agent_shim():
+def test_backend_import_registers_api_routes():
     result = _run_python(
-        "import sys; import app.main; "
+        "import app.main; "
         "paths = {route.path for route in app.main.app.routes}; "
         "assert any(path.startswith('/api/analysis') for path in paths); "
         "assert any(path.startswith('/api/runs') for path in paths); "
         "assert any(path.startswith('/api/artifacts') for path in paths); "
-        "assert not any(name.startswith('app.agents.report_agent') for name in sys.modules); "
         "print('Backend import successful; API routes registered')"
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     assert "API routes registered" in result.stdout
 
 
-def test_celery_worker_registers_legacy_and_pipeline_tasks_without_report_agent():
+def test_celery_worker_registers_legacy_and_pipeline_tasks():
     result = _run_python(
-        "import sys; from app.worker.worker import celery_app; "
+        "from app.worker.worker import celery_app; "
         "celery_app.loader.import_default_modules(); "
         "assert 'analyze_dataset' in celery_app.tasks; "
         "assert 'run_agent_task' in celery_app.tasks; "
-        "assert not any(name.startswith('app.agents.report_agent') for name in sys.modules); "
         "print('Celery tasks registered:', 'analyze_dataset', 'run_agent_task')"
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

@@ -38,6 +38,7 @@ from app.services.core_execution_service import (
     OperationCancelled,
 )
 from app.schemas.execution_configuration import TargetlessExecutionConfiguration, TargetlessExecutionOptions
+from app.schemas.reports import ReportMode
 from app.services.execution_configuration import validate_targetless_execution_configuration
 from app.services.execution_provenance import canonical_configuration_digest, record_effective_configuration
 from app.services.standard_report_service import generate_report_safely
@@ -806,12 +807,12 @@ def _tool_generate_report(
     db: DBSession,
     run_id: str | None = None,
     user_id: str | None = None,
-    report_mode: str = "standard",
+    report_mode: ReportMode = "standard",
     allow_eda_only: bool = False,
 ) -> dict:
     _check_run_cancellation(run_id)
-    if report_mode not in {"standard", "ai"}:
-        raise ValueError("A report mode must be standard or ai.")
+    if report_mode != "standard":
+        raise ValueError("Only standard report generation is supported.")
     session = get_session(db, session_id)
     if session is None or (user_id is not None and str(session.user_id) != str(user_id)):
         raise PermissionError("Session is not available to its authenticated owner.")
@@ -841,14 +842,6 @@ def _tool_generate_report(
                 state = {}
         else:
             state = {}
-        if not state.get("results") and report_mode == "ai":
-            raise ReportPrerequisiteError(
-                "Saved training results for this run are unavailable. Run analysis again before generating this report."
-            )
-    elif report_mode == "ai" and not state.get("results"):
-        raise ReportPrerequisiteError(
-            "AI-Enhanced Reports require completed model training results."
-        )
 
     figures = {}
     figures_path = session_dir / "eda_figures.json"

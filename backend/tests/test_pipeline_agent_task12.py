@@ -789,7 +789,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
                 message="Train a model.",
                 mode="advanced",
                 analysis_options={"target_column": "label", "task_type": "classification"},
-                report_mode="ai",
+                report_mode="standard",
             ),
             db,
             SimpleNamespace(id="user-1"),
@@ -805,7 +805,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
             "Train a model.",
             "advanced",
             {"target_column": "label", "task_type": "classification"},
-            "ai",
+            "standard",
         ],
         task_id="run-1",
     )
@@ -956,17 +956,17 @@ def test_expensive_request_without_confirmed_backend_operation_is_not_successful
     assert "training completed successfully" not in result["content"].lower()
 
 
-def test_saved_report_mode_reaches_the_report_tool(monkeypatch):
+def test_saved_standard_report_mode_reaches_the_report_tool(monkeypatch):
     result, _persisted, captured = _run_turn(
         monkeypatch,
         user_message="Generate a report.",
-        report_mode="ai",
+        report_mode="standard",
         session_id="11111111-1111-1111-1111-111111111111",
         run_id="22222222-2222-2222-2222-222222222222",
         user_id="user-ai-report",
         responses=[
-            _response(tool_calls=[_call("get_session_status", {}, "session-status-ai")]),
-            _response(tool_calls=[_call("generate_report", {}, "report-ai")]),
+            _response(tool_calls=[_call("get_session_status", {}, "session-status-standard")]),
+            _response(tool_calls=[_call("generate_report", {}, "report-standard")]),
             _response(content="The report is ready."),
         ],
         execute_results=[
@@ -977,11 +977,11 @@ def test_saved_report_mode_reaches_the_report_tool(monkeypatch):
 
     report_call = next((item for item in captured if item.get("execute") == "generate_report"), None)
     assert report_call is not None, (result, captured)
-    assert report_call["context"]["report_mode"] == "ai"
+    assert report_call["context"]["report_mode"] == "standard"
     assert result["user_response"]["results"][0]["label"] == "View report"
 
 
-def test_executor_passes_only_saved_report_mode_to_report_tool(monkeypatch):
+def test_executor_passes_only_saved_standard_report_mode_to_report_tool(monkeypatch):
     captured = {}
 
     def fake_report(_session_id, _arguments, _db, **context):
@@ -990,11 +990,11 @@ def test_executor_passes_only_saved_report_mode_to_report_tool(monkeypatch):
 
     monkeypatch.setitem(executor._DISPATCH, "generate_report", fake_report)
     result = executor.execute_tool(
-        "session-1", "generate_report", {}, object(), report_mode="ai"
+        "session-1", "generate_report", {}, object(), report_mode="standard"
     )
 
     assert result["ok"] is True
-    assert captured["report_mode"] == "ai"
+    assert captured["report_mode"] == "standard"
 
 
 def test_cross_user_analysis_run_is_rejected_before_message_persistence(monkeypatch):

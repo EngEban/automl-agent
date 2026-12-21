@@ -59,14 +59,10 @@ def _execute_tool_in_fresh_session(
     tool_db = SessionLocal()
     try:
         if run_id is None and user_id is None:
-            if report_mode == "standard":
-                return execute_tool(session_id, tool_name, arguments, tool_db)
             return execute_tool(
                 session_id, tool_name, arguments, tool_db, report_mode=report_mode
             )
-        context = {"run_id": run_id, "user_id": user_id}
-        if report_mode != "standard":
-            context["report_mode"] = report_mode
+        context = {"run_id": run_id, "user_id": user_id, "report_mode": report_mode}
         return execute_tool(
             session_id, tool_name, arguments, tool_db, **context
         )

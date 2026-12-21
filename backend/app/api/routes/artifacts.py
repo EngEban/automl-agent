@@ -29,7 +29,7 @@ from app.db.models import AnalysisRun
 from app.schemas.reports import (
     ReportGenerationRequest,
     ReportGenerationResponse,
-    ReportMode,
+    StoredReportMode,
 )
 from app.schemas.anomaly_detection import (
     AnomalyResultRowRead,
@@ -235,7 +235,7 @@ class ArtifactOut(BaseModel):
     artifact_type: str
     formats: list[Literal["pdf", "html"]] = []
     created_at: datetime | None = None
-    report_mode: ReportMode | None = None
+    report_mode: StoredReportMode | None = None
     report_type: str | None = None
     generator: str | None = None
     generation_status: str | None = None
@@ -1611,12 +1611,6 @@ def create_report(
             )
         if latest_run is not None and latest_run.status in {"succeeded", "partially_completed"}:
             report_run_id = str(latest_run.id)
-        elif payload.report_mode == "ai":
-            raise HTTPException(
-                status_code=409,
-                detail="AI-Enhanced Reports require completed model training results.",
-            )
-
     from app.agents.pipeline_agent.executor import (
         ReportPrerequisiteError,
         _tool_generate_report,
@@ -1639,7 +1633,7 @@ def create_report(
     status_value = result.get("status")
     if status_value not in {"success", "html_only", "failed"}:
         raise RuntimeError("Report generation returned an invalid status.")
-    if payload.report_mode == "standard" and status_value == "failed":
+    if status_value == "failed":
         response.status_code = 502
     formats = []
     if result.get("artifact_registered"):
@@ -1672,7 +1666,7 @@ def create_report(
         report_id=session_id,
         run_id=response_run_id,
         artifact_id=result.get("artifact_id"),
-        report_mode=result.get("report_mode", payload.report_mode),
+        report_mode="standard",
         status=status_value,
         formats=formats,
         download_filenames=download_filenames,
