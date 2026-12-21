@@ -126,3 +126,70 @@ def test_failed_pdf_render_removes_temporary_file_and_does_not_return_success(
 
     assert not (tmp_path / "windows-proactor-report.pdf").exists()
     assert list(tmp_path.glob(".*.tmp.pdf")) == []
+
+
+def test_standard_generator_renders_eda_report_without_training(tmp_path, monkeypatch):
+    rendered = {}
+
+    def render_pdf(html, path, *, report_label, reference):
+        assert report_label == "Automated analysis report"
+        assert reference == "eda-only"
+        rendered["html"] = html
+        Path(path).write_bytes(b"%PDF-EDA-only")
+
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", render_pdf)
+
+    path = report_generator.generate_report(
+        task_id="eda-only",
+        data={
+            "n_rows": 3,
+            "n_columns": 2,
+            "columns": ["feature", "target"],
+            "missing_total": 0,
+            "duplicate_rows": 0,
+        },
+        eda={},
+        operations=[],
+        training={},
+        task_type="unknown",
+        target_column="",
+    )
+
+    assert path.is_file()
+    assert path.read_bytes().startswith(b"%PDF-")
+    assert "N/A" in rendered["html"]
+    assert "No cross-validation comparison results were supplied" in rendered["html"]
+
+
+def test_standard_generator_renders_findings_as_escaped_html(tmp_path, monkeypatch):
+    rendered = {}
+
+    def render_pdf(html, path, *, report_label, reference):
+        rendered.update(html=html, report_label=report_label, reference=reference)
+        Path(path).write_bytes(b"%PDF-escaped-finding")
+
+    monkeypatch.setattr(settings, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(report_generator, "_render_pdf_in_worker", render_pdf)
+
+    report_generator.generate_report(
+        task_id="escaped-finding",
+        data={"n_rows": 3, "n_columns": 2, "columns": ["feature", "target"]},
+        eda={
+            "summary": {
+                "important_findings": [
+                    "Recorded finding: <script>alert('unsafe')</script>"
+                ]
+            }
+        },
+        operations=[],
+        training={},
+        task_type="unknown",
+        target_column="",
+    )
+
+    assert rendered["report_label"] == "Automated analysis report"
+    assert rendered["reference"] == "escaped-finding"
+    assert "Recorded finding:" in rendered["html"]
+    assert "&lt;script&gt;" in rendered["html"]
+    assert "<script>" not in rendered["html"]
