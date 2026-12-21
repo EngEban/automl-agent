@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jose import jwt
 from sqlalchemy import create_engine
@@ -15,6 +17,8 @@ from app.db.base import Base
 from app.db.models import User
 from app.db.models import RefreshSession
 from app.db.session import get_db
+from app.api.csrf import MUTATING_METHODS
+from app.api.deps import get_current_user
 from app.main import app
 from app.config.settings import settings
 from app.services import auth_service
@@ -26,6 +30,7 @@ def refresh_headers(csrf: str, key: str = REFRESH_KEY) -> dict[str, str]:
     return {
         "X-CSRF-Token": csrf,
         "X-Refresh-Idempotency-Key": key,
+        "Origin": "http://localhost:3000",
     }
 
 
@@ -55,6 +60,12 @@ def auth_client(monkeypatch):
     app.dependency_overrides[get_db] = override_get_db
     monkeypatch.setattr(settings, "ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:3000")
+
+    @asynccontextmanager
+    async def isolated_test_lifespan(_app):
+        yield
+
+    monkeypatch.setattr(app.router, "lifespan_context", isolated_test_lifespan)
 
     with TestClient(app) as client:
         yield client, db, user
@@ -192,7 +203,7 @@ def test_logout_clears_cookies(auth_client) -> None:
 
     response = client.post(
         "/api/auth/logout",
-        headers={"X-CSRF-Token": csrf},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
     )
 
     assert response.status_code == 200
@@ -205,7 +216,10 @@ def test_protected_me_requires_authentication_after_logout(auth_client) -> None:
     client, _db, _user = auth_client
     login(auth_client)
     csrf = client.cookies.get("automl_csrf")
-    client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
+    client.post(
+        "/api/auth/logout",
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
+    )
 
     response = client.get("/api/auth/me")
 
@@ -478,7 +492,7 @@ def test_refresh_requires_idempotency_key(auth_client) -> None:
 
     response = client.post(
         "/api/auth/refresh",
-        headers={"X-CSRF-Token": csrf},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
     )
 
     assert response.status_code == 400
@@ -494,6 +508,7 @@ def test_refresh_rejects_invalid_idempotency_key(auth_client) -> None:
         headers={
             "X-CSRF-Token": csrf,
             "X-Refresh-Idempotency-Key": "not-a-uuid",
+            "Origin": "http://localhost:3000",
         },
     )
 
@@ -565,7 +580,10 @@ def test_host_only_cookie_creation_and_deletion(auth_client, monkeypatch) -> Non
     assert "path=/;" in set_cookie.lower()
 
     csrf = client.cookies.get("automl_csrf")
-    logout_response = client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
+    logout_response = client.post(
+        "/api/auth/logout",
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
+    )
     deleted = "\n".join(logout_response.headers.get_list("set-cookie"))
     assert "domain=" not in deleted.lower()
     assert "max-age=0" in deleted.lower()
@@ -591,6 +609,7 @@ def test_configured_cookie_domain_is_applied_consistently(auth_client, monkeypat
         "/api/auth/logout",
         headers={
             "X-CSRF-Token": csrf,
+            "Origin": "http://localhost:3000",
             "Cookie": (
                 f"automl_access={access_match.group(1)}; "
                 f"automl_refresh={refresh_match.group(1)}; "
@@ -617,6 +636,136 @@ def test_refresh_response_encryption_context_changes_with_key(monkeypatch) -> No
     payload = {"access_token": "first", "refresh_token": "second"}
     monkeypatch.setattr(settings, "SECRET_KEY", "a" * 32)
     ciphertext = auth_service.encrypt_refresh_response(payload)
-
     monkeypatch.setattr(settings, "SECRET_KEY", "b" * 32)
     assert auth_service.decrypt_refresh_response(ciphertext) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/sessions/00000000-0000-0000-0000-000000000001/archive",
+        "/api/sessions/00000000-0000-0000-0000-000000000001/restore",
+        "/api/runs/00000000-0000-0000-0000-000000000001/cancel",
+        "/api/runs/00000000-0000-0000-0000-000000000001/retry",
+        "/api/auth/account/sessions/revoke-others",
+    ],
+)
+def test_cookie_authenticated_dataset_and_run_mutations_require_csrf(auth_client, path: str) -> None:
+    client, _db, _user = auth_client
+    assert login(auth_client).status_code == 200
+
+    response = client.post(path)
+
+    assert response.status_code == 403
+
+
+def test_cookie_authenticated_mutation_requires_matching_token_and_trusted_origin(auth_client) -> None:
+    client, _db, _user = auth_client
+    assert login(auth_client).status_code == 200
+    csrf = client.cookies.get("automl_csrf")
+    path = "/api/sessions/00000000-0000-0000-0000-000000000001/archive"
+
+    missing = client.post(path, headers={"Origin": "http://localhost:3000"})
+    wrong = client.post(
+        path,
+        headers={"X-CSRF-Token": "wrong-token", "Origin": "http://localhost:3000"},
+    )
+    untrusted = client.post(
+        path,
+        headers={"X-CSRF-Token": csrf, "Origin": "http://attacker.example"},
+    )
+    client.cookies.delete("automl_csrf")
+    header_without_cookie = client.post(
+        path,
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
+    )
+    client.cookies.set("automl_csrf", csrf)
+    accepted_by_csrf = client.post(
+        path,
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
+    )
+
+    assert missing.status_code == 403
+    assert wrong.status_code == 403
+    assert untrusted.status_code == 403
+    assert header_without_cookie.status_code == 403
+    # CSRF validation passes and the operation reaches its normal ownership lookup.
+    assert accepted_by_csrf.status_code == 404
+
+
+def test_html_form_compatible_cross_site_mutation_is_rejected(auth_client) -> None:
+    client, _db, _user = auth_client
+    assert login(auth_client).status_code == 200
+
+    response = client.post(
+        "/api/sessions/00000000-0000-0000-0000-000000000001/archive",
+        data={"anything": "a browser form can send this"},
+        headers={"Origin": "http://attacker.example"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_cookie_authenticated_refresh_requires_origin_even_with_matching_token(auth_client) -> None:
+    client, _db, _user = auth_client
+    assert login(auth_client).status_code == 200
+    csrf = client.cookies.get("automl_csrf")
+
+    response = client.post(
+        "/api/auth/refresh",
+        headers={
+            "X-CSRF-Token": csrf,
+            "X-Refresh-Idempotency-Key": REFRESH_KEY,
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_bearer_authenticated_mutation_does_not_require_csrf(auth_client) -> None:
+    client, _db, _user = auth_client
+    login_response = login(auth_client)
+    assert login_response.status_code == 200
+    access_token = login_response.json()["access_token"]
+    client.cookies.delete("automl_access")
+    client.cookies.delete("automl_csrf")
+
+    response = client.post(
+        "/api/sessions/00000000-0000-0000-0000-000000000001/archive",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    account_response = client.post(
+        "/api/auth/account/sessions/revoke-others",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == 404
+    assert account_response.status_code == 200
+
+
+def test_all_protected_mutation_routes_share_cookie_auth_dependency() -> None:
+    explicitly_cookie_protected = {"/api/auth/refresh", "/api/auth/logout"}
+    public_auth_flows = {
+        "/api/auth/register",
+        "/api/auth/login",
+        "/api/auth/google",
+        "/api/auth/google/callback",
+    }
+
+    def dependency_calls(dependant):
+        for child in dependant.dependencies:
+            yield child.call
+            yield from dependency_calls(child)
+
+    mutations = [
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        and route.path.startswith("/api/")
+        and route.methods.intersection(MUTATING_METHODS)
+    ]
+    assert mutations
+    for route in mutations:
+        if route.path in explicitly_cookie_protected or route.path in public_auth_flows:
+            continue
+        assert get_current_user in set(dependency_calls(route.dependant)), route.path

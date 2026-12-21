@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser
+from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
 from app.db.crud import get_user_by_email, create_user
 from app.db.models import RefreshSession, User
 from app.schemas.user import UserCreate, UserLogin, UserRead, Token
@@ -21,9 +22,7 @@ from app.config.settings import settings
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-ACCESS_COOKIE = "automl_access"
 REFRESH_COOKIE = "automl_refresh"
-CSRF_COOKIE = "automl_csrf"
 GOOGLE_STATE_COOKIE = "automl_google_oauth"
 GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 GOOGLE_ERROR_CODES = {
@@ -94,87 +93,6 @@ def _clear_auth_cookies(response: Response) -> None:
             samesite=_cookie_options()["samesite"],
         )
         response.headers.append("set-cookie", deletion.headers["set-cookie"])
-
-
-def _normalized_origin(value: str) -> tuple[str, str, int] | None:
-    if not isinstance(value, str) or not value or value.strip().lower() == "null":
-        return None
-    try:
-        parsed = urlsplit(value.strip())
-    except (TypeError, ValueError):
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    if parsed.query or parsed.fragment:
-        return None
-    if parsed.path not in {"", "/"}:
-        return None
-    hostname = parsed.hostname
-    if not hostname:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-    return parsed.scheme.lower(), hostname.rstrip(".").lower(), port
-
-
-def _normalized_referer_origin(value: str) -> tuple[str, str, int] | None:
-    if not isinstance(value, str) or not value or value.strip().lower() == "null":
-        return None
-    try:
-        parsed = urlsplit(value.strip())
-    except (TypeError, ValueError):
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    hostname = parsed.hostname
-    if not hostname:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-    return parsed.scheme.lower(), hostname.rstrip(".").lower(), port
-
-
-def _trusted_origins() -> set[tuple[str, str, int]]:
-    origins = set()
-    for value in [settings.FRONTEND_URL, *settings.CORS_ORIGINS]:
-        normalized = _normalized_origin(value)
-        if normalized:
-            origins.add(normalized)
-    return origins
-
-
-def _validate_csrf(request: Request) -> None:
-    cookie = request.cookies.get(CSRF_COOKIE)
-    header = request.headers.get("x-csrf-token")
-    if not cookie or not header or not secrets.compare_digest(cookie, header):
-        raise HTTPException(status_code=403, detail="Invalid CSRF token")
-
-    origin = request.headers.get("origin")
-    referer = request.headers.get("referer")
-    if origin:
-        candidate = _normalized_origin(origin)
-        if candidate is not None and candidate in _trusted_origins():
-            return
-        raise HTTPException(status_code=403, detail="Invalid request origin")
-    if referer:
-        candidate = _normalized_referer_origin(referer)
-        if candidate is not None and candidate in _trusted_origins():
-            return
-        raise HTTPException(status_code=403, detail="Invalid request origin")
-    if settings.ENVIRONMENT.strip().lower() == "production":
-        raise HTTPException(status_code=403, detail="Request origin is required")
 
 
 def _clearing_error(status_code: int, detail: str) -> JSONResponse:

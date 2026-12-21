@@ -8,7 +8,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
-from app.api.routes.auth import ACCESS_COOKIE, _clear_auth_cookies, _validate_csrf
+from app.api.csrf import ACCESS_COOKIE
+from app.api.routes.auth import _clear_auth_cookies
 from app.db.models import RefreshSession
 from app.schemas.account import (
     AccountProfileRead,
@@ -66,7 +67,6 @@ def get_profile(current_user: CurrentUser) -> AccountProfileRead:
 
 @router.patch("/profile", response_model=AccountProfileRead)
 def patch_profile(payload: AccountProfileUpdate, request: Request, db: DB, current_user: CurrentUser):
-    _validate_csrf(request)
     try:
         user = account_service.update_profile(
             db, str(current_user.id), str(payload.email), payload.current_password
@@ -78,7 +78,6 @@ def patch_profile(payload: AccountProfileUpdate, request: Request, db: DB, curre
 
 @router.post("/password")
 def patch_password(payload: PasswordChangeRequest, request: Request, db: DB, current_user: CurrentUser):
-    _validate_csrf(request)
     current_sid = _current_session_id(request, db, str(current_user.id))
     try:
         account_service.change_password(
@@ -101,7 +100,6 @@ def get_sessions(request: Request, db: DB, current_user: CurrentUser):
 
 @router.delete("/sessions/{session_id}")
 def delete_session(session_id: str, request: Request, db: DB, current_user: CurrentUser):
-    _validate_csrf(request)
     current_sid = _current_session_id(request, db, str(current_user.id))
     try:
         revoked = account_service.revoke_session(db, str(current_user.id), session_id, current_sid)
@@ -114,7 +112,6 @@ def delete_session(session_id: str, request: Request, db: DB, current_user: Curr
 
 @router.post("/sessions/revoke-others")
 def revoke_other_sessions(request: Request, db: DB, current_user: CurrentUser):
-    _validate_csrf(request)
     current_sid = _current_session_id(request, db, str(current_user.id))
     count = account_service.revoke_other_sessions(db, str(current_user.id), current_sid)
     return {"revoked_count": count}
@@ -140,7 +137,6 @@ def deactivate(
     response: Response,
     current_user: CurrentUser,
 ):
-    _validate_csrf(request)
     try:
         account_service.deactivate_account(
             db,

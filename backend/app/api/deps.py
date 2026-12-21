@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session as DBSession
 from app.db.session import get_db
 from app.db.models import RefreshSession, User
 from app.services.auth_service import decode_token
+from app.api.csrf import ACCESS_COOKIE, MUTATING_METHODS, validate_csrf
 
 DB = Annotated[DBSession, Depends(get_db)]
 
@@ -31,9 +32,14 @@ def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    token = credentials.credentials if credentials is not None else request.cookies.get("automl_access")
+    token = credentials.credentials if credentials is not None else request.cookies.get(ACCESS_COOKIE)
     if not token:
         raise credentials_exception
+
+    # Only ambient browser-cookie authentication needs CSRF protection. Bearer
+    # credentials are explicitly supplied by the caller and remain unaffected.
+    if credentials is None and request.method.upper() in MUTATING_METHODS:
+        validate_csrf(request)
 
     payload = decode_token(token)
 
