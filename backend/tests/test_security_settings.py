@@ -1,18 +1,26 @@
 """Focused tests for production startup security validation."""
 from __future__ import annotations
 
+import base64
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from cryptography.fernet import Fernet
 
 import app.main as main_module
 from app.config.settings import Settings, validate_security_settings
+from app.services import provider_credentials
+from app.services.provider_credentials import (
+    decrypt_provider_credential,
+    encrypt_provider_credential,
+)
 
 
 VALID_SECRET = "a" * 32
-VALID_ENCRYPTION_KEY = "b" * 32
+VALID_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
 VALID_DATABASE_URL = "postgresql+psycopg2://automl:automl-secret@db.example.com/automl"
+WRONG_LENGTH_FERNET_KEY = base64.urlsafe_b64encode(b"x" * 16).decode("ascii")
 
 
 def isolated_settings(tmp_path, **overrides) -> Settings:
@@ -50,16 +58,59 @@ def test_production_rejects_default_or_weak_jwt_secret(tmp_path, secret) -> None
         validate_security_settings(config)
 
 
-@pytest.mark.parametrize("encryption_key", [None, "", "too-short"])
-def test_production_rejects_missing_or_weak_encryption_key(tmp_path, encryption_key) -> None:
+def test_production_rejects_missing_encryption_key(tmp_path) -> None:
+    config = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="production",
+        PROVIDER_CREDENTIAL_ENCRYPTION_KEY=None,
+    )
+
+    with pytest.raises(RuntimeError, match="PROVIDER_CREDENTIAL_ENCRYPTION_KEY is required"):
+        validate_security_settings(config)
+
+
+@pytest.mark.parametrize(
+    "encryption_key",
+    [
+        "x" * 32,
+        "not-base64-%%%",
+        WRONG_LENGTH_FERNET_KEY,
+    ],
+    ids=["32-character-non-key", "invalid-base64", "decoded-length-not-32-bytes"],
+)
+def test_production_rejects_invalid_fernet_keys_without_echoing_them(
+    tmp_path, encryption_key, caplog
+) -> None:
     config = isolated_settings(
         tmp_path,
         ENVIRONMENT="production",
         PROVIDER_CREDENTIAL_ENCRYPTION_KEY=encryption_key,
     )
 
-    with pytest.raises(RuntimeError, match="PROVIDER_CREDENTIAL_ENCRYPTION_KEY"):
+    with pytest.raises(RuntimeError, match="valid Fernet key") as error:
         validate_security_settings(config)
+
+    assert encryption_key not in str(error.value)
+    assert encryption_key not in caplog.text
+
+
+def test_development_allows_missing_key_but_rejects_a_configured_invalid_key(tmp_path) -> None:
+    missing = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="development",
+        PROVIDER_CREDENTIAL_ENCRYPTION_KEY=None,
+    )
+    validate_security_settings(missing)
+
+    invalid_key = "x" * 32
+    configured = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="development",
+        PROVIDER_CREDENTIAL_ENCRYPTION_KEY=invalid_key,
+    )
+    with pytest.raises(RuntimeError, match="valid Fernet key") as error:
+        validate_security_settings(configured)
+    assert invalid_key not in str(error.value)
 
 
 def test_production_rejects_default_database_credentials(tmp_path) -> None:
@@ -77,6 +128,23 @@ def test_production_accepts_valid_security_configuration(tmp_path) -> None:
     config = isolated_settings(tmp_path, ENVIRONMENT="production")
 
     validate_security_settings(config)
+
+
+def test_valid_startup_key_encrypts_and_decrypts_provider_credentials(tmp_path, monkeypatch) -> None:
+    key = Fernet.generate_key().decode("ascii")
+    config = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="production",
+        PROVIDER_CREDENTIAL_ENCRYPTION_KEY=key,
+    )
+    validate_security_settings(config)
+    monkeypatch.setattr(provider_credentials.settings, "PROVIDER_CREDENTIAL_ENCRYPTION_KEY", key)
+
+    ciphertext, version = encrypt_provider_credential("fixture-provider-secret")
+
+    assert ciphertext.startswith("enc:v1:")
+    assert version == "v1"
+    assert decrypt_provider_credential(ciphertext, version) == "fixture-provider-secret"
 
 
 def test_development_application_startup_creates_storage_directories(tmp_path, monkeypatch) -> None:

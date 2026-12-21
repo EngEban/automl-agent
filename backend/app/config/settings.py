@@ -4,6 +4,7 @@ Values are read from environment variables (or a .env file).
 """
 from pathlib import Path
 import os
+from cryptography.fernet import Fernet
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -168,19 +169,29 @@ class Settings(BaseSettings):
 settings = Settings()
 
 def validate_security_settings(config: Settings) -> None:
-    if config.ENVIRONMENT.strip().lower() != "production":
-        return
-    secret_key = config.SECRET_KEY.strip()
-    if secret_key == "CHANGE_ME" or len(secret_key) < 32:
-        raise RuntimeError("SECRET_KEY must be at least 32 characters and must not be 'CHANGE_ME' when ENVIRONMENT=production.")
+    is_production = config.ENVIRONMENT.strip().lower() == "production"
+    if is_production:
+        secret_key = config.SECRET_KEY.strip()
+        if secret_key == "CHANGE_ME" or len(secret_key) < 32:
+            raise RuntimeError("SECRET_KEY must be at least 32 characters and must not be 'CHANGE_ME' when ENVIRONMENT=production.")
 
     enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
-    if len(enc_key) < 32:
+    if not enc_key:
+        if not is_production:
+            return
         raise RuntimeError(
-            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY must be at least 32 characters in production."
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY is required in production."
         )
 
-    if "postgres:postgres@" in config.DATABASE_URL:
+    try:
+        Fernet(enc_key.encode("ascii"))
+    except (TypeError, ValueError, UnicodeEncodeError):
+        raise RuntimeError(
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY must be a valid Fernet key "
+            "(URL-safe Base64 encoding of 32 bytes)."
+        ) from None
+
+    if is_production and "postgres:postgres@" in config.DATABASE_URL:
         raise RuntimeError(
             "Default DB password detected. Set a real password in production."
         )
