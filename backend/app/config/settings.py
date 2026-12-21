@@ -3,12 +3,21 @@ Application configuration.
 Values are read from environment variables (or a .env file).
 """
 from pathlib import Path
+import os
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Tests opt out of developer dotenv files before importing application modules.
+# Normal application startup keeps the existing dotenv search order.
+_ENV_FILE = (
+    None
+    if os.environ.get("MELYRON_TEST_CONFIG") == "1"
+    else ("../.env", ".env")
+)
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=("../.env", ".env"),
+        env_file=_ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
     )
