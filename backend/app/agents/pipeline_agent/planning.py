@@ -32,7 +32,7 @@ _TRAIN = re.compile(
     re.IGNORECASE,
 )
 _CLUSTERING_REQUEST = re.compile(
-    r"\b(?:run|perform|apply|start|execute|cluster|group|find|discover)\b.{0,60}\b(?:clustering|clusters?|groups?|dataset|data|records|rows|customers|users|products)\b"
+    r"\b(?:run|perform|apply|start|execute|cluster|group|find|discover)\b.{0,60}\b(?:clustering|clusters?|groups?)\b"
     r"|\b(?:cluster|group)\b.{0,45}\b(?:customers|users|products|records|rows|data|dataset)\b"
     r"|(?:عنقد|عنقدة|تجميع|جمّع|جمع)\s.{0,60}(?:البيانات|الداتا|الصفوف|السجلات|العملاء|المستخدمين|المنتجات|مجموعات)"
     r"|(?:شغل|شغّل|نفذ|نفّذ|اعمل|أجر|طبق|طبّق)\s.{0,50}(?:التجميع|العنقدة|clustering|clusters?)",
