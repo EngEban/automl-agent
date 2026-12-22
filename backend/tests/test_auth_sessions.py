@@ -403,7 +403,7 @@ def test_logout_revokes_access_cookie_session(auth_client) -> None:
 
     logout_response = client.post(
         "/api/auth/logout",
-        headers={"X-CSRF-Token": csrf},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
     )
     assert logout_response.status_code == 200
 

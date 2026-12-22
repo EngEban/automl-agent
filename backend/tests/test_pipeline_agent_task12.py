@@ -906,6 +906,7 @@ def test_advanced_options_override_model_arguments_and_context_stays_internal(mo
     assert training_call["context"] == {
         "run_id": "22222222-2222-2222-2222-222222222222",
         "user_id": "user-trusted",
+        "report_mode": "standard",
     }
     assert not {"run_id", "user_id", "session_id"} & set(training_call["arguments"])
 

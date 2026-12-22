@@ -115,7 +115,7 @@ def _new_rerunnable_run(store, *, owner_id=None, session_id=None, status="succee
                     "target_column": "label",
                     "task_type": "classification",
                 },
-                "report_mode": "ai",
+                "report_mode": "standard",
                 "_execution_attempt_id": "original-attempt",
                 "_provider_attributions": [
                     {
@@ -316,7 +316,7 @@ def test_rerun_creates_idempotent_new_run_without_changing_original_snapshot(
         "Train and prepare a report.",
         "advanced",
         {"target_column": "label", "task_type": "classification"},
-        "ai",
+        "standard",
     ]
     with run_store.factory() as db:
         original = crud.get_run(db, original_id)

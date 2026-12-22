@@ -62,12 +62,12 @@ def test_agent_executes_tool_then_finishes_without_argument_crash():
         llm_call_messages.append(messages)
         return responses.pop(0)
 
-    def fake_execute_tool(session_id, tool_name, arguments, db):
+    def fake_execute_tool(session_id, tool_name, arguments, db, report_mode="standard"):
         tool_arguments.append((session_id, tool_name, arguments))
         return {
             "ok": True,
             "tool": tool_name,
-            "status": "success",
+            "status": "completed",
         }
 
     def fake_create_message(db, **kwargs):
@@ -160,8 +160,9 @@ def test_agent_stops_after_tool_error_without_retrying():
 
     assert llm_calls == 2
     assert result["iterations"] == 2
-    assert "rerun_pipeline operation did not complete" in result["content"]
-    assert "dataset is too small" in result["content"]
+    assert result["content"] == "Some requested work completed, but the request remains incomplete."
+    assert result["user_response"]["outcome"] == "partial"
+    assert "Some requested work could not be completed." in result["user_response"]["limitations"]
     assert any(
         item.get("role") == "assistant"
         and item.get("content") == result["content"]

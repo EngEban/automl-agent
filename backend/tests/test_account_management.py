@@ -143,7 +143,7 @@ def test_revoked_session_is_rejected_by_protected_route_dependency(db_session):
     session = add_refresh_session(db, owner.id, "g")
     token = auth_service.create_access_token({"sub": owner.id, "type": "access", "sid": session.id})
     headers = [(b"cookie", f"automl_access={token}".encode("ascii"))]
-    request = Request({"type": "http", "headers": headers})
+    request = Request({"type": "http", "method": "GET", "headers": headers})
     assert get_current_user(request, db, None).id == owner.id
 
     account_service.revoke_other_sessions(db, owner.id, "different-current-session")

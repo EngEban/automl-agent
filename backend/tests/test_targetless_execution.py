@@ -846,30 +846,30 @@ def test_targetless_api_worker_and_artifact_retrieval_share_one_run(
 
 
 def test_fit_only_targetless_artifact_keeps_source_mapping_in_result_file(
-    targetless_store, fake_targetless_catalog, monkeypatch, tmp_path
+    targetless_store, monkeypatch, tmp_path
 ):
-    from app.core import artifact_manifest
-    from app.services import core_execution_service, targetless_execution_service
+    from app.services import core_execution_service, targetless_execution_service, targetless_report_service
 
-    configuration = _canonical(targetless_store)
-    run_id = _create_run(targetless_store, configuration)
-    fit_only = replace(
-        fake_targetless_catalog,
-        supported_methods=("fit",),
+    frame = _frame()
+    options = TargetlessExecutionOptions(
+        operation_kind="targetless",
+        task_type="anomaly_detection",
+        estimator_id="anomaly_detection.local_outlier_factor",
+        feature_columns=["signal", "aux"],
+        estimator_parameters={"n_neighbors": 4, "contamination": 0.1, "novelty": True},
     )
-    original_resolver = model_catalog.get_estimator_spec
-
-    def resolve(identifier: str, *, task_type: str | None = None):
-        if identifier in {fit_only.id, fit_only.legacy_name}:
-            if task_type is not None and task_type != fit_only.task_type:
-                raise ValueError("Incompatible test task")
-            return fit_only
-        return original_resolver(identifier, task_type=task_type)
-
-    monkeypatch.setattr(model_catalog, "get_estimator_spec", resolve)
-    monkeypatch.setattr(artifact_manifest, "get_estimator_spec", resolve)
-    monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: _frame())
+    configuration = validate_targetless_execution_configuration(
+        str(targetless_store.session_id), options, frame
+    )
+    run_id = _create_run(targetless_store, configuration)
+    monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: frame)
     monkeypatch.setattr(targetless_execution_service, "_artifact_directory", lambda *_args: tmp_path)
+    monkeypatch.setattr(
+        targetless_report_service, "register_anomaly_deliverables",
+        lambda *_args, **_kwargs: {
+            "report_artifact_id": None, "notebook_artifact_id": None, "warnings": [],
+        },
+    )
     with targetless_store.factory() as db:
         result = targetless_execution_service.execute_targetless_configuration(
             configuration,
@@ -882,11 +882,15 @@ def test_fit_only_targetless_artifact_keeps_source_mapping_in_result_file(
         model_artifact = db.get(Artifact, result["model_artifact_id"])
     bundle = joblib.load(result_artifact.file_path)
 
+    assert result["executed_operations"] == ["fit"]
     assert result["output_scope"] is None
     assert model_artifact.meta["result_artifact_id"] == str(result_artifact.id)
-    assert result_artifact.meta["targetless_metadata"]["output_scope"] == "fitted_rows"
+    assert result_artifact.meta["targetless_metadata"]["output_scope"] is None
     assert bundle["fitted_row_outputs"] == {}
     assert bundle["source_row_mapping"] == [100, 104, 108, 112, 116, 120]
+    anomaly = bundle["anomaly_outputs"]
+    assert anomaly["novelty"] is True
+    assert anomaly["model_label"] is anomaly["raw_score"] is anomaly["anomaly_score"] is None
 
 
 def _registered_targetless_artifacts(
@@ -2223,7 +2227,9 @@ def test_dimensionality_reduction_visualization_uses_fitted_coordinates(targetle
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(core_execution_service, "load_dataset", lambda *_args: frame)
     monkeypatch.setattr(targetless_report_service, "register_dimensionality_reduction_deliverables",
-                        lambda *_args, **_kwargs: {"warnings": []})
+                        lambda *_args, **_kwargs: {
+                            "report_artifact_id": None, "notebook_artifact_id": None, "warnings": [],
+                        })
     frame = _dimensionality_reduction_frame(rows=24)
     configuration = _dimensionality_reduction_configuration(
         targetless_store, "dimensionality_reduction.pca", {"n_components": 2}, frame=frame,

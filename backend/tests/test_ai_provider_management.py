@@ -794,9 +794,11 @@ def test_capability_rejection_is_distinguished_from_connection_failure(
     assert outcome.status == "connected"
     assert outcome.capabilities["tool_calling"] == "unsupported"
     assert outcome.capabilities["json_schema"] == "supported"
-    assert provider_routes.get_provider_assignment(
+    assignment = provider_routes.get_provider_assignment(
         "pipeline_agent", provider_context["db"], provider_context["users"][0],
-    ) is None
+    )
+    assert assignment is not None
+    assert assignment.profile_id == profile.id
 
 
 def test_assignment_switching_roles_clearing_and_constraints(
