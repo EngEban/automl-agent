@@ -25,12 +25,17 @@ _FEATURE_SELECTION_SCHEMA = {
     "properties": {
         "method": {"type": "string", "enum": [
             "variance_filter", "correlation_filter", "mutual_information",
-            "univariate_test", "extra_trees",
+            "univariate_test", "chi2", "extra_trees", "l1_model", "rfe", "sfs",
         ]},
         "threshold": {"type": "number", "minimum": 0},
         "top_k": {"type": "integer", "minimum": 1, "maximum": 300},
         "min_features": {"type": "integer", "minimum": 1, "maximum": 300},
         "n_estimators": {"type": "integer", "minimum": 10, "maximum": 200},
+        "alpha": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000},
+        "C": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000},
+        "max_iter": {"type": "integer", "minimum": 100, "maximum": 20000},
+        "step": {"type": "number", "exclusiveMinimum": 0, "maximum": 100},
+        "direction": {"type": "string", "enum": ["forward", "backward"]},
     },
     "required": ["method"],
     "additionalProperties": False,
@@ -189,6 +194,18 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 "Read this session's current pipeline state, target, task type, "
                 "latest model metrics, and available artifact types. Does not "
                 "change data or start work."
+            ),
+            "parameters": copy.deepcopy(_NO_ARGS),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recommend_feature_selection",
+            "description": (
+                "In Advanced Mode, resolve a Melyron Feature Selection proposal "
+                "from the current dataset and trusted analysis settings. Returns "
+                "a proposal only. Does not approve it, execute a selector, or train a model."
             ),
             "parameters": copy.deepcopy(_NO_ARGS),
         },

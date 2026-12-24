@@ -31,6 +31,14 @@ _TRAIN = re.compile(
     r"|(?:درب|درّب|تدريب)\s+(?:classification|regression|تصنيف|انحدار)",
     re.IGNORECASE,
 )
+_FEATURE_SELECTION_RECOMMENDATION = re.compile(
+    r"\b(recommend(?:ation)?|suggest|advise|propose)\b.{0,70}\bfeature\s+selection\b"
+    r"|\bfeature\s+selection\b.{0,70}\b(recommend|suggest|advise|propose)\b"
+    r"|\b(?:melyron|automatic|auto)\s+feature\s+selection\b"
+    r"|(?:اقترح|رشح|رشّح|توصية).{0,50}(?:اختيار\s+(?:الميزات|الخصائص)|feature\s+selection)"
+    r"|(?:اختيار\s+(?:الميزات|الخصائص)).{0,50}(?:توصية|اقترح|رشح)",
+    re.IGNORECASE,
+)
 _CLUSTERING_REQUEST = re.compile(
     r"\b(?:run|perform|apply|start|execute|cluster|group|find|discover)\b.{0,60}\b(?:clustering|clusters?|groups?)\b"
     r"|\b(?:cluster|group)\b.{0,45}\b(?:customers|users|products|records|rows|data|dataset)\b"
@@ -231,6 +239,11 @@ def prepare_request_plan(
 
     run_requested = not asks_for_explanation and bool(_FULL_RUN.search(text))
     train_requested = not asks_for_explanation and bool(_TRAIN.search(text))
+    explicit_feature_selection_recommendation = (
+        mode == "advanced"
+        and not asks_for_explanation
+        and bool(_FEATURE_SELECTION_RECOMMENDATION.search(text))
+    )
     cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", text, re.IGNORECASE)
     dr_term = _DR_TERMS.search(text)
     explicit_composition = bool(
@@ -239,7 +252,12 @@ def prepare_request_plan(
                       text[dr_term.end():cluster_term.start()], re.IGNORECASE)
         and (_explicit_dr_execution(text) or explicit_plan)
     )
-    if approved_composition:
+    if explicit_feature_selection_recommendation:
+        intent = "recommend_feature_selection"
+        allowed = set(BASE_TOOLS | {"recommend_feature_selection"})
+        order = ("inspect_dataset", "recommend_feature_selection")
+        expensive = False
+    elif approved_composition:
         intent = "run_composition"
         allowed = set(BASE_TOOLS | {"run_composition"})
         order = ("inspect_dataset", "run_composition")

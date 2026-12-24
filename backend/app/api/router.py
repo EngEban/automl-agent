@@ -13,6 +13,7 @@ from app.api.routes import (
     auth,
     chat,
     dashboard,
+    feature_selection,
     health,
     model_registry,
     predict,
@@ -38,6 +39,11 @@ router.include_router(chat.router, prefix="/chat", tags=["chat"])
 router.include_router(artifacts.router, prefix="/artifacts", tags=["artifacts"])
 router.include_router(analysis.router, prefix="/analysis", tags=["analysis"])
 router.include_router(runs.router, prefix="/runs", tags=["runs"])
+router.include_router(
+    feature_selection.router,
+    prefix="/feature-selection",
+    tags=["feature-selection"],
+)
 router.include_router(model_registry.router, prefix="/models", tags=["model-registry"])
 router.include_router(predict.router, prefix="/predict", tags=["predict"])
 router.include_router(

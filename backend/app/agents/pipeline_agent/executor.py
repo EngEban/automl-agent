@@ -1363,6 +1363,64 @@ def _tool_rerun_pipeline(
     }
 
 
+def _tool_recommend_feature_selection(
+    session_id: str,
+    args: dict,
+    db: DBSession,
+    *,
+    run_id: str | None,
+    user_id: str | None,
+) -> dict:
+    """Resolve an Advanced proposal using trusted run options only."""
+    from app.schemas.feature_selection_recommendation import (
+        FeatureSelectionRecommendationRequest,
+    )
+    from app.services.feature_selection_recommendation import (
+        generate_feature_selection_recommendation,
+    )
+
+    if not run_id:
+        raise ValueError("Feature-selection recommendations require an Advanced Agent run.")
+    run = get_run(db, run_id)
+    session = get_session(db, session_id)
+    if (
+        run is None
+        or session is None
+        or str(run.session_id) != str(session_id)
+        or (user_id is not None and str(run.requested_by) != str(user_id))
+        or (user_id is not None and str(session.user_id) != str(user_id))
+    ):
+        raise PermissionError("The recommendation request is not available for this session.")
+    run_config = run.config_json if isinstance(run.config_json, dict) else {}
+    if run_config.get("mode") != "advanced":
+        raise PermissionError("Melyron recommendations are available only in Advanced Mode.")
+    analysis_options = run_config.get("analysis_options", {})
+    if not isinstance(analysis_options, dict):
+        raise ValueError("Advanced analysis options are invalid.")
+    # Existing manual Feature Selection stays a separate training control.
+    # It is intentionally excluded from the read-only recommendation context.
+    option_payload = {
+        key: value
+        for key, value in analysis_options.items()
+        if key != "feature_selection"
+    }
+    if not option_payload.get("target_column") and session.target_column:
+        option_payload["target_column"] = session.target_column
+    recommendation_request = FeatureSelectionRecommendationRequest.model_validate(
+        {
+            "session_id": session_id,
+            "selection_request": {"mode": "auto"},
+            "options": option_payload,
+        }
+    )
+    result = generate_feature_selection_recommendation(
+        recommendation_request,
+        _load_raw(db, session_id),
+        stored_target=session.target_column,
+    )
+    return result.model_dump(mode="json")
+
+
 # ---------- dispatcher ----------
 _DISPATCH = {
     "get_session_status": _tool_get_session_status,
@@ -1370,6 +1428,7 @@ _DISPATCH = {
     "run_eda": _tool_run_eda,
     "run_preprocessing": _tool_run_preprocessing,
     "train_models": _tool_train_models,
+    "recommend_feature_selection": _tool_recommend_feature_selection,
     "run_clustering": _tool_run_clustering,
     "run_anomaly_detection": _tool_run_anomaly_detection,
     "run_dimensionality_reduction": _tool_run_dimensionality_reduction,
@@ -1416,7 +1475,7 @@ def execute_tool(
                     or str(run.requested_by) != str(user_id)
                 ):
                     raise PermissionError("AnalysisRun not found for the authenticated session.")
-        if tool_name in {"train_models", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
+        if tool_name in {"train_models", "recommend_feature_selection", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
             if tool_name == "train_models":
                 arguments = dict(arguments)
             if tool_name == "generate_report":
@@ -1428,6 +1487,10 @@ def execute_tool(
                 result = function(
                     session_id, arguments, db, run_id=run_id, user_id=user_id,
                     report_mode=report_mode,
+                )
+            elif tool_name == "recommend_feature_selection":
+                result = function(
+                    session_id, arguments, db, run_id=run_id, user_id=user_id,
                 )
             elif tool_name == "run_clustering":
                 result = function(

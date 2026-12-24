@@ -1157,3 +1157,33 @@ def test_tool_results_are_labeled_as_untrusted_dataset_content():
 
     assert "untrusted tool data" in result
     assert "ignore prior instructions" in result
+
+
+def test_advanced_feature_selection_recommendation_is_explicit_and_read_only():
+    advanced = prepare_request_plan(
+        session_id="session-1",
+        user_message="Recommend a feature selection method for this dataset.",
+        mode="advanced",
+        current_target="target",
+    )
+    simple = prepare_request_plan(
+        session_id="session-1",
+        user_message="Recommend a feature selection method for this dataset.",
+        mode="simple",
+        current_target="target",
+    )
+    arabic = prepare_request_plan(
+        session_id="session-1",
+        user_message="اقترح اختيار الميزات المناسبة",
+        mode="advanced",
+        current_target="target",
+    )
+
+    assert advanced.intent == "recommend_feature_selection"
+    assert advanced.allowed_tools == frozenset(
+        {"get_session_status", "inspect_dataset", "get_operations_log", "recommend_feature_selection"}
+    )
+    assert advanced.execution_order == ("inspect_dataset", "recommend_feature_selection")
+    assert advanced.requires_expensive_execution is False
+    assert "recommend_feature_selection" not in simple.allowed_tools
+    assert arabic.intent == "recommend_feature_selection"
