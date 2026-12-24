@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
@@ -63,10 +64,13 @@ class FeatureSelectionRecommendationResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    contract_version: Literal["melyron.feature_selection.recommendation.v1"] = (
-        "melyron.feature_selection.recommendation.v1"
+    contract_version: Literal["melyron.feature_selection.recommendation.v2"] = (
+        "melyron.feature_selection.recommendation.v2"
     )
-    recommendation_id: StrictStr = Field(pattern=r"^fsrec_v1_[0-9a-f]{64}$")
+    recommendation_id: StrictStr = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    )
+    context_digest: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
     request_mode: Literal["manual", "auto"]
     proposed_configuration: FeatureSelectionConfig | None
     policy_version: StrictStr | None
@@ -79,4 +83,18 @@ class FeatureSelectionRecommendationResponse(BaseModel):
     applicability_status: Literal["applicable", "not_applicable", "unresolved"]
     applicability_reason: StrictStr
     proposal_status: Literal["proposal_only"] = "proposal_only"
-    execution_status: Literal["not_executed"] = "not_executed"
+    execution_status: Literal["not_executed", "authorization_consumed"] = "not_executed"
+    lifecycle_status: Literal[
+        "pending", "approved", "rejected", "expired", "stale", "consumed"
+    ] = "pending"
+    created_at: datetime | None = None
+    expires_at: datetime | None = None
+    approved_at: datetime | None = None
+    approved_by: StrictStr | None = None
+    rejected_at: datetime | None = None
+    rejected_by: StrictStr | None = None
+    expired_at: datetime | None = None
+    stale_at: datetime | None = None
+    stale_reason: StrictStr | None = None
+    consumed_at: datetime | None = None
+    training_run_id: StrictStr | None = None

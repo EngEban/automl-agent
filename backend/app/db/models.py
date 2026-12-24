@@ -221,6 +221,95 @@ class SessionRecentUsage(Base):
     )
 
 
+class FeatureSelectionRecommendation(Base):
+    """Durable, owner-scoped proposal and explicit approval lifecycle."""
+
+    __tablename__ = "feature_selection_recommendations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["session_id", "user_id"],
+            ["sessions.id", "sessions.user_id"],
+            name="fk_feature_selection_recommendations_owned_session",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'expired', 'stale', 'consumed')",
+            name="ck_feature_selection_recommendations_status",
+        ),
+        CheckConstraint(
+            "(dataset_fingerprint_status = 'available' AND dataset_fingerprint_sha256 IS NOT NULL) "
+            "OR (dataset_fingerprint_status = 'unavailable' AND dataset_fingerprint_sha256 IS NULL)",
+            name="ck_feature_selection_recommendations_fingerprint",
+        ),
+        CheckConstraint(
+            "dataset_fingerprint_status IN ('available', 'unavailable')",
+            name="ck_feature_selection_recommendations_fingerprint_status",
+        ),
+        Index(
+            "ix_feature_selection_recommendations_owner_session_status",
+            "user_id",
+            "session_id",
+            "status",
+        ),
+        Index(
+            "uq_feature_selection_recommendations_owner_idempotency",
+            "user_id",
+            "idempotency_key_hash",
+            unique=True,
+        ),
+        Index("ix_feature_selection_recommendations_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    schema_version: Mapped[str] = mapped_column(
+        String(100), default="melyron.feature_selection.recommendation.v2", nullable=False
+    )
+    request_mode: Mapped[str] = mapped_column(String(20), nullable=False)
+    request_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    context_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposed_configuration_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    policy_version: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    policy_rule_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    applicability_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    applicability_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    decision_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    decision_inputs_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    planned_fallback_chain_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    estimated_transformed_width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    dataset_fingerprint_algorithm: Mapped[str] = mapped_column(String(100), nullable=False)
+    dataset_fingerprint_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    dataset_fingerprint_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    dataset_fingerprint_reason: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    dataset_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_column_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    rejected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_by: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    expired_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    stale_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    stale_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    training_run_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), nullable=True
+    )
+
+
 class Message(Base):
     __tablename__ = "messages"
 

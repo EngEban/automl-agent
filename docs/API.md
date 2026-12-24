@@ -99,6 +99,21 @@ All routes below require access.
 | `POST /api/chat/{session_id}` | JSON `message`, `mode` (`simple` or `advanced`), optional `analysis_options`, optional `report_mode` (`standard` only); optional `Idempotency-Key` header. Analysis options require Advanced mode. | `202` with `run_id`, `status`, and `status_url`. `404` if session not owned, `409` if archived or another run is active, `422` invalid request or unsupported report mode, `503` queue unavailable. |
 | `GET /api/chat/{session_id}/messages` | Query `limit` (default 200). | Owned session's persisted messages: ID, role, content, and timestamp. |
 
+## Advanced Feature Selection recommendation lifecycle
+
+All routes require the authenticated owner. Modifying routes also use the application's existing CSRF check for cookie-backed requests. Creation returns a durable pending proposal and never fits a selector or creates a training run. Recommendations expire two hours after creation. Content-identical requests create separate records unless the caller repeats an explicit `Idempotency-Key`; a key reused with different request content returns `409`.
+
+| Method and path | Main request/query | Response and important errors |
+| --- | --- | --- |
+| `POST /api/feature-selection/recommendation` | JSON `{session_id, selection_request, options}`; optional `Idempotency-Key` header. | Durable proposal with UUID recommendation ID, `lifecycle_status: "pending"`, `proposal_status: "proposal_only"`, `execution_status: "not_executed"`, expiration, fingerprint, context digest, policy explanation, and proposed configuration. `404` if session is not owned; `409` archived/unavailable data or idempotency conflict; `422` invalid settings or unresolved target. |
+| `GET /api/feature-selection/recommendations/{recommendation_id}` | Recommendation UUID. | Owner-scoped stored proposal and lifecycle metadata. Pending or approved records past expiry are marked `expired` as they are read. `404` for invalid, missing, or unowned IDs. |
+| `POST /api/feature-selection/recommendations/{recommendation_id}/approve` | No body. The server uses the stored proposal. | Changes `pending` to `approved` and records actor/time after checking expiration, session ownership, current dataset fingerprint, task/configuration context, policy version, and selector compatibility. `404` unavailable; `409` stale, expired, or invalid transition. |
+| `POST /api/feature-selection/recommendations/{recommendation_id}/reject` | No body. | Changes `pending` to `rejected` and records actor/time. Rejected records cannot be approved or consumed. `404` unavailable; `409` expired or invalid transition. |
+
+The Agent's `train_models` tool may include `feature_selection_recommendation_id` after approval. The backend checks the owner, session, Advanced run, status, expiration, freshness, policy and exact training context, then uses the stored configuration. Consumption is an atomic `approved` to `consumed` transition associated with the already claimed `AnalysisRun`; a recommendation can authorize at most one run. The recommendation API itself does not create or enqueue a run.
+
+Allowed transitions are `pending → approved`, `pending → rejected`, `pending → expired`, `pending → stale`, and `approved → consumed`, `approved → expired`, or `approved → stale`. Rejected, expired, stale, and consumed records are terminal.
+
 ## Run configuration and execution provenance
 
 All routes below require access to an owned, active dataset.

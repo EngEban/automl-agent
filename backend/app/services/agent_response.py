@@ -317,6 +317,15 @@ def build_agent_user_response(
         achievement = _TOOL_ACHIEVEMENTS.get(str(item.get("name")))
         if achievement and achievement not in achievements:
             achievements.append(achievement)
+        if item.get("name") == "recommend_feature_selection":
+            recommendation_id = item["result"].get("recommendation_id")
+            if (
+                isinstance(recommendation_id, str)
+                and item["result"].get("lifecycle_status") == "pending"
+            ):
+                achievements.append(
+                    f"Feature Selection recommendation {recommendation_id} is pending approval."
+                )
     if report_ready:
         results.append(AgentResultLink(
             label="View report",

@@ -40,6 +40,8 @@ The browser talks directly to the FastAPI origin through `frontend/src/lib/api/c
 - `app.tasks` contains separate Celery tasks for Standard AutoML, explicit targetless runs, the Pipeline Agent, and the retained task-ID analysis flow. Targetless runs currently support five clustering estimators and four anomaly detectors through one feature-only execution service.
 - `app.worker.worker:celery_app` is the Celery application. Its registered task modules are `app.tasks.analyze`, `app.tasks.agent_tasks`, and `app.tasks.standard_tasks`.
 
+Advanced Feature Selection recommendations use a dedicated PostgreSQL `feature_selection_recommendations` table. The row binds the owner and dataset session with a composite foreign key and stores only the validated request/configuration, policy explanation, context digest, content fingerprint, lifecycle timestamps, and optional associated training run. Approval recomputes the full dataset fingerprint and the P0 policy/context. Unsupported fingerprints cannot be approved. A caller-supplied idempotency key deduplicates a retry; identical requests without a key remain separate recommendation lifecycles.
+
 ## Planning, orchestration, and ML execution
 
 These are separate stages with different provider requirements.
@@ -71,6 +73,10 @@ The Agent execution loop lives in `app.agents.pipeline_agent`. It resolves the a
 The allowlisted tools are read-only state and dataset inspection, EDA, preprocessing, target selection, model training, plan proposal, pipeline rerun, report generation, operation-log retrieval, and Kaggle loading. Their exact names and boundaries are documented in [AGENT.md](AGENT.md). Tool schemas reject unlisted fields; the executor rechecks session and run ownership before state-changing work.
 
 The Pipeline Agent's training and report adapters call `app.services.core_execution_service`. Standard AutoML calls that same service directly. Explicit Agent clustering and anomaly detection validate targetless configurations and call the existing targetless execution service in the current Agent run context. The supervised Core Execution Service receives a validated configuration, uses the tabular workflow and existing trainer, records operations and artifacts, persists experiments and model versions, and checks cancellation at safe checkpoints. It does not call an LLM.
+
+Advanced Feature Selection approvals are consumed only inside a claimed Advanced Agent run. Immediately before Core training, the executor loads the current session DataFrame once, recomputes the recommendation context from that same in-memory snapshot, and conditionally updates the durable record from `approved` to `consumed` while associating the run ID. Core training receives that snapshot and the configuration read from the record. Duplicate Celery deliveries are already stopped by the run claim; a second run cannot satisfy the conditional one-time transition. Dispatch failures occur before this boundary and leave the recommendation approved. A training attempt that consumes authorization and then fails remains consumed, so recovery requires a new recommendation.
+
+The lifecycle state machine allows `pending → approved`, `pending → rejected`, `pending → expired`, `pending → stale`, and `approved → consumed`, `approved → expired`, or `approved → stale`. Rejected, expired, stale, and consumed states are terminal. Creation accepts an optional `Idempotency-Key`; replays with that key return the original record, while separate requests without a key remain independent.
 
 Training uses the existing leakage-aware workflow: target/task inference is restricted to training data, preprocessing is fitted within training folds, and the final model is evaluated on a separate holdout. Memory and sampling limits are applied by their owning core services.
 
@@ -131,17 +137,17 @@ The retained legacy `/api/analysis` task-ID routes share the worker, session, ru
 
 ## PostgreSQL models and Alembic history
 
-The current SQLAlchemy model metadata defines **18 tables**:
+The current SQLAlchemy model metadata defines **19 tables**:
 
 | Area | Tables |
 | --- | --- |
 | Accounts and authentication | `users`, `refresh_sessions`, `google_oauth_states` |
-| Datasets and activity | `sessions`, `session_recent_usage`, `messages`, `operations`, `artifacts`, `dataset_sources` |
+| Datasets and activity | `sessions`, `session_recent_usage`, `messages`, `operations`, `artifacts`, `dataset_sources`, `feature_selection_recommendations` |
 | Runs and planning | `analysis_runs`, `run_events`, `analysis_plans` |
 | Registry and prediction history | `experiments`, `model_versions`, `prediction_history_operations`, `prediction_history_model_results` |
 | Provider profiles | `ai_provider_profiles`, `user_agent_provider_assignments` |
 
-The on-disk revision history contains 16 linear revisions, from `0001_initial_schema` through `d7e0f1a2b3c4`:
+The on-disk revision history contains 17 linear revisions, from `0001_initial_schema` through `e3f6a8c1d204`:
 
 ~~~text
 0001_initial_schema
@@ -160,6 +166,7 @@ The on-disk revision history contains 16 linear revisions, from `0001_initial_sc
   -> b6c7d8e9f012_session_recent_usage
   -> c9d0e1f2a3b4_dataset_lifecycle
   -> d7e0f1a2b3c4_agent_user_response
+  -> e3f6a8c1d204_feature_selection_recommendation_lifecycle
 ~~~
 
-The current head is `d7e0f1a2b3c4` in the checked-in revision chain. Apply migrations only through Alembic. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.
+The current head is `e3f6a8c1d204` in the checked-in revision chain. Apply migrations only through Alembic. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.

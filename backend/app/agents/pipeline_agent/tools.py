@@ -205,7 +205,8 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "description": (
                 "In Advanced Mode, resolve a Melyron Feature Selection proposal "
                 "from the current dataset and trusted analysis settings. Returns "
-                "a proposal only. Does not approve it, execute a selector, or train a model."
+                "a durable recommendation ID that is pending owner approval. Does not "
+                "approve it, execute a selector, or train a model."
             ),
             "parameters": copy.deepcopy(_NO_ARGS),
         },
@@ -310,6 +311,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "feature_selection": {
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration. User settings override model-proposed values.",
+                    },
+                    "feature_selection_recommendation_id": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Optional durable recommendation ID. The backend accepts it only after the owner explicitly approved that stored recommendation; the server uses the stored configuration.",
                     },
                     "preprocessing": {
                         **copy.deepcopy(_PREPROCESSING_SCHEMA),

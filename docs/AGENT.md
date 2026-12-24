@@ -28,6 +28,7 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | `run_preprocessing` | Validate and save a preprocessing blueprint for an existing target; learned preprocessing values are fit in training folds during training. |
 | `set_target_column` | Set an existing dataset column as the selected prediction target. |
 | `train_models` | Call the shared Core Execution Service for validated model training and evaluation; requires trusted run context. |
+| `recommend_feature_selection` | In Advanced Mode, persist a pending proposal without fitting a selector. The result includes a durable recommendation ID; the tool cannot approve it. `train_models` can consume that ID only after the authenticated owner has approved it through the recommendation API. |
 | `run_clustering` | Run only for an explicit clustering/grouping request. Accepts a stable ID from the five implemented clustering estimators, selected features, an optional evaluation-only label, and allowlisted parameters; validates and executes through the targetless Core service in the Agent run context. |
 | `run_anomaly_detection` | Run only for an explicit anomaly/outlier request. Accepts one of the four anomaly catalog IDs, selected features, optional evaluation-only label with an explicit anomaly-value mapping, and allowlisted parameters; validates and executes through the same targetless service. LOF novelty mode is respected. |
 | `propose_plan` | Create a bounded plan that can wait for explicit owner approval before execution. |
@@ -76,4 +77,5 @@ The proposal uses the existing run plan and approval workflow. Execution compare
 - Training uses existing leakage-aware splits and preprocessing; dataset sampling and memory safeguards remain enforced in the core services.
 - Tool names and arguments are allowlisted; tool and iteration limits bound the orchestration loop.
 - Cancellation is observed between operations; run events are persisted before they are streamed.
+- A proposal ID, copied selector settings, or an Agent conversation response cannot authorize Advanced Feature Selection. Training checks the durable owner-scoped approval, freshness, policy and request context, then consumes it once for the claimed run.
 - Standard AutoML can execute without an LLM provider. AI planning is optional and requires explicit user approval before execution.

@@ -378,8 +378,44 @@ def _tool_train_models(
     user_id: str | None = None,
 ) -> dict:
     """Adapt the Agent tool call to the provider-free Core service."""
+    args = dict(args)
+    recommendation_id = args.pop("feature_selection_recommendation_id", None)
+    dataset_frame = None
+    if recommendation_id is not None:
+        if not run_id or not user_id:
+            raise PermissionError("Approved recommendations require an authenticated Advanced Agent run.")
+        _check_run_cancellation(run_id)
+        from app.services.feature_selection_recommendation import (
+            RecommendationLifecycleError,
+            consume_recommendation_for_training,
+        )
+
+        dataset_frame = _load_raw(db, session_id)
+        try:
+            approved_configuration = consume_recommendation_for_training(
+                db,
+                recommendation_id=str(recommendation_id),
+                owner_id=str(user_id),
+                session_id=session_id,
+                run_id=run_id,
+                training_arguments=args,
+                frame=dataset_frame,
+            )
+        except RecommendationLifecycleError as exc:
+            raise ValueError(exc.detail) from None
+        if approved_configuration is None:
+            args.pop("feature_selection", None)
+        else:
+            args["feature_selection"] = approved_configuration.model_dump(
+                mode="json", exclude_none=True
+            )
+
     context = CoreExecutionContext(
-        dataset_loader=_load_raw,
+        dataset_loader=(
+            (lambda _db, requested_session_id: dataset_frame)
+            if dataset_frame is not None
+            else _load_raw
+        ),
         session_dir=_session_dir,
         load_state=_load_state,
         save_state=_save_state,
@@ -1375,11 +1411,9 @@ def _tool_recommend_feature_selection(
     from app.schemas.feature_selection_recommendation import (
         FeatureSelectionRecommendationRequest,
     )
-    from app.services.feature_selection_recommendation import (
-        generate_feature_selection_recommendation,
-    )
+    from app.services.feature_selection_recommendation import create_persisted_recommendation
 
-    if not run_id:
+    if not run_id or not user_id:
         raise ValueError("Feature-selection recommendations require an Advanced Agent run.")
     run = get_run(db, run_id)
     session = get_session(db, session_id)
@@ -1413,9 +1447,11 @@ def _tool_recommend_feature_selection(
             "options": option_payload,
         }
     )
-    result = generate_feature_selection_recommendation(
-        recommendation_request,
-        _load_raw(db, session_id),
+    result = create_persisted_recommendation(
+        db,
+        owner_id=str(user_id),
+        request=recommendation_request,
+        frame=_load_raw(db, session_id),
         stored_target=session.target_column,
     )
     return result.model_dump(mode="json")

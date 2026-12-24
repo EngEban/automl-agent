@@ -79,7 +79,7 @@ python -m alembic -c backend/alembic.ini upgrade head
 
 For an existing database, take and verify a restorable backup, confirm its current Alembic revision, and review the upgrade scripts before running this command. Do not point it at a database whose owner, contents, or schema history are unknown.
 
-A pre-Alembic database may be stamped at `0001_initial_schema` only after comparing its existing five tables with that revision's columns, constraints, indexes, and data assumptions. Back up first. Do not stamp, drop, reset, or manually edit database rows to bypass migration checks. The current head is `d7e0f1a2b3c4`; the full chain is listed in [Architecture](ARCHITECTURE.md).
+A pre-Alembic database may be stamped at `0001_initial_schema` only after comparing its existing five tables with that revision's columns, constraints, indexes, and data assumptions. Back up first. Do not stamp, drop, reset, or manually edit database rows to bypass migration checks. The current head is `e3f6a8c1d204`; the full chain is listed in [Architecture](ARCHITECTURE.md).
 
 ### Run the API and worker
 

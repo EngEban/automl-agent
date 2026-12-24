@@ -29,6 +29,32 @@ def test_success_response_links_only_confirmed_training_results():
     assert "report" not in " ".join(result.label for result in response.results).lower()
 
 
+def test_pending_feature_selection_response_includes_durable_id_and_approval_state():
+    recommendation_id = "4d8faeba-4ae8-4d11-9c4d-02006f1e5014"
+    response = build_agent_user_response(
+        run_status="completed",
+        tool_results=[
+            {
+                "name": "recommend_feature_selection",
+                "success": True,
+                "result": {
+                    "recommendation_id": recommendation_id,
+                    "lifecycle_status": "pending",
+                    "proposal_status": "proposal_only",
+                    "execution_status": "not_executed",
+                },
+            }
+        ],
+        session_id="session-id",
+        run_id="run-id",
+    )
+
+    assert response.outcome == "completed"
+    assert len(response.achievements) == 1
+    assert recommendation_id in response.achievements[0]
+    assert "pending approval" in response.achievements[0]
+
+
 def test_failed_outcome_has_no_success_claim_or_result_link():
     response = build_agent_user_response(
         run_status="failed",
