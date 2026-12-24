@@ -26,6 +26,7 @@ frontend/.vite/
 frontend/.next/
 frontend/out/
 frontend/coverage/
+frontend/test-results/
 
 # OS / Editors
 .DS_Store
