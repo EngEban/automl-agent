@@ -16,6 +16,11 @@ export interface WorkspaceStateSnapshot {
   featureSelectionMinimum: string;
   featureSelectionThreshold: string;
   featureSelectionTrees: string;
+  featureSelectionAlpha: string;
+  featureSelectionCValue: string;
+  featureSelectionMaxIter: string;
+  featureSelectionStep: string;
+  featureSelectionDirection: FeatureSelectionDraft["direction"];
   modelSelection: ModelSelection[];
   cvFolds: string;
   cvScoring: CvScoring | "";
@@ -31,7 +36,11 @@ const featureMethods = new Set<FeatureSelectionDraft["method"]>([
   "correlation_filter",
   "mutual_information",
   "univariate_test",
+  "chi2",
   "extra_trees",
+  "l1_model",
+  "rfe",
+  "sfs",
 ]);
 const scorings = new Set<CvScoring>([
   "Accuracy",
@@ -83,6 +92,12 @@ function readSnapshot(value: unknown): WorkspaceStateSnapshot | null {
     || !isString(value.featureSelectionMinimum)
     || !isString(value.featureSelectionThreshold)
     || !isString(value.featureSelectionTrees)
+    || (value.featureSelectionAlpha !== undefined && !isString(value.featureSelectionAlpha))
+    || (value.featureSelectionCValue !== undefined && !isString(value.featureSelectionCValue))
+    || (value.featureSelectionMaxIter !== undefined && !isString(value.featureSelectionMaxIter))
+    || (value.featureSelectionStep !== undefined && !isString(value.featureSelectionStep))
+    || (value.featureSelectionDirection !== undefined
+      && value.featureSelectionDirection !== "forward" && value.featureSelectionDirection !== "backward")
     || !Array.isArray(value.modelSelection)
     || !value.modelSelection.every((model) => isString(model) && model.length > 0 && model.length <= 100)
     || new Set(value.modelSelection).size !== value.modelSelection.length
@@ -119,6 +134,11 @@ function readSnapshot(value: unknown): WorkspaceStateSnapshot | null {
     featureSelectionMinimum: value.featureSelectionMinimum,
     featureSelectionThreshold: value.featureSelectionThreshold,
     featureSelectionTrees: value.featureSelectionTrees,
+    featureSelectionAlpha: isString(value.featureSelectionAlpha) ? value.featureSelectionAlpha : "",
+    featureSelectionCValue: isString(value.featureSelectionCValue) ? value.featureSelectionCValue : "",
+    featureSelectionMaxIter: isString(value.featureSelectionMaxIter) ? value.featureSelectionMaxIter : "",
+    featureSelectionStep: isString(value.featureSelectionStep) ? value.featureSelectionStep : "",
+    featureSelectionDirection: value.featureSelectionDirection === "backward" ? "backward" : "forward",
     modelSelection: value.modelSelection as ModelSelection[],
     cvFolds: value.cvFolds,
     cvScoring: value.cvScoring as CvScoring | "",

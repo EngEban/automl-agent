@@ -47,6 +47,8 @@ import {
 import {
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
+  featureSelectionMethodForTask,
+  resolvedTaskType,
   validatePreprocessingDraft,
   validateFeatureSelectionDraft,
   validateTrainingControlsDraft,
@@ -215,6 +217,11 @@ function AgentWorkspacePageContent() {
   const [featureSelectionMinimum, setFeatureSelectionMinimum] = useState("1");
   const [featureSelectionThreshold, setFeatureSelectionThreshold] = useState("0.95");
   const [featureSelectionTrees, setFeatureSelectionTrees] = useState("50");
+  const [featureSelectionAlpha, setFeatureSelectionAlpha] = useState("");
+  const [featureSelectionCValue, setFeatureSelectionCValue] = useState("");
+  const [featureSelectionMaxIter, setFeatureSelectionMaxIter] = useState("");
+  const [featureSelectionStep, setFeatureSelectionStep] = useState("");
+  const [featureSelectionDirection, setFeatureSelectionDirection] = useState<FeatureSelectionDraft["direction"]>("forward");
   const [modelSelection, setModelSelection] = useState<ModelSelection[]>([]);
   const [cvFolds, setCvFolds] = useState("");
   const [cvScoring, setCvScoring] = useState<TrainingControlsDraft["cvScoring"]>("");
@@ -322,6 +329,11 @@ function AgentWorkspacePageContent() {
     setFeatureSelectionMinimum("1");
     setFeatureSelectionThreshold("0.95");
     setFeatureSelectionTrees("50");
+    setFeatureSelectionAlpha("");
+    setFeatureSelectionCValue("");
+    setFeatureSelectionMaxIter("");
+    setFeatureSelectionStep("");
+    setFeatureSelectionDirection("forward");
     setModelSelection([]);
     setCvFolds("");
     setCvScoring("");
@@ -350,11 +362,19 @@ function AgentWorkspacePageContent() {
         setTargetColumn(restoreState.targetColumn);
         setTaskType(restoreState.taskType);
         setFeatureSelectionEnabled(restoreState.featureSelectionEnabled);
-        setFeatureSelectionMethod(restoreState.featureSelectionMethod);
+        setFeatureSelectionMethod(featureSelectionMethodForTask(
+          restoreState.featureSelectionMethod,
+          resolvedTaskType(restoreState.taskType, details.task_type),
+        ));
         setFeatureSelectionTopK(restoreState.featureSelectionTopK);
         setFeatureSelectionMinimum(restoreState.featureSelectionMinimum);
         setFeatureSelectionThreshold(restoreState.featureSelectionThreshold);
         setFeatureSelectionTrees(restoreState.featureSelectionTrees);
+        setFeatureSelectionAlpha(restoreState.featureSelectionAlpha);
+        setFeatureSelectionCValue(restoreState.featureSelectionCValue);
+        setFeatureSelectionMaxIter(restoreState.featureSelectionMaxIter);
+        setFeatureSelectionStep(restoreState.featureSelectionStep);
+        setFeatureSelectionDirection(restoreState.featureSelectionDirection);
         setModelSelection(restoreState.modelSelection);
         setCvFolds(restoreState.cvFolds);
         setCvScoring(restoreState.cvScoring);
@@ -535,6 +555,11 @@ function AgentWorkspacePageContent() {
       featureSelectionMinimum,
       featureSelectionThreshold,
       featureSelectionTrees,
+      featureSelectionAlpha,
+      featureSelectionCValue,
+      featureSelectionMaxIter,
+      featureSelectionStep,
+      featureSelectionDirection,
       modelSelection,
       cvFolds,
       cvScoring,
@@ -562,6 +587,11 @@ function AgentWorkspacePageContent() {
     featureSelectionMinimum,
     featureSelectionThreshold,
     featureSelectionTrees,
+    featureSelectionAlpha,
+    featureSelectionCValue,
+    featureSelectionMaxIter,
+    featureSelectionStep,
+    featureSelectionDirection,
     modelSelection,
     cvFolds,
     cvScoring,
@@ -669,8 +699,21 @@ function AgentWorkspacePageContent() {
       minimum: featureSelectionMinimum,
       threshold: featureSelectionThreshold,
       trees: featureSelectionTrees,
+      alpha: featureSelectionAlpha,
+      cValue: featureSelectionCValue,
+      maxIter: featureSelectionMaxIter,
+      step: featureSelectionStep,
+      direction: featureSelectionDirection,
     };
-    const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
+    const availableColumns = metadataColumns(session);
+    const sourceFeatureCount = Math.max(0, availableColumns.length - (availableColumns.includes(targetColumn) ? 1 : 0));
+    const sfsInnerFolds = Number(cvFolds) || 5;
+    const featureSelectionError = validateFeatureSelectionDraft(
+      featureSelection,
+      resolvedTaskType(taskType, session.task_type),
+      sourceFeatureCount,
+      sfsInnerFolds,
+    );
     if (featureSelectionError) {
       setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
       return;
@@ -694,7 +737,7 @@ function AgentWorkspacePageContent() {
       setRequestError(`Review the training controls: ${trainingControlsError}`);
       return;
     }
-    const draftState = { targetColumn, taskType, featureSelection, trainingControls, preprocessing };
+    const draftState = { targetColumn, taskType, featureSelection, sourceFeatureCount, sfsInnerFolds, trainingControls, preprocessing };
     const selectedOptions = buildAdvancedAnalysisOptions(draftState);
     const hasAnalysisOptions = Object.keys(selectedOptions).length > 0;
     sendLock.current = true;
@@ -748,8 +791,21 @@ function AgentWorkspacePageContent() {
       minimum: featureSelectionMinimum,
       threshold: featureSelectionThreshold,
       trees: featureSelectionTrees,
+      alpha: featureSelectionAlpha,
+      cValue: featureSelectionCValue,
+      maxIter: featureSelectionMaxIter,
+      step: featureSelectionStep,
+      direction: featureSelectionDirection,
     };
-    const featureSelectionError = validateFeatureSelectionDraft(featureSelection);
+    const availableColumns = metadataColumns(session);
+    const sourceFeatureCount = Math.max(0, availableColumns.length - (availableColumns.includes(targetColumn) ? 1 : 0));
+    const sfsInnerFolds = Number(cvFolds) || 5;
+    const featureSelectionError = validateFeatureSelectionDraft(
+      featureSelection,
+      resolvedTaskType(taskType, session.task_type),
+      sourceFeatureCount,
+      sfsInnerFolds,
+    );
     if (featureSelectionError) {
       setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
       return;
@@ -778,6 +834,8 @@ function AgentWorkspacePageContent() {
       targetColumn,
       taskType,
       featureSelection,
+      sourceFeatureCount,
+      sfsInnerFolds,
       trainingControls,
       preprocessing,
     });
@@ -1076,6 +1134,11 @@ function AgentWorkspacePageContent() {
                   minimum: featureSelectionMinimum,
                   threshold: featureSelectionThreshold,
                   trees: featureSelectionTrees,
+                  alpha: featureSelectionAlpha,
+                  cValue: featureSelectionCValue,
+                  maxIter: featureSelectionMaxIter,
+                  step: featureSelectionStep,
+                  direction: featureSelectionDirection,
                 }}
                 trainingControls={{ modelSelection, cvFolds, cvScoring, tuningEnabled, tuningTrials }}
                 preprocessing={preprocessing}
@@ -1087,7 +1150,10 @@ function AgentWorkspacePageContent() {
                 planningError={planningError}
                 executionPlan={executionPlan}
                 onTargetChange={setTargetColumn}
-                onTaskTypeChange={setTaskType}
+                onTaskTypeChange={(value) => {
+                  setTaskType(value);
+                  setFeatureSelectionMethod((current) => featureSelectionMethodForTask(current, value));
+                }}
                 onFeatureSelectionChange={(change) => {
                   if (change.enabled !== undefined) setFeatureSelectionEnabled(change.enabled);
                   if (change.method !== undefined) setFeatureSelectionMethod(change.method);
@@ -1095,6 +1161,11 @@ function AgentWorkspacePageContent() {
                   if (change.minimum !== undefined) setFeatureSelectionMinimum(change.minimum);
                   if (change.threshold !== undefined) setFeatureSelectionThreshold(change.threshold);
                   if (change.trees !== undefined) setFeatureSelectionTrees(change.trees);
+                  if (change.alpha !== undefined) setFeatureSelectionAlpha(change.alpha);
+                  if (change.cValue !== undefined) setFeatureSelectionCValue(change.cValue);
+                  if (change.maxIter !== undefined) setFeatureSelectionMaxIter(change.maxIter);
+                  if (change.step !== undefined) setFeatureSelectionStep(change.step);
+                  if (change.direction !== undefined) setFeatureSelectionDirection(change.direction);
                 }}
                 onTrainingControlsChange={(change) => {
                   if (change.modelSelection !== undefined) setModelSelection(change.modelSelection);

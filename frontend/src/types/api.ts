@@ -279,11 +279,20 @@ export interface FeatureSelectionConfig {
     | "correlation_filter"
     | "mutual_information"
     | "univariate_test"
-    | "extra_trees";
+    | "chi2"
+    | "extra_trees"
+    | "l1_model"
+    | "rfe"
+    | "sfs";
   threshold?: number;
   top_k?: number;
   min_features?: number;
   n_estimators?: number;
+  alpha?: number;
+  C?: number;
+  max_iter?: number;
+  step?: number;
+  direction?: "forward" | "backward";
 }
 
 export interface ChatRequest {

@@ -6,9 +6,12 @@ import {
   analysisTargetLabel,
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
+  estimateSfsFitCost,
   featureSelectionConfigFromDraft,
+  featureSelectionMethodForTask,
   preprocessingConfigFromDraft,
   preprocessingSummaryLabel,
+  resolvedTaskType,
   validatePreprocessingDraft,
   validateFeatureSelectionDraft,
   validateTrainingControlsDraft,
@@ -21,6 +24,7 @@ const baseFeatureSelection = {
   minimum: "1",
   threshold: "0.95",
   trees: "50",
+  direction: "forward",
 };
 
 test("feature-selection drafts validate into backend-shaped options", () => {
@@ -164,4 +168,206 @@ test("Simple guided prompt carries explicit choices without unsupported payload 
   assert.match(prompt, /classification task/i);
   assert.equal(analysisTargetLabel(""), "Automatic selection (must be unambiguous)");
   assert.equal(analysisTaskLabel(""), "Automatic Task 07 inference");
+});
+
+const chi2Draft = { ...baseFeatureSelection, method: "chi2", topK: "3", minimum: "1" };
+
+test("chi-square stays available for classification and unresolved tasks", () => {
+  assert.equal(validateFeatureSelectionDraft(chi2Draft, "classification"), "");
+  assert.deepEqual(featureSelectionConfigFromDraft(chi2Draft, "classification"), {
+    method: "chi2",
+    top_k: 3,
+    min_features: 1,
+  });
+  assert.equal(validateFeatureSelectionDraft(chi2Draft, ""), "");
+  assert.deepEqual(featureSelectionConfigFromDraft(chi2Draft), {
+    method: "chi2",
+    top_k: 3,
+    min_features: 1,
+  });
+  const options = buildAdvancedAnalysisOptions({ targetColumn: "", taskType: "", featureSelection: chi2Draft });
+  assert.deepEqual(options.feature_selection, { method: "chi2", top_k: 3, min_features: 1 });
+});
+
+test("chi-square is rejected for regression before submission", () => {
+  assert.match(validateFeatureSelectionDraft(chi2Draft, "regression"), /classification tasks only/i);
+  assert.equal(featureSelectionConfigFromDraft(chi2Draft, "regression"), undefined);
+  const options = buildAdvancedAnalysisOptions({
+    targetColumn: "",
+    taskType: "regression",
+    featureSelection: chi2Draft,
+  });
+  assert.equal("feature_selection" in options, false);
+  assert.equal(options.task_type, "regression");
+});
+
+test("switching to regression replaces a stale chi-square selection", () => {
+  assert.equal(featureSelectionMethodForTask("chi2", "regression"), "mutual_information");
+  assert.equal(featureSelectionMethodForTask("chi2", "classification"), "chi2");
+  assert.equal(featureSelectionMethodForTask("chi2", ""), "chi2");
+  assert.equal(featureSelectionMethodForTask("extra_trees", "regression"), "extra_trees");
+  assert.equal(featureSelectionMethodForTask("variance_filter", "regression"), "variance_filter");
+});
+
+test("resolved task type never assumes a task the user and session did not state", () => {
+  assert.equal(resolvedTaskType("", "regression"), "regression");
+  assert.equal(resolvedTaskType("", "classification"), "classification");
+  assert.equal(resolvedTaskType("classification", "regression"), "classification");
+  assert.equal(resolvedTaskType("", "clustering"), "");
+  assert.equal(resolvedTaskType("", null), "");
+  assert.equal(resolvedTaskType("", undefined), "");
+});
+
+const l1Draft = {
+  ...baseFeatureSelection,
+  method: "l1_model",
+  alpha: "",
+  cValue: "",
+  maxIter: "",
+};
+
+test("L1 drafts validate regularization bounds and accept blank automatic defaults", () => {
+  assert.equal(validateFeatureSelectionDraft(l1Draft, "regression"), "");
+  assert.equal(validateFeatureSelectionDraft(l1Draft, "classification"), "");
+  assert.equal(validateFeatureSelectionDraft(l1Draft, ""), "");
+  assert.match(validateFeatureSelectionDraft({ ...l1Draft, alpha: "0" }, "regression"), /greater than 0/);
+  assert.match(validateFeatureSelectionDraft({ ...l1Draft, alpha: "1001" }, "regression"), /at most 1000/);
+  assert.match(validateFeatureSelectionDraft({ ...l1Draft, cValue: "-1" }, "classification"), /greater than 0/);
+  assert.match(validateFeatureSelectionDraft({ ...l1Draft, maxIter: "50" }, "classification"), /100 to 20000/);
+  assert.match(validateFeatureSelectionDraft({ ...l1Draft, maxIter: "20001" }, ""), /100 to 20000/);
+  assert.equal(validateFeatureSelectionDraft({ ...l1Draft, alpha: "0.05", maxIter: "100" }, "regression"), "");
+});
+
+test("L1 payloads stay task-appropriate and never assume an unresolved task", () => {
+  assert.deepEqual(featureSelectionConfigFromDraft(l1Draft, "regression"), {
+    method: "l1_model",
+    min_features: 1,
+    top_k: 20,
+  });
+  assert.deepEqual(featureSelectionConfigFromDraft(
+    { ...l1Draft, alpha: "0.05", cValue: "2", maxIter: "900" },
+    "regression",
+  ), {
+    method: "l1_model",
+    min_features: 1,
+    top_k: 20,
+    alpha: 0.05,
+    max_iter: 900,
+  });
+  assert.deepEqual(featureSelectionConfigFromDraft(
+    { ...l1Draft, alpha: "0.05", cValue: "2", maxIter: "900" },
+    "classification",
+  ), {
+    method: "l1_model",
+    min_features: 1,
+    top_k: 20,
+    C: 2,
+    max_iter: 900,
+  });
+  assert.deepEqual(featureSelectionConfigFromDraft(
+    { ...l1Draft, alpha: "0.05", cValue: "2" },
+    "",
+  ), {
+    method: "l1_model",
+    min_features: 1,
+    top_k: 20,
+  });
+});
+
+test("L1 stays available for every resolved task and Advanced payloads carry it", () => {
+  assert.equal(featureSelectionMethodForTask("l1_model", "regression"), "l1_model");
+  assert.equal(featureSelectionMethodForTask("l1_model", "classification"), "l1_model");
+  assert.equal(featureSelectionMethodForTask("l1_model", ""), "l1_model");
+  assert.deepEqual(buildAdvancedAnalysisOptions({
+    targetColumn: "label",
+    taskType: "regression",
+    featureSelection: { ...l1Draft, alpha: "0.1" },
+  }), {
+    target_column: "label",
+    task_type: "regression",
+    feature_selection: { method: "l1_model", min_features: 1, top_k: 20, alpha: 0.1 },
+  });
+});
+
+const rfeDraft = {
+  ...baseFeatureSelection,
+  method: "rfe",
+  step: "",
+};
+
+test("RFE drafts validate step bounds and accept the blank automatic default", () => {
+  assert.equal(validateFeatureSelectionDraft(rfeDraft, "classification"), "");
+  assert.equal(validateFeatureSelectionDraft(rfeDraft, "regression"), "");
+  assert.equal(validateFeatureSelectionDraft(rfeDraft, ""), "");
+  assert.equal(validateFeatureSelectionDraft({ ...rfeDraft, step: "0.25" }, ""), "");
+  assert.equal(validateFeatureSelectionDraft({ ...rfeDraft, step: "3" }, "classification"), "");
+  assert.equal(validateFeatureSelectionDraft({ ...rfeDraft, step: "100" }, "classification"), "");
+  assert.match(validateFeatureSelectionDraft({ ...rfeDraft, step: "0" }, "classification"), /greater than 0/);
+  assert.match(validateFeatureSelectionDraft({ ...rfeDraft, step: "101" }, "regression"), /at most 100/);
+  assert.match(validateFeatureSelectionDraft({ ...rfeDraft, step: "2.5" }, "regression"), /fraction below 1/);
+});
+
+test("RFE payloads include step only when the user set one", () => {
+  assert.deepEqual(featureSelectionConfigFromDraft(rfeDraft, "classification"), {
+    method: "rfe",
+    min_features: 1,
+    top_k: 20,
+  });
+  assert.deepEqual(featureSelectionConfigFromDraft({ ...rfeDraft, step: "0.2" }, "regression"), {
+    method: "rfe",
+    min_features: 1,
+    top_k: 20,
+    step: 0.2,
+  });
+});
+
+test("RFE stays available for every resolved task and Advanced payloads carry it", () => {
+  assert.equal(featureSelectionMethodForTask("rfe", "regression"), "rfe");
+  assert.equal(featureSelectionMethodForTask("rfe", "classification"), "rfe");
+  assert.equal(featureSelectionMethodForTask("rfe", ""), "rfe");
+  assert.deepEqual(buildAdvancedAnalysisOptions({
+    targetColumn: "label",
+    taskType: "classification",
+    featureSelection: { ...rfeDraft, step: "4" },
+  }), {
+    target_column: "label",
+    task_type: "classification",
+    feature_selection: { method: "rfe", min_features: 1, top_k: 20, step: 4 },
+  });
+});
+
+const sfsDraft = {
+  ...baseFeatureSelection,
+  method: "sfs",
+  topK: "2",
+  direction: "backward",
+};
+
+test("SFS validates both tasks and serializes only top_k and direction", () => {
+  assert.equal(validateFeatureSelectionDraft(sfsDraft, "classification", 6, 3), "");
+  assert.equal(validateFeatureSelectionDraft(sfsDraft, "regression", 6, 3), "");
+  assert.equal(validateFeatureSelectionDraft(sfsDraft, "", 6, 3), "");
+  assert.deepEqual(featureSelectionConfigFromDraft(sfsDraft, "", 6, 3), {
+    method: "sfs",
+    top_k: 2,
+    direction: "backward",
+  });
+  assert.match(validateFeatureSelectionDraft({ ...sfsDraft, direction: "sideways" }, "", 6, 3), /direction/i);
+  assert.match(validateFeatureSelectionDraft(sfsDraft, "", 1, 3), /available source features/i);
+});
+
+test("SFS UI cost estimate matches one-step candidate and retry bounds", () => {
+  assert.deepEqual(estimateSfsFitCost(6, 2, "forward", 3), {
+    candidateFeatureSets: 11,
+    innerFolds: 3,
+    selectorRuns: 4,
+    estimatedEstimatorFits: 132,
+    maxEstimatorFitsWithRetries: 264,
+    overBudget: false,
+    nearBudget: false,
+  });
+  const highCost = estimateSfsFitCost(300, 2, "forward", 5);
+  assert.equal(highCost.candidateFeatureSets, 599);
+  assert.equal(highCost.maxEstimatorFitsWithRetries, 35_940);
+  assert.equal(highCost.overBudget, true);
 });

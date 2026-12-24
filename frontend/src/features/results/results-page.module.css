@@ -67,6 +67,12 @@
 .page :global(.results-evaluation-note),
 .page :global(.results-selection-summary),
 .page :global(.results-selection-note) { max-width: 88ch; font-size: 12px; line-height: 1.65; }
+.page :global(.results-auto-policy) { display: grid; gap: 8px; padding: 13px 15px; border-inline-start: 3px solid var(--chart-2); border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--chart-2) 5%, var(--surface-muted)); }
+.page :global(.results-auto-policy h3) { margin: 0; color: var(--text-primary); font-family: var(--font-family-display); font-size: 14px; }
+.page :global(.results-auto-policy p) { margin: 0; }
+.page :global(.results-auto-policy-attempts) { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.page :global(.results-auto-policy-attempts li) { display: grid; gap: 3px; padding: 8px 10px; border-radius: var(--radius-control-small); background: var(--surface); font-size: 11px; }
+.page :global(.results-auto-policy-attempts li span) { color: var(--text-secondary); line-height: 1.5; }
 
 .page :global(.results-metric-grid) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 11px; }
 .page :global(.results-metric-card) { min-height: 118px; gap: 9px; padding: 15px; border-color: color-mix(in srgb, var(--chart-1) 20%, var(--border)); border-radius: var(--radius-control); background: color-mix(in srgb, var(--chart-1) 4%, var(--surface)); }

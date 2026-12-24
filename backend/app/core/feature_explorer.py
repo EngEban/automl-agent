@@ -326,6 +326,7 @@ def _selection_comparison(
         ("Mutual information", "mutual_information", "filter", "Ranks features by mutual information with the target."),
         ("Univariate statistical test", "univariate_test", "filter", "Uses ANOVA F for classification or F regression for regression."),
         ("Extra Trees importance", "extra_trees", "embedded", "Fits a bounded Extra Trees estimator and ranks impurity importance."),
+        ("L1 model coefficients", "l1_model", "embedded", "Fits an internal L1 model on training-fold-scaled features and ranks absolute coefficients."),
     )
     if dimension_count > MAX_TRANSFORMED_SELECTION_FEATURES:
         for name, _method, method_type, description in scored_specs:
@@ -378,6 +379,12 @@ def _selection_comparison(
             "The holdout partition is reserved before scoring; every learned selector is fitted using training rows only.",
             "Scores have method-specific meanings and must not be compared as if they shared one scale.",
             "Cross-validation training integration remains separate; this preview does not alter existing CV behavior.",
+            "Chi-Square selection is supported in training feature selection for compatible "
+            "non-negative paths, but it is not part of this preview because the preview "
+            "preprocessing can produce negative values.",
+            "Sequential Feature Selection (SFS) is available in Training Feature Selection, "
+            "but is omitted from this preview because its nested cross-validation search "
+            "has substantially higher estimator-fit cost.",
         ],
     }
 

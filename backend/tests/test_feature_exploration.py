@@ -75,12 +75,14 @@ def test_selection_comparison_runs_real_methods_and_is_deterministic():
     assert first["status"] == "success"
     assert first["holdout_rows_reserved"] > 0
     assert first["holdout_rows_used_for_selection"] == 0
-    assert len(first["methods"]) == 5
+    assert len(first["methods"]) == 6
     successful = {method["name"]: method for method in first["methods"] if method["status"] == "success"}
-    assert len(successful) == 5
+    assert len(successful) == 6
     assert successful["Constant / zero-variance filter"]["selected_count"] < len(frame.columns) - 1
     assert successful["Correlation filter"]["selected_count"] < 5
     assert all(len(method["selected_features"]) <= 3 for method in first["methods"] if method["name"] not in {"Constant / zero-variance filter", "Correlation filter"})
+    assert all(method["name"] != "Sequential Feature Selection (SFS)" for method in first["methods"])
+    assert any("SFS" in note and "nested cross-validation" in note for note in first["notes"])
     assert any(item["feature"] == "signal_copy" for item in successful["Correlation filter"]["excluded_features"])
     assert [
         (method["name"], method["selected_features"], method["ranking"])

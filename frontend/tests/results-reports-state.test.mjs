@@ -8,6 +8,7 @@ import {
   unassociatedSessionArtifacts,
   metricPresentation,
   readEvaluation,
+  readFeatureSelectionExecution,
 } from "../src/features/results/results-state.ts";
 import {
   availableReportFormats,
@@ -77,6 +78,82 @@ test("metric visualization contains exactly the reported values with stable dist
 test("regression metric bars show relative magnitude without inventing a direction", () => {
   const bars = evaluationMetricBars("regression", { MAE: 2, RMSE: -4, R2: 0.25 });
   assert.deepEqual(bars.map((bar) => bar.fraction), [0.5, 1, 0.0625]);
+});
+
+test("automatic feature selection summary reports the final applied selector and fallback history", () => {
+  const summary = readFeatureSelectionExecution({
+    feature_selection_execution: {
+      schema_version: 1,
+      source: "simple_agent_auto_policy",
+      policy: { policy_rule_id: "R4", decision_reason: "Width is in the selector range." },
+      outcome: "selector_applied",
+      effective: {
+        applied: true,
+        method: "variance_filter",
+        selected_feature_count: 18,
+        excluded_feature_count: 22,
+        feature_mapping_available: true,
+        selected_original_feature_names: ["signal", 7, "category"],
+      },
+      attempts: [
+        { method: "univariate_test", status: "selector_failed", failure_reason: "Safe failure summary." },
+        { method: "variance_filter", status: "selector_applied" },
+      ],
+    },
+  });
+
+  assert.deepEqual(summary, {
+    outcome: "selector_applied",
+    policyRuleId: "R4",
+    decisionReason: "Width is in the selector range.",
+    effectiveMethod: "variance_filter",
+    selectedFeatureCount: 18,
+    excludedFeatureCount: 22,
+    selectedOriginalFeatureNames: ["signal", "category"],
+    featureMappingAvailable: true,
+    attempts: [
+      { method: "univariate_test", status: "selector_failed", failureReason: "Safe failure summary." },
+      { method: "variance_filter", status: "selector_applied", failureReason: null },
+    ],
+  });
+});
+
+test("automatic feature selection summary distinguishes baseline decisions and failed-selector fallback", () => {
+  const baseline = readFeatureSelectionExecution({
+    feature_selection_execution: {
+      schema_version: 1,
+      source: "simple_agent_auto_policy",
+      policy: { policy_rule_id: "R1", decision_reason: "At most 25 features." },
+      outcome: "no_selection_required",
+      effective: { applied: false, method: null },
+      attempts: [{ method: "baseline", status: "baseline_used" }],
+    },
+  });
+  const failed = readFeatureSelectionExecution({
+    feature_selection_execution: {
+      schema_version: 1,
+      source: "simple_agent_auto_policy",
+      outcome: "baseline_after_selection_failures",
+      effective: { applied: false },
+      attempts: [{ method: "univariate_test", status: "selector_failed" }],
+    },
+  });
+
+  assert.equal(baseline?.outcome, "no_selection_required");
+  assert.equal(baseline?.decisionReason, "At most 25 features.");
+  assert.equal(failed?.outcome, "baseline_after_selection_failures");
+  assert.equal(failed?.attempts[0]?.failureReason, null);
+});
+
+test("legacy, shadow, and malformed selection policy metadata is ignored", () => {
+  assert.equal(readFeatureSelectionExecution({}), null);
+  assert.equal(readFeatureSelectionExecution({ feature_selection_shadow: { policy_rule_id: "R4" } }), null);
+  assert.equal(readFeatureSelectionExecution({
+    feature_selection_execution: { schema_version: 1, source: "simple_agent_shadow_policy", outcome: "selector_applied" },
+  }), null);
+  assert.equal(readFeatureSelectionExecution({
+    feature_selection_execution: { schema_version: 1, source: "simple_agent_auto_policy", outcome: "invented" },
+  }), null);
 });
 
 test("all artifacts are isolated to the selected run and session mode keeps latest per type", () => {

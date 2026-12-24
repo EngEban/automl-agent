@@ -5,6 +5,22 @@ export interface EvaluationData {
   metrics: Record<string, number>;
 }
 
+export interface FeatureSelectionExecutionSummary {
+  outcome: "selector_applied" | "baseline_policy" | "baseline_after_selection_failures" | "no_selection_required";
+  policyRuleId: string | null;
+  decisionReason: string | null;
+  effectiveMethod: string | null;
+  selectedFeatureCount: number | null;
+  excludedFeatureCount: number | null;
+  selectedOriginalFeatureNames: string[];
+  featureMappingAvailable: boolean;
+  attempts: Array<{
+    method: string;
+    status: string;
+    failureReason: string | null;
+  }>;
+}
+
 export type EvaluationMetricColor = "violet" | "cyan" | "blue" | "teal" | "indigo";
 
 export interface EvaluationMetricBar {
@@ -16,6 +32,54 @@ export interface EvaluationMetricBar {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Read only a persisted P1 execution record; P0 shadow records are ignored. */
+export function readFeatureSelectionExecution(
+  metrics: Record<string, unknown>,
+): FeatureSelectionExecutionSummary | null {
+  const execution = metrics.feature_selection_execution;
+  if (!isRecord(execution) || execution.schema_version !== 1
+    || execution.source !== "simple_agent_auto_policy") return null;
+  const outcomes = new Set([
+    "selector_applied",
+    "baseline_policy",
+    "baseline_after_selection_failures",
+    "no_selection_required",
+  ]);
+  if (typeof execution.outcome !== "string" || !outcomes.has(execution.outcome)) return null;
+  const policy = isRecord(execution.policy) ? execution.policy : {};
+  const effective = isRecord(execution.effective) ? execution.effective : {};
+  const selectedOriginalFeatureNames = Array.isArray(effective.selected_original_feature_names)
+    ? effective.selected_original_feature_names.filter((name): name is string => typeof name === "string")
+    : [];
+  const attempts = Array.isArray(execution.attempts)
+    ? execution.attempts.flatMap((attempt) => {
+      if (!isRecord(attempt) || typeof attempt.method !== "string" || typeof attempt.status !== "string") return [];
+      return [{
+        method: attempt.method,
+        status: attempt.status,
+        failureReason: typeof attempt.failure_reason === "string" ? attempt.failure_reason : null,
+      }];
+    })
+    : [];
+  return {
+    outcome: execution.outcome as FeatureSelectionExecutionSummary["outcome"],
+    policyRuleId: typeof policy.policy_rule_id === "string" ? policy.policy_rule_id : null,
+    decisionReason: typeof policy.decision_reason === "string" ? policy.decision_reason : null,
+    effectiveMethod: typeof effective.method === "string" ? effective.method : null,
+    selectedFeatureCount: typeof effective.selected_feature_count === "number"
+      && Number.isSafeInteger(effective.selected_feature_count) && effective.selected_feature_count >= 0
+      ? effective.selected_feature_count
+      : null,
+    excludedFeatureCount: typeof effective.excluded_feature_count === "number"
+      && Number.isSafeInteger(effective.excluded_feature_count) && effective.excluded_feature_count >= 0
+      ? effective.excluded_feature_count
+      : null,
+    selectedOriginalFeatureNames,
+    featureMappingAvailable: effective.feature_mapping_available === true,
+    attempts,
+  };
 }
 
 export interface SessionArtifactSummary {

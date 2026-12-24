@@ -15,6 +15,39 @@ export interface FeatureSelectionDraft {
   minimum: string;
   threshold: string;
   trees: string;
+  alpha: string;
+  cValue: string;
+  maxIter: string;
+  step: string;
+  direction: "forward" | "backward";
+}
+
+export const SFS_ESTIMATOR_FIT_BUDGET = 20_000;
+
+export function estimateSfsFitCost(
+  featureCount: number,
+  topK: number,
+  direction: "forward" | "backward",
+  innerFolds: number,
+) {
+  if (!Number.isInteger(featureCount) || featureCount < 1 || featureCount > 300
+    || !Number.isInteger(topK) || topK < 1 || topK > featureCount
+    || !Number.isInteger(innerFolds) || innerFolds < 2 || innerFolds > 5) return null;
+  const candidateFeatureSets = direction === "forward"
+    ? (topK * (2 * featureCount - topK + 1)) / 2
+    : ((featureCount * (featureCount + 1)) - (topK * (topK + 1))) / 2;
+  const selectorRuns = innerFolds + 1;
+  const estimatedEstimatorFits = candidateFeatureSets * innerFolds * selectorRuns;
+  const maxEstimatorFitsWithRetries = estimatedEstimatorFits * 2;
+  return {
+    candidateFeatureSets,
+    innerFolds,
+    selectorRuns,
+    estimatedEstimatorFits,
+    maxEstimatorFitsWithRetries,
+    overBudget: maxEstimatorFitsWithRetries > SFS_ESTIMATOR_FIT_BUDGET,
+    nearBudget: maxEstimatorFitsWithRetries >= SFS_ESTIMATOR_FIT_BUDGET * 0.75,
+  };
 }
 
 export interface TrainingControlsDraft {
@@ -42,12 +75,56 @@ export interface AnalysisStudioDraft {
   targetColumn: string;
   taskType: AnalysisTaskType;
   featureSelection: FeatureSelectionDraft;
+  sourceFeatureCount?: number;
+  sfsInnerFolds?: number;
   trainingControls?: TrainingControlsDraft;
   preprocessing?: PreprocessingDraft;
 }
 
-export function validateFeatureSelectionDraft(draft: FeatureSelectionDraft): string {
+export function resolvedTaskType(
+  taskType: AnalysisTaskType,
+  sessionTaskType: string | null | undefined,
+): AnalysisTaskType {
+  if (taskType) return taskType;
+  return sessionTaskType === "classification" || sessionTaskType === "regression" ? sessionTaskType : "";
+}
+
+export function featureSelectionMethodForTask(
+  method: FeatureSelectionDraft["method"],
+  taskType: AnalysisTaskType,
+): FeatureSelectionDraft["method"] {
+  return method === "chi2" && taskType === "regression" ? "mutual_information" : method;
+}
+
+export function validateFeatureSelectionDraft(
+  draft: FeatureSelectionDraft,
+  taskType: AnalysisTaskType = "",
+  featureCount?: number,
+  innerFolds = 5,
+): string {
   if (!draft.enabled) return "";
+  if (draft.method === "chi2" && taskType === "regression") {
+    return "Chi-Square selection supports classification tasks only; choose another method for regression.";
+  }
+  if (draft.method === "sfs") {
+    const topK = Number(draft.topK);
+    if (!Number.isInteger(topK) || topK < 1 || topK > 300) {
+      return "SFS top_k must be a whole number from 1 to 300.";
+    }
+    if (draft.direction !== "forward" && draft.direction !== "backward") {
+      return "Choose Forward or Backward direction for Sequential Feature Selection.";
+    }
+    if (featureCount !== undefined) {
+      if (featureCount < 1 || topK > featureCount) {
+        return `SFS top_k must be between 1 and the ${featureCount} available source features.`;
+      }
+      const estimate = estimateSfsFitCost(featureCount, topK, draft.direction, innerFolds);
+      if (estimate?.overBudget) {
+        return `This SFS setup is estimated to require up to ${estimate.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit budget. Adjust top_k or the selection direction.`;
+      }
+    }
+    return "";
+  }
 
   const minimum = Number(draft.minimum);
   const topK = Number(draft.topK);
@@ -67,13 +144,43 @@ export function validateFeatureSelectionDraft(draft: FeatureSelectionDraft): str
     return "Use whole feature counts from 1 to 300, keep the minimum at or below the maximum, and use a valid method threshold.";
   }
 
+  if (draft.method === "l1_model") {
+    const alpha = Number(draft.alpha);
+    const cValue = Number(draft.cValue);
+    const maxIter = Number(draft.maxIter);
+    const alphaValid = !draft.alpha.trim() || (Number.isFinite(alpha) && alpha > 0 && alpha <= 1000);
+    const cValueValid = !draft.cValue.trim() || (Number.isFinite(cValue) && cValue > 0 && cValue <= 1000);
+    const maxIterValid = !draft.maxIter.trim() || (Number.isInteger(maxIter) && maxIter >= 100 && maxIter <= 20000);
+    if (!alphaValid || !cValueValid || !maxIterValid) {
+      return "L1 regularization values must be greater than 0 and at most 1000, and L1 iterations must be a whole number from 100 to 20000, or left blank for automatic defaults.";
+    }
+  }
+
+  if (draft.method === "rfe" && draft.step.trim()) {
+    const step = Number(draft.step);
+    const stepValid = Number.isFinite(step) && step > 0 && step <= 100
+      && (step < 1 || Number.isInteger(step));
+    if (!stepValid) {
+      return "RFE step must be greater than 0 and at most 100 — a fraction below 1 (for example 0.1) or a whole number of features, or left blank for the automatic default of 0.1.";
+    }
+  }
+
   return "";
 }
 
-export function featureSelectionConfigFromDraft(draft: FeatureSelectionDraft): FeatureSelectionConfig | undefined {
+export function featureSelectionConfigFromDraft(
+  draft: FeatureSelectionDraft,
+  taskType: AnalysisTaskType = "",
+  featureCount?: number,
+  innerFolds = 5,
+): FeatureSelectionConfig | undefined {
   if (!draft.enabled) return undefined;
-  const error = validateFeatureSelectionDraft(draft);
+  const error = validateFeatureSelectionDraft(draft, taskType, featureCount, innerFolds);
   if (error) return undefined;
+
+  if (draft.method === "sfs") {
+    return { method: "sfs", top_k: Number(draft.topK), direction: draft.direction };
+  }
 
   const threshold = Number(draft.threshold);
   const topK = Number(draft.topK);
@@ -85,6 +192,10 @@ export function featureSelectionConfigFromDraft(draft: FeatureSelectionDraft): F
     ...(draft.method === "variance_filter" || draft.method === "correlation_filter" ? { threshold } : {}),
     ...(draft.method !== "variance_filter" ? { top_k: topK } : {}),
     ...(draft.method === "extra_trees" ? { n_estimators: trees } : {}),
+    ...(draft.method === "l1_model" && taskType === "regression" && draft.alpha.trim() ? { alpha: Number(draft.alpha) } : {}),
+    ...(draft.method === "l1_model" && taskType === "classification" && draft.cValue.trim() ? { C: Number(draft.cValue) } : {}),
+    ...(draft.method === "l1_model" && draft.maxIter.trim() ? { max_iter: Number(draft.maxIter) } : {}),
+    ...(draft.method === "rfe" && draft.step.trim() ? { step: Number(draft.step) } : {}),
   };
 }
 
@@ -161,7 +272,12 @@ export function preprocessingSummaryLabel(draft: PreprocessingDraft): string {
 }
 
 export function buildAdvancedAnalysisOptions(draft: AnalysisStudioDraft): AnalysisOptions {
-  const featureSelection = featureSelectionConfigFromDraft(draft.featureSelection);
+  const featureSelection = featureSelectionConfigFromDraft(
+    draft.featureSelection,
+    draft.taskType,
+    draft.sourceFeatureCount,
+    draft.sfsInnerFolds,
+  );
   const controls = draft.trainingControls;
   const preprocessing = draft.preprocessing ? preprocessingConfigFromDraft(draft.preprocessing) : undefined;
   return {

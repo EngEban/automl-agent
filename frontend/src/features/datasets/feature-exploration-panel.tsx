@@ -238,6 +238,8 @@ function SelectionSection({ comparison }: { comparison: SelectionComparison }) {
       ) : (
         <>
           <p className="feature-explorer-note">The holdout was reserved before selection and did not contribute to selector fitting. This preview does not modify the dataset or a training run.</p>
+          <p className="feature-explorer-note">Chi-Square selection is available in Analysis Studio feature selection for compatible non-negative training paths. It is not included in this preview because the preview preprocessing can produce negative values, which Chi-Square does not accept.</p>
+          <p className="feature-explorer-note">Sequential Feature Selection (SFS) is available in Training Feature Selection but is omitted from this preview because its nested cross-validation search requires substantially more estimator fits.</p>
           <div className="feature-selection-grid">
             {comparison.methods.map((method) => (
               <article className="feature-selection-method" key={method.name}>

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import base64
 import copy
+import contextvars
 import hashlib
 import logging
 import math
 import re
+import time
+from contextlib import contextmanager
 from io import BytesIO
 from typing import Any
 
@@ -49,10 +52,15 @@ from app.core.preprocessing import (
 )
 from app.core.report_generator import BRAND, CHART_PALETTE, report_chart_style
 from app.core.feature_selection import (
+    L1_MAX_CONVERGENCE_ITERATIONS,
+    RFE_MAX_ELIMINATION_CYCLES,
+    SFS_MAX_ESTIMATOR_FITS,
     FeatureSelectionError,
     TrainingFeatureSelector,
+    sfs_cost_estimate,
     selector_config_dict,
 )
+from app.services.feature_selection_resolution import resolve_feature_selection
 
 logger = logging.getLogger(__name__)
 plt.rcParams.update(report_chart_style())
@@ -93,12 +101,78 @@ def _clone_or_copy(value: Any) -> Any:
         return copy.deepcopy(value)
 
 
+class AutoPolicySelectorFailure(FeatureSelectionError):
+    """A typed failure raised only at the automatic selector boundary."""
+
+    def __init__(self, method: str, phase: str, cause: FeatureSelectionError) -> None:
+        super().__init__(str(cause))
+        self.method = method
+        self.phase = phase
+        self.fallback_eligible = True
+
+
+_AUTO_POLICY_SELECTOR_TIMINGS: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("auto_policy_selector_timings", default=None)
+)
+
+
+@contextmanager
+def measure_auto_policy_selector_execution():
+    """Collect selector fit/transform calls for one automatic policy attempt."""
+    totals: dict[str, Any] = {
+        "fit_calls": 0,
+        "transform_calls": 0,
+        "fit_seconds": 0.0,
+        "transform_seconds": 0.0,
+    }
+    token = _AUTO_POLICY_SELECTOR_TIMINGS.set(totals)
+    try:
+        yield totals
+    finally:
+        _AUTO_POLICY_SELECTOR_TIMINGS.reset(token)
+
+
+def _record_auto_policy_selector_time(phase: str, elapsed: float) -> None:
+    totals = _AUTO_POLICY_SELECTOR_TIMINGS.get()
+    if totals is None:
+        return
+    totals[f"{phase}_calls"] += 1
+    totals[f"{phase}_seconds"] += elapsed
+
+
+class _AutoPolicyFeatureSelector(TrainingFeatureSelector):
+    """Tag engine failures without changing manual Feature Selection behavior."""
+
+    def fit(self, X, y=None):
+        started = time.perf_counter()
+        try:
+            return super().fit(X, y)
+        except FeatureSelectionError as exc:
+            raise AutoPolicySelectorFailure(self.method, "fit", exc) from exc
+        finally:
+            _record_auto_policy_selector_time("fit", time.perf_counter() - started)
+
+    def transform(self, X):
+        started = time.perf_counter()
+        try:
+            return super().transform(X)
+        except FeatureSelectionError as exc:
+            raise AutoPolicySelectorFailure(self.method, "transform", exc) from exc
+        finally:
+            _record_auto_policy_selector_time("transform", time.perf_counter() - started)
+
+
 def _pipeline(
     preprocessor: Any,
     model: Any,
     projected_rows: int | None = None,
     feature_selection_config: dict[str, Any] | None = None,
     task_type: str | None = None,
+    cv_folds: int | None = None,
+    cv_scoring: str | None = None,
+    sfs_cache: dict[str, Any] | None = None,
+    cancel_check=None,
+    auto_policy_feature_selection: bool = False,
 ) -> Pipeline:
     fitted_preprocessor = _clone_or_copy(preprocessor)
     if hasattr(fitted_preprocessor, "scale_numeric"):
@@ -116,16 +190,34 @@ def _pipeline(
             max_features=model_max_dense_features(model),
         )
     )
-    steps = [("prep", fitted_preprocessor)]
+    is_sfs = feature_selection_config is not None and feature_selection_config.get("method") == "sfs"
+    steps = [] if is_sfs else [("prep", fitted_preprocessor)]
     if feature_selection_config is not None:
+        selector_type = (
+            _AutoPolicyFeatureSelector
+            if auto_policy_feature_selection
+            else TrainingFeatureSelector
+        )
         steps.append((
             "feature_selection",
-            TrainingFeatureSelector(
+            selector_type(
                 **feature_selection_config,
                 task_type=task_type,
                 memory_limit_mb=float(settings.MAX_DENSE_CONVERSION_MB),
+                **({
+                    "sfs_preprocessor": fitted_preprocessor,
+                    "sfs_cv_folds": int(cv_folds or 3),
+                    "sfs_scoring": cv_scoring,
+                    "sfs_cache": sfs_cache,
+                    "cancel_check": lambda: _raise_if_cancelled(cancel_check),
+                } if is_sfs else {}),
             ),
         ))
+    if is_sfs:
+        # SFS owns the leak-safe nested preprocessing stage and returns the
+        # selected, encoded matrix. Preserve the conventional named step for
+        # pipeline consumers without fitting preprocessing before inner CV.
+        steps.append(("prep", "passthrough"))
     steps.extend([
         ("model_input", model_input),
         ("model", _clone_or_copy(model)),
@@ -431,6 +523,82 @@ def _source_feature_for_transformed_name(name: str, preprocessor: Any) -> str | 
     return max(matches, key=len) if matches else None
 
 
+def _l1_convergence_record(
+    selector: TrainingFeatureSelector,
+    *,
+    scope: str,
+    fold: int | None = None,
+) -> dict[str, Any] | None:
+    """Bounded convergence telemetry for one fitted selector instance (None for non-L1).
+
+    Each CV fold and the final fit owns a distinct fitted selector, so the record
+    is read from that instance only; no cross-process or global state is involved.
+    """
+    if selector.method != "l1_model":
+        return None
+    attempt_iterations = [int(value) for value in selector.l1_attempt_max_iters_]
+    record: dict[str, Any] = {
+        "fit_scope": scope,
+        "attempts": int(selector.l1_convergence_attempts_),
+        "attempt_max_iters": attempt_iterations,
+        "convergence_warning": bool(selector.l1_convergence_warning_),
+        "succeeded_on_first_attempt": bool(selector.l1_convergence_attempts_ == 1),
+        "retry_max_iter": (
+            int(selector.l1_retry_max_iter_)
+            if selector.l1_retry_max_iter_ is not None
+            else None
+        ),
+        "max_iteration_budget": max(attempt_iterations),
+        "retry_policy_cap": L1_MAX_CONVERGENCE_ITERATIONS,
+    }
+    if fold is not None:
+        record["fold"] = int(fold)
+    return record
+
+
+def _rfe_telemetry_record(
+    selector: TrainingFeatureSelector,
+    *,
+    scope: str,
+    fold: int | None = None,
+) -> dict[str, Any] | None:
+    """Bounded RFE execution telemetry for one fitted selector instance (None for non-RFE).
+
+    Read from the fitted selector only, so CV folds and the final fit never mix.
+    """
+    if selector.method != "rfe":
+        return None
+    observed = [
+        int(value)
+        for value in selector.rfe_observed_n_iters_
+        if value is not None
+    ]
+    record: dict[str, Any] = {
+        "fit_scope": scope,
+        "internal_estimator": str(selector.rfe_estimator_label_),
+        "library_version": str(selector.rfe_library_version_),
+        "elimination_cycles": int(selector.rfe_elimination_cycles_),
+        "expected_cycles": int(selector.rfe_expected_cycles_),
+        "step_features": int(selector.rfe_step_features_),
+        "max_iter_budget_used": int(selector.rfe_max_iter_budget_used_),
+        "observed_n_iter": max(observed) if observed else None,
+        "observed_n_iter_by_fit": list(selector.rfe_observed_n_iters_),
+        "fit_count": int(selector.rfe_estimator_fits_),
+        "retry_count": int(selector.rfe_convergence_retries_),
+        "convergence_warning": bool(selector.rfe_convergence_warnings_),
+        "estimator_fits": int(selector.rfe_estimator_fits_),
+        "convergence_warnings": int(selector.rfe_convergence_warnings_),
+        "convergence_retries": int(selector.rfe_convergence_retries_),
+        # Backward-compatible alias. This has always been the maximum max_iter
+        # budget passed to a fit, not an observed iteration count.
+        "max_iterations_used": int(selector.rfe_max_iterations_used_),
+        "converged": True,
+    }
+    if fold is not None:
+        record["fold"] = int(fold)
+    return record
+
+
 def _feature_selection_summary(
     pipeline: Pipeline,
     *,
@@ -439,6 +607,12 @@ def _feature_selection_summary(
     fold: int | None = None,
 ) -> dict[str, Any]:
     selector: TrainingFeatureSelector = pipeline.named_steps["feature_selection"]
+    if selector.method == "sfs":
+        return _sfs_feature_selection_summary(
+            selector,
+            fit_rows=fit_rows,
+            fold=fold,
+        )
     preprocessor = pipeline.named_steps["prep"]
     names = [str(value) for value in preprocessor.get_feature_names_out()]
     if len(names) != selector.n_features_in_:
@@ -488,6 +662,12 @@ def _feature_selection_summary(
                 0, len(selected) - MAX_FEATURE_SELECTION_METADATA_FEATURES
             ),
             "selected_feature_signature": signature,
+            "convergence": _l1_convergence_record(
+                selector, scope="cross_validation_fold", fold=fold
+            ),
+            "rfe_telemetry": _rfe_telemetry_record(
+                selector, scope="cross_validation_fold", fold=fold
+            ),
         }
 
     preprocessor_removed = [
@@ -504,6 +684,8 @@ def _feature_selection_summary(
     )
     selected_details = selected[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
     excluded_details = excluded[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
+    is_l1 = selector.method == "l1_model"
+    is_rfe = selector.method == "rfe"
     return {
         "enabled": True,
         "method": selector.method,
@@ -513,7 +695,17 @@ def _feature_selection_summary(
             "effective_top_k": selector.effective_top_k_,
             "min_features": int(selector.min_features),
             "n_estimators": int(selector.n_estimators) if selector.method == "extra_trees" else None,
+            "alpha": float(selector.resolved_alpha_) if is_l1 and selector.resolved_alpha_ is not None else None,
+            "C": float(selector.resolved_c_) if is_l1 and selector.resolved_c_ is not None else None,
+            "max_iter": int(selector.resolved_max_iter_) if is_l1 else None,
+            "convergence_retry_cap": L1_MAX_CONVERGENCE_ITERATIONS if is_l1 else None,
+            "convergence_attempts": int(selector.l1_convergence_attempts_) if is_l1 else None,
+            "convergence_scope": "final_fit" if is_l1 else None,
+            "step": float(selector.step) if is_rfe and selector.step is not None else None,
+            "rfe_max_cycles": RFE_MAX_ELIMINATION_CYCLES if is_rfe else None,
         },
+        "convergence": _l1_convergence_record(selector, scope="final_fit"),
+        "rfe_telemetry": _rfe_telemetry_record(selector, scope="final_fit"),
         "fit_partition": "training_partition_excluding_holdout",
         "fit_rows": int(fit_rows),
         "original_source_features": int(len(getattr(preprocessor, "feature_columns", []))),
@@ -532,6 +724,130 @@ def _feature_selection_summary(
     }
 
 
+def _sfs_feature_selection_summary(
+    selector: TrainingFeatureSelector,
+    *,
+    fit_rows: int,
+    fold: int | None,
+) -> dict[str, Any]:
+    """Report SFS order and candidate-CV telemetry without inventing importances."""
+    telemetry = dict(selector.sfs_telemetry_)
+    telemetry["fit_scope"] = "cross_validation_fold" if fold is not None else "final_fit"
+    if fold is not None:
+        telemetry["fold"] = int(fold)
+    selected_names = [str(name) for name in selector.selected_source_features_]
+    selected = [
+        {"name": name, "source_feature": name}
+        for name in selected_names
+    ]
+    excluded = [
+        {
+            "name": str(selector.feature_names_in_[index]),
+            "source_feature": str(selector.feature_names_in_[index]),
+            "reason": str(reason),
+        }
+        for index, reason in sorted(selector.excluded_reasons_.items())
+    ]
+    selection_order = [dict(step) for step in selector.selection_steps_]
+    if fold is not None:
+        signature = hashlib.sha256(
+            "\0".join(sorted(selected_names)).encode("utf-8")
+        ).hexdigest()
+        return {
+            "fold": int(fold),
+            "fit_rows": int(fit_rows),
+            "input_features": int(selector.n_features_in_),
+            "retained_features": int(selector.n_features_selected_),
+            "selected_feature_names": selected_names[:MAX_FEATURE_SELECTION_METADATA_FEATURES],
+            "selected_feature_names_truncated": max(
+                0, len(selected_names) - MAX_FEATURE_SELECTION_METADATA_FEATURES
+            ),
+            "selected_feature_signature": signature,
+            "selection_order": selection_order,
+            "sfs_telemetry": telemetry,
+        }
+
+    transformed_names = [str(value) for value in selector.sfs_transformed_feature_names_]
+    selected_details = selected[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
+    excluded_details = excluded[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
+    return {
+        "enabled": True,
+        "method": "sfs",
+        "configuration": {
+            "top_k": int(selector.requested_top_k_),
+            "effective_top_k": int(selector.effective_top_k_),
+            "direction": selector.direction_,
+            "internal_estimator": selector.sfs_estimator_label_,
+            "scoring": selector.sfs_scoring_,
+            "inner_cv_folds": int(selector.sfs_cv_folds_),
+            "inner_cv_splitter": selector.sfs_splitter_,
+            "random_state": int(selector.sfs_random_state_),
+            "candidate_feature_sets_estimated": int(
+                selector.sfs_telemetry_["estimated_candidate_feature_sets"]
+            ),
+            "estimator_fits_estimated": int(
+                selector.sfs_telemetry_["estimated_estimator_fits"]
+            ),
+            "estimator_fits_max_with_retries": int(
+                selector.sfs_telemetry_["max_estimator_fits_with_retries"]
+            ),
+            "estimator_fit_budget": SFS_MAX_ESTIMATOR_FITS,
+        },
+        "fit_partition": "training_partition_excluding_holdout",
+        "fit_rows": int(fit_rows),
+        "original_source_features": int(selector.n_features_in_),
+        "input_features": int(selector.n_features_in_),
+        "retained_features": int(selector.n_features_selected_),
+        "selected_feature_names": [item["name"] for item in selected_details],
+        "selected_feature_names_truncated": max(
+            0, len(selected) - len(selected_details)
+        ),
+        "selected_features": selected_details,
+        "selected_transformed_feature_names": transformed_names[
+            :MAX_FEATURE_SELECTION_METADATA_FEATURES
+        ],
+        "selected_transformed_feature_names_truncated": max(
+            0, len(transformed_names) - MAX_FEATURE_SELECTION_METADATA_FEATURES
+        ),
+        "excluded_features": excluded_details,
+        "excluded_features_truncated": max(0, len(excluded) - len(excluded_details)),
+        "selection_order": selection_order,
+        "importance_scores_available": False,
+        "sfs_telemetry": telemetry,
+    }
+
+
+def _sfs_run_telemetry(
+    cache: dict[str, Any],
+    estimate: dict[str, int | str],
+) -> dict[str, Any]:
+    """Aggregate unique fold/final SFS work from one training run's local cache."""
+    records = [
+        item["telemetry"]
+        for item in cache.values()
+        if isinstance(item, dict) and isinstance(item.get("telemetry"), dict)
+    ]
+    return {
+        "unique_selection_partitions": len(records),
+        "estimated_run_estimator_fits": int(estimate["estimated_run_estimator_fits"]),
+        "max_run_estimator_fits_with_retries": int(
+            estimate["max_run_estimator_fits_with_retries"]
+        ),
+        "candidate_feature_sets_evaluated": sum(
+            int(record["candidate_feature_sets_evaluated"]) for record in records
+        ),
+        "actual_estimator_fits": sum(int(record["estimator_fits"]) for record in records),
+        "convergence_retries": sum(int(record["convergence_retries"]) for record in records),
+        "convergence_warnings": sum(int(record["convergence_warnings"]) for record in records),
+        "max_iter_budget_used": max(
+            (int(record["max_iter_budget_used"]) for record in records),
+            default=0,
+        ),
+        "converged": all(bool(record["converged"]) for record in records),
+        "fit_budget": SFS_MAX_ESTIMATOR_FITS,
+    }
+
+
 def _cross_validation_metrics(
     preprocessor,
     model,
@@ -543,6 +859,10 @@ def _cross_validation_metrics(
     cancel_check=None,
     feature_selection_config=None,
     return_feature_selection=False,
+    cv_folds=None,
+    cv_scoring=None,
+    sfs_cache=None,
+    auto_policy_feature_selection=False,
 ):
     if splitter is None:
         raise ValueError("No defensible training-only cross-validation split is available.")
@@ -557,6 +877,11 @@ def _cross_validation_metrics(
             projected_rows=projected_rows,
             feature_selection_config=feature_selection_config,
             task_type=task_type,
+            cv_folds=cv_folds or getattr(splitter, "n_splits", None),
+            cv_scoring=cv_scoring,
+            sfs_cache=sfs_cache,
+            cancel_check=cancel_check,
+            auto_policy_feature_selection=auto_policy_feature_selection,
         )
         X_fold_train = X.iloc[train_indices]
         y_fold_train = y.iloc[train_indices]
@@ -589,6 +914,7 @@ def _cross_validation_metrics(
 def _fit_full_pipeline(
     preprocessor, model, X, y, projected_rows=None,
     feature_selection_config=None, task_type=None,
+    cv_folds=None, cv_scoring=None, sfs_cache=None, cancel_check=None,
 ):
     pipe = _pipeline(
         preprocessor,
@@ -596,6 +922,10 @@ def _fit_full_pipeline(
         projected_rows=projected_rows,
         feature_selection_config=feature_selection_config,
         task_type=task_type,
+        cv_folds=cv_folds,
+        cv_scoring=cv_scoring,
+        sfs_cache=sfs_cache,
+        cancel_check=cancel_check,
     )
     pipe.fit(X, y)
     return pipe
@@ -607,7 +937,8 @@ def _fit_full_pipeline(
 def _tune_with_optuna(
     preprocessor, model, X_train, y_train, task_type, primary_metric,
     projected_rows=None, cancel_check=None, feature_selection_config=None,
-    requested_folds=None, n_trials=10,
+    requested_folds=None, n_trials=10, sfs_cache=None,
+    auto_policy_feature_selection=False,
 ):
     """Tune selected models according to their catalog-supported parameters."""
     spec = get_estimator_spec_for_instance(model)
@@ -641,8 +972,16 @@ def _tune_with_optuna(
                 "feature_selection_config": feature_selection_config,
                 "return_feature_selection": False,
             })
+            if feature_selection_config.get("method") == "sfs":
+                cv_options.update({
+                    "cv_folds": int(splitter.n_splits),
+                    "cv_scoring": primary_metric,
+                    "sfs_cache": sfs_cache,
+                })
         if cancel_check is not None:
             cv_options["cancel_check"] = cancel_check
+        if auto_policy_feature_selection:
+            cv_options["auto_policy_feature_selection"] = True
         metrics = _cross_validation_metrics(
             preprocessor,
             trial_model,
@@ -729,6 +1068,8 @@ def train_and_evaluate(
     cv_scoring: str | None = None,
     tuning_enabled: bool | None = None,
     tuning_trials: int | None = None,
+    feature_selection_shadow_request: dict[str, Any] | None = None,
+    auto_policy_feature_selection: bool = False,
 ) -> dict[str, Any]:
     _raise_if_cancelled(cancel_check)
     feature_selection_config = selector_config_dict(feature_selection_config)
@@ -782,6 +1123,52 @@ def train_and_evaluate(
             "to numeric measurements or choose classification."
         )
 
+    # P0 policy resolution is read-only and receives only the outer training
+    # partition. Its output is a separate shadow record and never enters the
+    # training Pipeline or feature-selection configuration.
+    feature_selection_shadow = None
+    if feature_selection_shadow_request is not None:
+        shadow_started = time.perf_counter()
+        try:
+            resolved_shadow = resolve_feature_selection(
+                feature_selection_shadow_request,
+                X_train_raw=X_train,
+                y_train=y_train,
+                task_type=task_type,
+                settings=settings,
+                preprocessing_config=preprocessing_config,
+            )
+            feature_selection_shadow = {
+                **resolved_shadow.to_dict(),
+                "status": "resolved",
+                "resolver_execution_seconds": round(
+                    time.perf_counter() - shadow_started, 6
+                ),
+            }
+        except Exception as exc:
+            # Shadow telemetry is strictly non-blocking for existing training.
+            logger.warning(
+                "Feature Selection shadow resolution unavailable (error_type=%s)",
+                type(exc).__name__,
+            )
+            feature_selection_shadow = {
+                "config": None,
+                "source": "simple_agent_shadow_policy",
+                "policy_rule_id": None,
+                "policy_inputs": {},
+                "policy_version": "1",
+                "applied": False,
+                "fallback_plan": [],
+                "fallback_attempts": [],
+                "benchmark_reference": None,
+                "decision_reason": "Policy resolution failed without affecting training.",
+                "status": "unavailable",
+                "unavailable_reason": f"resolver_error:{type(exc).__name__}",
+                "resolver_execution_seconds": round(
+                    time.perf_counter() - shadow_started, 6
+                ),
+            }
+
     target_encoder = None
     if task_type == "classification" and is_categorical_target_schema(y):
         # Learn the output-label mapping from training rows only. The final
@@ -831,6 +1218,31 @@ def train_and_evaluate(
     candidates, imbalance_operation = _apply_training_class_weights(
         candidates, y_train, task_type
     )
+    sfs_cache: dict[str, Any] = {}
+    sfs_run_cost: dict[str, int | str] | None = None
+    if feature_selection_config is not None and feature_selection_config.get("method") == "sfs":
+        if int(feature_selection_config["top_k"]) > int(X_train.shape[1]):
+            raise FeatureSelectionError(
+                f"SFS top_k={feature_selection_config['top_k']} exceeds the "
+                f"{X_train.shape[1]} available source features."
+            )
+        sfs_run_cost = sfs_cost_estimate(
+            n_features=int(X_train.shape[1]),
+            top_k=int(feature_selection_config["top_k"]),
+            direction=str(feature_selection_config.get("direction", "forward")),
+            inner_folds=int(splitter.n_splits),
+            outer_folds=int(splitter.n_splits),
+        )
+        worst_case_fits = int(sfs_run_cost["max_run_estimator_fits_with_retries"])
+        if worst_case_fits > SFS_MAX_ESTIMATOR_FITS:
+            raise FeatureSelectionError(
+                "SFS request exceeds the training-run estimator-fit budget before "
+                f"model comparison starts: estimated {sfs_run_cost['estimated_run_estimator_fits']} "
+                f"fits across {splitter.n_splits} outer folds and the final training fit, "
+                f"with up to {worst_case_fits} including one retry per fit; the limit is "
+                f"{SFS_MAX_ESTIMATOR_FITS}. Reduce top_k or source features, or use "
+                "backward direction with a top_k closer to the available count."
+            )
     results, failures = [], []
     best_score, best_comparison_score = -np.inf, -np.inf
     selected_model, best_name = None, ""
@@ -848,6 +1260,14 @@ def train_and_evaluate(
                     "feature_selection_config": feature_selection_config,
                     "return_feature_selection": True,
                 })
+                if feature_selection_config.get("method") == "sfs":
+                    cv_options.update({
+                        "cv_folds": int(splitter.n_splits),
+                        "cv_scoring": primary_metric,
+                        "sfs_cache": sfs_cache,
+                    })
+                if auto_policy_feature_selection:
+                    cv_options["auto_policy_feature_selection"] = True
             cv_result = _cross_validation_metrics(
                 preprocessor,
                 model,
@@ -920,6 +1340,8 @@ def train_and_evaluate(
             feature_selection_config=feature_selection_config,
             requested_folds=cv_folds,
             n_trials=effective_trials,
+            sfs_cache=sfs_cache if feature_selection_config is not None and feature_selection_config.get("method") == "sfs" else None,
+            auto_policy_feature_selection=auto_policy_feature_selection,
         )
         if tuning_params:
             try:
@@ -931,6 +1353,14 @@ def train_and_evaluate(
                         "feature_selection_config": feature_selection_config,
                         "return_feature_selection": True,
                     })
+                    if feature_selection_config.get("method") == "sfs":
+                        cv_options.update({
+                            "cv_folds": int(splitter.n_splits),
+                            "cv_scoring": primary_metric,
+                            "sfs_cache": sfs_cache,
+                        })
+                    if auto_policy_feature_selection:
+                        cv_options["auto_policy_feature_selection"] = True
                 tuned_cv_result = _cross_validation_metrics(
                     preprocessor,
                     selected_model,
@@ -970,9 +1400,20 @@ def train_and_evaluate(
         projected_rows=len(X),
         feature_selection_config=feature_selection_config,
         task_type=task_type,
+        cv_folds=int(splitter.n_splits),
+        cv_scoring=primary_metric,
+        sfs_cache=sfs_cache if sfs_run_cost is not None else None,
+        cancel_check=cancel_check,
+        auto_policy_feature_selection=auto_policy_feature_selection,
     )
     evaluation_pipeline.fit(X_train, y_train)
-    holdout_predictions = evaluation_pipeline.predict(X_test)
+    try:
+        holdout_predictions = evaluation_pipeline.predict(X_test)
+    except AutoPolicySelectorFailure as exc:
+        # Holdout values may be evaluated but cannot influence which method is
+        # selected or whether the policy advances to a fallback.
+        exc.fallback_eligible = False
+        raise
     final_test_metrics = _calculate_metrics(y_test, holdout_predictions, task_type)
     feature_selection = (
         _feature_selection_summary(
@@ -986,6 +1427,42 @@ def train_and_evaluate(
     if feature_selection_config is not None:
         feature_selection["cross_validation_folds"] = best_fold_selection
         feature_selection["cross_validation_fit_rows"] = int(len(X_train))
+        fold_records = [
+            fold["convergence"] for fold in best_fold_selection
+            if fold.get("convergence") is not None
+        ]
+        feature_selection["cross_validation_convergence"] = None if not fold_records else {
+            "scope": "recorded_cross_validation_folds_of_the_selected_model",
+            "recorded_folds": len(fold_records),
+            "total_attempts": sum(record["attempts"] for record in fold_records),
+            "total_retries": sum(record["attempts"] - 1 for record in fold_records),
+            "folds_with_convergence_warning": sum(
+                1 for record in fold_records if record["convergence_warning"]
+            ),
+            "max_iteration_budget": max(
+                record["max_iteration_budget"] for record in fold_records
+            ),
+            "retry_policy_cap": L1_MAX_CONVERGENCE_ITERATIONS,
+        }
+        if sfs_run_cost is not None:
+            feature_selection["sfs_run_telemetry"] = _sfs_run_telemetry(
+                sfs_cache, sfs_run_cost
+            )
+            fold_sfs = [
+                fold["sfs_telemetry"]
+                for fold in best_fold_selection
+                if fold.get("sfs_telemetry") is not None
+            ]
+            feature_selection["cross_validation_sfs"] = {
+                "fit_scope": "recorded_cross_validation_folds_of_the_selected_model",
+                "recorded_folds": len(fold_sfs),
+                "cache_reused_folds": sum(
+                    1 for record in fold_sfs if record.get("cache_reused")
+                ),
+                "actual_estimator_fits_in_selected_model_records": sum(
+                    int(record["estimator_fits"]) for record in fold_sfs
+                ),
+            }
 
     # Charts and permutation importance describe the same independent holdout.
     extra_charts = {}
@@ -1047,9 +1524,21 @@ def train_and_evaluate(
         # Preserve the independently evaluated training-only selector and model.
         # Refitting on all rows would leak holdout information into the artifact.
         production_pipeline = evaluation_pipeline
-    fitted_preprocessing = list(
-        getattr(production_pipeline.named_steps["prep"], "operations_", [])
-    )
+    fitted_selector = production_pipeline.named_steps.get("feature_selection")
+    if fitted_selector is not None and fitted_selector.method == "sfs":
+        fitted_preprocessing = list(
+            getattr(fitted_selector.final_preprocessor_, "operations_", [])
+        )
+        fitted_preprocessing.append({
+            "type": "sfs_internal_scaling",
+            "method": "MaxAbsScaler",
+            "fit_partition": "final_training_partition_excluding_holdout",
+            "sparse_output_preserved": True,
+        })
+    else:
+        fitted_preprocessing = list(
+            getattr(production_pipeline.named_steps["prep"], "operations_", [])
+        )
     memory_summary["encoded_matrix_format"] = next(
         (
             operation.get("format")
@@ -1071,6 +1560,10 @@ def train_and_evaluate(
             "retained_features": feature_selection["retained_features"],
             "fit_rows": feature_selection["fit_rows"],
             "fit_partition": feature_selection["fit_partition"],
+            **({
+                "selection_order": feature_selection["selection_order"],
+                "sfs_telemetry": feature_selection["sfs_telemetry"],
+            } if feature_selection.get("method") == "sfs" else {}),
         })
     if imbalance_operation is not None:
         fitted_preprocessing.append(imbalance_operation)
@@ -1086,7 +1579,12 @@ def train_and_evaluate(
         "metrics": final_test_metrics,
     }
 
-    return {
+    # The run-local memo only contains fitted selection metadata and is not
+    # needed by inference. Keep it out of the persisted model artifact.
+    if sfs_run_cost is not None and fitted_selector is not None:
+        fitted_selector.sfs_cache = None
+
+    result = {
         "task_type": task_type,
         "training_controls": {
             "model_selection": list(model_selection) if model_selection is not None else None,
@@ -1117,6 +1615,9 @@ def train_and_evaluate(
         "failures": failures,
         "memory_summary": memory_summary,
     }
+    if feature_selection_shadow is not None:
+        result["feature_selection_shadow"] = feature_selection_shadow
+    return result
 
 
 def _importance_chart(importances: dict[str, float]) -> str:

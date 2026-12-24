@@ -16,8 +16,11 @@ import { buildCompositionOptions } from "./analysis-studio-composition-state";
 import {
   analysisTaskLabel,
   analysisTargetLabel,
+  estimateSfsFitCost,
+  SFS_ESTIMATOR_FIT_BUDGET,
   preprocessingSummaryLabel,
   preprocessingConfigFromDraft,
+  resolvedTaskType,
   type AnalysisTaskType,
   type FeatureSelectionDraft,
   type PreprocessingDraft,
@@ -168,7 +171,7 @@ export function AnalysisStudioSettings({
     return () => controller.abort();
   }, [accessToken, modelCatalogReload]);
 
-  const selectedTask = taskType || (session?.task_type === "classification" || session?.task_type === "regression" ? session.task_type : "");
+  const selectedTask = resolvedTaskType(taskType, session?.task_type);
   const candidates = availableModelOptions(modelCatalog, selectedTask);
   const clusteringModels = modelCatalog.filter((entry) => entry.task_type === "clustering");
   const anomalyModels = modelCatalog.filter((entry) => entry.task_type === "anomaly_detection");
@@ -257,6 +260,12 @@ export function AnalysisStudioSettings({
     sharedFeatures, selectedReductionParameters, selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : ""));
   const compositionClusterValid = Boolean(buildClusteringExecutionOptions(selectedClusterModel ?? null, sharedFeatures, "", selectedClusterParameters));
   const methodLabel = featureSelection.method.replaceAll("_", " ");
+  const sfsFeatureCount = Math.max(0, columns.length - (targetColumn && columns.includes(targetColumn) ? 1 : 0));
+  const sfsInnerFolds = Number(trainingControls.cvFolds) || 5;
+  const sfsTopK = Number(featureSelection.topK);
+  const sfsCost = featureSelection.method === "sfs"
+    ? estimateSfsFitCost(sfsFeatureCount, sfsTopK, featureSelection.direction, sfsInnerFolds)
+    : null;
 
   function updateAnomalyFeatures(update: string[] | ((current: string[]) => string[])) {
     if (!session) return;
@@ -719,30 +728,75 @@ export function AnalysisStudioSettings({
               <div className="analysis-studio-fields analysis-studio-feature-fields">
                 <SelectField
                   label="Selection method"
-                  hint="Applied after the backend preprocessing pipeline."
+                  hint={featureSelection.method === "sfs"
+                    ? "SFS evaluates source columns with fold-local preprocessing inside every inner CV split."
+                    : "Applied after the backend preprocessing pipeline."}
                   value={featureSelection.method}
                   disabled={!session || isSubmitting}
                   options={[
                     { label: "Mutual information", value: "mutual_information" },
                     { label: "ANOVA / F-regression", value: "univariate_test" },
+                    { label: "Chi-Square (classification only)", value: "chi2", disabled: selectedTask === "regression" },
                     { label: "Correlation filter", value: "correlation_filter" },
                     { label: "Variance filter", value: "variance_filter" },
                     { label: "Extra Trees importance", value: "extra_trees" },
+                    { label: "L1 model coefficients", value: "l1_model" },
+                    { label: "Recursive Feature Elimination (RFE)", value: "rfe" },
+                    { label: "Sequential Feature Selection (SFS)", value: "sfs" },
                   ]}
                   onChange={(event) => {
                     const method = event.currentTarget.value as FeatureSelectionDraft["method"];
                     onFeatureSelectionChange({ method, ...(method === "variance_filter" ? { threshold: "0" } : method === "correlation_filter" ? { threshold: "0.95" } : {}) });
                   }}
                 />
-                {(featureSelection.method === "mutual_information" || featureSelection.method === "univariate_test" || featureSelection.method === "extra_trees" || featureSelection.method === "correlation_filter") && (
-                  <TextInput label="Maximum retained features" type="number" min={1} max={300} step={1} value={featureSelection.topK} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ topK: event.currentTarget.value })} />
+                {(featureSelection.method === "mutual_information" || featureSelection.method === "univariate_test" || featureSelection.method === "chi2" || featureSelection.method === "extra_trees" || featureSelection.method === "l1_model" || featureSelection.method === "rfe" || featureSelection.method === "correlation_filter" || featureSelection.method === "sfs") && (
+                  <TextInput label={featureSelection.method === "sfs" ? "Number of selected features (top_k)" : "Maximum retained features"} type="number" min={1} max={300} step={1} value={featureSelection.topK} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ topK: event.currentTarget.value })} />
                 )}
-                <TextInput label="Minimum retained features" type="number" min={1} max={300} step={1} value={featureSelection.minimum} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ minimum: event.currentTarget.value })} />
+                {featureSelection.method !== "sfs" && <TextInput label="Minimum retained features" type="number" min={1} max={300} step={1} value={featureSelection.minimum} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ minimum: event.currentTarget.value })} />}
+                {featureSelection.method === "sfs" && (
+                  <SelectField
+                    label="Selection direction"
+                    hint={featureSelection.direction === "forward"
+                      ? "Forward starts with no features and adds the best candidate at each step."
+                      : "Backward starts with all source features and removes the least harmful candidate at each step."}
+                    value={featureSelection.direction}
+                    disabled={!session || isSubmitting}
+                    options={[{ label: "Forward selection", value: "forward" }, { label: "Backward selection", value: "backward" }]}
+                    onChange={(event) => onFeatureSelectionChange({ direction: event.currentTarget.value as FeatureSelectionDraft["direction"] })}
+                  />
+                )}
                 {(featureSelection.method === "variance_filter" || featureSelection.method === "correlation_filter") && (
                   <TextInput label={featureSelection.method === "variance_filter" ? "Variance threshold" : "Absolute correlation threshold"} type="number" min={0} max={featureSelection.method === "variance_filter" ? 1000000000000 : 1} step="any" value={featureSelection.threshold} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ threshold: event.currentTarget.value })} />
                 )}
                 {featureSelection.method === "extra_trees" && <TextInput label="Extra Trees count" type="number" min={10} max={200} step={1} value={featureSelection.trees} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ trees: event.currentTarget.value })} />}
+                {featureSelection.method === "l1_model" && selectedTask === "regression" && (
+                  <TextInput label="Lasso alpha (regularization)" hint="Higher values shrink more coefficients to zero. Blank uses the automatic default of 0.01." type="number" min={0.000001} max={1000} step="any" value={featureSelection.alpha} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ alpha: event.currentTarget.value })} />
+                )}
+                {featureSelection.method === "l1_model" && selectedTask === "classification" && (
+                  <TextInput label="Logistic C (inverse regularization)" hint="Lower values shrink more coefficients to zero. Blank uses the automatic default of 1." type="number" min={0.000001} max={1000} step="any" value={featureSelection.cValue} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ cValue: event.currentTarget.value })} />
+                )}
+                {featureSelection.method === "l1_model" && (
+                  <TextInput label="Maximum L1 iterations" hint="Blank uses 1000 for classification and 5000 for regression." type="number" min={100} max={20000} step={1} value={featureSelection.maxIter} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ maxIter: event.currentTarget.value })} />
+                )}
+                {featureSelection.method === "rfe" && (
+                  <TextInput label="RFE elimination step" hint="Features removed per elimination cycle: a whole number from 1 to 100, or a fraction below 1 (0.1 removes 10% per cycle). Blank uses the automatic default of 0.1." type="number" min={0.01} max={100} step="any" value={featureSelection.step} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ step: event.currentTarget.value })} />
+                )}
+                {featureSelection.method === "sfs" && sfsCost && (
+                  <p className={sfsCost.overBudget ? "analysis-studio-inline-error" : "analysis-studio-note"} role={sfsCost.nearBudget ? "alert" : undefined}>
+                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} fits.
+                    {sfsCost.overBudget ? " This exceeds the budget and cannot be submitted." : sfsCost.nearBudget ? " This is close to the fit budget." : ""}
+                  </p>
+                )}
+                {featureSelection.method === "sfs" && !sfsCost && (
+                  <p className="analysis-studio-inline-error" role="alert">Choose a valid feature count and top_k from 1 through the available source features to estimate SFS cost.</p>
+                )}
               </div>
+            )}
+            {featureSelection.enabled && featureSelection.method === "l1_model" && selectedTask === "" && (
+              <p className="analysis-studio-note">The task type is not resolved yet, so the L1 regularization parameter stays on its automatic default (alpha for regression, C for classification). Choose the task type above to tune it.</p>
+            )}
+            {featureSelection.enabled && featureSelection.method === "chi2" && selectedTask === "regression" && (
+              <p className="analysis-studio-inline-error" role="alert">Chi-Square selection supports classification tasks only. Choose another selection method before starting this regression task.</p>
             )}
             <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the holdout isolated.` : "No selector will be added to the training pipeline."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
           </Section>

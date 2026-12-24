@@ -74,13 +74,13 @@ def execution_store():
         engine.dispose()
 
 
-def _run(store, *, status: str = "running") -> str:
+def _run(store, *, status: str = "running", config_json: dict | None = None) -> str:
     with store.factory() as db:
         run = AnalysisRun(
             session_id=store.session_id,
             requested_by=store.owner_id,
             status=status,
-            config_json={},
+            config_json=config_json or {},
         )
         db.add(run)
         db.commit()
@@ -184,6 +184,304 @@ def test_direct_execution_trains_evaluates_and_registers_run_scoped_outputs(
         assert "model_evaluated" in event_types[1:-1]
 
 
+def test_simple_agent_policy_baseline_is_persisted_as_actual_execution(
+    execution_store, monkeypatch, tmp_path
+):
+    import json
+    import joblib
+
+    _install_fast_real_candidate(monkeypatch)
+    frame = _fixture_frame()
+    run_id = _run(
+        execution_store,
+        config_json={
+            "execution_kind": "agent",
+            "mode": "simple",
+            "analysis_options": {},
+        },
+    )
+    session_dir = tmp_path / "simple-agent"
+    saved_state = {}
+    context = core_execution_service.CoreExecutionContext(
+        **{
+            **_execution_context(frame, session_dir, execution_store).__dict__,
+            "load_state": lambda _session_id: {},
+            "save_state": lambda _session_id, value: saved_state.update(value),
+        }
+    )
+
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=context,
+        )
+        experiment = db.scalar(select(Experiment).where(Experiment.run_id == run_id))
+        model = db.scalar(select(ModelVersion).where(ModelVersion.experiment_id == experiment.id))
+        run = db.get(AnalysisRun, run_id)
+
+    execution = result["feature_selection_execution"]
+    assert execution["source"] == "simple_agent_auto_policy"
+    assert execution["outcome"] == "no_selection_required"
+    assert execution["policy"]["policy_rule_id"] == "R0"
+    assert execution["effective"]["applied"] is False
+    assert execution["dataset_fingerprint"]["status"] == "available"
+    assert result["feature_selection"] == {"enabled": False}
+    assert experiment.config_json["feature_selection"] is None
+    assert experiment.config_json["feature_selection_execution"] == execution
+    assert "feature_selection_shadow" not in model.metrics_json
+    assert model.metrics_json["feature_selection_execution"] == execution
+    assert "feature_selection_shadow" not in run.config_json
+    assert saved_state["feature_selection_execution"] == execution
+    assert saved_state["feature_selection"] == {"enabled": False}
+
+    bundle = joblib.load(model.artifact_uri)
+    assert bundle["feature_selection_execution"] == execution
+    assert "feature_selection" not in bundle["pipeline"].named_steps
+    results_json = json.loads((session_dir / "training_results.json").read_text(encoding="utf-8"))
+    assert results_json["feature_selection_execution"] == execution
+    assert results_json["feature_selection"] == {"enabled": False}
+
+
+def test_auto_policy_eligibility_excludes_other_modes_and_explicit_feature_selection():
+    simple = SimpleNamespace(
+        config_json={"execution_kind": "agent", "mode": "simple", "analysis_options": {}}
+    )
+    assert core_execution_service._simple_agent_auto_policy_eligible(simple, None) is True
+    assert core_execution_service._simple_agent_auto_policy_eligible(simple, {"method": "rfe"}) is False
+    for config in (
+        {"execution_kind": "agent", "mode": "advanced", "analysis_options": {}},
+        {"execution_kind": "agent", "mode": "simple", "analysis_options": {"target_column": "y"}},
+        {"execution_kind": "standard_automl", "mode": "simple", "analysis_options": {}},
+        {"execution_kind": "targetless", "mode": "simple", "analysis_options": {}},
+    ):
+        assert core_execution_service._simple_agent_auto_policy_eligible(
+            SimpleNamespace(config_json=config), None
+        ) is False
+
+
+def _wide_auto_policy_frame(seed: int = 41, rows: int = 120) -> pd.DataFrame:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    values = rng.normal(size=(rows, 40))
+    frame = pd.DataFrame(values, columns=[f"feature_{index}" for index in range(40)])
+    frame["label"] = np.where(values[:, 0] + rng.normal(scale=0.35, size=rows) > 0, "yes", "no")
+    return frame
+
+
+def _simple_auto_run(store) -> str:
+    return _run(
+        store,
+        config_json={
+            "execution_kind": "agent",
+            "mode": "simple",
+            "analysis_options": {},
+        },
+    )
+
+
+def test_simple_agent_applies_resolved_selector_and_persists_actual_method(
+    execution_store, monkeypatch, tmp_path
+):
+    import numpy as np
+
+    _install_fast_real_candidate(monkeypatch)
+    frame = _wide_auto_policy_frame()
+    run_id = _simple_auto_run(execution_store)
+    session_dir = tmp_path / "auto-policy-applied"
+    captured_training_rows = []
+    resolve = core_execution_service.feature_selection_resolution_service.resolve_feature_selection
+
+    def capture_resolution(*args, **kwargs):
+        captured_training_rows.append(len(kwargs["X_train_raw"]))
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(
+        core_execution_service.feature_selection_resolution_service,
+        "resolve_feature_selection",
+        capture_resolution,
+    )
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=_execution_context(frame, session_dir, execution_store),
+        )
+        experiment = db.scalar(select(Experiment).where(Experiment.run_id == run_id))
+        model = db.scalar(select(ModelVersion).where(ModelVersion.experiment_id == experiment.id))
+
+    execution = result["feature_selection_execution"]
+    assert captured_training_rows == [int(np.floor(len(frame) * 0.8))]
+    assert execution["policy"]["policy_rule_id"] == "R4"
+    assert execution["policy"]["policy_inputs"]["training_rows"] == captured_training_rows[0]
+    assert execution["outcome"] == "selector_applied"
+    assert execution["effective"]["method"] == "univariate_test"
+    assert execution["effective"]["applied"] is True
+    assert execution["attempts"][-1]["status"] == "selector_applied"
+    assert execution["selector_timing"]["fit_calls"] > 0
+    assert model.metrics_json["feature_selection_execution"] == execution
+    assert experiment.config_json["feature_selection_execution"] == execution
+
+
+def test_simple_agent_advances_only_after_typed_selector_failure_and_discards_failed_progress(
+    execution_store, monkeypatch, tmp_path
+):
+    _install_fast_real_candidate(monkeypatch)
+    frame = _wide_auto_policy_frame(seed=42)
+    run_id = _simple_auto_run(execution_store)
+    original_run_training = core_execution_service.run_training_evaluation
+    calls = []
+
+    def fail_first_selector(*args, **kwargs):
+        config = kwargs["trainer_options"].get("feature_selection_config")
+        calls.append(config["method"] if config else "baseline")
+        if len(calls) == 1:
+            kwargs["progress_callback"]("model_evaluated", {"model": "discarded-attempt"})
+            raise trainer.AutoPolicySelectorFailure(
+                "univariate_test",
+                "fit",
+                trainer.FeatureSelectionError("synthetic typed selector failure"),
+            )
+        return original_run_training(*args, **kwargs)
+
+    monkeypatch.setattr(core_execution_service, "run_training_evaluation", fail_first_selector)
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=_execution_context(frame, tmp_path / "auto-policy-fallback", execution_store),
+        )
+        events = list(
+            db.scalars(select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.sequence))
+        )
+
+    execution = result["feature_selection_execution"]
+    assert calls == ["univariate_test", "variance_filter"]
+    assert execution["outcome"] == "selector_applied"
+    assert execution["effective"]["method"] == "variance_filter"
+    assert [attempt["status"] for attempt in execution["attempts"]] == [
+        "selector_failed",
+        "selector_applied",
+    ]
+    assert execution["attempts"][0]["failure_category"] == "selector_failed_safely"
+    assert all(event.payload.get("model") != "discarded-attempt" for event in events)
+
+
+def test_simple_agent_does_not_fallback_for_generic_model_failure(
+    execution_store, monkeypatch, tmp_path
+):
+    frame = _wide_auto_policy_frame(seed=43)
+    run_id = _simple_auto_run(execution_store)
+    calls = []
+
+    def model_failure(*args, **kwargs):
+        calls.append(kwargs["feature_selection_config"]["method"])
+        raise RuntimeError("all candidate models failed")
+
+    context = core_execution_service.CoreExecutionContext(
+        **{
+            **_execution_context(frame, tmp_path / "auto-policy-model-error", execution_store).__dict__,
+            "training_function": model_failure,
+        }
+    )
+    with execution_store.factory() as db:
+        with pytest.raises(RuntimeError, match="all candidate models failed"):
+            core_execution_service.execute_training(
+                execution_store.session_id,
+                {
+                    "target_column": "label",
+                    "task_type": "classification",
+                    "model_selection": ["LogisticRegression"],
+                    "cv_folds": 2,
+                    "tuning_enabled": False,
+                },
+                db,
+                run_id=run_id,
+                user_id=execution_store.owner_id,
+                context=context,
+            )
+    assert calls == ["univariate_test"]
+
+
+def test_simple_agent_records_baseline_after_all_selector_fallbacks_fail(
+    execution_store, monkeypatch, tmp_path
+):
+    _install_fast_real_candidate(monkeypatch)
+    frame = _wide_auto_policy_frame(seed=44)
+    run_id = _simple_auto_run(execution_store)
+    original_run_training = core_execution_service.run_training_evaluation
+    calls = []
+
+    def fail_selector_attempts(*args, **kwargs):
+        config = kwargs["trainer_options"].get("feature_selection_config")
+        method = config["method"] if config else "baseline"
+        calls.append(method)
+        if method != "baseline":
+            raise trainer.AutoPolicySelectorFailure(
+                method,
+                "fit",
+                trainer.FeatureSelectionError("synthetic typed selector failure"),
+            )
+        return original_run_training(*args, **kwargs)
+
+    monkeypatch.setattr(core_execution_service, "run_training_evaluation", fail_selector_attempts)
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=_execution_context(frame, tmp_path / "auto-policy-baseline-fallback", execution_store),
+        )
+
+    execution = result["feature_selection_execution"]
+    assert calls == ["univariate_test", "variance_filter", "baseline"]
+    assert execution["outcome"] == "baseline_after_selection_failures"
+    assert execution["effective"]["applied"] is False
+    assert execution["effective"]["method"] is None
+    assert [attempt["status"] for attempt in execution["attempts"]] == [
+        "selector_failed",
+        "selector_failed",
+        "baseline_used",
+    ]
+    assert result["feature_selection"] == {"enabled": False}
+
+
 def test_canonical_configuration_is_accepted_by_core_execution_service(
     execution_store, monkeypatch, tmp_path
 ):
@@ -224,6 +522,37 @@ def test_canonical_configuration_is_accepted_by_core_execution_service(
         assert experiment.config_json["target"] == "label"
         assert experiment.config_json["task_type"] == "classification"
         assert experiment.config_json["execution_provenance_id"] is None
+
+
+def test_sfs_resolved_selection_is_saved_with_the_provenance_link(
+    execution_store, monkeypatch, tmp_path
+):
+    _install_fast_real_candidate(monkeypatch)
+    frame = _fixture_frame()
+    run_id = _run(execution_store)
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "feature_selection": {"method": "sfs", "top_k": 1, "direction": "forward"},
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=_execution_context(frame, tmp_path / "sfs-session", execution_store),
+        )
+        experiment = db.scalar(select(Experiment).where(Experiment.run_id == run_id))
+        resolved = experiment.config_json["feature_selection_result"]
+        assert resolved["method"] == "sfs"
+        assert resolved["configuration"]["direction"] == "forward"
+        assert resolved["configuration"]["inner_cv_folds"] == 2
+        assert resolved["selected_feature_names"] == result["feature_selection"]["selected_feature_names"]
+        assert resolved["sfs_run_telemetry"]["actual_estimator_fits"] > 0
 
 
 def test_training_cancellation_does_not_register_a_model(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -54,6 +55,11 @@ from app.services import standard_report_service
 from app.services.report_training_state import save_report_training_state
 from app.services.run_service import emit_event, is_cancellation_requested
 from app.services.execution_provenance import record_effective_configuration
+from app.services import feature_selection_resolution as feature_selection_resolution_service
+from app.services.dataset_fingerprint import (
+    dataset_file_version,
+    get_or_compute_cached_fingerprint,
+)
 from app.workflows.tabular_workflow import TabularWorkflow
 
 logger = logging.getLogger(__name__)
@@ -67,6 +73,155 @@ class OperationCancelled(RuntimeError):
 
 class ModelRegistryPersistenceError(RuntimeError):
     """Raised when a trained model cannot be registered atomically."""
+
+
+def _simple_agent_auto_policy_eligible(run: Any, feature_selection_config: Any) -> bool:
+    """Enable automatic selection only for the existing Simple Agent contract."""
+    if feature_selection_config is not None:
+        return False
+    config = getattr(run, "config_json", None)
+    if not isinstance(config, dict):
+        return False
+    analysis_options = config.get("analysis_options", {})
+    return (
+        config.get("execution_kind") == "agent"
+        and config.get("mode") == "simple"
+        and isinstance(analysis_options, dict)
+        and not analysis_options
+    )
+
+
+def _shadow_fingerprint(df: pd.DataFrame, session_dir: Path) -> dict[str, Any]:
+    """Return best-effort fingerprint telemetry that cannot block training."""
+    try:
+        raw_cache = session_dir / "raw.pkl"
+        version = dataset_file_version(raw_cache) if raw_cache.is_file() else None
+        cached = get_or_compute_cached_fingerprint(
+            df,
+            cache_path=session_dir / "dataset_fingerprint.json" if version else None,
+            dataset_version=version,
+        )
+        return cached.to_dict()
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "algorithm": "sha256:melyron-dataframe-v1",
+            "sha256": None,
+            "reason": f"fingerprint_error:{type(exc).__name__}",
+            "row_count": int(len(df)) if hasattr(df, "__len__") else 0,
+            "column_count": int(df.shape[1]) if hasattr(df, "shape") else 0,
+            "cache_hit": False,
+            "computation_seconds": 0.0,
+            "cache_write_available": False,
+        }
+
+
+def _policy_training_partition(
+    X: pd.DataFrame,
+    y: pd.Series,
+    *,
+    task_type: str,
+    target_is_categorical: bool,
+    target_name: str,
+) -> tuple[pd.DataFrame, pd.Series, str]:
+    """Reproduce the trainer's outer split and return only its training rows."""
+    if task_type == "auto":
+        X_train, _X_test, y_train, _y_test, resolved_task = (
+            trainer_mod._split_data_after_training_inference(
+                X,
+                y,
+                target_is_categorical=target_is_categorical,
+                target_name=target_name,
+            )
+        )
+        return X_train, y_train, resolved_task
+
+    trainer_mod.infer_task_type(y, explicit_task_type=task_type)
+    X_train, _X_test, y_train, _y_test = trainer_mod._split_data(X, y, task_type)
+    return X_train, y_train, task_type
+
+
+def _selector_failure_category(exc: trainer_mod.AutoPolicySelectorFailure) -> str:
+    """Return a stable safe label without persisting exception text or data."""
+    message = str(exc).lower()
+    if "dense" in message and ("limit" in message or "budget" in message):
+        return "dense_conversion_budget"
+    if "converg" in message or "iteration" in message:
+        return "selector_convergence"
+    if any(term in message for term in ("too few", "insufficient", "requires at least")):
+        return "insufficient_training_partition"
+    return "selector_failed_safely"
+
+
+def _auto_policy_feature_summary(training: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize fitted selector outputs using fitted preprocessor metadata."""
+    feature_selection = training.get("feature_selection") or {}
+    if not feature_selection.get("enabled"):
+        return {
+            "feature_mapping_available": False,
+            "selected_original_feature_names": [],
+            "excluded_original_feature_names": [],
+            "transformed_selected_feature_names": [],
+            "selected_feature_count": 0,
+            "excluded_feature_count": 0,
+        }
+
+    pipeline = training.get("best_model")
+    preprocessor = getattr(pipeline, "named_steps", {}).get("prep")
+    if preprocessor is None:
+        return {
+            "feature_mapping_available": False,
+            "selected_original_feature_names": [],
+            "excluded_original_feature_names": [],
+            "transformed_selected_feature_names": [],
+            "selected_feature_count": int(feature_selection.get("retained_features", 0)),
+            "excluded_feature_count": int(
+                feature_selection.get("input_features", 0)
+                - feature_selection.get("retained_features", 0)
+            ),
+        }
+
+    mapping = feature_selection_resolution_service.build_original_feature_map(preprocessor)
+    selected_transformed = [
+        str(item.get("name"))
+        for item in feature_selection.get("selected_features", [])
+        if isinstance(item, dict) and item.get("name") is not None
+    ]
+    if not mapping.get("available"):
+        return {
+            "feature_mapping_available": False,
+            "selected_original_feature_names": [],
+            "excluded_original_feature_names": [],
+            "transformed_selected_feature_names": [],
+            "selected_feature_count": int(feature_selection.get("retained_features", 0)),
+            "excluded_feature_count": int(
+                feature_selection.get("input_features", 0)
+                - feature_selection.get("retained_features", 0)
+            ),
+        }
+
+    selected_set = set(selected_transformed)
+    selected_original: list[str] = []
+    excluded_original: list[str] = []
+    for item in mapping.get("original_to_transformed", []):
+        original = str(item.get("original_feature"))
+        outputs = [str(value) for value in item.get("transformed_features", [])]
+        if any(value in selected_set for value in outputs):
+            selected_original.append(original)
+        else:
+            excluded_original.append(original)
+    return {
+        "feature_mapping_available": True,
+        "selected_original_feature_names": selected_original,
+        "excluded_original_feature_names": excluded_original,
+        "transformed_selected_feature_names": selected_transformed,
+        "selected_feature_count": int(feature_selection.get("retained_features", 0)),
+        "excluded_feature_count": int(
+            feature_selection.get("input_features", 0)
+            - feature_selection.get("retained_features", 0)
+        ),
+        "feature_mapping_method": mapping.get("mapping_method"),
+    }
 
 
 @dataclass(frozen=True)
@@ -347,6 +502,9 @@ def _execute_training(
     feature_selection_config = trainer_mod.selector_config_dict(
         configuration.feature_selection
     )
+    feature_selection_auto_enabled = _simple_agent_auto_policy_eligible(
+        run, feature_selection_config
+    )
     preprocessing_config = prep_mod.normalize_preprocessing_config(
         configuration.preprocessing
     )
@@ -380,6 +538,34 @@ def _execute_training(
         else configuration.task_type
     )
     target_is_categorical = is_categorical_target_schema(df[target])
+    auto_policy_resolution = None
+    auto_policy_attempt_plan: list[dict[str, Any]] = []
+    resolver_execution_seconds = 0.0
+    if feature_selection_auto_enabled:
+        X_policy_train, y_policy_train, policy_task_type = _policy_training_partition(
+            X,
+            y,
+            task_type=task_type,
+            target_is_categorical=target_is_categorical,
+            target_name=target,
+        )
+        resolver_started = time.perf_counter()
+        auto_policy_resolution = feature_selection_resolution_service.resolve_feature_selection(
+            {"cv_folds": training_controls.get("cv_folds", 3)},
+            X_train_raw=X_policy_train,
+            y_train=y_policy_train,
+            task_type=policy_task_type,
+            settings=settings,
+            preprocessing_config=preprocessing_config,
+        )
+        resolver_execution_seconds = round(
+            time.perf_counter() - resolver_started, 6
+        )
+        auto_policy_attempt_plan = (
+            feature_selection_resolution_service.feature_selection_attempt_plan(
+                auto_policy_resolution
+            )
+        )
     check_cancellation(run_id)
 
     event_emitter = _port(context, "emit_event", emit_event)
@@ -401,43 +587,188 @@ def _execute_training(
     try:
         progress_callback = None
         cancel_callback = None
+        def relay_progress(event_type: str, details: dict[str, Any]) -> None:
+            if run_id is None:
+                return
+            event_db = _port(context, "session_factory", SessionLocal)()
+            try:
+                model_name = str(details.get("model", "candidate"))[:100]
+                event_emitter(
+                    event_db,
+                    run_id,
+                    event_type,
+                    step="training",
+                    progress=0,
+                    message=f"Candidate model {model_name} was evaluated.",
+                    payload=details,
+                )
+            finally:
+                event_db.close()
+
         if run_id is not None:
             def cancel_callback() -> bool:
                 return cancellation_requested(run_id)
 
             def progress_callback(event_type: str, details: dict[str, Any]) -> None:
-                event_db = _port(context, "session_factory", SessionLocal)()
-                try:
-                    model_name = str(details.get("model", "candidate"))[:100]
-                    event_emitter(
-                        event_db,
-                        run_id,
-                        event_type,
-                        step="training",
-                        progress=0,
-                        message=f"Candidate model {model_name} was evaluated.",
-                        payload=details,
-                    )
-                finally:
-                    event_db.close()
+                relay_progress(event_type, details)
 
         trainer_options: dict[str, Any] = {}
         if feature_selection_config is not None:
             trainer_options["feature_selection_config"] = feature_selection_config
         trainer_options["preprocessing_config"] = preprocessing_config
         trainer_options.update(training_controls)
-        training = run_training_evaluation(
-            X,
-            y,
-            preprocessor,
-            task_type,
-            target_is_categorical=target_is_categorical,
-            target_name=target,
-            cancel_check=cancel_callback,
-            progress_callback=progress_callback,
-            trainer_options=trainer_options,
-            trainer=training_function,
-        )
+        feature_selection_execution = None
+        if feature_selection_auto_enabled and auto_policy_resolution is not None:
+            attempts: list[dict[str, Any]] = []
+            total_selector_fit_seconds = 0.0
+            total_selector_transform_seconds = 0.0
+            total_selector_fit_calls = 0
+            total_selector_transform_calls = 0
+            training = None
+            for index, attempt in enumerate(auto_policy_attempt_plan, start=1):
+                attempt_options = dict(trainer_options)
+                attempt_progress: list[tuple[str, dict[str, Any]]] = []
+                attempt_options.pop("feature_selection_config", None)
+                if attempt["configuration"] is not None:
+                    attempt_options["feature_selection_config"] = attempt["configuration"]
+                    attempt_options["auto_policy_feature_selection"] = True
+                else:
+                    attempt_options.pop("auto_policy_feature_selection", None)
+                attempt_record = {
+                    "attempt": index,
+                    "method": attempt["method"],
+                    "configuration": attempt["configuration"],
+                    "policy_selected": bool(attempt["policy_selected"]),
+                }
+                selector_timing: dict[str, Any] = {}
+                try:
+                    with trainer_mod.measure_auto_policy_selector_execution() as selector_timing:
+                        candidate_training = run_training_evaluation(
+                            X,
+                            y,
+                            preprocessor,
+                            task_type,
+                            target_is_categorical=target_is_categorical,
+                            target_name=target,
+                            cancel_check=cancel_callback,
+                            progress_callback=(
+                                lambda event_type, details: attempt_progress.append(
+                                    (event_type, details)
+                                )
+                            ) if run_id is not None else None,
+                            trainer_options=attempt_options,
+                            trainer=training_function,
+                        )
+                except trainer_mod.AutoPolicySelectorFailure as exc:
+                    timing = dict(selector_timing)
+                    total_selector_fit_seconds += float(timing.get("fit_seconds", 0.0))
+                    total_selector_transform_seconds += float(
+                        timing.get("transform_seconds", 0.0)
+                    )
+                    total_selector_fit_calls += int(timing.get("fit_calls", 0))
+                    total_selector_transform_calls += int(
+                        timing.get("transform_calls", 0)
+                    )
+                    if not getattr(exc, "fallback_eligible", False):
+                        raise
+                    attempt_record.update({
+                        "status": "selector_failed",
+                        "failure_phase": exc.phase,
+                        "failure_category": _selector_failure_category(exc),
+                        "failure_reason": (
+                            "The selector could not complete safely on the training partition."
+                        ),
+                        "selector_timing": timing,
+                        "final_effective_method": False,
+                    })
+                    attempts.append(attempt_record)
+                    logger.warning(
+                        "Automatic Feature Selection attempt failed; advancing to policy fallback "
+                        "(method=%s phase=%s category=%s)",
+                        exc.method,
+                        exc.phase,
+                        attempt_record["failure_category"],
+                    )
+                    continue
+
+                timing = dict(selector_timing)
+                total_selector_fit_seconds += float(timing.get("fit_seconds", 0.0))
+                total_selector_transform_seconds += float(
+                    timing.get("transform_seconds", 0.0)
+                )
+                total_selector_fit_calls += int(timing.get("fit_calls", 0))
+                total_selector_transform_calls += int(
+                    timing.get("transform_calls", 0)
+                )
+                actual_feature_selection = candidate_training.get("feature_selection") or {}
+                is_baseline = attempt["method"] == "baseline"
+                actually_applied = bool(actual_feature_selection.get("enabled"))
+                attempt_record.update({
+                    "status": "selector_applied" if actually_applied else (
+                        "baseline_used" if is_baseline else "training_succeeded_without_selector_record"
+                    ),
+                    "selector_timing": timing,
+                    "final_effective_method": actually_applied,
+                })
+                attempts.append(attempt_record)
+                training = candidate_training
+                for event_type, details in attempt_progress:
+                    relay_progress(event_type, details)
+                break
+
+            if training is None:
+                raise RuntimeError(
+                    "Automatic Feature Selection exhausted its policy plan without a baseline attempt."
+                )
+
+            actual_feature_selection = training.get("feature_selection") or {}
+            actual_applied = bool(actual_feature_selection.get("enabled"))
+            if actual_applied:
+                outcome = "selector_applied"
+            elif attempts and any(item["status"] == "selector_failed" for item in attempts):
+                outcome = "baseline_after_selection_failures"
+            elif auto_policy_resolution.policy_rule_id in {"R0", "R1"}:
+                outcome = "no_selection_required"
+            else:
+                outcome = "baseline_policy"
+            feature_details = _auto_policy_feature_summary(training)
+            policy_record = auto_policy_resolution.to_dict()
+            policy_record["source"] = "simple_agent_auto_policy"
+            feature_selection_execution = {
+                "schema_version": 1,
+                "source": "simple_agent_auto_policy",
+                "policy": policy_record,
+                "resolver_execution_seconds": resolver_execution_seconds,
+                "attempts": attempts,
+                "outcome": outcome,
+                "effective": {
+                    "applied": actual_applied,
+                    "method": actual_feature_selection.get("method"),
+                    "configuration": actual_feature_selection.get("configuration"),
+                    **feature_details,
+                },
+                "selector_timing": {
+                    "fit_calls": total_selector_fit_calls,
+                    "transform_calls": total_selector_transform_calls,
+                    "fit_seconds": round(total_selector_fit_seconds, 6),
+                    "transform_seconds": round(total_selector_transform_seconds, 6),
+                },
+                "dataset_fingerprint": _shadow_fingerprint(df, session_dir),
+            }
+            training["feature_selection_execution"] = feature_selection_execution
+        else:
+            training = run_training_evaluation(
+                X,
+                y,
+                preprocessor,
+                task_type,
+                target_is_categorical=target_is_categorical,
+                target_name=target,
+                cancel_check=cancel_callback,
+                progress_callback=progress_callback,
+                trainer_options=trainer_options,
+                trainer=training_function,
+            )
     except trainer_mod.TrainingCancelled:
         if run_id:
             event_emitter(
@@ -471,6 +802,12 @@ def _execute_training(
 
     state["preprocessing_operations"] = preprocessing_operations
     state["feature_selection"] = feature_selection
+    if feature_selection_execution is not None:
+        state["feature_selection_execution"] = feature_selection_execution
+    else:
+        # This per-session document reflects the latest run.
+        state.pop("feature_selection_execution", None)
+        state.pop("feature_selection_shadow", None)
     create_operation_fn = _port(context, "create_operation", create_operation)
     for operation in preprocessing_operations:
         create_operation_fn(
@@ -591,6 +928,11 @@ def _execute_training(
         "task_type": task_type,
         "input_columns": list(X.columns),
         "feature_selection": feature_selection,
+        **(
+            {"feature_selection_execution": feature_selection_execution}
+            if feature_selection_execution is not None
+            else {}
+        ),
         "preprocessing_config": training.get(
             "preprocessing_config", preprocessing_config
         ),
@@ -618,6 +960,11 @@ def _execute_training(
                 "failures": training.get("failures", []),
                 "loading_metadata": loading_metadata,
                 "feature_selection": feature_selection,
+                **(
+                    {"feature_selection_execution": feature_selection_execution}
+                    if feature_selection_execution is not None
+                    else {}
+                ),
                 "training_controls": training.get("training_controls", training_controls),
                 "preprocessing_config": training.get(
                     "preprocessing_config", preprocessing_config
@@ -652,6 +999,11 @@ def _execute_training(
             "failures": training.get("failures", []),
             "loading_metadata": loading_metadata,
             "feature_selection": feature_selection,
+            **(
+                {"feature_selection_execution": feature_selection_execution}
+                if feature_selection_execution is not None
+                else {}
+            ),
             "training_controls": state.get("training_controls", {}),
             "preprocessing_config": state.get("preprocessing_config", {}),
         }
@@ -676,6 +1028,13 @@ def _execute_training(
                 "target": target,
                 "task_type": task_type,
                 "feature_selection": feature_selection_config,
+                **({"feature_selection_result": feature_selection}
+                   if feature_selection.get("method") == "sfs" else {}),
+                **(
+                    {"feature_selection_execution": feature_selection_execution}
+                    if feature_selection_execution is not None
+                    else {}
+                ),
                 "execution_provenance_id": execution_provenance_id,
                 "training_controls": training.get("training_controls", training_controls),
                 "preprocessing_config": training.get(
@@ -731,6 +1090,11 @@ def _execute_training(
         "final_test_metrics": training.get("final_test_metrics"),
         "preprocessing_operations": preprocessing_operations,
         "feature_selection": feature_selection,
+        **(
+            {"feature_selection_execution": feature_selection_execution}
+            if feature_selection_execution is not None
+            else {}
+        ),
         "training_controls": training.get("training_controls", training_controls),
         "preprocessing_config": training.get(
             "preprocessing_config", preprocessing_config

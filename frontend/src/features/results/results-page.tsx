@@ -26,6 +26,7 @@ import {
   latestArtifactsForRun,
   metricPresentation,
   readEvaluation,
+  readFeatureSelectionExecution,
   sessionLevelArtifactsForRun,
   unassociatedSessionArtifacts,
 } from "@/features/results/results-state";
@@ -344,6 +345,7 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
 }
 
 function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown> }) {
+  const autoPolicy = readFeatureSelectionExecution(metrics);
   const selection = recordOf(metrics.feature_selection);
   const enabled = selection.enabled === true;
   const selected = Array.isArray(selection.selected_features)
@@ -366,8 +368,44 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
   return (
     <Card className="results-section-card">
       <div className="results-section-heading"><div><span className="section-overline">TRAINING FEATURE SELECTION</span><h2>Selected features</h2></div></div>
+      {autoPolicy && (
+        <section className="results-auto-policy" aria-label="Simple Auto feature selection decision">
+          <h3>Simple Auto selection decision</h3>
+          <p className="results-selection-summary">
+            {autoPolicy.outcome === "selector_applied" ? (
+              <>Policy selected <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "a selector"}</strong> and it was applied to training data.</>
+            ) : autoPolicy.outcome === "baseline_after_selection_failures" ? (
+              <>Selector attempts failed and the baseline pipeline was used.</>
+            ) : autoPolicy.outcome === "no_selection_required" ? (
+              <>The policy kept the baseline pipeline because the dataset did not need feature selection.</>
+            ) : (
+              <>The policy selected the baseline pipeline.</>
+            )}
+            {autoPolicy.policyRuleId && ` · Policy ${autoPolicy.policyRuleId}`}
+            {autoPolicy.outcome === "selector_applied" && autoPolicy.selectedFeatureCount !== null && ` · ${autoPolicy.selectedFeatureCount} transformed features retained`}
+            {autoPolicy.outcome === "baseline_after_selection_failures" && autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length > 0 && ` · ${autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length} selector attempts failed`}
+          </p>
+          {autoPolicy.decisionReason && <p className="results-selection-note">{autoPolicy.decisionReason}</p>}
+          {autoPolicy.attempts.some((attempt) => attempt.status === "selector_failed") && (
+            <ul className="results-auto-policy-attempts">
+              {autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").map((attempt, index) => (
+                <li key={`${attempt.method}-${index}`}>
+                  <strong>{attempt.method.replaceAll("_", " ")}</strong>
+                  <span>{attempt.failureReason ?? "The selector could not complete safely."}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {autoPolicy.outcome === "selector_applied" && autoPolicy.featureMappingAvailable && autoPolicy.selectedOriginalFeatureNames.length > 0 && (
+            <p className="results-selection-note">
+              Selected source features: {autoPolicy.selectedOriginalFeatureNames.slice(0, 15).join(", ")}
+              {autoPolicy.selectedOriginalFeatureNames.length > 15 ? `, and ${autoPolicy.selectedOriginalFeatureNames.length - 15} more` : ""}.
+            </p>
+          )}
+        </section>
+      )}
       {!enabled ? (
-        <p className="results-unavailable-copy">{selection.enabled === false ? "Feature selection was disabled for this run." : "No feature-selection result was recorded for this model version."}</p>
+        <p className="results-unavailable-copy">{autoPolicy ? "No selector was used in the final model." : selection.enabled === false ? "Feature selection was disabled for this run." : "No feature-selection result was recorded for this model version."}</p>
       ) : (
         <>
           <p className="results-selection-summary">
