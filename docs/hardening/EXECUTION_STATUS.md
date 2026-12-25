@@ -83,3 +83,19 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 - Planning reports added: PROFESSIONALIZATION_ROADMAP_AR.md, DESKTOP_APP_STUDY_AR.md (no features implemented).
 - Final verification after final-review fixes: Ruff passed; backend full suite **1555 passed, 7 skipped, 88 warnings** (160.31s); frontend 257/257 Node tests, lint, typecheck, production build passed (routes include /_not-found).
 - GitHub push retry 2026-12-24: direct git push has no credentials in VM; connector `create_branch` for Phase 1 hit `approval_expired` again and was not performed. Phases 1-10 + final-review remain local stacked branches; PR #1 (Phase 0) is the only published PR. Next step requires the user to approve the GitHub write card, then push branches/PRs in order and run CI.
+
+## Professionalization wave 1 (2026-12-25, branch feature/professionalization-wave-1)
+- User authorized implementing PROFESSIONALIZATION_ROADMAP_AR.md items in order, P0 first.
+  Full record: PROFESSIONALIZATION_EXECUTION_AR.md. No GitHub push in this wave
+  (approval card needs the user present); PR #1 remains the only published PR.
+- Implemented: per-user storage byte quota (MAX_STORAGE_BYTES_PER_USER, default 5 GiB,
+  HTTP 429 at import under the user-row lock); local-only Prometheus /metrics +
+  observability/alerts doc; disposable backup/restore drill with checksums;
+  bounded in-process load/failure simulation; per-class holdout metrics +
+  confusion drill-down (backend + frontend); hash-locked requirements
+  (requirements.lock.txt / requirements-dev.lock.txt) and pytest pin fix 8.3.2->8.4.2.
+- Group/time splits: design written (GROUP_TIME_SPLITS_DESIGN_AR.md), implementation
+  deferred to the next wave to avoid a half-finished cross-cutting change.
+- Final verification: Ruff passed; backend full suite **1563 passed, 7 skipped,
+  88 warnings** (339.31s); frontend **258/258** Node tests, lint, typecheck,
+  production build passed. Docker/E2E/PostgreSQL staging still not run locally.

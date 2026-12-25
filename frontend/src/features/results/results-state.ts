@@ -1,8 +1,18 @@
+export interface PerClassMetric {
+  label: string;
+  precision: number;
+  recall: number;
+  f1: number;
+  support: number;
+}
+
 export interface EvaluationData {
   available: boolean;
   method: string | null;
   testRows: number | null;
   metrics: Record<string, number>;
+  perClass: PerClassMetric[];
+  confusion: { labels: string[]; matrix: number[][] } | null;
 }
 
 export interface FeatureSelectionExecutionSummary {
@@ -123,6 +133,42 @@ function finiteNumbers(value: unknown): Record<string, number> {
   );
 }
 
+function readPerClass(value: unknown): PerClassMetric[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const { label, precision, recall, f1, support } = item;
+    if (
+      (typeof label !== "string" && typeof label !== "number")
+      || typeof precision !== "number" || !Number.isFinite(precision)
+      || typeof recall !== "number" || !Number.isFinite(recall)
+      || typeof f1 !== "number" || !Number.isFinite(f1)
+      || typeof support !== "number" || !Number.isSafeInteger(support) || support < 0
+    ) return [];
+    return [{ label: String(label), precision, recall, f1, support }];
+  });
+}
+
+function readConfusion(value: unknown): EvaluationData["confusion"] {
+  if (!isRecord(value) || !Array.isArray(value.labels) || !Array.isArray(value.matrix)) {
+    return null;
+  }
+  const labels = value.labels.map((label) =>
+    typeof label === "string" || typeof label === "number" ? String(label) : null,
+  );
+  if (labels.length === 0 || labels.some((label) => label === null)) return null;
+  if (value.matrix.length !== labels.length) return null;
+  const matrix: number[][] = [];
+  for (const row of value.matrix) {
+    if (!Array.isArray(row) || row.length !== labels.length) return null;
+    if (row.some((cell) => typeof cell !== "number" || !Number.isSafeInteger(cell) || cell < 0)) {
+      return null;
+    }
+    matrix.push(row as number[]);
+  }
+  return { labels: labels as string[], matrix };
+}
+
 /** Read only backend-produced evaluation values; zero remains a real metric. */
 export function readEvaluation(metrics: Record<string, unknown>): EvaluationData {
   const evaluation = isRecord(metrics.evaluation) ? metrics.evaluation : {};
@@ -138,6 +184,8 @@ export function readEvaluation(metrics: Record<string, unknown>): EvaluationData
       ? evaluation.test_rows
       : null,
     metrics: resultMetrics,
+    perClass: readPerClass(evaluation.per_class),
+    confusion: readConfusion(evaluation.confusion_matrix),
   };
 }
 

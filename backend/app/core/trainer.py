@@ -27,7 +27,7 @@ from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score, average_precision_score, balanced_accuracy_score,
     confusion_matrix, ConfusionMatrixDisplay, f1_score, mean_absolute_error,
-    mean_squared_error, r2_score, roc_auc_score,
+    mean_squared_error, precision_recall_fscore_support, r2_score, roc_auc_score,
 )
 from sklearn.model_selection import (
     KFold, StratifiedKFold, train_test_split,
@@ -391,6 +391,54 @@ def _calculate_metrics(y_true, predictions, task_type, probabilities=None, class
     mae = float(mean_absolute_error(y_true, predictions))
     r2_value = float(r2_score(y_true, predictions)) if len(y_true) > 1 else 0.0
     return {"R2": r2_value if np.isfinite(r2_value) else 0.0, "RMSE": rmse, "MAE": mae}
+
+
+MAX_PER_CLASS_LABELS = 100
+
+
+def _per_class_evaluation(y_true, predictions) -> dict[str, Any] | None:
+    """Per-class precision/recall/F1/support + confusion matrix (holdout).
+
+    Reporting only: never feeds model selection. Labels are the sorted
+    union of true/predicted classes so a class the model never predicts
+    still appears with recall 0. Returns None when there are too many
+    classes to keep the stored payload bounded.
+    """
+    true_series = pd.Series(y_true)
+    pred_series = pd.Series(predictions)
+    labels = sorted(
+        set(true_series.unique().tolist()) | set(pred_series.unique().tolist()),
+        key=lambda value: str(value),
+    )
+    if not labels or len(labels) > MAX_PER_CLASS_LABELS:
+        return None
+    precision, recall, f1, support = precision_recall_fscore_support(
+        true_series, pred_series, labels=labels, zero_division=0
+    )
+    matrix = confusion_matrix(true_series, pred_series, labels=labels)
+    def json_label(label):
+        if isinstance(label, np.integer):
+            return int(label)
+        if isinstance(label, np.floating):
+            return float(label)
+        return label if isinstance(label, (str, int, float, bool)) else str(label)
+
+    return {
+        "per_class": [
+            {
+                "label": json_label(label),
+                "precision": float(precision[index]),
+                "recall": float(recall[index]),
+                "f1": float(f1[index]),
+                "support": int(support[index]),
+            }
+            for index, label in enumerate(labels)
+        ],
+        "confusion_matrix": {
+            "labels": [json_label(label) for label in labels],
+            "matrix": [[int(cell) for cell in row] for row in matrix.tolist()],
+        },
+    }
 
 
 def _cv_configuration(y, task_type, requested_folds: int | None = None):
@@ -1611,6 +1659,10 @@ def train_and_evaluate(
         "random_state": int(settings.RANDOM_STATE),
         "metrics": final_test_metrics,
     }
+    if task_type == "classification":
+        per_class = _per_class_evaluation(y_test, holdout_predictions)
+        if per_class is not None:
+            evaluation.update(per_class)
 
     # The run-local memo only contains fitted selection metadata and is not
     # needed by inference. Keep it out of the persisted model artifact.

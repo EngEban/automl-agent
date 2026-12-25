@@ -337,7 +337,44 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
         ))}
       </ul>
       {metricBars.length > 0 && !classification && <p className="results-evaluation-note results-chart-note">Bar length shows relative magnitude only; metric direction is shown on each metric card.</p>}
-      {classification && <p className="results-evaluation-note">The backend returns aggregate classification metrics here. Confusion-matrix values and per-class reports are not included in this API response.</p>}
+      {classification && evaluation.perClass.length > 0 && (
+        <div className="results-per-class">
+          <h3>Per-class holdout metrics</h3>
+          <table>
+            <thead><tr><th scope="col">Class</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">F1</th><th scope="col">Support</th></tr></thead>
+            <tbody>
+              {evaluation.perClass.map((row) => (
+                <tr key={row.label}>
+                  <th scope="row">{row.label}</th>
+                  <td>{(row.precision * 100).toFixed(1)}%</td>
+                  <td>{(row.recall * 100).toFixed(1)}%</td>
+                  <td>{(row.f1 * 100).toFixed(1)}%</td>
+                  <td>{row.support.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {classification && evaluation.confusion && (
+        <div className="results-confusion">
+          <h3>Confusion matrix (rows: actual, columns: predicted)</h3>
+          <table>
+            <thead>
+              <tr><th scope="col">Actual \ Predicted</th>{evaluation.confusion.labels.map((label) => <th key={label} scope="col">{label}</th>)}</tr>
+            </thead>
+            <tbody>
+              {evaluation.confusion.matrix.map((row, index) => (
+                <tr key={evaluation.confusion!.labels[index]}>
+                  <th scope="row">{evaluation.confusion!.labels[index]}</th>
+                  {row.map((cell, cellIndex) => <td key={cellIndex}>{cell.toLocaleString()}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {classification && evaluation.perClass.length === 0 && <p className="results-evaluation-note">Per-class metrics and confusion-matrix values were not included for this model version.</p>}
       {regression && <p className="results-evaluation-note">The backend returns aggregate regression metrics here. Actual-versus-predicted samples and residual values are not included in this API response.</p>}
       {!classification && !regression && <p className="results-evaluation-note">Task-specific charts are hidden because the session does not identify a classification or regression task.</p>}
     </Card>

@@ -80,7 +80,8 @@ class UploadRecoveryError(Exception):
 
 
 class DatasetQuotaExceeded(Exception):
-    """The owner already holds the configured maximum number of datasets."""
+    """The owner already holds the configured maximum number of datasets
+    or stored bytes (mapped to HTTP 429 by the sessions routes)."""
 
 
 class SessionNotFound(Exception):
@@ -1732,6 +1733,93 @@ def _clear_committed_upload_manifest(
         _remove_upload_manifest(path)
 
 
+def _counted_file_bytes(path: Path, seen: set[str]) -> int:
+    """Size of one regular, non-symlink file; 0 for anything else/dupes."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return 0
+        key = str(path.resolve(strict=True))
+        if key in seen:
+            return 0
+        seen.add(key)
+        return int(path.stat().st_size)
+    except OSError:
+        return 0
+
+
+def _counted_tree_bytes(root: Path, seen: set[str]) -> int:
+    """Recursive size of regular files under root, never following links."""
+    total = 0
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return 0
+    except OSError:
+        return 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        # Prune symlinked directories so usage cannot escape the tree.
+        dirnames[:] = [
+            name for name in dirnames if not (Path(dirpath) / name).is_symlink()
+        ]
+        for name in filenames:
+            total += _counted_file_bytes(Path(dirpath) / name, seen)
+    return total
+
+
+def _is_within(path: Path, roots: tuple[Path, ...]) -> bool:
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve(strict=False))
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def user_storage_usage_bytes(db: DBSession, user_id: str) -> int:
+    """Bytes currently stored for one user, as enforced by the quota.
+
+    Counted (deduplicated by resolved path, symlinks never followed):
+    every regular file under each owned session directory (raw dataset
+    cache, run artifacts, notebooks, Kaggle downloads), the uploaded
+    original file for upload sessions, and artifact files recorded in
+    the DB that live under the configured storage/upload roots.
+
+    Not counted: database rows/JSON metadata, Redis/Celery state,
+    temporary upload staging files, files outside the configured
+    storage roots, and artifacts a run creates *after* import (those
+    are caught by the next import's check; see EXECUTION_STATUS).
+    """
+    seen: set[str] = set()
+    total = 0
+    roots = (Path(settings.STORAGE_DIR), Path(settings.UPLOAD_DIR), Path(SESSIONS_DIR))
+    rows = db.execute(
+        select(SessionModel.id, SessionModel.source_path).where(
+            SessionModel.user_id == user_id
+        )
+    ).all()
+    for session_id, source_path in rows:
+        total += _counted_tree_bytes(Path(SESSIONS_DIR) / str(session_id), seen)
+        if source_path:
+            candidate = Path(source_path)
+            if _is_within(candidate, roots):
+                total += _counted_file_bytes(candidate, seen)
+    artifact_paths = db.scalars(
+        select(Artifact.file_path)
+        .join(SessionModel, Artifact.session_id == SessionModel.id)
+        .where(SessionModel.user_id == user_id)
+    ).all()
+    for file_path in artifact_paths:
+        if file_path:
+            candidate = Path(file_path)
+            if _is_within(candidate, roots):
+                total += _counted_file_bytes(candidate, seen)
+    return total
+
+
 def _finish_create(
     db: DBSession, *, user_id: str, name: str, source_type: str, source_path: str,
     df: Any, target_column: str | None, notes: str | None,
@@ -1757,9 +1845,20 @@ def _finish_create(
         raise DatasetQuotaExceeded(
             "Dataset quota reached. Delete an existing dataset before importing another."
         )
+    # Byte quota, checked under the same user-row lock so concurrent
+    # imports for this owner cannot both pass. The pre-check avoids
+    # writing a cache for an already-full account; the exact check
+    # after writing accounts for the real pickle/upload bytes.
+    existing_bytes = user_storage_usage_bytes(db, user_id)
+    if existing_bytes >= settings.MAX_STORAGE_BYTES_PER_USER:
+        raise DatasetQuotaExceeded(
+            "Storage quota reached "
+            f"({existing_bytes} of {settings.MAX_STORAGE_BYTES_PER_USER} bytes used). "
+            "Delete an existing dataset before importing another."
+        )
     session_id = forced_id or str(uuid.uuid4())
     sdir = _session_dir(session_id)
-    
+
     # Save the raw dataset
     try:
         df.to_pickle(sdir / "raw.pkl")
@@ -1767,6 +1866,23 @@ def _finish_create(
     except Exception:
         shutil.rmtree(sdir, ignore_errors=True)
         raise
+
+    seen: set[str] = set()
+    incoming_bytes = _counted_tree_bytes(sdir, seen)
+    source_candidate = Path(source_path)
+    roots = (Path(settings.STORAGE_DIR), Path(settings.UPLOAD_DIR), Path(SESSIONS_DIR))
+    if _is_within(source_candidate, roots):
+        incoming_bytes += _counted_file_bytes(source_candidate, seen)
+    if existing_bytes + incoming_bytes > settings.MAX_STORAGE_BYTES_PER_USER:
+        # Roll back only the new session directory; an uploaded original
+        # outside it is removed by the upload caller's cleanup path.
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise DatasetQuotaExceeded(
+            "Storage quota reached "
+            f"({existing_bytes + incoming_bytes} of "
+            f"{settings.MAX_STORAGE_BYTES_PER_USER} bytes would be used). "
+            "Delete an existing dataset before importing another."
+        )
 
     meta = describe(df)
     meta["original_filename"] = original_filename
