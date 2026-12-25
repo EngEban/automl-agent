@@ -25,7 +25,7 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
-    accuracy_score, confusion_matrix, ConfusionMatrixDisplay,
+    accuracy_score, balanced_accuracy_score, confusion_matrix, ConfusionMatrixDisplay,
     f1_score, mean_absolute_error, mean_squared_error, r2_score,
 )
 from sklearn.model_selection import (
@@ -365,6 +365,7 @@ def _calculate_metrics(y_true, predictions, task_type):
             "Accuracy": float(accuracy_score(y_true, predictions)),
             "F1_Weighted": float(f1_score(y_true, predictions, average="weighted", zero_division=0)),
             "F1_Macro": float(f1_score(y_true, predictions, average="macro", zero_division=0)),
+            "Balanced_Accuracy": float(balanced_accuracy_score(y_true, predictions)),
         }
     rmse = float(np.sqrt(mean_squared_error(y_true, predictions)))
     mae = float(mean_absolute_error(y_true, predictions))
@@ -417,7 +418,7 @@ def _cv_configuration(y, task_type, requested_folds: int | None = None):
     return KFold(n_splits=folds, shuffle=True, random_state=settings.RANDOM_STATE)
 
 
-_CLASSIFICATION_SCORING = {"Accuracy", "F1_Weighted", "F1_Macro"}
+_CLASSIFICATION_SCORING = {"Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"}
 _REGRESSION_SCORING = {"R2", "RMSE", "MAE"}
 
 
@@ -994,7 +995,7 @@ def _tune_with_optuna(
         return _selection_score(metrics, primary_metric)
 
     try:
-        study = optuna.create_study(direction="maximize")
+        study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings.RANDOM_STATE))
         study.optimize(objective, n_trials=int(n_trials), timeout=60) # Max 10 trials or 60 seconds
         
         best_params = dict(study.best_params)
