@@ -35,6 +35,23 @@ class TaskAcceptedResponse(BaseModel):
     status: str = "queued"
     status_url: str
 
+
+def _chat_request_matches(existing, session_id: str, payload: ChatRequest) -> bool:
+    config = existing.config_json if isinstance(existing.config_json, dict) else {}
+    options = (
+        payload.analysis_options.model_dump(exclude_none=True)
+        if payload.analysis_options
+        else {}
+    )
+    return (
+        str(existing.session_id) == str(session_id)
+        and config.get("execution_kind") == "agent"
+        and config.get("message") == payload.message
+        and config.get("mode") == payload.mode
+        and config.get("analysis_options", {}) == options
+        and config.get("report_mode", "standard") == (payload.report_mode or "standard")
+    )
+
 @router.post("/{session_id}", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_message(
     session_id: str,
@@ -77,6 +94,11 @@ async def send_message(
             idempotency_key,
         )
         if existing is not None:
+            if not _chat_request_matches(existing, session_id, payload):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This idempotency key was already used for a different run request.",
+                )
             return TaskAcceptedResponse(
                 run_id=existing.id,
                 status=existing.status,
@@ -135,6 +157,11 @@ async def send_message(
                 idempotency_key,
             )
             if existing is not None:
+                if not _chat_request_matches(existing, session_id, payload):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This idempotency key was already used for a different run request.",
+                    )
                 return TaskAcceptedResponse(
                     run_id=existing.id,
                     status=existing.status,
