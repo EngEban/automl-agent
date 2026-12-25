@@ -74,7 +74,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pip-audit && pip-audit -r backend/requirements.txt
+      # CVE-2026-137940 (Pillow ImageMath INT32_MIN overflow) has no fixed
+      # Pillow release yet and the app does not use PIL.ImageMath; remove
+      # this ignore as soon as a fixed Pillow version is available.
+      - run: pip install pip-audit && pip-audit -r backend/requirements.txt --ignore-vuln CVE-2026-137940
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
