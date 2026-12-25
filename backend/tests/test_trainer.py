@@ -149,11 +149,11 @@ def test_holdout_precedes_selection_and_training_boundaries_are_enforced(monkeyp
 
     original_metrics = trainer._calculate_metrics
 
-    def recording_metrics(y_true, predictions, task_type):
+    def recording_metrics(y_true, predictions, task_type, **kwargs):
         test_ids = next(event[2] for event in _EVENTS if event[0] == "split")
         if tuple(y_true.index) == test_ids:
             _EVENTS.append(("holdout_metrics", tuple(y_true.index)))
-        return original_metrics(y_true, predictions, task_type)
+        return original_metrics(y_true, predictions, task_type, **kwargs)
 
     monkeypatch.setattr(trainer, "_calculate_metrics", recording_metrics)
     result = trainer.train_and_evaluate(X, y, _RecordingPreprocessor(), "classification")

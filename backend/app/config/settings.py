@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, gt=0, le=10_000)
     RATE_LIMIT_EXPENSIVE_PER_MINUTE: int = Field(default=60, gt=0, le=10_000)
     MAX_ACTIVE_RUNS_PER_USER: int = Field(default=3, gt=0, le=100)
+    MAX_DATASETS_PER_USER: int = Field(default=100, gt=0, le=10_000)
+    STALE_QUEUED_RUN_SECONDS: int = Field(default=3600, gt=0, le=604_800)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
     DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
 

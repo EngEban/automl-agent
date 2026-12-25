@@ -25,8 +25,9 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
-    accuracy_score, balanced_accuracy_score, confusion_matrix, ConfusionMatrixDisplay,
-    f1_score, mean_absolute_error, mean_squared_error, r2_score,
+    accuracy_score, average_precision_score, balanced_accuracy_score,
+    confusion_matrix, ConfusionMatrixDisplay, f1_score, mean_absolute_error,
+    mean_squared_error, r2_score, roc_auc_score,
 )
 from sklearn.model_selection import (
     KFold, StratifiedKFold, train_test_split,
@@ -359,14 +360,33 @@ def _split_data_after_training_inference(
     return X_train, X_test, y_train, y_test, task_type
 
 
-def _calculate_metrics(y_true, predictions, task_type):
+def _calculate_metrics(y_true, predictions, task_type, probabilities=None, classes=None):
     if task_type == "classification":
-        return {
+        metrics = {
             "Accuracy": float(accuracy_score(y_true, predictions)),
             "F1_Weighted": float(f1_score(y_true, predictions, average="weighted", zero_division=0)),
             "F1_Macro": float(f1_score(y_true, predictions, average="macro", zero_division=0)),
             "Balanced_Accuracy": float(balanced_accuracy_score(y_true, predictions)),
         }
+        # Probability metrics are reported only when the fitted pipeline
+        # exposes aligned class probabilities; they never affect selection.
+        if probabilities is not None and classes is not None:
+            try:
+                probs = np.asarray(probabilities, dtype=float)
+                labels = list(classes)
+                present = set(pd.Series(y_true).unique().tolist())
+                if probs.ndim == 2 and probs.shape == (len(y_true), len(labels)) and len(labels) >= 2:
+                    if len(labels) == 2 and present == set(labels):
+                        positive = (pd.Series(y_true).to_numpy() == labels[1]).astype(int)
+                        metrics["ROC_AUC"] = float(roc_auc_score(positive, probs[:, 1]))
+                        metrics["PR_AUC"] = float(average_precision_score(positive, probs[:, 1]))
+                    elif present == set(labels):
+                        metrics["ROC_AUC"] = float(
+                            roc_auc_score(y_true, probs, multi_class="ovr", average="macro", labels=labels)
+                        )
+            except (TypeError, ValueError):
+                pass
+        return metrics
     rmse = float(np.sqrt(mean_squared_error(y_true, predictions)))
     mae = float(mean_absolute_error(y_true, predictions))
     r2_value = float(r2_score(y_true, predictions)) if len(y_true) > 1 else 0.0
@@ -1415,7 +1435,19 @@ def train_and_evaluate(
         # selected or whether the policy advances to a fallback.
         exc.fallback_eligible = False
         raise
-    final_test_metrics = _calculate_metrics(y_test, holdout_predictions, task_type)
+    holdout_probabilities = None
+    holdout_classes = None
+    if task_type == "classification" and hasattr(evaluation_pipeline, "predict_proba"):
+        try:
+            holdout_probabilities = evaluation_pipeline.predict_proba(X_test)
+            holdout_classes = getattr(evaluation_pipeline, "classes_", None)
+        except Exception:
+            holdout_probabilities = None
+            holdout_classes = None
+    final_test_metrics = _calculate_metrics(
+        y_test, holdout_predictions, task_type,
+        probabilities=holdout_probabilities, classes=holdout_classes,
+    )
     feature_selection = (
         _feature_selection_summary(
             evaluation_pipeline,

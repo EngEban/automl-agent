@@ -77,6 +77,8 @@ def _session_creation_error(exc: Exception) -> HTTPException:
     logger.warning("Session creation failed (error_type=%s)", type(exc).__name__)
     if isinstance(exc, AccountServiceError):
         return HTTPException(exc.status_code, exc.detail)
+    if isinstance(exc, session_service.DatasetQuotaExceeded):
+        return HTTPException(429, str(exc))
     if isinstance(exc, DataSourceChanged):
         return HTTPException(
             409,

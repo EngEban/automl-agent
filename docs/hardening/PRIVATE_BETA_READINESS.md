@@ -1,6 +1,6 @@
 # Controlled private Beta readiness
 
-Recommendation: **not yet ready to invite Beta users** until the stacked PRs are pushed/reviewed, CI runs on GitHub (including Docker builds), a disposable staging restore exercise passes, and per-user storage/concurrent-run quotas plus stale-run sweeping are completed.
+Recommendation: **not yet ready to invite Beta users** until stacked branches are pushed (GitHub write approval expired twice), CI/Docker pass on GitHub, and a disposable staging restore exercise passes. Final local verification: backend 1555 passed/7 skipped, frontend 257/257 + lint/typecheck/build. Dataset-count quota and stale queued-run sweeper are now implemented; byte-level storage quota remains.
 
 ## Completed evidence
 - Phase 0 baseline and P2.2 stacking documented; PR #1 open.

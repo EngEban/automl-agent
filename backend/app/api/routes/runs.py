@@ -674,6 +674,11 @@ def get_run_history(
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
 ) -> RunHistoryPageRead:
     """List persisted runs for the current owner using bounded SQL pagination."""
+    crud.sweep_stale_queued_runs(
+        db,
+        requested_by=str(current_user.id),
+        older_than_seconds=settings.STALE_QUEUED_RUN_SECONDS,
+    )
     if status is not None and status not in ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES:
         raise HTTPException(status_code=422, detail="Run history filters are invalid.")
     try:
