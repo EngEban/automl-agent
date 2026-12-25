@@ -236,7 +236,7 @@ export function UploadDatasetDialog({
         networkOrTimeout: error instanceof ApiNetworkError || error instanceof ApiTimeoutError,
         status: error instanceof ApiError ? error.status : undefined,
       }));
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) void logout();
+      if (error instanceof ApiError && (error.status === 401)) void logout();
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null;
       submitGate.current.release();

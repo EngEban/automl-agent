@@ -13,12 +13,11 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const verificationKey = useMemo(() => ({
-    pathname,
     userId: user?.id,
     status,
     isAuthenticated,
     verifySession,
-  }), [pathname, user?.id, status, isAuthenticated, verifySession]);
+  }), [user?.id, status, isAuthenticated, verifySession]);
   const [verificationResult, setVerificationResult] = useState<{
     key: typeof verificationKey;
     status: "checking" | "verified" | "failed";

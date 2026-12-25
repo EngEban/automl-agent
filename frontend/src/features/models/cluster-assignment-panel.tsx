@@ -51,7 +51,7 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
           setArtifactListState({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+        if (reason instanceof ApiError && (reason.status === 401)) {
           setArtifactListState({ key: requestKey, state: "cancelled" });
           onUnauthorized();
         } else setArtifactListState({
@@ -83,7 +83,7 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
       setAssignments(await assignTargetlessClusters(token, sessionId, selectedArtifact.id, validated.records));
     } catch (reason) {
       if (isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setInputError(reason instanceof ApiError ? reason.message : "Cluster assignment failed.");
     } finally {
       setSubmitting(false);

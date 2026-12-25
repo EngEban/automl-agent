@@ -29,7 +29,7 @@ from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, transition_run_status
 # USER
 # ==========================================
 def get_user_by_email(db: DBSession, email: str) -> Optional[User]:
-    return db.query(User).filter(User.email == email).first()
+    return db.query(User).filter(User.email == email.strip().casefold()).first()
 
 def create_user(db: DBSession, **kwargs) -> User:
     obj = User(**kwargs)

@@ -44,14 +44,14 @@ export function DimensionalityReductionRegistryPanel({ token, sessionId, runId, 
       const entries = await Promise.all(sessions.map(async (id): Promise<[string, SessionArtifact[] | null]> => {
         try { return [id, await listSessionArtifacts(token, id, controller.signal)]; }
         catch (error) {
-          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+          if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
           return [id, null];
         }
       }));
       if (!controller.signal.aborted) setResult({ key, data: { page: history, artifacts: Object.fromEntries(entries) } });
     }).catch((error: unknown) => {
       if (controller.signal.aborted || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       else setResult({ key, error: error instanceof ApiError ? error.message : "Reduction models could not be loaded." });
     });
     return () => controller.abort();

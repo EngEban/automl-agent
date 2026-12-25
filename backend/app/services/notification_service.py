@@ -84,3 +84,27 @@ def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
     except Exception as exc:
         logger.error("Completion email failed (error_type=%s)", type(exc).__name__)
         return False
+
+
+def send_password_reset_email(email: str, token: str) -> bool:
+    if not settings.RESEND_API_KEY:
+        logger.warning("Resend API key missing. Password reset email not sent.")
+        return False
+    reset_link = f"{settings.FRONTEND_URL}/login?reset_token={token}"
+    html_content = f"""
+    <h2>Reset your {settings.APP_NAME} password</h2>
+    <p>This link expires soon and can be used once.</p>
+    <p><a href="{reset_link}">Reset password</a></p>
+    <p>If you did not request this, ignore this email.</p>
+    """
+    try:
+        _send_resend_email({
+            "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM}>",
+            "to": email,
+            "subject": "Reset your password",
+            "html": html_content,
+        })
+        return True
+    except Exception as exc:
+        logger.error("Password reset email failed (error_type=%s)", type(exc).__name__)
+        return False

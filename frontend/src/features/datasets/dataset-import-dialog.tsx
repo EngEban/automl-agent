@@ -177,7 +177,7 @@ export function DatasetImportDialog({
       onClose();
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       if (source === "uci" && requestError instanceof ApiError && requestError.status === 409) {
@@ -237,7 +237,7 @@ export function DatasetImportDialog({
       if (result.preview_id) setUrlStep("preview");
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       setError(datasetImportFailureMessage(requestError, "url"));
@@ -272,7 +272,7 @@ export function DatasetImportDialog({
       }
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       setError(requestError instanceof ApiError && requestError.status === 404

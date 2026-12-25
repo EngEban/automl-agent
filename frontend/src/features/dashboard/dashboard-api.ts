@@ -35,7 +35,7 @@ export async function listDashboardSessions(token: string): Promise<DashboardSes
     } catch (error) {
       if (error instanceof Error && "status" in error) {
         const status = (error as Error & { status: number }).status;
-        if (status === 401 || status === 403) throw error;
+        if (status === 401) throw error;
       }
       return null;
     }

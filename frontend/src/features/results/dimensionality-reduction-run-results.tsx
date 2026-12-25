@@ -67,7 +67,7 @@ export function DimensionalityReductionRunResults({
       .then((data) => setSummaryState({ key: summaryKey, data }))
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setSummaryState({ key: summaryKey, error: reason instanceof ApiError ? reason.message : "The dimensionality reduction summary could not be loaded." });
       });
     return () => controller.abort();
@@ -80,7 +80,7 @@ export function DimensionalityReductionRunResults({
       .then((data) => { setPageState({ key: pageKey, data }); setPageError(""); })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setPageError(reason instanceof ApiError ? reason.message : "The fitted projection rows could not be loaded.");
       })
       .finally(() => { if (!controller.signal.aborted) setPageSettled(pageKey); });
@@ -101,7 +101,7 @@ export function DimensionalityReductionRunResults({
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (reason) {
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setPageError(reason instanceof ApiError ? reason.message : "The projection CSV could not be downloaded.");
     } finally {
       setDownloading(false);

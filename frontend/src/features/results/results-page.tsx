@@ -151,7 +151,7 @@ function safeErrorMessage(error: unknown, resource: "session" | "run" | "models"
 }
 
 function isAuthorizationError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+  return error instanceof ApiError && (error.status === 401);
 }
 
 function dateLabel(value: string | null | undefined): string {

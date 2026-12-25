@@ -329,7 +329,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           setModelsResult({ key: listKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           void logout();
           return;
         }
@@ -354,7 +354,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           setDetailResult({ key: detailKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           void logout();
           return;
         }
@@ -530,7 +530,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       }
     } catch (error: unknown) {
       if (requestId !== explanationGeneration.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) void logout();
+      if (error instanceof ApiError && (error.status === 401)) void logout();
       setExplanation({
         state: "error",
         modelId: prediction.modelId,

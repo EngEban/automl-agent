@@ -75,7 +75,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
           setResult({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           void logout();
           return;
         }

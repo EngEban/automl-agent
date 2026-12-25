@@ -289,7 +289,7 @@ function DatasetsPageContent() {
           setLoadingMore(false);
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
@@ -318,7 +318,7 @@ function DatasetsPageContent() {
           );
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
@@ -399,7 +399,7 @@ function DatasetsPageContent() {
       setRenameTarget(null);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setRenameError(datasetRenameFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;
@@ -430,7 +430,7 @@ function DatasetsPageContent() {
       setDeleteConfirmation("");
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setDeleteError(datasetDeleteFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;
@@ -467,7 +467,7 @@ function DatasetsPageContent() {
       requestPage(0);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setLifecycleError(error instanceof ApiError && error.status === 404
         ? "This dataset session is no longer available to your account."
         : "The dataset status could not be changed. Refresh the library and try again.");
@@ -512,7 +512,7 @@ function DatasetsPageContent() {
       requestPage(0);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setDeleteError(datasetDeleteFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;

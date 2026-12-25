@@ -155,7 +155,7 @@ export function uploadFailureMessage({
   if (status === 400 || status === 422) {
     return "The dataset was rejected. Check the file type, file contents, and session details before retrying.";
   }
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return "Your session has expired. Sign in again before retrying the upload.";
   }
   if (status === 409) {

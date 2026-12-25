@@ -72,7 +72,7 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized?.();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized?.();
         setState({ key, error: reason instanceof ApiError ? reason.message : "The fitted projection could not be loaded." });
       });
     return () => controller.abort();

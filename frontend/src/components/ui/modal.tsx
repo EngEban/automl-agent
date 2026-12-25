@@ -10,12 +10,14 @@ export function Modal({
   title,
   description,
   children,
+  preventClose = false,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   description?: string;
   children: ReactNode;
+  preventClose?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -48,10 +50,10 @@ export function Modal({
   }, [open]);
 
   return (
-    <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} onCancel={(event) => { event.preventDefault(); dialogRef.current?.close(); }} onClose={handleDialogClose}>
+    <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} onCancel={(event) => { event.preventDefault(); if (!preventClose) dialogRef.current?.close(); }} onClose={handleDialogClose} onClick={(event) => { if (!preventClose && event.target === dialogRef.current) dialogRef.current?.close(); }}>
       <div className="modal-header">
         <h2 id={titleId}>{title}</h2>
-        <button className="icon-button" type="button" onClick={() => dialogRef.current?.close()} aria-label="Close dialog"><X size={18} /></button>
+        <button className="icon-button" type="button" disabled={preventClose} onClick={() => { if (!preventClose) dialogRef.current?.close(); }} aria-label="Close dialog"><X size={18} /></button>
       </div>
       <div className="modal-content">
         {description && <p className="modal-description" id={descriptionId}>{description}</p>}

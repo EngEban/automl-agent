@@ -140,7 +140,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       else setDownloadError(error instanceof ApiError ? error.message : "This artifact could not be downloaded.");
     } finally {
       setDownloading(false);
@@ -157,7 +157,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       idempotencyKey.current = null;
       router.push(`/workspace/agent?session_id=${encodeURIComponent(run.session_id)}&run_id=${encodeURIComponent(accepted.run_id)}`);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         onUnauthorized();
         return;
       }
@@ -297,7 +297,7 @@ export function RunsHistoryPage() {
           setRequestResult({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
