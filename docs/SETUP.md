@@ -142,3 +142,13 @@ npm run build
 ~~~
 
 Frontend tests are Node.js built-in test files under `frontend/tests`; `package.json` does not define an npm `test` script. The declared npm scripts are `dev`, `build`, `start`, `lint`, and `typecheck`. See [frontend/README.md](../frontend/README.md) for details.
+
+
+## Hardening configuration
+
+Remote/staging/Beta deployments must set distinct `SECRET_KEY`,
+`PROVIDER_CREDENTIAL_ENCRYPTION_KEY`, and `ARTIFACT_SIGNING_KEY` values.
+Unsigned legacy model artifacts are rejected remotely; retrain or re-export
+them. `ALLOW_LOCAL_PROVIDER_ENDPOINTS` and `ENABLE_API_DOCS` default to
+false and should only be enabled for isolated/single-tenant deployments.
+See `docs/hardening/EXECUTION_STATUS.md` and `docs/operations/RUNBOOKS.md`.
