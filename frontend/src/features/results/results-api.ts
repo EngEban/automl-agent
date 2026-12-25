@@ -91,6 +91,22 @@ export function downloadSessionArtifactById(
   );
 }
 
+export type NotebookEnvironment = "download" | "colab" | "kaggle";
+
+export function exportPortableNotebook(
+  token: string,
+  sessionId: string,
+  runId: string,
+  environment: NotebookEnvironment,
+  signal?: AbortSignal,
+) {
+  const query = new URLSearchParams({ environment });
+  return apiDownloadFile(
+    `/artifacts/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/notebook/export?${query.toString()}`,
+    { token, signal, timeoutMs: 60_000 },
+  );
+}
+
 export function getTargetlessFittedRows(
   token: string,
   sessionId: string,

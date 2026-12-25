@@ -1739,6 +1739,47 @@ def download_notebook(
     )
 
 
+@router.get("/{session_id}/runs/{run_id}/notebook/export")
+def export_portable_notebook(
+    session_id: str,
+    run_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    environment: Literal["download", "colab", "kaggle"] = "download",
+) -> Response:
+    """Export a self-contained Colab/Kaggle/local notebook for an owned run.
+
+    The notebook is generated from the configuration recorded with the run
+    only. It contains no dataset rows or credentials; transferring the
+    dataset to an external provider remains the user's explicit decision.
+    """
+    session = _owned_session(session_id, db, current_user)
+    run = _owned_run(session_id, session, run_id, db, "Notebook")
+    if run.status not in {"succeeded", "partially_completed"}:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "run_not_completed",
+                "message": "Wait for the run to finish before exporting its notebook.",
+            },
+        )
+    from app.core.portable_notebook import PortableNotebookError
+    from app.services.notebook_export import export_notebook
+
+    try:
+        notebook, filename = export_notebook(session, run, environment)
+    except PortableNotebookError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from None
+    return Response(
+        content=json.dumps(notebook, ensure_ascii=False, indent=2) + "\n",
+        media_type="application/x-ipynb+json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/{session_id}/dataset")
 def download_dataset(
     session_id: str,

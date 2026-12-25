@@ -16,11 +16,17 @@ import { isTerminalRunStatus, shouldAcceptRunSnapshot } from "@/features/agent-w
 import {
   downloadSessionArtifact,
   downloadSessionArtifactById,
+  exportPortableNotebook,
   listRunModelVersions,
   listSessionArtifacts,
   listSessionModelVersions,
 } from "@/features/results/results-api";
-import type { DownloadableArtifactType } from "@/features/results/results-api";
+import type { DownloadableArtifactType, NotebookEnvironment } from "@/features/results/results-api";
+import {
+  NOTEBOOK_PROVIDERS,
+  notebookExportLabel,
+  notebookExportNotice,
+} from "@/features/results/notebook-export-state";
 import {
   evaluationMetricBars,
   latestArtifactsForRun,
@@ -986,6 +992,57 @@ export function ResultsPage({
     }
   }
 
+  async function handleNotebookExport(environment: NotebookEnvironment) {
+    if (!accessToken || !selectedSession || !selectedRunId || downloadingArtifact) return;
+    const downloadKey = `notebook-export:${environment}`;
+    setDownloadingArtifact(downloadKey);
+    setDownloadError("");
+    setDownloadNotice(
+      environment === "download"
+        ? "Preparing notebook…"
+        : `Preparing notebook for ${NOTEBOOK_PROVIDERS[environment].label}…`,
+    );
+    try {
+      const file = await exportPortableNotebook(
+        accessToken,
+        selectedSession.id,
+        selectedRunId,
+        environment,
+      );
+      const objectUrl = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = file.filename || `melyron-${environment}-notebook.ipynb`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      if (environment !== "download") {
+        window.open(NOTEBOOK_PROVIDERS[environment].url, "_blank", "noopener,noreferrer");
+      }
+      setDownloadNotice(notebookExportNotice(environment));
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setDownloadError("");
+        return;
+      }
+      if (isAuthorizationError(error)) {
+        logout();
+        return;
+      }
+      setDownloadNotice("");
+      setDownloadError(
+        error instanceof ApiError && error.status === 422
+          ? "Export failed: this run does not have complete saved reproducibility metadata, so a faithful portable notebook cannot be generated."
+          : error instanceof ApiError && error.status === 409
+            ? "Export failed: wait for this run to finish before exporting its notebook."
+            : "Export failed. The notebook could not be prepared; no file was sent to an external provider.",
+      );
+    } finally {
+      setDownloadingArtifact("");
+    }
+  }
+
   const runIsPending = Boolean(visibleData?.run && !isTerminalRunStatus(visibleData.run.status));
   const runDidNotSucceed = Boolean(visibleData?.run && ["failed", "cancelled"].includes(visibleData.run.status));
   return (
@@ -1188,6 +1245,35 @@ export function ResultsPage({
               artifactId={visibleData.run.targetless_result.result_artifact_id ?? ""}
               onUnauthorized={logout}
             />}
+
+            {canShowFinalResults && selectedRunId && (
+              <Card className="results-section-card">
+                <div className="results-section-heading">
+                  <div><span className="section-overline">NOTEBOOK EXPORT</span><h2>Reproduce this run anywhere</h2></div>
+                </div>
+                <p className="results-unavailable-copy">
+                  A self-contained notebook generated from this run&apos;s saved configuration.
+                  Your dataset is never uploaded automatically; you provide it in the provider yourself.
+                </p>
+                <div className="results-overview-actions">
+                  {(["download", "colab", "kaggle"] as const).map((environment) => (
+                    <Button
+                      key={environment}
+                      type="button"
+                      variant="outline"
+                      loading={downloadingArtifact === `notebook-export:${environment}`}
+                      disabled={Boolean(downloadingArtifact)}
+                      leadingIcon={<Download size={14} aria-hidden="true" />}
+                      onClick={() => { void handleNotebookExport(environment); }}
+                    >
+                      {notebookExportLabel(environment)}
+                    </Button>
+                  ))}
+                </div>
+                {downloadError && <Alert tone="error" title="Export failed">{downloadError}</Alert>}
+                {downloadNotice && <Alert tone="success" title="Notebook export">{downloadNotice}</Alert>}
+              </Card>
+            )}
 
             {canShowFinalResults && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
               <>
