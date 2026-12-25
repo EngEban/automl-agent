@@ -27,6 +27,9 @@ scipy==1.14.0
 joblib==1.4.2
 optuna==3.6.1
 kaggle==2.2.5
+# kaggle imports six at runtime without declaring it; previously provided
+# transitively by python-jose, removed in the PyJWT migration.
+six==1.17.0
 
 # Visualization
 matplotlib==3.10.8

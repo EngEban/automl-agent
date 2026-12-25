@@ -280,11 +280,13 @@ def read_google_oauth_state(cookie: str | None, returned_state: str | None) -> d
         return None
     try:
         body, signature = cookie.split(".", 1)
-        provided = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
         expected = hmac.new(
             settings.SECRET_KEY.encode("utf-8"), body.encode("ascii"), hashlib.sha256
         ).digest()
-        if not hmac.compare_digest(provided, expected):
+        # Compare the canonical encoding, not just decoded bytes: the final
+        # base64url character carries unused bits, so byte comparison would
+        # accept tampered encodings that decode to the same signature.
+        if not hmac.compare_digest(signature, _urlsafe(expected)):
             return None
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
     except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
