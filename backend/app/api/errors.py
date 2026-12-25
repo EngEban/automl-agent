@@ -261,6 +261,9 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
     if isinstance(detail, str) and detail in _SAFE_LEGACY_DETAILS.get(status_code, ()):
         return detail
 
+    if status_code == 422 and isinstance(detail, list):
+        return _validation_detail([item for item in detail if isinstance(item, dict)])
+
     if isinstance(detail, dict):
         detail_code = detail.get("code")
         detail_message = detail.get("message")
@@ -302,6 +305,8 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
             part
             for part in location
             if part in {"body", "query", "path", "header", "cookie"}
+            or (isinstance(part, str) and _SAFE_CODE.fullmatch(part))
+            or (isinstance(part, int) and not isinstance(part, bool) and 0 <= part <= 10_000)
         ]
         error_type = error.get("type")
         message = (

@@ -328,7 +328,11 @@ def start_standard_run(
         if payload.execution_configuration.report_mode != "standard":
             raise HTTPException(
                 status_code=422,
-                detail="Standard AutoML requires standard report mode.",
+                detail=[{
+                    "loc": ["body", "execution_configuration", "report_mode"],
+                    "msg": "Standard AutoML requires standard report mode.",
+                    "type": "value_error",
+                }],
             )
         execution_options = payload.execution_configuration
         try:

@@ -314,6 +314,7 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
                 base_url=litellm_api_base_for(provider.provider_id),
                 timeout=timeout,
                 max_retries=0,
+                http_client=httpx.AsyncClient(trust_env=False),
             )
         from openai import OpenAI
 
@@ -322,10 +323,13 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
             base_url=litellm_api_base_for(provider.provider_id),
             timeout=timeout,
             max_retries=0,
+            http_client=httpx.Client(trust_env=False),
         )
     except Exception as exc:
         raise _safe_provider_failure(
-            provider=provider, error_type=type(exc).__name__,
+            provider=provider,
+            status_code=provider_exception_status_code(exc),
+            error_type=type(exc).__name__,
         ) from None
 
 
@@ -404,7 +408,7 @@ def _safe_provider_failure(
     retryable = any(
         item in error_name for item in ("timeout", "connect", "network", "serviceunavailable")
     )
-    if any(item in error_name for item in ("authentication", "permission", "unauthorized")):
+    if any(item in error_name for item in ("authentication", "autherror", "permission", "unauthorized")):
         return ProviderRuntimeError(
             f"{provider.display_name} rejected the saved credential. Update it and test the connection.",
             code="provider_authentication_failed",
@@ -592,9 +596,9 @@ async def _direct_completion_async(
     except ProviderRuntimeError:
         raise
     except httpx.TimeoutException as exc:
-        raise _safe_provider_failure(provider=provider, error_type=type(exc).__name__) from None
+        raise _safe_provider_failure(provider=provider, status_code=provider_exception_status_code(exc), error_type=type(exc).__name__) from None
     except httpx.RequestError as exc:
-        raise _safe_provider_failure(provider=provider, error_type=type(exc).__name__) from None
+        raise _safe_provider_failure(provider=provider, status_code=provider_exception_status_code(exc), error_type=type(exc).__name__) from None
 
 
 def _direct_completion_sync(
@@ -657,9 +661,9 @@ def _direct_completion_sync(
     except ProviderRuntimeError:
         raise
     except httpx.TimeoutException as exc:
-        raise _safe_provider_failure(provider=provider, error_type=type(exc).__name__) from None
+        raise _safe_provider_failure(provider=provider, status_code=provider_exception_status_code(exc), error_type=type(exc).__name__) from None
     except httpx.RequestError as exc:
-        raise _safe_provider_failure(provider=provider, error_type=type(exc).__name__) from None
+        raise _safe_provider_failure(provider=provider, status_code=provider_exception_status_code(exc), error_type=type(exc).__name__) from None
 
 
 async def complete_async(
