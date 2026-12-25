@@ -19,6 +19,25 @@ def test_auth_and_expensive_paths_are_limited():
     assert limit_for_path("/api/health", "GET") is None
 
 
+def test_remote_import_and_provider_test_paths_are_limited():
+    # Regression: markers named non-existent routes, leaving the most
+    # expensive import/provider endpoints without any rate limit.
+    for path in (
+        "/api/sessions",
+        "/api/sessions/url-preview",
+        "/api/sessions/uci-preview",
+        "/api/sessions/uci-import",
+        "/api/sessions/kaggle",
+        "/api/sessions/abc/feature-analysis",
+        "/api/analysis/analyze/upload",
+        "/api/analysis/analyze/url",
+        "/api/settings/ai-providers/profiles/abc/test-connection",
+    ):
+        assert limit_for_path(path, "POST") is not None, path
+    # Ordinary session mutations stay unlimited.
+    assert limit_for_path("/api/sessions/abc/archive", "POST") is None
+
+
 def test_fixed_window_blocks_after_limit(monkeypatch):
     from app.config.settings import settings
 

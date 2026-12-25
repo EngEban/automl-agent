@@ -776,7 +776,7 @@ def test_standard_request_requires_approval_receipt_for_ai_configuration(standar
 
 
 def test_planning_approval_receipt_expires(standard_store):
-    from jose import jwt
+    import jwt
 
     from app.config.settings import settings
     from app.services.execution_provenance import (
@@ -785,7 +785,9 @@ def test_planning_approval_receipt_expires(standard_store):
     )
 
     configuration = ExecutionConfiguration.model_validate(_canonical(standard_store))
-    claims = jwt.get_unverified_claims(_planning_receipt(standard_store))
+    claims = jwt.decode(
+        _planning_receipt(standard_store), options={"verify_signature": False}
+    )
     claims["exp"] = datetime.now(timezone.utc).timestamp() - 60
     expired_token = jwt.encode(
         claims,

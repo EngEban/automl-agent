@@ -72,7 +72,12 @@ export function DatasetPicker({
   const [searchPageState, setSearchPageState] = useState<SearchPageState | null>(null);
   const [actionSessionId, setActionSessionId] = useState("");
   const [error, setError] = useState("");
-  const searchQuery = search.trim();
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+  const searchQuery = debouncedSearch;
   const currentRecentState = recentState?.token === accessToken ? recentState : null;
   const recent = useMemo(() => currentRecentState?.sessions ?? [], [currentRecentState]);
   const recentLoading = Boolean(accessToken) && currentRecentState === null;
@@ -236,6 +241,7 @@ export function DatasetPicker({
         label={label}
         hint={hint}
         type="search"
+        maxLength={100}
         value={search}
         disabled={disabled || Boolean(actionSessionId)}
         onChange={(event) => setSearch(event.currentTarget.value)}

@@ -74,7 +74,15 @@ def test_profile_update_requires_password_and_changes_only_email(db_session):
         db, owner.id, "New.Owner@Example.com", "old-password"
     )
 
-    assert updated.email == "new.owner@example.com"
+    # The change is staged until the new address confirms; the current
+    # email remains the login/recovery address meanwhile.
+    assert updated.email == "owner@example.com"
+    assert updated.pending_email == "new.owner@example.com"
+    confirmed = account_service.confirm_email_change(
+        db, owner.id, "new.owner@example.com"
+    )
+    assert confirmed.email == "new.owner@example.com"
+    assert confirmed.pending_email is None
     assert auth_service.verify_password("old-password", updated.hashed_password)
     with pytest.raises(account_service.AccountServiceError) as error:
         account_service.update_profile(db, owner.id, "next@example.com", "incorrect")
@@ -314,3 +322,16 @@ def test_dataset_import_cannot_persist_after_account_deactivation(db_session, tm
         )
     assert error.value.status_code == 403
     assert not (tmp_path / "sessions").exists()
+
+
+def test_google_only_account_can_deactivate_without_password(db_session):
+    db, owner, _other = db_session
+    owner.google_id = "linked-google-id"
+    owner.hashed_password = None
+    db.commit()
+
+    account_service.deactivate_account(db, owner.id, "", "DEACTIVATE")
+
+    refreshed = db.get(User, owner.id)
+    assert refreshed.is_active is False
+    assert refreshed.deactivated_at is not None

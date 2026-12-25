@@ -173,3 +173,29 @@ def test_unexpected_and_upstream_http_errors_do_not_echo_server_payloads():
     assert "secret response" not in upstream.text
     assert upstream.json()["detail"]["code"] == "upstream_failed"
     assert upstream.json()["error"]["code"] == "service_unavailable"
+
+
+def test_dataset_delete_conflict_codes_reach_the_frontend():
+    # Regression: the frontend branches on these codes, but the error
+    # handler replaced them with a generic conflict message.
+    from app.api.errors import _SAFE_DATASET_DELETE_DETAILS, _safe_http_detail
+
+    for code, message in _SAFE_DATASET_DELETE_DETAILS.items():
+        detail = _safe_http_detail(409, {"code": code, "message": message, "runs": [1]})
+        assert detail == {"code": code, "message": message}
+    # Mismatched message for a known code stays generic.
+    detail = _safe_http_detail(409, {"code": "active_runs", "message": "leak"})
+    assert detail == "The request conflicts with the current state."
+
+
+def test_local_endpoint_disabled_detail_is_preserved():
+    from app.api.errors import _safe_http_detail
+
+    detail = _safe_http_detail(
+        422,
+        {
+            "code": "local_endpoint_disabled",
+            "message": "Local provider endpoints are disabled in hosted deployments.",
+        },
+    )
+    assert detail["code"] == "local_endpoint_disabled"

@@ -18,7 +18,7 @@ from app.schemas.account import (
     DeactivateAccountRequest,
     PasswordChangeRequest,
 )
-from app.services import account_service, auth_service
+from app.services import account_service, auth_service, notification_service
 
 router = APIRouter()
 
@@ -73,6 +73,11 @@ def patch_profile(payload: AccountProfileUpdate, request: Request, db: DB, curre
         )
     except account_service.AccountServiceError as exc:
         _raise_account_error(exc)
+    if user.pending_email:
+        token = auth_service.create_access_token(
+            {"sub": str(user.id), "type": "email_change", "email": user.pending_email}
+        )
+        notification_service.send_email_change_email(user.pending_email, token)
     return AccountProfileRead.model_validate(user)
 
 

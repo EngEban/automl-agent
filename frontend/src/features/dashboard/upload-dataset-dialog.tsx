@@ -154,6 +154,11 @@ export function UploadDatasetDialog({
       submitGate.current.release();
       return;
     }
+    if (file.size > 200 * 1024 * 1024) {
+      setFileError("This file exceeds the 200 MB upload limit.");
+      submitGate.current.release();
+      return;
+    }
     if (!name.trim()) {
       setNameError("Enter a name for this dataset session.");
       submitGate.current.release();

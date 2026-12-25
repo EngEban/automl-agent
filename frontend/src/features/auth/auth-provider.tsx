@@ -25,7 +25,7 @@ import type {
   UserRead,
 } from "@/types/api";
 
-export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "unavailable";
 
 interface AuthContextValue {
   status: AuthStatus;
@@ -137,21 +137,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const refreshed = await refreshSession();
         return Boolean(refreshed);
       }
-      if (error instanceof ApiError && error.status === 403) {
-        // Preserve existing auth state; 403 may be an origin/CSRF block.
-        return false;
-      }
-      if (error instanceof ApiError) {
-        if (error.status >= 500) {
-          setStatus((current) => current === "unauthenticated" ? "loading" : current);
-          return false;
-        }
-        return false;
-      }
-      // Preserve loading/existing state for transport outages.
-      if (typeof window !== "undefined") {
-        setStatus((current) => current === "unauthenticated" ? "loading" : current);
-      }
+      // Restoration could not reach a verdict (origin/CSRF block, 5xx,
+      // or transport outage). Surface an explicit unavailable state with
+      // retry instead of loading forever and disabling sign-in; an
+      // already-authenticated session is preserved.
+      setStatus((current) => current === "authenticated" ? current : "unavailable");
       return false;
     }
   }, [refreshSession]);

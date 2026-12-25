@@ -58,7 +58,7 @@ _DR_TERMS = re.compile(
         name for spec in list_estimators("dimensionality_reduction")
         for name in (spec.display_name, spec.legacy_name, spec.id.split(".")[-1].replace("_", " "))
     }, key=len, reverse=True))
-    + r")\b|(?:تقليل\s+الأبعاد|خفض\s+الأبعاد)", re.IGNORECASE,
+    + r")\b|(?:تقليل\s+الأبعاد|خفض\s+الأبعاد|قلل\s+الأبعاد|خفّض\s+الأبعاد|خفض\s+الأبعاد)", re.IGNORECASE,
 )
 _DR_ACTION = re.compile(
     r"(?:\b(?:run|perform|apply|start|execute|fit|use|transform)\s+(?:(?:the|a|an)\s+)?|"
@@ -70,6 +70,8 @@ _DR_ACTION = re.compile(
 def _explicit_dr_execution(text: str) -> bool:
     for term in _DR_TERMS.finditer(text):
         if term.group().casefold().startswith("reduce "):
+            return True
+        if term.group().startswith(("قلل", "خفّض", "خفض")):
             return True
         if _DR_ACTION.search(text[:term.start()]):
             if not re.match(r"\s+(?:results?|outputs?|coordinates|components)\b", text[term.end():], re.IGNORECASE):
@@ -168,7 +170,7 @@ _COMPARE_RESULTS = re.compile(
 # authorization, unless an unquoted command also appears.
 _NEGATION = (
     r"(?:do\s+not|don't|dont|never|avoid|stop|refrain\s+from|without|"
-    r"لا\s+تقم\s+ب|لا|ما\s+بدي|مش\s+عايز|مش|مو|من\s+دون|بدون|ممنوع)"
+    r"لا\s+تقم\s+ب|لا\s+أريد|لا\s+اريد|لا|ما\s+بدي|بديش|مش\s+عايز|مش\s+حابب|مش|مو|من\s+دون|بدون|ممنوع)"
 )
 _ACTION_STEMS = {
     "train": r"(?:train|fit|build|training|درب|درّب|تدريب|ابن|ابنِ|بناء)",
@@ -196,7 +198,7 @@ def _denied_categories(text: str) -> frozenset[str]:
         # "never run clustering". The bounded window avoids treating
         # "analyze without a target" as a denial of analysis.
         pattern = re.compile(
-            _NEGATION + r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:" + stem + r")",
+            _NEGATION + r"(?:\s+[^\s;.,،؛!?؟]+){0,5}?\s*(?:" + stem + r")",
             re.IGNORECASE,
         )
         if pattern.search(text):
@@ -207,8 +209,8 @@ def _denied_categories(text: str) -> frozenset[str]:
 _FEATURE_SELECTION_OPT_OUT = re.compile(
     r"(?:without|no|disable|turn\s+off|skip|omit|exclude|do\s+not\s+(?:use|apply|run)|don't\s+(?:use|apply|run))"
     r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:feature\s+selection)"
-    r"|(?:بدون|من\s+دون|لا\s+(?:تستخدم|تطبق|تطبّق|تشغل|تشغّل)|عطّل|عطل|أوقف|اوقف|تخطَّ|تخطى|استبعد)"
-    r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:اختيار\s+(?:ال)?(?:ميزات|خصائص)|feature\s+selection)",
+    r"|(?:بدون|من\s+دون|من\s+غير|لا\s+(?:تستخدم|تطبق|تطبّق|تشغل|تشغّل)|عطّل|عطل|أوقف|اوقف|تخطَّ|تخطى|استبعد)"
+    r"(?:\s+[^\s;.,،؛!?؟]+){0,3}?\s*(?:اختيار\s+(?:ال|لل)?(?:ميزات|خصائص)|feature\s+selection)",
     re.IGNORECASE,
 )
 
@@ -282,7 +284,20 @@ def prepare_request_plan(
     intent_text = _without_quoted(text)
     denied = _denied_categories(intent_text)
     options = analysis_options or {}
-    asks_for_explanation = bool(_EXPLANATION.search(intent_text))
+    _explanation_match = _EXPLANATION.search(intent_text)
+    asks_for_explanation = bool(_explanation_match)
+    if asks_for_explanation:
+        # "Run clustering then explain the results" is a command followed
+        # by an explanation request, not a pure question: an explicit
+        # command that starts before the explanation word still executes.
+        _command_starts = [
+            match.start()
+            for pattern in (_CLUSTERING_REQUEST, _ANOMALY_REQUEST, _TRAIN, _FULL_RUN)
+            for match in [pattern.search(intent_text)]
+            if match
+        ]
+        if _command_starts and min(_command_starts) < _explanation_match.start():
+            asks_for_explanation = False
     explicit_target_change = bool(_TARGET_CHANGE.search(intent_text))
     explicit_profile = bool(_PROFILE.search(intent_text))
     explicit_report = bool(_REPORT.search(intent_text))
@@ -301,7 +316,11 @@ def prepare_request_plan(
             explicit_target = match.group(1).strip().strip(" .,:;'\"")
             break
     if explicit_target:
-        for separator in (" for training", " for the model", " so the model", " before training"):
+        for separator in (
+            " for training", " for the model", " so the model", " before training",
+            r"\s+and\s+", r"\s+then\s+",
+            r"\s+و(?:درب|درّب|شغل|شغّل|حلل|حلّل|نفذ|نفّذ|اعمل|ابن)\b",
+        ):
             explicit_target = re.split(separator, explicit_target, maxsplit=1, flags=re.IGNORECASE)[0].strip()
     explicit_target = options.get("target_column") or explicit_target
 
@@ -315,11 +334,11 @@ def prepare_request_plan(
         and not options.get("feature_selection_recommendation_id")
         and bool(_FEATURE_SELECTION_RECOMMENDATION.search(intent_text))
     )
-    cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", intent_text, re.IGNORECASE)
+    cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع|تجميع|عنقدة)", intent_text, re.IGNORECASE)
     dr_term = _DR_TERMS.search(intent_text)
     explicit_composition = bool(
         not asks_for_explanation and dr_term and cluster_term and dr_term.end() <= cluster_term.start()
-        and re.search(r"\b(?:then|followed by|afterwards|and then|before)\b|(?:ثم|بعدها|ومن ثم)",
+        and re.search(r"\b(?:then|followed by|afterwards|and then|before)\b|(?:ثم|و?بعدها|ومن ثم|وبعدين)",
                       intent_text[dr_term.end():cluster_term.start()], re.IGNORECASE)
         and (_explicit_dr_execution(intent_text) or explicit_plan)
     )
@@ -359,6 +378,46 @@ def prepare_request_plan(
     )
     if fs_opt_out:
         explicit_feature_selection_recommendation = False
+
+    # "Analyze without a target" must never fall back to the stored
+    # supervised target: without an explicit unsupervised operation the
+    # request needs clarification, not a full supervised pipeline.
+    targetless_requested = bool(re.search(
+        r"\bwithout\s+(?:a\s+)?(?:target|label|outcome)\b"
+        r"|\bno\s+target\s+column\b"
+        r"|(?:بدون|من\s+دون|من\s+غير)\s+(?:هدف|تارجت|target)",
+        intent_text, re.IGNORECASE,
+    ))
+    needs_targetless_clarification = False
+    # Only intervene when a stored target would be silently used against
+    # the explicit request; with no stored target the existing
+    # missing-target flow already asks before training.
+    if targetless_requested and current_target and not (
+        explicit_clustering or explicit_anomaly or explicit_dr or explicit_composition
+    ):
+        needs_targetless_clarification = True
+        run_requested = False
+        train_requested = False
+        explicit_target = None
+        current_target = None
+
+    # Two distinct expensive operations in one message: clarify instead
+    # of silently dropping one of them. DR+clustering composition and
+    # run+report are already handled as single intents above/below.
+    _requested_ops = {
+        name for name, flag in (
+            ("clustering", explicit_clustering),
+            ("anomaly", explicit_anomaly),
+            ("train", train_requested),
+        ) if flag
+    }
+    needs_multi_intent_clarification = (
+        len(_requested_ops) > 1 and not explicit_composition
+    )
+    if needs_multi_intent_clarification:
+        explicit_clustering = False
+        explicit_anomaly = False
+        train_requested = False
 
     if explicit_feature_selection_recommendation:
         intent = "recommend_feature_selection"
@@ -477,6 +536,13 @@ def prepare_request_plan(
         missing.append("target column must be selected from Task 07 suggestions before training")
     if intent == "request_prediction":
         missing.append("prediction execution is not available as a Pipeline Agent tool")
+    if needs_targetless_clarification:
+        missing.append(
+            "targetless operation choice (clustering, anomaly detection, or "
+            "dimensionality reduction) or a target column"
+        )
+    if needs_multi_intent_clarification:
+        missing.append("which single operation to run first")
 
     return RequestPlan(
         intent=intent,

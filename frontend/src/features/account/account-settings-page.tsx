@@ -80,7 +80,9 @@ export function AccountSettingsPage() {
       setProfile(updated);
       if (user) replaceUser({ ...user, email: updated.email });
       setProfilePassword("");
-      setNotice({ tone: "success", title: "Email updated", message: "Your account email was updated immediately. The application does not currently use a new-address verification step." });
+      setNotice(updated.pending_email
+        ? { tone: "success", title: "Confirm your new email", message: `We sent a confirmation link to ${updated.pending_email}. Your current email stays active until you confirm.` }
+        : { tone: "success", title: "Email updated", message: "Your account email was updated." });
     } catch (error) {
       setNotice({ tone: "error", title: "Could not update email", message: accountErrorMessage(error) });
     } finally {
@@ -258,7 +260,7 @@ export function AccountSettingsPage() {
           <CardHeader><CardTitle>Deactivate account</CardTitle><CardDescription>This signs out all sessions, removes stored provider credentials and assignments, and prevents further sign-in.</CardDescription></CardHeader>
           <div className="account-retention-note"><strong>Your data is retained.</strong> Datasets, analysis history, registered models, reports, and stored files are not deleted or purged by deactivation. External provider keys remain active with their providers. Permanent deletion and storage cleanup are not currently supported.</div>
           <form className="account-form" onSubmit={submitDeactivation}>
-            <PasswordInput label="Current password" autoComplete="current-password" required value={deactivationPassword} onChange={(event) => setDeactivationPassword(event.target.value)} hint="Google-only accounts cannot re-authenticate for deactivation; contact support." />
+            <PasswordInput label="Current password" autoComplete="current-password" value={deactivationPassword} onChange={(event) => setDeactivationPassword(event.target.value)} hint="Leave blank if you sign in with Google and have no password." />
             <TextInput label={'Type "DEACTIVATE" to confirm'} required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" />
             <Button type="submit" variant="destructive" loading={pending === "deactivate"} disabled={!accessToken || Boolean(pending)}>Deactivate account</Button>
           </form>

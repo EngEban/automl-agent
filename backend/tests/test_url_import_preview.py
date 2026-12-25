@@ -240,3 +240,37 @@ def test_expired_url_preview_is_a_clear_conflict(monkeypatch, tmp_path):
     response = session_routes._session_creation_error(captured.value)
     assert response.status_code == 409
     assert "preview expired" in response.detail
+
+
+def test_preview_store_caps_are_per_user(tmp_path, monkeypatch):
+    # Regression: a global 10-entry cap let one user block all imports.
+    import pandas as pd
+    from app.config.settings import settings
+    from app.core.uci_import import UCIImportTooLarge
+    from app.services import uci_import_service
+
+    monkeypatch.setattr(settings, "STORAGE_DIR", tmp_path)
+    frame = pd.DataFrame({"a": [1, 2, 3]})
+    kwargs = dict(
+        url="https://example.com/data.csv",
+        delimiter=",",
+        has_header=True,
+        archive_member=None,
+        source_sha256="0" * 64,
+        frame=frame,
+    )
+    for _ in range(uci_import_service.UCI_PREVIEW_MAX_ENTRIES_PER_USER):
+        uci_import_service.store_url_preview(user_id="user-a", **kwargs)
+    with pytest.raises(UCIImportTooLarge):
+        uci_import_service.store_url_preview(user_id="user-a", **kwargs)
+    # Another user is unaffected by user-a exhausting their own quota.
+    preview_id = uci_import_service.store_url_preview(user_id="user-b", **kwargs)
+    consumed = uci_import_service.consume_url_preview(
+        user_id="user-b",
+        preview_id=preview_id,
+        url=kwargs["url"],
+        delimiter=",",
+        has_header=True,
+        archive_member=None,
+    )
+    assert consumed.frame.equals(frame)

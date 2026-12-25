@@ -17,6 +17,8 @@ export function createFeatureSelectionRecommendation(
     token,
     body: request,
     headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
+    // Recommendation creation computes fingerprints/proposals synchronously.
+    timeoutMs: 300_000,
   });
 }
 

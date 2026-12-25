@@ -10,13 +10,14 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
 from app.db.crud import get_user_by_email, create_user
 from app.db.models import RefreshSession, User
-from app.schemas.user import EmailRequest, PasswordResetRequest, UserCreate, UserLogin, UserRead, Token
-from app.services import auth_service, notification_service
+from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
+from app.services import account_service, auth_service, notification_service
 from app.config.settings import is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
@@ -163,13 +164,18 @@ def register(payload: UserCreate, db: DB):
         raise HTTPException(400, "Email already registered")
     
     hashed_pw = auth_service.get_password_hash(payload.password)
-    user = create_user(
-        db, 
-        email=payload.email, 
-        hashed_password=hashed_pw,
-        is_active=False
-    )
+    try:
+        user = create_user(
+            db, 
+            email=payload.email, 
+            hashed_password=hashed_pw,
+            is_active=False
+        )
     
+    except IntegrityError:
+        # Concurrent registration with the same email won the race.
+        db.rollback()
+        raise HTTPException(400, "Email already registered")
     token = auth_service.create_access_token({"sub": user.id, "type": "verify"})
     notification_service.send_verification_email(user.email, token)
     
@@ -193,6 +199,24 @@ def verify_email(token: str, db: DB):
         db.commit()
         
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?verified=true")
+
+
+@router.get("/verify-email-change")
+def verify_email_change(token: str, db: DB):
+    payload = auth_service.decode_token(token)
+    if (
+        not payload
+        or payload.get("type") != "email_change"
+        or not isinstance(payload.get("email"), str)
+    ):
+        raise HTTPException(400, "Invalid or expired email change confirmation.")
+    try:
+        account_service.confirm_email_change(
+            db, str(payload.get("sub")), payload["email"]
+        )
+    except account_service.AccountServiceError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
+    return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?email_changed=true")
 
 def _password_fingerprint(user: User) -> str:
     return hashlib.sha256((user.hashed_password or "").encode("utf-8")).hexdigest()[:32]
@@ -249,6 +273,11 @@ def complete_password_reset(payload: PasswordResetRequest, db: DB):
 def login(payload: UserLogin, response: Response, db: DB):
     user = get_user_by_email(db, payload.email)
     if not user or not user.hashed_password:
+        # Spend the same bcrypt time as a real verification so response
+        # timing does not reveal whether the email is registered.
+        auth_service.verify_password(
+            payload.password, auth_service.DUMMY_PASSWORD_HASH
+        )
         raise HTTPException(401, "Invalid credentials")
     if not auth_service.verify_password(payload.password, user.hashed_password):
         raise HTTPException(401, "Invalid credentials")
@@ -597,8 +626,8 @@ def logout(request: Request, response: Response, db: DB):
     return {"message": "Logged out", "revoked": True}
 
 @router.post("/push-subscription")
-def save_push_subscription(subscription: dict, db: DB, current_user: CurrentUser):
+def save_push_subscription(subscription: PushSubscription, db: DB, current_user: CurrentUser):
     """Save the browser push notification subscription."""
-    current_user.push_subscription = subscription
+    current_user.push_subscription = subscription.model_dump()
     db.commit()
     return {"message": "Push subscription saved successfully"}

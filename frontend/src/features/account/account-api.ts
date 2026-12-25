@@ -5,6 +5,7 @@ const ACCOUNT_PATH = "/auth/account";
 export interface AccountProfile {
   id: string;
   email: string;
+  pending_email: string | null;
   is_active: boolean;
   created_at: string;
 }

@@ -16,7 +16,10 @@ export function authErrorMessage(error: unknown, action: "login" | "register"): 
 
   if (error instanceof Error && error.name === "ApiError" && "status" in error) {
     const status = (error as Error & { status: number }).status;
-    const detail = "detail" in error ? String((error as Error & { detail: unknown }).detail) : "";
+    const body = "body" in error ? (error as Error & { body: unknown }).body : null;
+    const detail = body && typeof body === "object" && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : "";
     if (action === "login" && status === 403 && detail === "This account has been deactivated") {
       return "This account has been deactivated. Contact support if you need help restoring access.";
     }

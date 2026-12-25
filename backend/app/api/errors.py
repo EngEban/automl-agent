@@ -42,6 +42,7 @@ _SAFE_PROVIDER_ERROR_CODES = frozenset({
     "invalid_configuration",
     "invalid_display_name",
     "invalid_endpoint",
+    "local_endpoint_disabled",
     "local_endpoint_host_not_allowed",
     "invalid_model_identifier",
     "invalid_profile_update",
@@ -123,6 +124,12 @@ _SAFE_PROVIDER_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
     "invalid_profile_update": (422, frozenset({
         "The provider profile update contains unsupported fields.",
     })),
+    "local_endpoint_disabled": (422, frozenset({
+        "Local provider endpoints are disabled in hosted deployments. "
+        "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
+        "single-tenant deployment.",
+        "Local provider endpoints are disabled in hosted deployments.",
+    })),
     "local_endpoint_host_not_allowed": (422, frozenset({
         "Local provider endpoints must use localhost or a loopback IP address.",
     })),
@@ -191,12 +198,15 @@ _SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
     }),
     401: frozenset({
         "Could not validate credentials",
+        "The current password is incorrect.",
         "Google authentication rejected",
         "Invalid credentials",
         "No valid access session",
     }),
     403: frozenset({
         "Inactive user",
+        "This account has been deactivated",
+        "This account is not active.",
         "Invalid CSRF token",
         "Invalid request origin",
         "Please verify your email first",
@@ -216,14 +226,26 @@ _SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
     }),
     409: frozenset({
         "Duplicate run request",
+        "Email changes are unavailable for accounts linked to Google.",
+        "That email address is already in use.",
         "Plan is not pending approval",
         "Run is not waiting for approval",
         "The saved dataset is unavailable for feature analysis.",
     }),
     422: frozenset({
+        "Choose a password different from the current password.",
+        'Type "DEACTIVATE" to confirm this action.',
         "Feature analysis request is invalid for this dataset.",
         "Prediction records are invalid.",
     }),
+}
+# Dataset-deletion conflicts the frontend branches on by code; messages are
+# fixed strings from the route, never user input.
+_SAFE_DATASET_DELETE_DETAILS: dict[str, str] = {
+    "active_runs": "Dataset deletion is blocked while a Run is active. Use the existing safe cancellation flow and retry after it reaches a terminal state.",
+    "active_session": "Dataset deletion is blocked while the session is still processing.",
+    "stale_preview": "The dataset dependencies changed after the preview. Review a refreshed preview before deleting.",
+    "confirmation": "The permanent deletion confirmation phrase does not match the reviewed dataset.",
 }
 _VALIDATION_MESSAGES = {
     "bool_parsing": "Enter true or false.",
@@ -274,6 +296,13 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
             and detail_code in _SAFE_PROVIDER_DETAILS
             and _SAFE_PROVIDER_DETAILS[detail_code][0] == status_code
             and detail_message in _SAFE_PROVIDER_DETAILS[detail_code][1]
+        ):
+            return {"code": detail_code, "message": detail_message}
+
+        if (
+            status_code == 409
+            and isinstance(detail_code, str)
+            and _SAFE_DATASET_DELETE_DETAILS.get(detail_code) == detail_message
         ):
             return {"code": detail_code, "message": detail_message}
 

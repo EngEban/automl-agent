@@ -11,8 +11,11 @@ export function accountErrorMessage(error: unknown): string {
   const status = error && typeof error === "object" && "status" in error
     ? Number(error.status)
     : undefined;
-  const detail = error && typeof error === "object" && "detail" in error
-    ? String(error.detail)
+  const body = error && typeof error === "object" && "body" in error
+    ? (error as { body: unknown }).body
+    : null;
+  const detail = body && typeof body === "object" && "detail" in body
+    ? String((body as { detail: unknown }).detail)
     : "";
   const name = error && typeof error === "object" && "name" in error
     ? String(error.name)

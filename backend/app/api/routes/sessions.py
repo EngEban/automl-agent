@@ -254,7 +254,7 @@ async def create_from_upload(
     name: str = Form(..., min_length=1, max_length=255),
     file: UploadFile = File(...),
     target_column: Optional[str] = Form(None, max_length=255),
-    notes: Optional[str] = Form(None),
+    notes: Optional[str] = Form(None, max_length=5000),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
 ) -> SessionRead:
     """Create or safely replay a session created from an uploaded file."""
@@ -376,7 +376,7 @@ def list_sessions(
     db: DB,
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=100_000),
     search: str | None = Query(default=None, max_length=100),
     archived_only: bool = False,
 ) -> list[SessionListItem]:

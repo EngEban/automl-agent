@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import pickle
 import tempfile
@@ -22,7 +23,10 @@ from app.core.uci_import import (
 )
 
 UCI_PREVIEW_TTL_SECONDS = 600
-UCI_PREVIEW_MAX_ENTRIES = 10
+# Global caps bound total disk use; per-user caps stop one account from
+# exhausting the shared preview store and blocking everyone else.
+UCI_PREVIEW_MAX_ENTRIES = 50
+UCI_PREVIEW_MAX_ENTRIES_PER_USER = 3
 _PREVIEW_DIRECTORY_NAME = ".uci-import-previews"
 
 
@@ -121,16 +125,28 @@ class URLPreviewNotFound(Exception):
     pass
 
 
+def _owner_prefix(user_id: str) -> str:
+    return hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
+
+
 def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
     directory = _preview_directory()
     _remove_expired(directory)
-    current_entries = list(directory.glob("*.pkl"))
-    current_size = sum(
-        entry.stat().st_size
-        for entry in current_entries
+    prefix = _owner_prefix(user_id)
+    current_entries = [
+        entry
+        for entry in directory.glob("*.pkl")
         if not entry.is_symlink() and entry.is_file()
-    )
-    if len(current_entries) >= UCI_PREVIEW_MAX_ENTRIES:
+    ]
+    own_entries = [
+        entry for entry in current_entries if entry.name.startswith(f"{prefix}-")
+    ]
+    current_size = sum(entry.stat().st_size for entry in current_entries)
+    own_size = sum(entry.stat().st_size for entry in own_entries)
+    if (
+        len(current_entries) >= UCI_PREVIEW_MAX_ENTRIES
+        or len(own_entries) >= UCI_PREVIEW_MAX_ENTRIES_PER_USER
+    ):
         raise UCIImportTooLarge
 
     preview_id = uuid.uuid4().hex
@@ -151,10 +167,13 @@ def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
             )
             temporary.flush()
             os.fsync(temporary.fileno())
-            if current_size + temporary.tell() > max_bytes:
+            if (
+                own_size + temporary.tell() > max_bytes
+                or current_size + temporary.tell() > 2 * max_bytes
+            ):
                 raise UCIImportTooLarge
         os.chmod(temporary_path, 0o600)
-        final_path = directory / f"{preview_id}.pkl"
+        final_path = directory / f"{prefix}-{preview_id}.pkl"
         os.replace(temporary_path, final_path)
         sign_artifact(final_path, kind="uci_preview")
     except Exception:
@@ -175,9 +194,14 @@ def _consume_preview(
     ):
         raise UCIPreviewNotFound
     directory = _preview_directory()
-    path = directory / f"{preview_id}.pkl"
-    if path.is_symlink() or not path.is_file():
+    matches = [
+        entry
+        for entry in directory.glob(f"*-{preview_id}.pkl")
+        if not entry.is_symlink() and entry.is_file()
+    ]
+    if len(matches) != 1:
         raise UCIPreviewNotFound
+    path = matches[0]
     try:
         verify_artifact(path, kind="uci_preview")
     except Exception as exc:
@@ -205,7 +229,7 @@ def _consume_preview(
         os.replace(claimed_path, path)
         raise
     claimed_path.unlink(missing_ok=True)
-    (directory / f"{preview_id}.pkl.sig.json").unlink(missing_ok=True)
+    (directory / f"{path.name}.sig.json").unlink(missing_ok=True)
     return result
 
 
@@ -231,6 +255,7 @@ def _remove_expired(directory: Path) -> None:
         try:
             if time.time() - path.stat().st_mtime > UCI_PREVIEW_TTL_SECONDS:
                 path.unlink(missing_ok=True)
+                (path.parent / f"{path.name}.sig.json").unlink(missing_ok=True)
         except OSError:
             continue
 

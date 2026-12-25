@@ -40,6 +40,9 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     hashed_password: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     google_id: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
+    # Email change stays pending until the new address confirms via link;
+    # the current email remains the login/recovery address until then.
+    pending_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     deactivated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
