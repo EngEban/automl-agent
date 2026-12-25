@@ -35,7 +35,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
       <body className="min-h-screen bg-workspace font-sans text-ink antialiased">
         <ThemeProvider>
           <NeuralBackground />
-          <AuthProvider>{children}</AuthProvider>
+          <a className="skip-link" href="#main-content">Skip to main content</a><AuthProvider><div id="main-content" tabIndex={-1}>{children}</div></AuthProvider>
         </ThemeProvider>
       </body>
     </html>
