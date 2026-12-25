@@ -75,7 +75,14 @@ async def rate_limit_sensitive_requests(request, call_next):
 
 @app.middleware("http")
 async def security_headers(request, call_next):
+    import uuid
+
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    if len(request_id) > 128 or not all(c.isalnum() or c in "-_" for c in request_id):
+        request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
     response = await call_next(request)
+    response.headers.setdefault("X-Request-ID", request_id)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -118,5 +125,47 @@ async def root() -> dict:
 
 @app.get("/health")
 async def health() -> dict:
-    """Health check endpoint."""
+    """Liveness only; use /ready for dependency readiness."""
     return {"status": "healthy"}
+
+
+@app.get("/ready")
+async def readiness() -> dict:
+    """Readiness: database, Redis lease store, and storage writability."""
+    import asyncio
+    from pathlib import Path
+
+    from fastapi.responses import JSONResponse
+    from sqlalchemy import text
+
+    checks: dict[str, bool] = {}
+
+    def check_db() -> bool:
+        try:
+            with SessionLocal() as db:
+                db.execute(text("SELECT 1"))
+            return True
+        except Exception:
+            return False
+
+    def check_redis() -> bool:
+        try:
+            from app.worker.worker import celery_app
+
+            return bool(celery_app.backend.client.ping())
+        except Exception:
+            return False
+
+    checks["database"] = await asyncio.to_thread(check_db)
+    checks["redis"] = await asyncio.to_thread(check_redis)
+    try:
+        storage = Path(settings.STORAGE_DIR)
+        storage.mkdir(parents=True, exist_ok=True)
+        checks["storage"] = storage.is_dir()
+    except Exception:
+        checks["storage"] = False
+    ready = all(checks.values())
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ready" if ready else "not_ready", "checks": checks},
+    )

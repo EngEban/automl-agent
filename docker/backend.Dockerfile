@@ -28,7 +28,11 @@ RUN playwright install chromium
 COPY backend/ ./
 
 # Create storage directories
-RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models
+RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models \
+    && useradd --create-home --uid 10001 melyron \
+    && chown -R melyron:melyron /app
+USER melyron
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
 
 EXPOSE 8000
 

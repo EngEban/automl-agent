@@ -72,6 +72,7 @@ class Settings(BaseSettings):
 
     # ---------- User-managed AI providers ----------
     PROVIDER_CREDENTIAL_ENCRYPTION_KEY: str | None = None
+    PROVIDER_CREDENTIAL_PREVIOUS_KEYS: str | None = None
     PROVIDER_TEST_TIMEOUT_SECONDS: int = Field(default=30, gt=0, le=60)
 
     # ---------- Data limits ----------
