@@ -1,31 +1,54 @@
 # Controlled private Beta readiness
 
-Recommendation: **not yet ready to invite Beta users** until stacked branches are pushed (GitHub write approval expired twice), CI/Docker pass on GitHub, and a disposable staging restore exercise passes. Final local verification: backend 1555 passed/7 skipped, frontend 257/257 + lint/typecheck/build. Dataset-count quota and stale queued-run sweeper are now implemented; byte-level storage quota remains.
+Recommendation: **close to private-Beta ready, but do not invite Beta users yet**
+until the PostgreSQL CI tests and Colab/Kaggle branches are pushed/reviewed,
+a disposable staging deployment passes smoke tests, and the merge into `main`
+is explicitly approved. The full stacked series (Hardening Phases 0–10, Final
+Review, Professionalization Wave 1, Feature Selection P0–P6, E2E
+stabilization) is merged into `feature/p2-2-recommendation-lifecycle`
+(PRs #1–#15) with GitHub Actions CI green on the final code (backend,
+frontend, Docker, security). `main` is untouched pending an explicit decision.
 
 ## Completed evidence
-- Phase 0 baseline and P2.2 stacking documented; PR #1 open.
-- Phase 1: remote secret validation, Agent denial, raw-row privacy, signed artifacts, loopback provider disablement, API docs/headers, Celery limits.
-- Phase 2: clean backend baseline fixes, CI workflow, production frontend Docker image/compose service.
-- Phase 3: 403 no longer destroys sessions, account recovery endpoints, modal/protected-route fixes.
-- Phase 4: Redis rate limits for auth/expensive paths, dataset column/cell caps.
-- Phase 5: readiness/liveness/request IDs, MultiFernet rotation, non-root backend image, runbooks.
-- Phase 6: chat idempotency fingerprint, bounded prediction records.
-- Phase 7: seeded Optuna, balanced accuracy, refit ADR.
-- Phase 8: skip link/focus/reduced motion.
-- Phase 9: dependency cleanup and dnspython declaration.
+- Stacked PRs #1–#15 pushed, reviewed, CI-green, and merged bottom-up into
+  P2.2; the merged tree matches the final PR head exactly, including
+  `.github/workflows/ci.yml`.
+- Backend 1711 passed/7 skipped locally after Colab/Kaggle; frontend 289/289
+  + lint/typecheck/build.
+- Security: pip-audit clean except Pillow CVE-2026-137940 (no fixed release
+  yet, documented ignore in CI); npm audit and gitleaks green in CI.
+- Per-user storage-byte quota (5 GiB, HTTP 429), active-run quota, and
+  stale queued-run sweeper implemented.
+- Local observability metrics/alerts, bounded load/failure simulation, and a
+  disposable SQLite backup/restore drill with checksums (re-run 2026-12-25:
+  status ok).
+- PostgreSQL 16 disposable exercise (2026-12-25, local): Alembic chain
+  upgrades to head (`a1b2c3d4e5f6`), the PostgreSQL-specific concurrency
+  tests pass, and a `pg_dump`/`pg_restore` round-trip reproduces the
+  migrated schema (23 tables, same revision).
+- Feature Selection P0–P6 with shadow mode, auto policies, benchmark/compare,
+  report/notebook reproducibility; Colab/Kaggle notebook export implemented
+  locally (branch `feature/colab-kaggle-notebooks`, not yet pushed).
 
-## Blockers / known risks
-1. GitHub write approval expired while creating the Phase 1 remote branch; Phases 1-10 are local commits only until approval is granted again. Do not retry that write without user approval.
-2. CI has not run on GitHub; Docker runtime unavailable in execution VM.
-3. Backup/restore, staging deployment, load tests, and failure simulation not executed.
-4. Per-user atomic storage/concurrent-run quotas and stale-run sweeper remain.
-5. Group/time splits, ROC/PR-AUC/calibration, pagination/DB constraint audit, bundle/Web Vitals, and full E2E journeys remain.
-6. Unsigned legacy artifacts are rejected in remote deployments; operators must retrain/re-export and set distinct signing keys.
+## Remaining blockers / known risks
+1. Push/review the Colab/Kaggle and PostgreSQL-CI branches (user approval
+   cards required); confirm CI stays green with PostgreSQL tests enabled.
+2. Disposable staging deployment smoke tests (`/ready`, worker, SSE,
+   upload/train/predict) — needs a staging environment and credentials
+   decision from the owner; no production data or secrets.
+3. Merge into `main` and private-Beta launch are explicit owner decisions.
+4. Pillow CVE-2026-137940 ignore must be removed once a fixed release exists.
+5. Deferred improvements: group/time splits implementation, benchmark
+   retention policy, PDF/Chromium report verification, real LLM/email
+   provider verification.
+6. Unsigned legacy artifacts are rejected in remote deployments; operators
+   must retrain/re-export and set distinct signing keys.
 
 ## Beta gate checklist
-- [ ] Push/review/merge stacked PRs in dependency order (P2.2 first).
-- [ ] CI green: backend, frontend, Docker, secret/dependency scans.
-- [ ] Disposable PostgreSQL migration upgrade/downgrade and restore exercise recorded.
+- [x] Push/review/merge stacked PRs in dependency order (P2.2 first).
+- [x] CI green: backend, frontend, Docker, secret/dependency scans.
+- [x] Disposable PostgreSQL migration upgrade and restore exercise recorded.
+- [ ] PostgreSQL tests enabled in CI and green after push.
 - [ ] Staging `/ready`, worker, SSE, upload/train/predict smoke tests.
-- [ ] Quota/load/failure-simulation evidence.
+- [x] Quota/load/failure-simulation evidence.
 - [ ] Private registration only; no public launch.

@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+
+# Capture the CI-provided PostgreSQL URL before forcing the unit-suite
+# settings below. When it is present (GitHub Actions provides a disposable
+# PostgreSQL service), the PostgreSQL-specific concurrency/migration tests
+# are provisioned with dedicated disposable databases derived from it.
+# When it is absent, local development keeps using SQLite and those tests
+# skip exactly as before.
+_TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
 
 os.environ["MELYRON_TEST_CONFIG"] = "1"
 os.environ["ENVIRONMENT"] = "test"
@@ -27,12 +37,100 @@ for _setting_name, _directory_name in (
 ):
     os.environ[_setting_name] = str(_TEST_STORAGE_ROOT / _directory_name)
 
-# These are opt-in destructive/integration database gates. Keep them disabled
-# even when the developer shell has values configured for another purpose.
+# Dedicated disposable databases for the PostgreSQL-specific tests. Each
+# test family gets its own database so destructive setup (drop/create) in
+# one family can never interfere with another.
+_POSTGRES_TEST_DATABASES = {
+    "AUTH_TEST_DATABASE_URL": "melyron_auth_test",
+    "MODEL_REGISTRY_TEST_DATABASE_URL": "melyron_registry_test",
+    "FEATURE_SELECTION_TEST_DATABASE_URL": "melyron_feature_selection_test",
+    "RUN_TEST_DATABASE_URL": "melyron_run_test",
+}
+
+
+def _provision_postgres_test_databases(test_database_url: str) -> None:
+    """Create dedicated disposable databases and export their URLs.
+
+    Fails loudly when TEST_DATABASE_URL is set but unusable: in CI a silent
+    fallback to skipped tests would hide exactly the coverage this enables.
+    """
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+
+    url = make_url(test_database_url)
+    if not url.drivername.startswith("postgresql"):
+        raise RuntimeError(
+            "TEST_DATABASE_URL must be a PostgreSQL URL when set; "
+            f"got driver {url.drivername!r}."
+        )
+    if not url.database or "test" not in url.database:
+        raise RuntimeError(
+            "Refusing to provision disposable test databases from "
+            f"TEST_DATABASE_URL database {url.database!r}: the database "
+            "name must contain 'test'."
+        )
+
+    engine = create_engine(test_database_url, isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as connection:
+            for database_name in _POSTGRES_TEST_DATABASES.values():
+                exists = connection.scalar(
+                    text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                    {"name": database_name},
+                )
+                if not exists:
+                    # Fixed identifiers from the mapping above, never input.
+                    connection.execute(text(f'CREATE DATABASE "{database_name}"'))
+    finally:
+        engine.dispose()
+
+    for env_name, database_name in _POSTGRES_TEST_DATABASES.items():
+        os.environ[env_name] = url.set(database=database_name).render_as_string(
+            hide_password=False
+        )
+    os.environ["MODEL_REGISTRY_TEST_DATABASE_DISPOSABLE"] = "1"
+    os.environ["FEATURE_SELECTION_TEST_DATABASE_DISPOSABLE"] = "1"
+
+    # Migrate the registry database to head so the lifecycle/registry
+    # concurrency tests run against the real migrated schema, and so the
+    # Alembic chain itself is exercised on PostgreSQL in CI.
+    backend_dir = Path(__file__).resolve().parents[1]
+    migration_env = {
+        **os.environ,
+        "DATABASE_URL": os.environ["MODEL_REGISTRY_TEST_DATABASE_URL"],
+        "MELYRON_TEST_CONFIG": "1",
+        "ENVIRONMENT": "test",
+        "SECRET_KEY": "melyron-test-only-secret-key-not-for-deployment",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=backend_dir,
+        env=migration_env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Alembic upgrade head failed on the disposable PostgreSQL "
+            f"registry database:\n{result.stdout}\n{result.stderr}"
+        )
+
+
+if _TEST_DATABASE_URL:
+    _provision_postgres_test_databases(_TEST_DATABASE_URL)
+else:
+    # Opt-in destructive/integration database gates stay disabled unless
+    # TEST_DATABASE_URL provisioned them above, even when the developer
+    # shell has values configured for another purpose.
+    for _name in (
+        *_POSTGRES_TEST_DATABASES,
+        "MODEL_REGISTRY_TEST_DATABASE_DISPOSABLE",
+        "FEATURE_SELECTION_TEST_DATABASE_DISPOSABLE",
+    ):
+        os.environ.pop(_name, None)
+
 for _name in (
-    "AUTH_TEST_DATABASE_URL",
-    "MODEL_REGISTRY_TEST_DATABASE_URL",
-    "MODEL_REGISTRY_TEST_DATABASE_DISPOSABLE",
     "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
     "REFRESH_RESPONSE_ENCRYPTION_KEY",
     "KAGGLE_USERNAME",
