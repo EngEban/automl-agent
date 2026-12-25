@@ -80,6 +80,11 @@ class Settings(BaseSettings):
         default=86_400, gt=0, le=2_592_000
     )
     MAX_ROWS_SAMPLE: int = Field(default=100_000, gt=0)
+    MAX_DATASET_COLUMNS: int = Field(default=2_000, gt=0, le=20_000)
+    MAX_DATASET_CELLS: int = Field(default=20_000_000, gt=0, le=200_000_000)
+    RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, gt=0, le=10_000)
+    RATE_LIMIT_EXPENSIVE_PER_MINUTE: int = Field(default=60, gt=0, le=10_000)
+    MAX_ACTIVE_RUNS_PER_USER: int = Field(default=3, gt=0, le=100)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
     DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
 
