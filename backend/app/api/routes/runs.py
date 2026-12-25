@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import CurrentUser, DB
+from app.config.settings import settings
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, InvalidRunTransition, TERMINAL_RUN_STATUSES
 from app.db import crud
 from app.db.models import Experiment
@@ -187,6 +188,14 @@ def _uuid_cursor(value: str | None) -> str | None:
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid event cursor") from None
 
+
+
+def _enforce_active_run_quota(db, user_id: str) -> None:
+    if crud.count_active_runs_for_user(db, user_id) >= settings.MAX_ACTIVE_RUNS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many active analysis runs. Wait for one to finish or cancel it.",
+        )
 
 @router.post("/standard/plan", response_model=ExecutionPlanResponse)
 def plan_standard_execution(
@@ -385,6 +394,7 @@ def start_standard_run(
             planning=planning_attribution,
         ),
     }
+    _enforce_active_run_quota(db, str(current_user.id))
     try:
         run = crud.create_run(
             db,
@@ -579,6 +589,7 @@ def start_targetless_run(
                 "created_at": snapshot["validated_at"]},
             "execution_provenance": provenance,
         }
+    _enforce_active_run_quota(db, str(current_user.id))
     try:
         run = crud.create_run(
             db,
@@ -831,6 +842,7 @@ def rerun_run(
             rerun_of=original.id,
         ),
     }
+    _enforce_active_run_quota(db, str(current_user.id))
     try:
         new_run = crud.create_run(
             db,

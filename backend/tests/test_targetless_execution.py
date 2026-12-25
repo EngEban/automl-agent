@@ -1810,7 +1810,7 @@ def test_anomaly_models_use_targetless_worker_artifacts_and_scoring_contract(
             ).hexdigest()
             result_artifact.meta = metadata
             db.flush()
-            with pytest.raises(TargetlessArtifactError, match="Stored anomaly labels or scores"):
+            with pytest.raises(TargetlessArtifactError, match="signature"):
                 load_targetless_result_artifact(
                     db,
                     session_id=str(targetless_store.session_id),

@@ -775,6 +775,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
         ),
     )
     monkeypatch.setattr(chat_route.crud, "get_active_run_for_session", lambda *_args: None)
+    monkeypatch.setattr(chat_route.crud, "count_active_runs_for_user", lambda *_args: 0)
     monkeypatch.setattr(chat_route.crud, "update_run", lambda *_args, **_kwargs: run)
     create_run = Mock(return_value=run)
     monkeypatch.setattr(chat_route.crud, "create_run", create_run)
@@ -834,7 +835,18 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
     dispatch = Mock()
     monkeypatch.setattr(chat_route.run_agent_task, "apply_async", dispatch)
 
-    existing = SimpleNamespace(id="existing-run", status="queued")
+    existing = SimpleNamespace(
+        id="existing-run",
+        status="queued",
+        session_id="session-1",
+        config_json={
+            "execution_kind": "agent",
+            "message": "Analyze the dataset.",
+            "mode": "simple",
+            "analysis_options": {},
+            "report_mode": "standard",
+        },
+    )
     monkeypatch.setattr(
         chat_route.crud,
         "get_run_by_idempotency_key",

@@ -12,6 +12,7 @@ from app.services.run_service import emit_event
 from app.services.run_public_view import to_public_chat_messages
 from app.services.execution_provenance import new_execution_provenance
 from app.services.account_service import AccountServiceError, lock_active_user
+from app.config.settings import settings
 from app.tasks.agent_tasks import run_agent_task
 
 logger = logging.getLogger(__name__)
@@ -37,14 +38,15 @@ class TaskAcceptedResponse(BaseModel):
 
 
 def _chat_request_matches(existing, session_id: str, payload: ChatRequest) -> bool:
-    config = existing.config_json if isinstance(existing.config_json, dict) else {}
+    raw_config = getattr(existing, "config_json", None)
+    config = raw_config if isinstance(raw_config, dict) else {}
     options = (
         payload.analysis_options.model_dump(exclude_none=True)
         if payload.analysis_options
         else {}
     )
     return (
-        str(existing.session_id) == str(session_id)
+        str(getattr(existing, "session_id", session_id)) == str(session_id)
         and config.get("execution_kind") == "agent"
         and config.get("message") == payload.message
         and config.get("mode") == payload.mode
@@ -118,6 +120,12 @@ async def send_message(
                 "run_id": active_run.id,
                 "status_url": f"/api/runs/{active_run.id}",
             },
+        )
+
+    if crud.count_active_runs_for_user(db, str(current_user.id)) >= settings.MAX_ACTIVE_RUNS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many active analysis runs. Wait for one to finish or cancel it.",
         )
 
     try:

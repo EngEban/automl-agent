@@ -273,6 +273,7 @@ def _cleanup_cancelled_outputs(
     for _artifact_type, path in contained:
         try:
             path.unlink(missing_ok=True)
+            path.with_name(path.name + ".sig.json").unlink(missing_ok=True)
         except OSError:
             logger.exception("Could not remove cancelled legacy artifact file")
             raise
