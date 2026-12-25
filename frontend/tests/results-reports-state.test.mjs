@@ -112,7 +112,8 @@ test("automatic feature selection summary reports the final applied selector and
     feature_selection_execution: {
       schema_version: 1,
       source: "simple_agent_auto_policy",
-      policy: { policy_rule_id: "R4", decision_reason: "Width is in the selector range." },
+      policy: { policy_rule_id: "R4", policy_version: "1", config: { method: "variance_filter", threshold: 0 }, decision_reason: "Width is in the selector range." },
+      dataset_fingerprint: { status: "available", sha256: "abc123" },
       outcome: "selector_applied",
       effective: {
         applied: true,
@@ -131,7 +132,12 @@ test("automatic feature selection summary reports the final applied selector and
 
   assert.deepEqual(summary, {
     outcome: "selector_applied",
+    source: "simple_agent_auto_policy",
+    fallbackUsed: true,
     policyRuleId: "R4",
+    policyVersion: "1",
+    parameters: { method: "variance_filter", threshold: 0 },
+    datasetFingerprint: "abc123",
     decisionReason: "Width is in the selector range.",
     effectiveMethod: "variance_filter",
     selectedFeatureCount: 18,
@@ -170,6 +176,22 @@ test("automatic feature selection summary distinguishes baseline decisions and f
   assert.equal(baseline?.decisionReason, "At most 25 features.");
   assert.equal(failed?.outcome, "baseline_after_selection_failures");
   assert.equal(failed?.attempts[0]?.failureReason, null);
+});
+
+test("opted-out automatic selection is reported as the user's decision", () => {
+  const summary = readFeatureSelectionExecution({
+    feature_selection_execution: {
+      schema_version: 1,
+      source: "simple_agent_auto_policy",
+      policy: { policy_version: "1", decision_reason: "Not applied because the user opted out." },
+      outcome: "opted_out",
+      effective: { applied: false, method: null, excluded_feature_count: 0 },
+      attempts: [],
+    },
+  });
+  assert.equal(summary?.outcome, "opted_out");
+  assert.equal(summary?.excludedFeatureCount, 0);
+  assert.equal(summary?.policyVersion, "1");
 });
 
 test("legacy, shadow, and malformed selection policy metadata is ignored", () => {

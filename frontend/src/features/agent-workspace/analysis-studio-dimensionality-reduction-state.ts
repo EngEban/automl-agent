@@ -1,4 +1,5 @@
-import type { ModelCatalogEntry, TargetlessExecutionOptions } from "@/types/api";
+import type { ModelCatalogEntry, TargetlessExecutionOptions, TargetlessFeatureSelectionConfig } from "@/types/api";
+import { validateTargetlessFeatureSelectionConfig } from "./analysis-studio-targetless-feature-selection-state.ts";
 
 type DimensionalityReductionCatalogEntry = Pick<
   ModelCatalogEntry,
@@ -11,6 +12,7 @@ export function buildDimensionalityReductionExecutionOptions(
   featureColumns: string[],
   parameterValues: Record<string, string>,
   nonnegativeTransform: "" | "minmax" = "",
+  featureSelection?: TargetlessFeatureSelectionConfig | null,
 ): TargetlessExecutionOptions | null {
   if (!model || model.task_type !== "dimensionality_reduction"
     || !model.id.startsWith("dimensionality_reduction.")) return null;
@@ -53,12 +55,17 @@ export function buildDimensionalityReductionExecutionOptions(
   if (model.id === "dimensionality_reduction.nmf" && nonnegativeTransform !== "minmax") return null;
   if (model.id !== "dimensionality_reduction.nmf" && nonnegativeTransform !== "") return null;
 
+  const selection = featureSelection == null
+    ? null
+    : validateTargetlessFeatureSelectionConfig(featureSelection);
+  if (featureSelection != null && !selection) return null;
   return {
     operation_kind: "targetless",
     task_type: "dimensionality_reduction",
     estimator_id: model.id,
     feature_columns: [...featureColumns],
     estimator_parameters: parameters,
+    ...(selection ? { feature_selection: selection } : {}),
     ...(model.id === "dimensionality_reduction.nmf"
       ? { preprocessing: { nonnegative_transform: "minmax" as const } }
       : {}),

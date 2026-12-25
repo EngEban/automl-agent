@@ -387,18 +387,22 @@ def _tool_train_models(
     args = dict(args)
     recommendation_id = args.pop("feature_selection_recommendation_id", None)
     dataset_frame = None
+    recommendation_plan = None
     if recommendation_id is not None:
         if not run_id or not user_id:
             raise PermissionError("Approved recommendations require an authenticated Advanced Agent run.")
         _check_run_cancellation(run_id)
         from app.services.feature_selection_recommendation import (
             RecommendationLifecycleError,
-            consume_recommendation_for_training,
+            reserve_recommendation_for_training,
         )
 
         dataset_frame = _load_raw(db, session_id)
         try:
-            approved_configuration = consume_recommendation_for_training(
+            # Reserve, do not consume: the approval is finalized only after
+            # training succeeds and released on failure/cancellation, so a
+            # failed run never burns it.
+            reserved = reserve_recommendation_for_training(
                 db,
                 recommendation_id=str(recommendation_id),
                 owner_id=str(user_id),
@@ -409,12 +413,14 @@ def _tool_train_models(
             )
         except RecommendationLifecycleError as exc:
             raise ValueError(exc.detail) from None
-        if approved_configuration is None:
+        recommendation_plan = reserved.execution_plan()
+        if reserved.configuration is None:
             args.pop("feature_selection", None)
         else:
-            args["feature_selection"] = approved_configuration.model_dump(
+            args["feature_selection"] = reserved.configuration.model_dump(
                 mode="json", exclude_none=True
             )
+        args.pop("feature_selection_opt_out", None)
 
     context = CoreExecutionContext(
         dataset_loader=(
@@ -439,9 +445,67 @@ def _tool_train_models(
         create_model_version=create_model_version,
         next_model_version=next_model_version,
     )
-    return core_execution_service.execute_training(
-        session_id, args, db, run_id=run_id, user_id=user_id, context=context
+    if recommendation_plan is None:
+        return core_execution_service.execute_training(
+            session_id, args, db, run_id=run_id, user_id=user_id, context=context
+        )
+
+    from app.services.feature_selection_recommendation import (
+        finalize_reserved_recommendation,
+        release_reserved_recommendation,
     )
+
+    try:
+        result = core_execution_service.execute_training(
+            session_id,
+            args,
+            db,
+            run_id=run_id,
+            user_id=user_id,
+            context=context,
+            feature_selection_recommendation_plan=recommendation_plan,
+        )
+    except Exception:
+        try:
+            release_reserved_recommendation(
+                db,
+                recommendation_id=str(recommendation_id),
+                owner_id=str(user_id),
+                run_id=str(run_id),
+                reason="training_failed",
+            )
+        except Exception:
+            logger.warning(
+                "Could not release the reserved Feature Selection recommendation "
+                "after training failure; terminal-run recovery will reconcile it."
+            )
+        raise
+    status = result.get("status") if isinstance(result, dict) else None
+    try:
+        if status in {"cancelled", "needs_input", "failed", "error"}:
+            release_reserved_recommendation(
+                db,
+                recommendation_id=str(recommendation_id),
+                owner_id=str(user_id),
+                run_id=str(run_id),
+                reason=f"training_{status}",
+            )
+        elif not finalize_reserved_recommendation(
+            db,
+            recommendation_id=str(recommendation_id),
+            owner_id=str(user_id),
+            run_id=str(run_id),
+        ):
+            logger.warning(
+                "Reserved Feature Selection recommendation was not finalized "
+                "after training; terminal-run recovery will reconcile it."
+            )
+    except Exception:
+        logger.warning(
+            "Could not settle the reserved Feature Selection recommendation; "
+            "terminal-run recovery will reconcile it."
+        )
+    return result
 
 
 def _tool_run_clustering(
@@ -480,9 +544,10 @@ def _tool_run_clustering(
         "feature_columns": args["feature_columns"],
         "estimator_parameters": args.get("estimator_parameters", {}),
         **({"evaluation_target_column": args["evaluation_target_column"]} if args.get("evaluation_target_column") else {}),
+        **({"feature_selection": args["feature_selection"]} if args.get("feature_selection") else {}),
     }
     configuration: TargetlessExecutionConfiguration = validate_targetless_execution_configuration(
-        session_id, request, frame
+        session_id, request, frame, stored_target_column=session.target_column
     )
     execution_id = record_effective_configuration(
         db,
@@ -534,6 +599,7 @@ def _tool_run_clustering(
         "processed_row_count": result["processed_row_count"],
         "input_feature_count": result["input_feature_count"],
         "clustering_summary": result.get("clustering_summary", {}),
+        "feature_selection": result.get("execution_metadata", {}).get("feature_selection"),
         "warnings": result.get("warnings", []),
         "result_artifact_id": result.get("result_artifact_id"),
         "model_artifact_id": result.get("model_artifact_id"),
@@ -584,9 +650,10 @@ def _tool_run_anomaly_detection(
             if "anomaly_label_value" in args
             else {}
         ),
+        **({"feature_selection": args["feature_selection"]} if args.get("feature_selection") else {}),
     }
     configuration: TargetlessExecutionConfiguration = validate_targetless_execution_configuration(
-        session_id, request, frame
+        session_id, request, frame, stored_target_column=session.target_column
     )
     execution_id = record_effective_configuration(
         db,
@@ -638,6 +705,7 @@ def _tool_run_anomaly_detection(
         "processed_row_count": result["processed_row_count"],
         "input_feature_count": result["input_feature_count"],
         "anomaly_summary": result.get("anomaly_summary", {}),
+        "feature_selection": result.get("execution_metadata", {}).get("feature_selection"),
         "warnings": result.get("warnings", []),
         "result_artifact_id": result.get("result_artifact_id"),
         "model_artifact_id": result.get("model_artifact_id"),
@@ -646,8 +714,12 @@ def _tool_run_anomaly_detection(
 
 def _dimensionality_reduction_configuration(session_id: str, args: dict, db: DBSession):
     frame = core_execution_service.load_dataset(db, session_id)
+    session = get_session(db, session_id)
     return validate_targetless_execution_configuration(
-        session_id, {"operation_kind": "targetless", **args}, frame,
+        session_id,
+        {"operation_kind": "targetless", **args},
+        frame,
+        stored_target_column=session.target_column if session is not None else None,
     )
 
 
@@ -748,11 +820,17 @@ def _tool_run_dimensionality_reduction(
 def _composition_configuration(session_id: str, args: dict, db: DBSession):
     from app.schemas.targetless_composition import TargetlessCompositionConfiguration
     from app.services.execution_configuration import _targetless_resource_limits
-    from app.services.targetless_composition_execution import resolve_composition
+    from app.services.targetless_composition_execution import (
+        exclude_stored_target_from_composition,
+        resolve_composition,
+    )
 
+    session = get_session(db, session_id)
+    stored_target = session.target_column if session is not None else None
     configuration = TargetlessCompositionConfiguration(
         operation_kind="targetless_composition", session_id=session_id,
         feature_columns=args["feature_columns"], preprocessing=args["preprocessing"],
+        feature_selection=args.get("feature_selection"),
         resource_limits=_targetless_resource_limits(),
         stages=(
             {"stage": "dimensionality_reduction", "estimator_id": args["dr_estimator_id"],
@@ -763,7 +841,15 @@ def _composition_configuration(session_id: str, args: dict, db: DBSession):
              "evaluation": {"max_metric_rows": args.get("max_metric_rows", 2000)}},
         ),
     )
-    resolve_composition(configuration, session_id, core_execution_service.load_dataset(db, session_id))
+    configuration = exclude_stored_target_from_composition(
+        configuration, stored_target
+    )
+    resolve_composition(
+        configuration,
+        session_id,
+        core_execution_service.load_dataset(db, session_id),
+        stored_target_column=stored_target,
+    )
     return configuration
 
 
@@ -871,36 +957,145 @@ def _tool_generate_report(
         emit_report_events = run.status in ACTIVE_RUN_STATUSES
     session_dir = _session_dir(session_id)
     state = {} if allow_eda_only else _load_state(session_id)
+    legacy_run_state = False
+    run_record = None
     if run_id:
+        run_record = get_run(db, run_id)
         run_state = load_report_training_state(session_id, run_id)
         if run_state is not None:
             state = run_state
         elif state.get("run_id") == run_id and state.get("results"):
-            pass
+            legacy_run_state = True
         elif not state.get("run_id") and state.get("results"):
             latest_run = get_latest_run_for_session(db, session_id)
             if latest_run is None or str(latest_run.id) != str(run_id):
                 state = {}
+            else:
+                legacy_run_state = True
         else:
             state = {}
 
-    figures = {}
-    figures_path = session_dir / "eda_figures.json"
-    if figures_path.exists():
-        figures = json.loads(figures_path.read_text(encoding="utf-8"))
+    # Registry version belonging to this run (never simply the first/latest
+    # version of the session). Its saved metrics/config also backfill
+    # feature-selection facts for snapshots recorded before they were stored
+    # in the snapshot itself.
+    experiment_info = {}
+    registry_info = {}
+    registry_scope = "unavailable"
+    run_version = None
+    try:
+        registered_versions = list_model_versions(db, session_id)
+        if run_id:
+            run_version = next(
+                (
+                    item
+                    for item in registered_versions
+                    if str(getattr(getattr(item, "experiment", None), "run_id", ""))
+                    == str(run_id)
+                ),
+                None,
+            )
+            registry_scope = "training_run" if run_version is not None else "unavailable"
+        elif registered_versions:
+            run_version = registered_versions[0]
+            registry_scope = "session"
+        if run_version is not None:
+            experiment = getattr(run_version, "experiment", None)
+            experiment_info = {
+                "id": getattr(experiment, "id", None),
+                "name": getattr(experiment, "name", None),
+            }
+            registry_info = {
+                "version_id": getattr(run_version, "id", None),
+                "model_name": getattr(run_version, "model_name", None),
+                "lifecycle_status": getattr(run_version, "lifecycle_status", None),
+            }
+    except Exception as exc:
+        logger.warning("Optional Model Registry report facts unavailable (error_type=%s)", type(exc).__name__)
+
+    if run_id and state.get("results"):
+        # Backfill only missing facts, from records saved with this run:
+        # its config_json policy records and its registry version. Current
+        # session/UI settings are never a source.
+        raw_run_config = getattr(run_record, "config_json", None)
+        run_config = raw_run_config if isinstance(raw_run_config, dict) else {}
+        for record_key in (
+            "feature_selection_auto_policy",
+            "feature_selection_recommendation_execution",
+        ):
+            record = run_config.get(record_key)
+            if isinstance(record, dict) and isinstance(record.get("execution"), dict):
+                state.setdefault("feature_selection_execution", record["execution"])
+        if run_version is not None:
+            metrics = (
+                run_version.metrics_json
+                if isinstance(getattr(run_version, "metrics_json", None), dict)
+                else {}
+            )
+            for key in (
+                "feature_selection",
+                "feature_selection_execution",
+                "feature_selection_shadow",
+                "preprocessing_config",
+                "training_controls",
+            ):
+                if state.get(key) is None and metrics.get(key) is not None:
+                    state[key] = metrics[key]
+            experiment = getattr(run_version, "experiment", None)
+            experiment_config = (
+                experiment.config_json
+                if experiment is not None
+                and isinstance(getattr(experiment, "config_json", None), dict)
+                else {}
+            )
+            if state.get("feature_selection_config") is None and isinstance(
+                experiment_config.get("feature_selection"), dict
+            ):
+                state["feature_selection_config"] = experiment_config[
+                    "feature_selection"
+                ]
+            if not state.get("target_column") and experiment_config.get("target"):
+                state["target_column"] = experiment_config["target"]
+            if not state.get("task_type") and experiment_config.get("task_type"):
+                state["task_type"] = experiment_config["task_type"]
+        execution_config = run_config.get("execution_configuration")
+        if isinstance(execution_config, dict):
+            if not state.get("target_column") and execution_config.get("target_column"):
+                state["target_column"] = execution_config["target_column"]
+            if state.get("feature_selection_config") is None and isinstance(
+                execution_config.get("feature_selection"), dict
+            ):
+                state["feature_selection_config"] = execution_config[
+                    "feature_selection"
+                ]
+
+    # Figures/EDA/profile/operations are run-scoped when a snapshot exists.
+    # Legacy runs without a snapshot keep the session files, labeled as
+    # latest-session scope; a run with no record at all gets none of them
+    # rather than a later run's values.
+    session_scoped = allow_eda_only or legacy_run_state or not run_id
+    figures: dict = {}
+    if isinstance(state.get("eda_figures"), dict):
+        figures.update(state["eda_figures"])
     if isinstance(state.get("report_figures"), dict):
         figures.update(state["report_figures"])
-    elif state.get("results"):
-        for chart_name, filename in (
-            ("model_comparison", "training_chart.json"),
-            ("feature_importance", "importance_chart.json"),
-        ):
-            chart_path = session_dir / filename
-            if chart_path.exists():
-                figures[chart_name] = json.loads(chart_path.read_text(encoding="utf-8"))
-        extra_charts_path = session_dir / "extra_charts.json"
-        if extra_charts_path.exists():
-            figures.update(json.loads(extra_charts_path.read_text(encoding="utf-8")))
+    if session_scoped:
+        figures_path = session_dir / "eda_figures.json"
+        if figures_path.exists():
+            session_figures = json.loads(figures_path.read_text(encoding="utf-8"))
+            if isinstance(session_figures, dict):
+                figures = {**session_figures, **figures}
+        if not isinstance(state.get("report_figures"), dict) and state.get("results"):
+            for chart_name, filename in (
+                ("model_comparison", "training_chart.json"),
+                ("feature_importance", "importance_chart.json"),
+            ):
+                chart_path = session_dir / filename
+                if chart_path.exists():
+                    figures[chart_name] = json.loads(chart_path.read_text(encoding="utf-8"))
+            extra_charts_path = session_dir / "extra_charts.json"
+            if extra_charts_path.exists():
+                figures.update(json.loads(extra_charts_path.read_text(encoding="utf-8")))
 
     df = _load_raw(db, session_id)
     data_desc = describe(df)
@@ -910,20 +1105,43 @@ def _tool_generate_report(
         if stored_metadata.get("loading_metadata"):
             data_desc["loading_metadata"] = stored_metadata["loading_metadata"]
     eda_summary = {"summary": {"readiness": {}}, "figures": figures}
-    summary_path = session_dir / "eda_summary.json"
-    if summary_path.exists():
-        eda_summary["summary"] = json.loads(summary_path.read_text(encoding="utf-8"))
-    profile_path = session_dir / "dataset_profile.json"
-    if profile_path.exists():
-        data_desc["profile"] = json.loads(profile_path.read_text(encoding="utf-8"))
+    if isinstance(state.get("eda_summary"), dict):
+        eda_summary["summary"] = state["eda_summary"]
+        eda_scope = "training_run_snapshot"
+    elif session_scoped:
+        summary_path = session_dir / "eda_summary.json"
+        if summary_path.exists():
+            eda_summary["summary"] = json.loads(summary_path.read_text(encoding="utf-8"))
+        eda_scope = "session_latest" if legacy_run_state else "session"
+    else:
+        eda_scope = "unavailable"
+    if isinstance(state.get("dataset_profile"), dict):
+        data_desc["profile"] = state["dataset_profile"]
+    elif session_scoped:
+        profile_path = session_dir / "dataset_profile.json"
+        if profile_path.exists():
+            data_desc["profile"] = json.loads(profile_path.read_text(encoding="utf-8"))
 
-    seen_ops = set()
-    operations = []
-    for operation in list_operations(db, session_id):
-        operation_key = f"{operation.op_type}_{json.dumps(operation.details, sort_keys=True)}"
-        if operation_key not in seen_ops:
-            seen_ops.add(operation_key)
-            operations.append({"type": operation.op_type, "details": operation.details})
+    if isinstance(state.get("operations"), list) and state["operations"]:
+        operations = [item for item in state["operations"] if isinstance(item, dict)]
+        operations_scope = "training_run_snapshot"
+    elif run_id and not session_scoped:
+        operations = [
+            {"type": operation.op_type, "details": operation.details}
+            for operation in list_operations(db, session_id)
+            if isinstance(operation.details, dict)
+            and str(operation.details.get("run_id")) == str(run_id)
+        ]
+        operations_scope = "training_run_tagged"
+    else:
+        seen_ops = set()
+        operations = []
+        for operation in list_operations(db, session_id):
+            operation_key = f"{operation.op_type}_{json.dumps(operation.details, sort_keys=True)}"
+            if operation_key not in seen_ops:
+                seen_ops.add(operation_key)
+                operations.append({"type": operation.op_type, "details": operation.details})
+        operations_scope = "session_latest" if legacy_run_state else "session"
 
     training_payload = {
         "results": state.get("results", []),
@@ -941,28 +1159,12 @@ def _tool_generate_report(
         "tuning_params": state.get("tuning_params", {}),
         "loading_metadata": state.get("loading_metadata", {}),
         "feature_selection": state.get("feature_selection", {"enabled": False}),
+        "feature_selection_config": state.get("feature_selection_config"),
+        "feature_selection_execution": state.get("feature_selection_execution"),
+        "feature_selection_shadow": state.get("feature_selection_shadow"),
         "training_controls": state.get("training_controls", {}),
-        "preprocessing_config": state.get("preprocessing_config", {}),
+        "preprocessing_config": state.get("preprocessing_config"),
     }
-
-    experiment_info = {}
-    registry_info = {}
-    try:
-        registered_versions = list_model_versions(db, session_id)
-        if registered_versions:
-            version = registered_versions[0]
-            experiment = getattr(version, "experiment", None)
-            experiment_info = {
-                "id": getattr(experiment, "id", None),
-                "name": getattr(experiment, "name", None),
-            }
-            registry_info = {
-                "version_id": getattr(version, "id", None),
-                "model_name": getattr(version, "model_name", None),
-                "lifecycle_status": getattr(version, "lifecycle_status", None),
-            }
-    except Exception as exc:
-        logger.warning("Optional Model Registry report facts unavailable (error_type=%s)", type(exc).__name__)
 
     storage_id = uuid.uuid4().hex
     report_result = core_execution_service.generate_and_register_report(
@@ -978,9 +1180,20 @@ def _tool_generate_report(
             "data": data_desc,
             "eda": eda_summary,
             "operations": operations,
+            "scope_notes": {
+                "operations": operations_scope,
+                "eda": eda_scope,
+                "registry": registry_scope,
+            },
             "training": training_payload,
-            "task_type": state.get("task_type") or getattr(session, "task_type", None) or "unknown",
-            "target_column": state.get("target_column") or getattr(session, "target_column", None) or "",
+            # A run-scoped report never borrows a later run's session
+            # target/task; session values are used only for session reports.
+            "task_type": state.get("task_type")
+            or (getattr(session, "task_type", None) if session_scoped else None)
+            or "unknown",
+            "target_column": state.get("target_column")
+            or (getattr(session, "target_column", None) if session_scoped else None)
+            or "",
             "experiment": experiment_info,
             "model_registry": registry_info,
             "expected_user_id": owner_id,
@@ -998,6 +1211,7 @@ def _tool_generate_report(
     report_status = report_result.get("status")
     session = get_session(db, session_id)
     notebook_path = None
+    notebook_error = None
     if session:
         metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
         dataset_filename = metadata.get("original_filename", session.name)
@@ -1009,20 +1223,41 @@ def _tool_generate_report(
             (run_id or uuid.uuid4().hex).encode("utf-8")
         ).hexdigest()
         notebook_dir = session_dir / "training_runs" / run_key
-        notebook_path = generate_notebook(
-            session_id=session_id,
-            dataset_filename=dataset_filename,
-            target_column=state.get("target_column", ""),
-            task_type=state.get("task_type", "classification"),
-            best_model_name=state.get("best_model", ""),
-            tuning_params=state.get("tuning_params"),
-            feature_selection=state.get("feature_selection", {"enabled": False}),
-            dataset_name=str(session.name or ""),
-            output_dir=notebook_dir,
-        )
-        if not notebook_path.is_file():
+        try:
+            # The notebook reproduces this run from its recorded resolved
+            # configuration. An unknown model or a missing recorded
+            # preprocessing configuration is an explicit error, never a
+            # silently substituted model or hardcoded preprocessing; the
+            # report itself remains valid without a notebook.
+            notebook_path = generate_notebook(
+                session_id=session_id,
+                dataset_filename=dataset_filename,
+                target_column=state.get("target_column", ""),
+                task_type=state.get("task_type", ""),
+                best_model_name=state.get("best_model", ""),
+                tuning_params=state.get("tuning_params"),
+                feature_selection=state.get("feature_selection", {"enabled": False}),
+                feature_selection_config=state.get("feature_selection_config"),
+                feature_selection_execution=state.get("feature_selection_execution"),
+                feature_selection_shadow=state.get("feature_selection_shadow"),
+                preprocessing_config=state.get("preprocessing_config"),
+                training_controls=state.get("training_controls"),
+                evaluation=state.get("evaluation"),
+                dataset_name=str(session.name or ""),
+                output_dir=notebook_dir,
+            )
+        except ValueError as exc:
+            notebook_error = str(exc)
+            logger.warning(
+                "Notebook generation unavailable for this run (session_id=%s): %s",
+                session_id,
+                notebook_error,
+            )
+            notebook_path = None
+        if notebook_path is not None and not notebook_path.is_file():
             logger.warning("Generated notebook file is missing (session_id=%s)", session_id)
             notebook_path = None
+            notebook_error = "The generated notebook file is missing."
 
         if notebook_path is not None:
             create_artifact(
@@ -1042,6 +1277,7 @@ def _tool_generate_report(
         **report_result,
         "report_path": str(pdf_path) if pdf_path else None,
         "notebook_path": str(notebook_path) if notebook_path else None,
+        "notebook_error": notebook_error,
     }
 
 
@@ -1348,7 +1584,9 @@ def _tool_rerun_pipeline(
             else (approved_plan or {}).get("task_type", "auto")
         ),
     }
-    if feature_selection_for_rerun is not None:
+    if args.get("feature_selection_opt_out") is True:
+        training_arguments["feature_selection_opt_out"] = True
+    elif feature_selection_for_rerun is not None:
         training_arguments["feature_selection"] = feature_selection_for_rerun
     if preprocessing_for_rerun:
         training_arguments["preprocessing"] = preprocessing_for_rerun
@@ -1444,7 +1682,12 @@ def _tool_recommend_feature_selection(
     option_payload = {
         key: value
         for key, value in analysis_options.items()
-        if key != "feature_selection"
+        if key
+        not in {
+            "feature_selection",
+            "feature_selection_opt_out",
+            "feature_selection_recommendation_id",
+        }
     }
     if not option_payload.get("target_column") and session.target_column:
         option_payload["target_column"] = session.target_column

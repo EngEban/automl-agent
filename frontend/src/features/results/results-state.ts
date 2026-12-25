@@ -16,8 +16,13 @@ export interface EvaluationData {
 }
 
 export interface FeatureSelectionExecutionSummary {
-  outcome: "selector_applied" | "baseline_policy" | "baseline_after_selection_failures" | "no_selection_required";
+  outcome: "selector_applied" | "selector_applied_after_fallback" | "baseline_policy" | "baseline_approved" | "baseline_after_selection_failures" | "no_selection_required" | "opted_out";
+  source: "simple_agent_auto_policy" | "advanced_recommendation";
+  fallbackUsed: boolean;
   policyRuleId: string | null;
+  policyVersion: string | null;
+  parameters: Record<string, string | number | boolean>;
+  datasetFingerprint: string | null;
   decisionReason: string | null;
   effectiveMethod: string | null;
   selectedFeatureCount: number | null;
@@ -44,18 +49,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Read only a persisted P1 execution record; P0 shadow records are ignored. */
+/** Read a persisted execution record (Simple Auto or Advanced approved
+ * recommendation); P0 shadow records are ignored. */
 export function readFeatureSelectionExecution(
   metrics: Record<string, unknown>,
 ): FeatureSelectionExecutionSummary | null {
   const execution = metrics.feature_selection_execution;
   if (!isRecord(execution) || execution.schema_version !== 1
-    || execution.source !== "simple_agent_auto_policy") return null;
+    || (execution.source !== "simple_agent_auto_policy"
+      && execution.source !== "advanced_recommendation")) return null;
   const outcomes = new Set([
     "selector_applied",
+    "selector_applied_after_fallback",
     "baseline_policy",
+    "baseline_approved",
     "baseline_after_selection_failures",
     "no_selection_required",
+    "opted_out",
   ]);
   if (typeof execution.outcome !== "string" || !outcomes.has(execution.outcome)) return null;
   const policy = isRecord(execution.policy) ? execution.policy : {};
@@ -73,9 +83,26 @@ export function readFeatureSelectionExecution(
       }];
     })
     : [];
+  const rawParameters = isRecord(effective.configuration)
+    ? effective.configuration
+    : isRecord(policy.config) ? policy.config : {};
+  const parameters = Object.fromEntries(
+    Object.entries(rawParameters).filter((entry): entry is [string, string | number | boolean] =>
+      typeof entry[1] === "string"
+      || typeof entry[1] === "boolean"
+      || (typeof entry[1] === "number" && Number.isFinite(entry[1]))),
+  );
+  const fingerprint = isRecord(execution.dataset_fingerprint)
+    ? execution.dataset_fingerprint : {};
   return {
     outcome: execution.outcome as FeatureSelectionExecutionSummary["outcome"],
+    source: execution.source as FeatureSelectionExecutionSummary["source"],
+    fallbackUsed: execution.fallback_used === true
+      || attempts.some((attempt) => attempt.status === "selector_failed"),
     policyRuleId: typeof policy.policy_rule_id === "string" ? policy.policy_rule_id : null,
+    policyVersion: typeof policy.policy_version === "string" ? policy.policy_version : null,
+    parameters,
+    datasetFingerprint: typeof fingerprint.sha256 === "string" ? fingerprint.sha256 : null,
     decisionReason: typeof policy.decision_reason === "string" ? policy.decision_reason : null,
     effectiveMethod: typeof effective.method === "string" ? effective.method : null,
     selectedFeatureCount: typeof effective.selected_feature_count === "number"

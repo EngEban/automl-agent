@@ -152,6 +152,9 @@ export interface AnalysisOptions {
   target_column?: string;
   task_type?: "classification" | "regression";
   feature_selection?: FeatureSelectionConfig;
+  feature_selection_opt_out?: boolean;
+  /** Explicitly approved Advanced recommendation reserved for the run. */
+  feature_selection_recommendation_id?: string;
   preprocessing?: PreprocessingConfig;
   model_selection?: ModelSelection[];
   cv_folds?: number;
@@ -295,6 +298,266 @@ export interface FeatureSelectionConfig {
   direction?: "forward" | "backward";
 }
 
+export type FeatureSelectionRecommendationLifecycle =
+  | "pending"
+  | "approved"
+  | "reserved"
+  | "rejected"
+  | "expired"
+  | "stale"
+  | "consumed";
+
+export interface PlannedFallbackAttempt {
+  method: string;
+  configuration: FeatureSelectionConfig | null;
+  policy_selected: boolean;
+}
+
+export interface FeatureSelectionRecommendationRequest {
+  session_id: string;
+  selection_request:
+    | { mode: "auto" }
+    | { mode: "manual"; config: FeatureSelectionConfig };
+  options: Omit<
+    AnalysisOptions,
+    "feature_selection" | "feature_selection_opt_out" | "feature_selection_recommendation_id"
+  >;
+}
+
+export interface FeatureSelectionRecommendation {
+  contract_version: "melyron.feature_selection.recommendation.v2";
+  recommendation_id: string;
+  context_digest: string;
+  request_mode: "manual" | "auto";
+  proposed_configuration: FeatureSelectionConfig | null;
+  policy_version: string | null;
+  policy_rule_id: string | null;
+  decision_reason: string;
+  decision_inputs: Record<string, unknown>;
+  estimated_transformed_width: number | null;
+  planned_fallback_chain: string[];
+  planned_fallback_attempts: PlannedFallbackAttempt[];
+  dataset_fingerprint: {
+    status: "available" | "unavailable";
+    algorithm: string;
+    sha256: string | null;
+    reason: string | null;
+    row_count: number;
+    column_count: number;
+  };
+  applicability_status: "applicable" | "not_applicable" | "unresolved";
+  applicability_reason: string;
+  proposal_status: "proposal_only";
+  execution_status: "not_executed" | "reserved_for_training" | "authorization_consumed";
+  lifecycle_status: FeatureSelectionRecommendationLifecycle;
+  created_at: string | null;
+  expires_at: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  rejected_at: string | null;
+  rejected_by: string | null;
+  expired_at: string | null;
+  stale_at: string | null;
+  stale_reason: string | null;
+  consumed_at: string | null;
+  reserved_at: string | null;
+  released_at: string | null;
+  release_reason: string | null;
+  reservation_count: number;
+  training_run_id: string | null;
+  last_training_run_id: string | null;
+}
+
+export type FeatureSelectionMethod = FeatureSelectionConfig["method"];
+
+/** P3 benchmark contract (melyron.feature_selection.benchmark.v1). */
+export type FeatureSelectionBenchmarkStatus =
+  | "queued"
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "partial_success"
+  | "failed"
+  | "cancelled"
+  | "stale";
+
+export type FeatureSelectionBenchmarkCandidateStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface FeatureSelectionBenchmarkRequest {
+  session_id: string;
+  /** Selector configurations to compare; the baseline is added server-side. */
+  candidates: FeatureSelectionConfig[];
+  options: Omit<
+    AnalysisOptions,
+    | "feature_selection"
+    | "feature_selection_opt_out"
+    | "feature_selection_recommendation_id"
+    | "tuning_enabled"
+    | "tuning_trials"
+  >;
+}
+
+export interface FeatureSelectionBenchmarkMetricSummary {
+  mean: number;
+  std: number;
+  fold_values: number[];
+}
+
+export interface FeatureSelectionBenchmarkFoldResult {
+  fold_index: number;
+  fold_signature: string;
+  status: "completed" | "failed" | "cancelled";
+  train_row_count: number;
+  validation_row_count: number;
+  metrics: Record<string, number> | null;
+  selected_features: string[];
+  selected_feature_count: number;
+  selected_features_truncated: number;
+  runtime_seconds: number | null;
+  error_code: string | null;
+  error_message: string | null;
+}
+
+export interface FeatureSelectionBenchmarkStability {
+  mean_pairwise_jaccard: number;
+  fold_count: number;
+  selection_frequency: Record<string, number>;
+  selection_frequency_truncated: number;
+}
+
+export interface FeatureSelectionBenchmarkCandidate {
+  candidate_id: string;
+  position: number;
+  method: "baseline" | FeatureSelectionMethod;
+  configuration: FeatureSelectionConfig | null;
+  configuration_fingerprint: string;
+  status: FeatureSelectionBenchmarkCandidateStatus;
+  metrics: Record<string, FeatureSelectionBenchmarkMetricSummary> | null;
+  primary_metric_mean: number | null;
+  primary_metric_std: number | null;
+  rank: number | null;
+  is_best: boolean;
+  selected_feature_count_mean: number | null;
+  selected_feature_count_min: number | null;
+  selected_feature_count_max: number | null;
+  stability: FeatureSelectionBenchmarkStability | null;
+  runtime_seconds: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  fold_results: FeatureSelectionBenchmarkFoldResult[];
+  recommendation_id: string | null;
+  recommendation_status: string | null;
+  recommendation_training_run_id: string | null;
+  adopted_at: string | null;
+}
+
+export interface FeatureSelectionBenchmarkResourceEstimate {
+  method: string;
+  sfs_estimated_total_estimator_fits?: number;
+  sfs_estimated_fits_per_fold?: number;
+  rfe_estimated_cycles_per_fold?: number;
+  rfe_estimated_total_cycles?: number;
+}
+
+export interface FeatureSelectionBenchmarkResourceLimits {
+  max_candidates?: number;
+  max_folds?: number;
+  max_rows?: number;
+  max_feature_columns?: number;
+  max_runtime_seconds?: number;
+  max_memory_mb?: number;
+  sfs_max_total_estimator_fits?: number;
+  rfe_max_total_cycles?: number;
+}
+
+/** Resolved benchmark context stored by the server in `config`. */
+export interface FeatureSelectionBenchmarkConfig {
+  contract_version?: string;
+  engine_version?: string;
+  policy_version?: string;
+  target_column?: string;
+  task_type?: "classification" | "regression";
+  task_type_source?: string;
+  model_name?: string;
+  model_selection_source?: "explicit" | "default_first_candidate" | string;
+  preprocessing?: PreprocessingConfig;
+  cv_folds?: number;
+  cv_scoring?: string;
+  random_state?: number;
+  test_size?: number;
+  holdout_policy?: string;
+  training_row_count?: number;
+  holdout_row_count?: number;
+  feature_column_count?: number;
+  estimated_transformed_width?: number;
+  estimated_memory_mb?: number;
+  candidates?: Array<{
+    method: string;
+    configuration: FeatureSelectionConfig | null;
+  }>;
+  resource_estimates?: FeatureSelectionBenchmarkResourceEstimate[];
+  resource_limits?: FeatureSelectionBenchmarkResourceLimits;
+  warnings?: string[];
+}
+
+export interface FeatureSelectionBenchmark {
+  contract_version: "melyron.feature_selection.benchmark.v1";
+  benchmark_id: string;
+  session_id: string;
+  status: FeatureSelectionBenchmarkStatus;
+  target_column: string;
+  task_type: "classification" | "regression";
+  model_name: string;
+  cv_folds: number;
+  cv_scoring: string;
+  random_state: number;
+  holdout_policy: "reserved_not_used_for_selection";
+  holdout_row_count: number;
+  holdout_rows_used_for_selection: 0;
+  training_row_count: number;
+  feature_column_count: number;
+  estimated_transformed_width: number | null;
+  dataset_fingerprint: FeatureSelectionRecommendation["dataset_fingerprint"];
+  config_fingerprint: string;
+  benchmark_fingerprint: string;
+  config: FeatureSelectionBenchmarkConfig;
+  progress_percent: number;
+  current_step: string | null;
+  total_units: number;
+  completed_units: number;
+  attempt_count: number;
+  heartbeat_at: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  stale_reason: string | null;
+  adoption_eligible: boolean;
+  best_candidate_id: string | null;
+  candidates: FeatureSelectionBenchmarkCandidate[];
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  cancel_requested_at: string | null;
+  cancelled_at: string | null;
+  stale_at: string | null;
+}
+
+export interface FeatureSelectionBenchmarkListResponse {
+  benchmarks: FeatureSelectionBenchmark[];
+}
+
+export interface FeatureSelectionBenchmarkAdoptionResponse {
+  benchmark_id: string;
+  candidate_id: string;
+  benchmark_fingerprint: string;
+  /** Pending P2 recommendation; approval is still required. */
+  recommendation: FeatureSelectionRecommendation;
+}
+
 export interface ChatRequest {
   message: string;
   mode?: "simple" | "advanced";
@@ -358,6 +621,7 @@ export interface TargetlessExecutionOptions {
 export interface TargetlessExecutionConfiguration extends TargetlessExecutionOptions {
   session_id: string;
   feature_columns: string[];
+  excluded_session_target_column?: string | null;
   resource_limits: {
     max_rows: number;
     max_features: number;
@@ -377,6 +641,8 @@ export interface TargetlessCompositionOptions {
   session_id: string;
   feature_columns: string[];
   preprocessing?: TargetlessPreprocessingConfig;
+  feature_selection?: TargetlessFeatureSelectionConfig | null;
+  excluded_session_target_column?: string | null;
   stages: [
     { stage: "dimensionality_reduction"; estimator_id: string; estimator_parameters: Record<string, unknown>; output_component_count: number },
     { stage: "clustering"; estimator_id: string; estimator_parameters: Record<string, unknown>; evaluation: { max_metric_rows: number } },
@@ -401,6 +667,31 @@ export interface CompositionProvenance {
   row_alignment?: { scope: string; row_count: number; mapping_sha256?: string | null } | null;
   component_schema?: { component_count: number; names_preview: string[] } | null;
   resources?: { peak_estimate_bytes?: number | null } | null;
+  feature_selection?: TargetlessFeatureSelectionTracking | null;
+}
+
+export interface TargetlessFeatureSelectionTracking {
+  schema_version: number;
+  task_type: string;
+  status: "not_configured" | "applied" | "fallback_baseline";
+  config: TargetlessFeatureSelectionConfig | null;
+  effective_config: TargetlessFeatureSelectionConfig | null;
+  fallback: { applied: boolean; policy: string; reason: string } | null;
+  excluded_session_target: { column: string; reason: string } | null;
+  input_feature_count: number;
+  transformed_feature_count: number;
+  selected_count: number;
+  dropped_count: number;
+  score_kind: string | null;
+  selected: Array<{ name: string; original_feature: string | null; score: number | null; reason: string }>;
+  selected_truncated_count: number;
+  dropped: Array<{ name: string; original_feature: string | null; score: number | null; reason: string }>;
+  dropped_truncated_count: number;
+  original_feature_mapping: Array<{ transformed_feature: string; original_feature: string | null }>;
+  original_feature_mapping_total_count: number;
+  original_feature_mapping_truncated_count: number;
+  preprocessing_dropped_count: number;
+  warnings: string[];
 }
 
 export interface CompositionHistorySummary {

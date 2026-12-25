@@ -9,7 +9,6 @@ import contextvars
 import hashlib
 import logging
 import math
-import re
 import time
 from contextlib import contextmanager
 from io import BytesIO
@@ -61,7 +60,12 @@ from app.core.feature_selection import (
     sfs_cost_estimate,
     selector_config_dict,
 )
-from app.services.feature_selection_resolution import resolve_feature_selection
+from app.services.feature_selection_resolution import (
+    POLICY_VERSION,
+    SHADOW_POLICY_SOURCE,
+    build_original_feature_map,
+    resolve_feature_selection,
+)
 
 logger = logging.getLogger(__name__)
 plt.rcParams.update(report_chart_style())
@@ -226,13 +230,82 @@ def _pipeline(
     return Pipeline(steps)
 
 
-def _split_data(X, y, task_type):
-    if not 0 < settings.TEST_SIZE < 1:
+def build_training_pipeline(
+    preprocessor: Any,
+    model: Any,
+    *,
+    feature_selection_config: dict[str, Any] | None = None,
+    task_type: str | None = None,
+    cv_folds: int | None = None,
+    cv_scoring: str | None = None,
+    projected_rows: int | None = None,
+) -> Pipeline:
+    """Public pipeline builder shared by training and notebook reproduction.
+
+    The generated notebook calls this exact builder with the run's recorded
+    preprocessing blueprint and selector configuration, so preprocessing and
+    feature selection are refit through the production code path rather than
+    a copied approximation.
+    """
+    return _pipeline(
+        preprocessor,
+        model,
+        projected_rows=projected_rows,
+        feature_selection_config=feature_selection_config,
+        task_type=task_type,
+        cv_folds=cv_folds,
+        cv_scoring=cv_scoring,
+    )
+
+
+def split_training_data(
+    X: Any,
+    y: Any,
+    task_type: str,
+    *,
+    test_size: float | None = None,
+    random_state: int | None = None,
+):
+    """Public holdout split shared by training and notebook reproduction."""
+    return _split_data(
+        X, y, task_type, test_size=test_size, random_state=random_state
+    )
+
+
+def split_training_data_after_inference(
+    X: Any,
+    y: Any,
+    *,
+    target_is_categorical: bool | None = None,
+    target_name: str | None = None,
+):
+    """Public auto-task split (inference probe + holdout) for notebooks.
+
+    Uses the deployment split settings exactly as the original auto-task
+    training did; the recorded evaluation test_size/random_state must match
+    them, which the notebook verifies before fitting.
+    """
+    return _split_data_after_training_inference(
+        X,
+        y,
+        target_is_categorical=target_is_categorical,
+        target_name=target_name,
+    )
+
+
+def _split_data(X, y, task_type, *, test_size=None, random_state=None):
+    # Recorded split settings (report/notebook reproduction) override the
+    # deployment defaults; production training passes neither.
+    effective_test_size = settings.TEST_SIZE if test_size is None else test_size
+    effective_random_state = (
+        settings.RANDOM_STATE if random_state is None else random_state
+    )
+    if not 0 < effective_test_size < 1:
         raise ValueError("TEST_SIZE must be between 0 and 1 (exclusive).")
     if len(X) != len(y):
         raise ValueError("Features and target must contain the same number of rows.")
 
-    test_count = max(2, math.ceil(len(X) * settings.TEST_SIZE))
+    test_count = max(2, math.ceil(len(X) * effective_test_size))
     train_count = len(X) - test_count
     if test_count >= len(X):
         raise ValueError("Too few rows to create an independent holdout set.")
@@ -266,7 +339,7 @@ def _split_data(X, y, task_type):
         raise ValueError(f"Unsupported task type: {task_type}")
 
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_count, random_state=settings.RANDOM_STATE,
+        X, y, test_size=test_count, random_state=effective_random_state,
         stratify=stratify,
     )
     if task_type == "classification" and int(y_train.value_counts().min()) < 2:
@@ -542,6 +615,11 @@ def _validated_cv_scoring(task_type: str, requested_scoring: str | None) -> str:
     return scoring
 
 
+def apply_training_class_weights(candidates, y_train, task_type):
+    """Public class-weight adjustment shared by training and notebooks."""
+    return _apply_training_class_weights(candidates, y_train, task_type)
+
+
 def _apply_training_class_weights(candidates, y_train, task_type):
     """Enable built-in balancing only when the training labels are imbalanced."""
     if task_type != "classification":
@@ -575,21 +653,28 @@ def _apply_training_class_weights(candidates, y_train, task_type):
     return balanced, decision
 
 
-def _source_feature_for_transformed_name(name: str, preprocessor: Any) -> str | None:
-    kept = [str(value) for value in getattr(preprocessor, "kept_columns_", [])]
-    date_match = re.search(r"__automl_date_(\d+)_", name)
-    if date_match:
-        index = int(date_match.group(1))
-        if 0 <= index < len(kept):
-            return kept[index]
-    stripped = name.split("__", 1)[-1]
-    matches = [
-        column for column in kept
-        if stripped == column
-        or stripped.startswith(f"{column}_")
-        or stripped.startswith(f"{column}-")
-    ]
-    return max(matches, key=len) if matches else None
+def _original_feature_mapping(preprocessor: Any) -> dict[str, Any]:
+    """Full original->transformed map from fitted metadata, never name parsing.
+
+    Returns the ``build_original_feature_map`` record verbatim; when the fitted
+    layout is unsupported it carries ``available=False`` with a reason instead
+    of a guessed attribution.
+    """
+    try:
+        return build_original_feature_map(preprocessor)
+    except Exception as exc:  # mapping telemetry must never break training
+        logger.warning(
+            "Original feature mapping unavailable (error_type=%s)",
+            type(exc).__name__,
+        )
+        return {
+            "available": False,
+            "mapping_method": "fitted_transformer_spans_and_metadata",
+            "original_to_transformed": [],
+            "transformed_to_original": [],
+            "dropped_features": [],
+            "uncertainties": [f"mapping_error:{type(exc).__name__}"],
+        }
 
 
 def _l1_convergence_record(
@@ -668,6 +753,17 @@ def _rfe_telemetry_record(
     return record
 
 
+def feature_selection_summary(
+    pipeline: Pipeline, *, fit_rows: int
+) -> dict[str, Any]:
+    """Public fitted-selector summary shared by training and notebooks."""
+    if "feature_selection" not in getattr(pipeline, "named_steps", {}):
+        return {"enabled": False}
+    return _feature_selection_summary(
+        pipeline, fit_rows=fit_rows, include_scores=True
+    )
+
+
 def _feature_selection_summary(
     pipeline: Pipeline,
     *,
@@ -689,6 +785,19 @@ def _feature_selection_summary(
             "The fitted preprocessor feature names do not match the selector input dimensions."
         )
     selector.feature_names_in_ = np.asarray(names, dtype=object)
+    # Source attribution comes from fitted transformer metadata only. Fold
+    # summaries do not carry source features, so the full map is built once
+    # for the final fit; unavailable mapping yields source_feature=None
+    # rather than a name-parsing guess.
+    original_feature_mapping = (
+        _original_feature_mapping(preprocessor) if fold is None else None
+    )
+    source_by_transformed: dict[str, str] = {}
+    if original_feature_mapping is not None and original_feature_mapping.get("available"):
+        source_by_transformed = {
+            str(item["transformed_feature"]): str(item["original_feature"])
+            for item in original_feature_mapping.get("transformed_to_original", [])
+        }
     order = sorted(
         range(len(names)),
         key=lambda index: (-float(selector.scores_[index]), index),
@@ -698,7 +807,7 @@ def _feature_selection_summary(
     excluded = []
     for index in order:
         name = names[index]
-        source = _source_feature_for_transformed_name(name, preprocessor)
+        source = source_by_transformed.get(name)
         score = float(selector.scores_[index])
         if selector.support_[index]:
             record = {"name": name, "source_feature": source}
@@ -783,6 +892,7 @@ def _feature_selection_summary(
         "selected_feature_names": [item["name"] for item in selected_details],
         "selected_feature_names_truncated": max(0, len(selected) - len(selected_details)),
         "selected_features": selected_details,
+        "original_feature_mapping": original_feature_mapping,
         "excluded_features": [*excluded_details, *preprocessor_removed[:MAX_FEATURE_SELECTION_METADATA_FEATURES]],
         "excluded_features_truncated": max(
             0,
@@ -839,6 +949,27 @@ def _sfs_feature_selection_summary(
     transformed_names = [str(value) for value in selector.sfs_transformed_feature_names_]
     selected_details = selected[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
     excluded_details = excluded[:MAX_FEATURE_SELECTION_METADATA_FEATURES]
+    # SFS selects among original source columns directly, so the exact map at
+    # source level is the identity over its fitted input columns.
+    sfs_input_features = [str(value) for value in selector.feature_names_in_]
+    original_feature_mapping = {
+        "available": True,
+        "mapping_method": "sfs_original_source_identity",
+        "original_to_transformed": [
+            {
+                "original_feature": name,
+                "transformed_features": [name],
+                "status": "transformed",
+            }
+            for name in sfs_input_features
+        ],
+        "transformed_to_original": [
+            {"transformed_feature": name, "original_feature": name}
+            for name in sfs_input_features
+        ],
+        "dropped_features": [],
+        "uncertainties": [],
+    }
     return {
         "enabled": True,
         "method": "sfs",
@@ -872,6 +1003,7 @@ def _sfs_feature_selection_summary(
             0, len(selected) - len(selected_details)
         ),
         "selected_features": selected_details,
+        "original_feature_mapping": original_feature_mapping,
         "selected_transformed_feature_names": transformed_names[
             :MAX_FEATURE_SELECTION_METADATA_FEATURES
         ],
@@ -1170,6 +1302,9 @@ def train_and_evaluate(
     }
     if task_type is None:
         task_type = "auto"
+    split_method = (
+        "training_inference_probe_holdout" if task_type == "auto" else "holdout"
+    )
     if task_type == "auto":
         X_train, X_test, y_train, y_test, task_type = (
             _split_data_after_training_inference(
@@ -1194,13 +1329,28 @@ def train_and_evaluate(
 
     # P0 policy resolution is read-only and receives only the outer training
     # partition. Its output is a separate shadow record and never enters the
-    # training Pipeline or feature-selection configuration.
+    # training Pipeline or feature-selection configuration. The caller may
+    # attach a precomputed dataset fingerprint record under
+    # ``dataset_fingerprint``; it is carried into the shadow record verbatim
+    # and is not a resolver input.
     feature_selection_shadow = None
     if feature_selection_shadow_request is not None:
         shadow_started = time.perf_counter()
+        shadow_request = dict(feature_selection_shadow_request)
+        supplied_fingerprint = shadow_request.pop("dataset_fingerprint", None)
+        dataset_fingerprint = (
+            dict(supplied_fingerprint)
+            if isinstance(supplied_fingerprint, dict)
+            else {
+                "status": "unavailable",
+                "algorithm": "sha256:melyron-dataframe-v1",
+                "sha256": None,
+                "reason": "not_supplied_by_caller",
+            }
+        )
         try:
             resolved_shadow = resolve_feature_selection(
-                feature_selection_shadow_request,
+                shadow_request,
                 X_train_raw=X_train,
                 y_train=y_train,
                 task_type=task_type,
@@ -1210,6 +1360,7 @@ def train_and_evaluate(
             feature_selection_shadow = {
                 **resolved_shadow.to_dict(),
                 "status": "resolved",
+                "dataset_fingerprint": dataset_fingerprint,
                 "resolver_execution_seconds": round(
                     time.perf_counter() - shadow_started, 6
                 ),
@@ -1222,17 +1373,16 @@ def train_and_evaluate(
             )
             feature_selection_shadow = {
                 "config": None,
-                "source": "simple_agent_shadow_policy",
+                "source": SHADOW_POLICY_SOURCE,
                 "policy_rule_id": None,
                 "policy_inputs": {},
-                "policy_version": "1",
+                "policy_version": POLICY_VERSION,
                 "applied": False,
                 "fallback_plan": [],
-                "fallback_attempts": [],
-                "benchmark_reference": None,
                 "decision_reason": "Policy resolution failed without affecting training.",
                 "status": "unavailable",
                 "unavailable_reason": f"resolver_error:{type(exc).__name__}",
+                "dataset_fingerprint": dataset_fingerprint,
                 "resolver_execution_seconds": round(
                     time.perf_counter() - shadow_started, 6
                 ),
@@ -1653,6 +1803,7 @@ def train_and_evaluate(
         "method": (
             "stratified_holdout" if task_type == "classification" else "random_holdout"
         ),
+        "split_method": split_method,
         "test_size": float(settings.TEST_SIZE),
         "test_rows": int(len(X_test)),
         "test_fraction": float(len(X_test) / len(X)),
@@ -1701,6 +1852,22 @@ def train_and_evaluate(
         "memory_summary": memory_summary,
     }
     if feature_selection_shadow is not None:
+        # Attach the full original-feature map from the fitted production
+        # preprocessor's metadata. This is post-hoc telemetry only: it cannot
+        # influence the shadow decision, the pipeline, or any metric.
+        fitted_preprocessor = getattr(production_pipeline, "named_steps", {}).get("prep")
+        feature_selection_shadow["original_feature_mapping"] = (
+            _original_feature_mapping(fitted_preprocessor)
+            if fitted_preprocessor is not None
+            else {
+                "available": False,
+                "mapping_method": "fitted_transformer_spans_and_metadata",
+                "original_to_transformed": [],
+                "transformed_to_original": [],
+                "dropped_features": [],
+                "uncertainties": ["fitted_preprocessor_unavailable"],
+            }
+        )
         result["feature_selection_shadow"] = feature_selection_shadow
     return result
 

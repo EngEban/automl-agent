@@ -1,7 +1,7 @@
 """Feature-only preparation for future targetless model execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -12,7 +12,11 @@ from sklearn.pipeline import Pipeline
 from app.config.settings import settings
 from app.core import model_catalog
 from app.core.data_profiler import is_date_like_series
-from app.core.feature_selection import TargetlessFeatureSelector
+from app.core.feature_selection import (
+    MAX_SCORED_FEATURES,
+    FeatureSelectionError,
+    TargetlessFeatureSelector,
+)
 from app.core.preprocessing import (
     IntelligentPreprocessor,
     MAX_CARDINALITY,
@@ -48,6 +52,9 @@ class TargetlessFeaturePreparationResult:
     dropped_features: tuple[dict[str, Any], ...]
     warnings: tuple[str, ...]
     resource_usage: dict[str, int | float]
+    # Unified bounded feature-selection tracking (P6). Always populated by
+    # prepare_targetless_features, including the not-configured state.
+    feature_selection_tracking: dict[str, Any] = field(default_factory=dict)
 
 
 class FeaturePreparationError(ValueError):
@@ -239,11 +246,191 @@ def _feature_drops(preprocessor: IntelligentPreprocessor) -> list[dict[str, Any]
     return dropped
 
 
+TRACKING_PREVIEW_LIMIT = 100
+
+
+def _original_feature_for(
+    transformed_name: str,
+    columns: list[str],
+    preprocessor: IntelligentPreprocessor,
+) -> str | None:
+    """Map a prepared feature name back to its original dataset column."""
+    name = str(transformed_name)
+    for prefix in ("num__", "cat__"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    # Date expansion names encode the kept-column position.
+    marker = "__automl_date_"
+    if marker in name:
+        tail = name.split(marker, 1)[1]
+        index_text = tail.split("_", 1)[0]
+        kept = list(getattr(preprocessor, "kept_columns_", []) or [])
+        if index_text.isdigit() and int(index_text) < len(kept):
+            return str(kept[int(index_text)])
+        return None
+    if name in columns:
+        return name
+    # One-hot dimensions and missing indicators append "_<suffix>" to the
+    # source column; the longest matching source column wins.
+    matches = [column for column in columns if name.startswith(f"{column}_")]
+    if matches:
+        return max(matches, key=len)
+    return None
+
+
+def _feature_selection_warnings(
+    canonical: TargetlessExecutionConfiguration,
+    preprocessor: IntelligentPreprocessor,
+) -> list[str]:
+    """Scaling/one-hot semantics the user must know about (P6)."""
+    config = canonical.feature_selection
+    if config is None:
+        return []
+    warnings: list[str] = []
+    scaled = bool(getattr(preprocessor, "effective_scale_numeric_", False))
+    nonnegative = bool(getattr(preprocessor, "effective_nonnegative_numeric_", False))
+    if config.method == "variance_filter":
+        if scaled or nonnegative:
+            warnings.append(
+                "Feature selection: the variance threshold applies to "
+                "variances after numeric scaling, not to raw dataset units."
+            )
+        else:
+            warnings.append(
+                "Feature selection: numeric features are not scaled, so the "
+                "variance threshold is in raw dataset units and is "
+                "scale-sensitive across columns."
+            )
+    else:
+        warnings.append(
+            "Feature selection: the correlation threshold is scale-invariant, "
+            "but correlated features are ranked by prepared variance, which "
+            "depends on the task's scaling."
+        )
+    if getattr(preprocessor, "categorical_features_", None):
+        warnings.append(
+            "Feature selection operates on one-hot dimensions: individual "
+            "categories (including rare ones) can be dropped independently "
+            "of their source column."
+        )
+    return warnings
+
+
+def _bounded_preview(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    preview = items[:TRACKING_PREVIEW_LIMIT]
+    return preview, len(items) - len(preview)
+
+
+def _feature_selection_tracking(
+    *,
+    canonical: TargetlessExecutionConfiguration,
+    columns: list[str],
+    preprocessor: IntelligentPreprocessor,
+    transformed_names: list[str],
+    selector: TargetlessFeatureSelector | None,
+    fallback_reason: str | None,
+    preprocessing_dropped: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the unified bounded FS tracking record for every targetless task."""
+    config = canonical.feature_selection
+    excluded_target = canonical.excluded_session_target_column
+    tracking: dict[str, Any] = {
+        "schema_version": 1,
+        "task_type": canonical.task_type,
+        "status": "not_configured",
+        "config": config.model_dump(mode="json") if config is not None else None,
+        "effective_config": None,
+        "fallback": None,
+        "excluded_session_target": (
+            {
+                "column": excluded_target,
+                "reason": (
+                    "Stored session target column automatically excluded "
+                    "from targetless fitting to prevent label leakage."
+                ),
+            }
+            if excluded_target is not None
+            else None
+        ),
+        "input_feature_count": len(columns),
+        "transformed_feature_count": len(transformed_names),
+        "selected_count": len(transformed_names),
+        "dropped_count": 0,
+        "score_kind": None,
+        "selected": [],
+        "selected_truncated_count": 0,
+        "dropped": [],
+        "dropped_truncated_count": 0,
+        "original_feature_mapping": [],
+        "original_feature_mapping_total_count": len(transformed_names),
+        "original_feature_mapping_truncated_count": 0,
+        "preprocessing_dropped_count": len(preprocessing_dropped),
+        "warnings": _feature_selection_warnings(canonical, preprocessor),
+    }
+    mapping = [
+        {
+            "transformed_feature": name,
+            "original_feature": _original_feature_for(name, columns, preprocessor),
+        }
+        for name in transformed_names
+    ]
+    preview, truncated = _bounded_preview(mapping)
+    tracking["original_feature_mapping"] = preview
+    tracking["original_feature_mapping_truncated_count"] = truncated
+    if config is None:
+        return tracking
+    if fallback_reason is not None:
+        tracking["status"] = "fallback_baseline"
+        tracking["fallback"] = {
+            "applied": True,
+            "policy": "baseline_without_feature_selection",
+            "reason": fallback_reason,
+        }
+        return tracking
+    assert selector is not None
+    tracking["status"] = "applied"
+    tracking["effective_config"] = config.model_dump(mode="json")
+    tracking["score_kind"] = getattr(selector, "score_kind_", "variance")
+    scores = getattr(selector, "scores_", None)
+    selected: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for index, name in enumerate(transformed_names):
+        entry = {
+            "name": name,
+            "original_feature": _original_feature_for(name, columns, preprocessor),
+            "score": (
+                float(scores[index])
+                if scores is not None and index < len(scores)
+                else None
+            ),
+        }
+        if bool(selector.support_[index]):
+            selected.append({**entry, "reason": "Retained by targetless feature selection."})
+        else:
+            dropped.append(
+                {
+                    **entry,
+                    "reason": str(
+                        selector.excluded_reasons_.get(
+                            index, "Excluded by targetless feature selection."
+                        )
+                    ),
+                }
+            )
+    tracking["selected_count"] = len(selected)
+    tracking["dropped_count"] = len(dropped)
+    tracking["selected"], tracking["selected_truncated_count"] = _bounded_preview(selected)
+    tracking["dropped"], tracking["dropped_truncated_count"] = _bounded_preview(dropped)
+    return tracking
+
+
 def prepare_targetless_features(
     frame: pd.DataFrame,
     configuration: TargetlessExecutionConfiguration,
     *,
     defer_dense_conversion: bool = False,
+    stored_target_column: str | None = None,
 ) -> TargetlessFeaturePreparationResult:
     """Fit a feature-only transformer while retaining exact row alignment.
 
@@ -260,7 +447,10 @@ def prepare_targetless_features(
 
     try:
         canonical = validate_targetless_execution_configuration(
-            configuration.session_id, configuration, frame
+            configuration.session_id,
+            configuration,
+            frame,
+            stored_target_column=stored_target_column,
         )
         estimator = model_catalog.get_estimator_spec(
             canonical.estimator_id, task_type=canonical.task_type
@@ -345,6 +535,10 @@ def prepare_targetless_features(
         not sparse_supported_for_configuration
         and estimator.max_dense_features is not None
         and estimated_width > estimator.max_dense_features
+        # A configured selector may legitimately reduce the width below the
+        # cap; the exact post-selection checks below still enforce it, and
+        # an unsafe baseline fallback is rejected explicitly (P6).
+        and canonical.feature_selection is None
     ):
         raise FeaturePreparationError(
             f"Estimator '{estimator.id}' supports at most "
@@ -373,20 +567,71 @@ def prepare_targetless_features(
             "Resolved targetless feature ordering changed during selection."
         )
     preprocessor = _preprocessor_for(columns, normalized, estimator)
-    steps: list[tuple[str, Any]] = [("preprocessor", preprocessor)]
+    # Fit preprocessing first so the selector can be pre-validated against
+    # the exact transformed width before any estimator fitting (P6).
+    baseline_matrix = preprocessor.fit_transform(X)
+    if len(getattr(baseline_matrix, "shape", ())) != 2:
+        raise FeaturePreparationError("Preprocessing did not produce a two-dimensional matrix.")
+    transformed_width = int(baseline_matrix.shape[1])
+    selector: TargetlessFeatureSelector | None = None
+    fallback_reason: str | None = None
+    matrix = baseline_matrix
     if canonical.feature_selection is not None:
         selector_config = canonical.feature_selection
-        steps.append((
-            "feature_selection",
-            TargetlessFeatureSelector(
+        if selector_config.min_features > transformed_width:
+            # Even the baseline cannot satisfy the requested floor; reject
+            # explicitly before execution instead of silently weakening it.
+            raise FeaturePreparationError(
+                "Targetless feature selection requires min_features="
+                f"{selector_config.min_features}, but preprocessing produced "
+                f"only {transformed_width} feature(s). Lower min_features or "
+                "select more input columns."
+            )
+        if (
+            selector_config.method == "correlation_filter"
+            and transformed_width > MAX_SCORED_FEATURES
+        ):
+            fallback_reason = (
+                "correlation_filter is limited to "
+                f"{MAX_SCORED_FEATURES} transformed features; preprocessing "
+                f"produced {transformed_width}."
+            )
+        else:
+            candidate = TargetlessFeatureSelector(
                 method=selector_config.method,
                 threshold=float(selector_config.threshold),
                 top_k=selector_config.top_k,
                 min_features=selector_config.min_features,
-            ),
-        ))
+            )
+            try:
+                matrix = candidate.fit_transform(baseline_matrix)
+                selector = candidate
+            except FeatureSelectionError as exc:
+                # Selector retained too few features (or none). Fall back to
+                # the recorded baseline below instead of failing the run.
+                fallback_reason = str(exc)
+                matrix = baseline_matrix
+        if fallback_reason is not None:
+            # The baseline is only a safe fallback when the estimator can
+            # actually consume the full prepared width.
+            if (
+                not sparse_supported_for_configuration
+                and estimator.max_dense_features is not None
+                and transformed_width > estimator.max_dense_features
+            ):
+                raise FeaturePreparationError(
+                    "Targetless feature selection could not be applied "
+                    f"({fallback_reason}) and the baseline fallback is "
+                    f"unsafe: estimator '{estimator.id}' supports at most "
+                    f"{estimator.max_dense_features} dense features, but "
+                    f"preprocessing produced {transformed_width}. Adjust "
+                    "the feature-selection settings or select fewer columns."
+                )
+            selector = None
+    steps: list[tuple[str, Any]] = [("preprocessor", preprocessor)]
+    if selector is not None:
+        steps.append(("feature_selection", selector))
     pipeline = Pipeline(steps)
-    matrix = pipeline.fit_transform(X)
     if len(getattr(matrix, "shape", ())) != 2:
         raise FeaturePreparationError("Preprocessing did not produce a two-dimensional matrix.")
     if int(matrix.shape[0]) != len(frame):
@@ -400,13 +645,13 @@ def prepare_targetless_features(
         )
 
     transformed_names = np.asarray(preprocessor.get_feature_names_out(), dtype=object)
-    selector = pipeline.named_steps.get("feature_selection")
     if selector is not None:
         output_names = selector.get_feature_names_out(transformed_names)
     else:
         output_names = transformed_names
 
-    dropped = _feature_drops(preprocessor)
+    preprocessing_dropped = _feature_drops(preprocessor)
+    dropped = list(preprocessing_dropped)
     if selector is not None:
         for index, reason in selector.excluded_reasons_.items():
             if index < len(transformed_names):
@@ -415,7 +660,30 @@ def prepare_targetless_features(
                     "reason": str(reason),
                 })
 
+    tracking = _feature_selection_tracking(
+        canonical=canonical,
+        columns=columns,
+        preprocessor=preprocessor,
+        transformed_names=[str(name) for name in transformed_names],
+        selector=selector,
+        fallback_reason=fallback_reason,
+        preprocessing_dropped=preprocessing_dropped,
+    )
+
     warnings = list(row_warnings)
+    if canonical.excluded_session_target_column is not None:
+        warnings.append(
+            "Stored session target column "
+            f"'{canonical.excluded_session_target_column}' was automatically "
+            "excluded from targetless fitting to prevent label leakage."
+        )
+    if fallback_reason is not None:
+        warnings.append(
+            "Feature selection fallback: the requested selector could not "
+            f"be applied ({fallback_reason}) The run continued with the "
+            "baseline prepared features and no feature selection."
+        )
+    warnings.extend(tracking["warnings"])
     if row_scope == "loaded_sample":
         loading_metadata = frame.attrs.get("loading_metadata", {})
         original_count = int(loading_metadata.get("original_row_count", len(frame)))
@@ -514,6 +782,7 @@ def prepare_targetless_features(
         source_row_mapping=row_mapping,
         dropped_features=tuple(dropped),
         warnings=tuple(warnings),
+        feature_selection_tracking=tracking,
         resource_usage={
             "input_memory_bytes": input_bytes,
             "estimated_dense_output_bytes": int(dense_estimate_bytes),

@@ -33,6 +33,7 @@ def generate_report_safely(
     run_id: str | None = None,
     experiment: dict[str, Any] | None = None,
     model_registry: dict[str, Any] | None = None,
+    scope_notes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate and validate one uniquely stored standard PDF.
 
@@ -72,6 +73,7 @@ def generate_report_safely(
                 training=training,
                 task_type=task_type,
                 target_column=target_column,
+                scope_notes=scope_notes,
             )
         ).resolve()
         report_root = Path(settings.REPORT_DIR).resolve()

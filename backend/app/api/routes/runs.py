@@ -514,13 +514,26 @@ def start_targetless_run(
 
     try:
         if isinstance(payload.execution_configuration, TargetlessCompositionConfiguration):
-            from app.services.targetless_composition_execution import resolve_composition
+            from app.services.targetless_composition_execution import (
+                exclude_stored_target_from_composition,
+                resolve_composition,
+            )
 
-            resolve_composition(payload.execution_configuration, str(session.id), frame)
-            configuration = payload.execution_configuration
+            configuration = exclude_stored_target_from_composition(
+                payload.execution_configuration, session.target_column
+            )
+            resolve_composition(
+                configuration,
+                str(session.id),
+                frame,
+                stored_target_column=session.target_column,
+            )
         else:
             configuration = validate_targetless_execution_configuration(
-                str(session.id), payload.execution_configuration, frame
+                str(session.id),
+                payload.execution_configuration,
+                frame,
+                stored_target_column=session.target_column,
             )
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None

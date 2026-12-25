@@ -1,8 +1,19 @@
-"""Pure Advanced Feature Selection proposal generation."""
+"""Advanced Feature Selection proposals and approval lifecycle.
+
+Lifecycle: ``pending`` -> ``approved``/``rejected``/``expired``/``stale``;
+``approved`` -> ``reserved`` (held for one running Advanced run) ->
+``consumed`` only after that training succeeds, or back to ``approved``
+(released) when training fails or is cancelled before completion, so the
+approval is never burned by a failed run. A released approval must pass the
+same freshness re-check at its next reservation. Concurrent double use is
+prevented by conditional updates, row locks where available, and the unique
+``training_run_id`` index.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -20,6 +31,7 @@ from app.schemas.feature_selection_recommendation import (
     DatasetFingerprintRead,
     FeatureSelectionRecommendationRequest,
     FeatureSelectionRecommendationResponse,
+    PlannedFallbackAttempt,
 )
 from app.services import feature_selection_resolution
 from app.services.core_execution_service import _policy_training_partition
@@ -44,6 +56,110 @@ class RecommendationLifecycleError(ValueError):
 
 RECOMMENDATION_TTL = timedelta(hours=2)
 RECOMMENDATION_SCHEMA_VERSION = "melyron.feature_selection.recommendation.v2"
+
+# Run states after which a still-reserved recommendation can be recovered
+# lazily (the training process died before finalize/release could run).
+_RELEASE_RUN_STATUSES = {"failed", "cancelled"}
+_CONSUME_RUN_STATUSES = {"completed", "partial_success"}
+
+
+@dataclass(frozen=True)
+class ReservedRecommendation:
+    """The approved plan a run may execute, exactly as approved."""
+
+    recommendation_id: str
+    request_mode: str
+    configuration: FeatureSelectionConfig | None
+    attempts: list[dict]
+    planned_fallback_chain: list[str]
+    policy_version: str | None
+    policy_rule_id: str | None
+    decision_reason: str
+    dataset_fingerprint: dict
+    reservation_count: int
+    # Server-supplied audit provenance (for example a P3 benchmark adoption).
+    # Carried into the run record and execution record so reports, the
+    # notebook, and the Registry can cite the benchmark that produced the
+    # approved configuration; it never changes what executes.
+    provenance: dict | None = None
+
+    def execution_plan(self) -> dict:
+        """JSON-able plan handed to Core training (never client-supplied)."""
+        return {
+            "recommendation_id": self.recommendation_id,
+            "request_mode": self.request_mode,
+            "configuration": (
+                self.configuration.model_dump(mode="json", exclude_none=True)
+                if self.configuration is not None
+                else None
+            ),
+            "attempts": self.attempts,
+            "planned_fallback_chain": list(self.planned_fallback_chain),
+            "policy_version": self.policy_version,
+            "policy_rule_id": self.policy_rule_id,
+            "decision_reason": self.decision_reason,
+            "dataset_fingerprint": dict(self.dataset_fingerprint),
+            "reservation_count": self.reservation_count,
+            "provenance": dict(self.provenance) if self.provenance else None,
+        }
+
+
+def materialize_planned_attempts(
+    proposed_configuration: FeatureSelectionConfig | None,
+    planned_fallback_chain: list[str] | None,
+    decision_inputs: dict | None,
+) -> list[dict]:
+    """Materialize the exact attempts an approval authorizes.
+
+    The approved configuration is first. Planned fallback methods follow in
+    chain order with deterministically derived configurations (the same
+    derivation Simple Auto uses); Mutual Information is omitted when the
+    resolver already established its dense conversion would exceed budget.
+    A baseline (no selector) attempt is last whenever a fallback chain was
+    planned. A manual proposal has no planned chain, so it authorizes only
+    itself: its failure fails training and releases the approval instead of
+    silently substituting another selector.
+    """
+    chain = list(planned_fallback_chain or [])
+    if proposed_configuration is None:
+        return [{"method": "baseline", "configuration": None, "policy_selected": True}]
+    attempts: list[dict] = [
+        {
+            "method": proposed_configuration.method,
+            "configuration": proposed_configuration.model_dump(
+                mode="json", exclude_none=True
+            ),
+            "policy_selected": True,
+        }
+    ]
+    if not chain:
+        return attempts
+    dense_safe = bool(
+        (decision_inputs or {}).get("mutual_information_dense_safe", False)
+    )
+    seen = {proposed_configuration.method}
+    for method in chain:
+        if method in seen or method == "baseline":
+            continue
+        seen.add(method)
+        if method == "mutual_information" and not dense_safe:
+            continue
+        configuration = feature_selection_resolution.fallback_configuration_for(
+            method, proposed_configuration
+        )
+        attempts.append(
+            {
+                "method": method,
+                "configuration": configuration.model_dump(
+                    mode="json", exclude_none=True
+                ),
+                "policy_selected": False,
+            }
+        )
+    attempts.append(
+        {"method": "baseline", "configuration": None, "policy_selected": False}
+    )
+    return attempts
 
 
 def generate_feature_selection_recommendation(
@@ -206,6 +322,12 @@ def generate_feature_selection_recommendation(
         decision_inputs=decision_inputs,
         estimated_transformed_width=estimated_width,
         planned_fallback_chain=fallback_chain,
+        planned_fallback_attempts=[
+            PlannedFallbackAttempt.model_validate(attempt)
+            for attempt in materialize_planned_attempts(
+                proposed_configuration, fallback_chain, decision_inputs
+            )
+        ],
         dataset_fingerprint=fingerprint_read,
         applicability_status=applicability_status,
         applicability_reason=applicability_reason,
@@ -238,27 +360,40 @@ def _record_response(
         row_count=record.dataset_row_count,
         column_count=record.dataset_column_count,
     )
+    proposed_configuration = (
+        FeatureSelectionConfig.model_validate(record.proposed_configuration_json)
+        if record.proposed_configuration_json is not None
+        else None
+    )
     return FeatureSelectionRecommendationResponse(
         recommendation_id=str(record.id),
         context_digest=record.context_digest,
         request_mode=record.request_mode,
-        proposed_configuration=(
-            FeatureSelectionConfig.model_validate(record.proposed_configuration_json)
-            if record.proposed_configuration_json is not None
-            else None
-        ),
+        proposed_configuration=proposed_configuration,
         policy_version=record.policy_version,
         policy_rule_id=record.policy_rule_id,
         decision_reason=record.decision_reason,
         decision_inputs=record.decision_inputs_json,
         estimated_transformed_width=record.estimated_transformed_width,
         planned_fallback_chain=record.planned_fallback_chain_json,
+        planned_fallback_attempts=[
+            PlannedFallbackAttempt.model_validate(attempt)
+            for attempt in materialize_planned_attempts(
+                proposed_configuration,
+                record.planned_fallback_chain_json,
+                record.decision_inputs_json,
+            )
+        ],
         dataset_fingerprint=fingerprint,
         applicability_status=record.applicability_status,
         applicability_reason=record.applicability_reason,
         lifecycle_status=record.status,
         execution_status=(
-            "authorization_consumed" if record.status == "consumed" else "not_executed"
+            "authorization_consumed"
+            if record.status == "consumed"
+            else "reserved_for_training"
+            if record.status == "reserved"
+            else "not_executed"
         ),
         created_at=record.created_at,
         expires_at=record.expires_at,
@@ -270,7 +405,12 @@ def _record_response(
         stale_at=record.stale_at,
         stale_reason=record.stale_reason,
         consumed_at=record.consumed_at,
+        reserved_at=record.reserved_at,
+        released_at=record.released_at,
+        release_reason=record.release_reason,
+        reservation_count=record.reservation_count or 0,
         training_run_id=record.training_run_id,
+        last_training_run_id=record.last_training_run_id,
     )
 
 
@@ -282,8 +422,16 @@ def create_persisted_recommendation(
     frame: pd.DataFrame,
     stored_target: str | None = None,
     idempotency_key: str | None = None,
+    provenance: dict | None = None,
 ) -> FeatureSelectionRecommendationResponse:
-    """Persist an independent proposal; only an explicit key deduplicates retries."""
+    """Persist an independent proposal; only an explicit key deduplicates retries.
+
+    ``provenance`` is server-supplied audit context (for example the P3
+    benchmark a candidate was adopted from). It is merged into the stored
+    decision inputs and appended to the decision reason; it never changes
+    the proposed configuration or the freshness identity, so approval and
+    reservation re-checks behave exactly as for a direct proposal.
+    """
     normalized_key = idempotency_key.strip() if idempotency_key is not None else None
     if normalized_key is not None and not normalized_key:
         raise RecommendationLifecycleError(
@@ -315,6 +463,25 @@ def create_persisted_recommendation(
     proposal = generate_feature_selection_recommendation(
         request, frame, stored_target=stored_target
     )
+    if provenance:
+        decision_inputs = dict(proposal.decision_inputs)
+        decision_inputs["provenance"] = dict(provenance)
+        source = str(provenance.get("source") or "server")
+        proposal = proposal.model_copy(
+            update={
+                "decision_inputs": decision_inputs,
+                "decision_reason": (
+                    f"{proposal.decision_reason} "
+                    f"Adopted from {source}; approval is still required "
+                    "before any training uses this configuration."
+                ),
+            }
+        )
+    if proposal.applicability_status != "applicable":
+        # A proposal that cannot apply to the resolved task is not stored
+        # as pending only to go stale at approval; the caller gets the
+        # reason immediately and no lifecycle record is created.
+        raise RecommendationGenerationError(proposal.applicability_reason)
 
     record = FeatureSelectionRecommendation(
         id=str(uuid4()),
@@ -430,6 +597,58 @@ def _expire_if_needed(
     return record
 
 
+def _recover_reserved_if_run_terminal(
+    db: DBSession, record: FeatureSelectionRecommendation
+) -> FeatureSelectionRecommendation:
+    """Recover a reservation whose run ended without finalize/release.
+
+    Covers a crash between training completion/failure and the lifecycle
+    transition: a failed/cancelled run releases the approval, a completed
+    run consumes it. Conditional updates keep this race-safe against a
+    concurrent finalize/release.
+    """
+    if record.status != "reserved" or record.training_run_id is None:
+        return record
+    run = db.get(AnalysisRun, record.training_run_id)
+    if run is None or run.status not in (_RELEASE_RUN_STATUSES | _CONSUME_RUN_STATUSES):
+        return record
+    now = datetime.now(timezone.utc)
+    if run.status in _CONSUME_RUN_STATUSES:
+        values = {"status": "consumed", "consumed_at": now}
+    else:
+        expires_at = record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now:
+            values = {
+                "status": "expired",
+                "expired_at": now,
+                "training_run_id": None,
+                "released_at": now,
+                "release_reason": "run_terminal_expired",
+            }
+        else:
+            values = {
+                "status": "approved",
+                "training_run_id": None,
+                "released_at": now,
+                "release_reason": "run_terminal_recovered",
+            }
+    db.execute(
+        update(FeatureSelectionRecommendation)
+        .where(
+            FeatureSelectionRecommendation.id == record.id,
+            FeatureSelectionRecommendation.status == "reserved",
+            FeatureSelectionRecommendation.training_run_id == record.training_run_id,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    db.refresh(record)
+    return record
+
+
 def get_recommendation(
     db: DBSession, *, recommendation_id: str, owner_id: str
 ) -> FeatureSelectionRecommendationResponse | None:
@@ -439,6 +658,7 @@ def get_recommendation(
     session = db.get(Session, record.session_id)
     if session is None or str(session.user_id) != str(owner_id):
         return None
+    record = _recover_reserved_if_run_terminal(db, record)
     return _record_response(
         _expire_if_needed(db, record, now=datetime.now(timezone.utc))
     )
@@ -508,6 +728,14 @@ def _mark_stale(
     db.refresh(record)
 
 
+def _fail(
+    db: DBSession, code: str, detail: str, *, status_code: int = 409
+) -> None:
+    """Roll back explicitly so row locks never linger after a refusal."""
+    db.rollback()
+    raise RecommendationLifecycleError(code, detail, status_code=status_code)
+
+
 def approve_recommendation(
     db: DBSession,
     *,
@@ -517,19 +745,13 @@ def approve_recommendation(
 ) -> FeatureSelectionRecommendationResponse:
     record = _owned_record(db, recommendation_id, owner_id, for_update=True)
     if record is None:
-        raise RecommendationLifecycleError(
-            "recommendation_not_found", "Recommendation not found.", status_code=404
-        )
+        _fail(db, "recommendation_not_found", "Recommendation not found.", status_code=404)
     record = _expire_if_needed(db, record, now=datetime.now(timezone.utc))
     if record.status != "pending":
-        raise RecommendationLifecycleError(
-            "invalid_transition", "Only a pending recommendation can be approved."
-        )
+        _fail(db, "invalid_transition", "Only a pending recommendation can be approved.")
     session = _owned_session_for_update(db, record.session_id, owner_id)
     if session is None:
-        raise RecommendationLifecycleError(
-            "recommendation_not_found", "Recommendation not found.", status_code=404
-        )
+        _fail(db, "recommendation_not_found", "Recommendation not found.", status_code=404)
     try:
         frame = dataset_loader(db, session.id)
     except Exception:
@@ -569,19 +791,13 @@ def reject_recommendation(
 ) -> FeatureSelectionRecommendationResponse:
     record = _owned_record(db, recommendation_id, owner_id, for_update=True)
     if record is None:
-        raise RecommendationLifecycleError(
-            "recommendation_not_found", "Recommendation not found.", status_code=404
-        )
+        _fail(db, "recommendation_not_found", "Recommendation not found.", status_code=404)
     session = _owned_session_for_update(db, record.session_id, owner_id)
     if session is None:
-        raise RecommendationLifecycleError(
-            "recommendation_not_found", "Recommendation not found.", status_code=404
-        )
+        _fail(db, "recommendation_not_found", "Recommendation not found.", status_code=404)
     record = _expire_if_needed(db, record, now=datetime.now(timezone.utc))
     if record.status != "pending":
-        raise RecommendationLifecycleError(
-            "invalid_transition", "Only a pending recommendation can be rejected."
-        )
+        _fail(db, "invalid_transition", "Only a pending recommendation can be rejected.")
     now = datetime.now(timezone.utc)
     result = db.execute(
         update(FeatureSelectionRecommendation)
@@ -604,7 +820,46 @@ def reject_recommendation(
     return _record_response(record)
 
 
-def consume_recommendation_for_training(
+def _reserved_from_record(
+    record: FeatureSelectionRecommendation,
+) -> ReservedRecommendation:
+    configuration = (
+        FeatureSelectionConfig.model_validate(record.proposed_configuration_json)
+        if record.proposed_configuration_json is not None
+        else None
+    )
+    return ReservedRecommendation(
+        recommendation_id=str(record.id),
+        request_mode=record.request_mode,
+        configuration=configuration,
+        attempts=materialize_planned_attempts(
+            configuration,
+            record.planned_fallback_chain_json,
+            record.decision_inputs_json,
+        ),
+        planned_fallback_chain=list(record.planned_fallback_chain_json or []),
+        policy_version=record.policy_version,
+        policy_rule_id=record.policy_rule_id,
+        decision_reason=record.decision_reason,
+        dataset_fingerprint={
+            "status": record.dataset_fingerprint_status,
+            "algorithm": record.dataset_fingerprint_algorithm,
+            "sha256": record.dataset_fingerprint_sha256,
+            "reason": record.dataset_fingerprint_reason,
+            "row_count": record.dataset_row_count,
+            "column_count": record.dataset_column_count,
+        },
+        reservation_count=record.reservation_count or 0,
+        provenance=(
+            dict(record.decision_inputs_json["provenance"])
+            if isinstance(record.decision_inputs_json, dict)
+            and isinstance(record.decision_inputs_json.get("provenance"), dict)
+            else None
+        ),
+    )
+
+
+def reserve_recommendation_for_training(
     db: DBSession,
     *,
     recommendation_id: str,
@@ -613,8 +868,16 @@ def consume_recommendation_for_training(
     run_id: str,
     training_arguments: dict,
     frame: pd.DataFrame,
-) -> FeatureSelectionConfig | None:
-    """Atomically consume an approved proposal for this already-claimed run."""
+) -> ReservedRecommendation:
+    """Atomically reserve an approved proposal for this already-claimed run.
+
+    The approval is held (``reserved``), not consumed: the caller finalizes
+    it after training succeeds or releases it after failure/cancellation.
+    Freshness (fingerprint, policy, context, proposal) is re-checked here,
+    including for an approval released by an earlier failed run. Reserving
+    again for the same run is idempotent (tool retry within one run); any
+    other concurrent reservation loses the conditional update.
+    """
     record = _owned_record(db, recommendation_id, owner_id, for_update=True)
     run = db.scalars(
         select(AnalysisRun)
@@ -637,14 +900,23 @@ def consume_recommendation_for_training(
         or not isinstance(run.config_json, dict)
         or run.config_json.get("mode") != "advanced"
     ):
-        raise RecommendationLifecycleError(
-            "recommendation_not_found", "Approved recommendation is not available for this run.", status_code=404
+        _fail(
+            db,
+            "recommendation_not_found",
+            "Approved recommendation is not available for this run.",
+            status_code=404,
         )
+    record = _recover_reserved_if_run_terminal(db, record)
+    if record.status == "reserved" and str(record.training_run_id) == str(run_id):
+        db.rollback()
+        return _reserved_from_record(record)
     now = datetime.now(timezone.utc)
     record = _expire_if_needed(db, record, now=now)
     if record.status != "approved":
-        raise RecommendationLifecycleError(
-            "recommendation_not_approved", "Only an approved, unexpired recommendation can authorize training."
+        _fail(
+            db,
+            "recommendation_not_approved",
+            "Only an approved, unexpired recommendation can authorize training.",
         )
     if record.schema_version != RECOMMENDATION_SCHEMA_VERSION:
         _mark_stale(
@@ -667,9 +939,27 @@ def consume_recommendation_for_training(
     training_options = {
         key: value
         for key, value in training_arguments.items()
-        if key not in {"feature_selection_recommendation_id", "feature_selection"}
+        if key
+        not in {
+            "feature_selection_recommendation_id",
+            "feature_selection",
+            "feature_selection_opt_out",
+        }
     }
     if training_options.get("task_type") == "auto":
+        training_options.pop("task_type")
+    # The Agent may restate the already-resolved target/task that the stored
+    # request left implicit; that is the same effective context, not a
+    # change. Any different value still fails the digest comparison below.
+    stored_options = stored_request.options
+    if (
+        stored_options.target_column is None
+        and training_options.get("target_column") == session.target_column
+    ):
+        training_options.pop("target_column")
+    if stored_options.task_type is None and training_options.get("task_type") == (
+        record.decision_inputs_json or {}
+    ).get("task_type"):
         training_options.pop("task_type")
     candidate_payload = {
         "session_id": session_id,
@@ -716,7 +1006,8 @@ def consume_recommendation_for_training(
     if supplied_configuration is not None:
         supplied = FeatureSelectionConfig.model_validate(supplied_configuration)
         if supplied != stored_configuration:
-            raise RecommendationLifecycleError(
+            _fail(
+                db,
                 "configuration_mismatch",
                 "Training options cannot replace the approved Feature Selection configuration.",
             )
@@ -724,29 +1015,154 @@ def consume_recommendation_for_training(
     config = dict(run.config_json or {})
     config["feature_selection_recommendation_id"] = str(record.id)
     run.config_json = config
+    try:
+        result = db.execute(
+            update(FeatureSelectionRecommendation)
+            .where(
+                FeatureSelectionRecommendation.id == record.id,
+                FeatureSelectionRecommendation.user_id == owner_id,
+                FeatureSelectionRecommendation.session_id == session_id,
+                FeatureSelectionRecommendation.status == "approved",
+                FeatureSelectionRecommendation.expires_at > now,
+                FeatureSelectionRecommendation.training_run_id.is_(None),
+            )
+            .values(
+                status="reserved",
+                reserved_at=now,
+                training_run_id=run_id,
+                last_training_run_id=run_id,
+                reservation_count=FeatureSelectionRecommendation.reservation_count + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            _fail(
+                db,
+                "recommendation_already_reserved",
+                "This recommendation is already reserved, consumed, or no longer available.",
+            )
+        db.commit()
+    except IntegrityError:
+        # Unique training_run_id: this run already holds a recommendation.
+        _fail(
+            db,
+            "recommendation_already_reserved",
+            "This run already holds a Feature Selection recommendation.",
+        )
+    db.refresh(record)
+    return _reserved_from_record(record)
+
+
+def finalize_reserved_recommendation(
+    db: DBSession,
+    *,
+    recommendation_id: str,
+    owner_id: str,
+    run_id: str,
+) -> bool:
+    """Consume a reservation after its training succeeded.
+
+    Idempotent for the same run. Returns False when the reservation is no
+    longer held by this run (already released/consumed by another path);
+    the caller logs it and lazy terminal-run recovery reconciles state.
+    Expiry during a long training does not block finalization: the run
+    reserved the approval while it was valid.
+    """
+    now = datetime.now(timezone.utc)
+    result = db.execute(
+        update(FeatureSelectionRecommendation)
+        .where(
+            FeatureSelectionRecommendation.id == recommendation_id,
+            FeatureSelectionRecommendation.user_id == owner_id,
+            FeatureSelectionRecommendation.status == "reserved",
+            FeatureSelectionRecommendation.training_run_id == run_id,
+        )
+        .values(status="consumed", consumed_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 1:
+        db.commit()
+        db.expire_all()
+        return True
+    db.rollback()
+    db.expire_all()
+    record = _owned_record(db, recommendation_id, owner_id)
+    return bool(
+        record is not None
+        and record.status == "consumed"
+        and str(record.training_run_id) == str(run_id)
+    )
+
+
+def release_reserved_recommendation(
+    db: DBSession,
+    *,
+    recommendation_id: str,
+    owner_id: str,
+    run_id: str,
+    reason: str,
+) -> str | None:
+    """Release a reservation after training failure/cancellation.
+
+    The approval returns to ``approved`` for reuse under the same
+    conditions (freshness is re-checked at the next reservation), or to
+    ``expired`` when its TTL already passed. Idempotent for the same run;
+    returns the resulting lifecycle status, or None when this run does not
+    hold the reservation.
+    """
+    record = _owned_record(db, recommendation_id, owner_id, for_update=True)
+    if record is None:
+        db.rollback()
+        return None
+    if record.status in {"approved", "expired"} and str(
+        record.last_training_run_id
+    ) == str(run_id) and record.training_run_id is None:
+        db.rollback()
+        return record.status
+    if record.status != "reserved" or str(record.training_run_id) != str(run_id):
+        db.rollback()
+        return None
+    now = datetime.now(timezone.utc)
+    expires_at = record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        values = {
+            "status": "expired",
+            "expired_at": now,
+            "training_run_id": None,
+            "released_at": now,
+            "release_reason": reason[:100],
+        }
+    else:
+        values = {
+            "status": "approved",
+            "training_run_id": None,
+            "released_at": now,
+            "release_reason": reason[:100],
+        }
     result = db.execute(
         update(FeatureSelectionRecommendation)
         .where(
             FeatureSelectionRecommendation.id == record.id,
             FeatureSelectionRecommendation.user_id == owner_id,
-            FeatureSelectionRecommendation.session_id == session_id,
-            FeatureSelectionRecommendation.status == "approved",
-            FeatureSelectionRecommendation.expires_at > now,
-            FeatureSelectionRecommendation.training_run_id.is_(None),
+            FeatureSelectionRecommendation.status == "reserved",
+            FeatureSelectionRecommendation.training_run_id == run_id,
         )
-        .values(
-            status="consumed",
-            consumed_at=now,
-            training_run_id=run_id,
-        )
+        .values(**values)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         db.rollback()
-        raise RecommendationLifecycleError(
-            "recommendation_already_consumed",
-            "This recommendation has already been used or is no longer available.",
-        )
+        db.expire_all()
+        refreshed = _owned_record(db, recommendation_id, owner_id)
+        if (
+            refreshed is not None
+            and refreshed.status in {"approved", "expired"}
+            and str(refreshed.last_training_run_id) == str(run_id)
+        ):
+            return refreshed.status
+        return None
     db.commit()
-    db.refresh(record)
-    return stored_configuration
+    db.expire_all()
+    return values["status"]

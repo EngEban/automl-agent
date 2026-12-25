@@ -59,6 +59,21 @@ class DatasetFingerprintRead(BaseModel):
         return self
 
 
+class PlannedFallbackAttempt(BaseModel):
+    """One materialized attempt of the approved fallback plan.
+
+    The configurations are derived deterministically by the server from the
+    proposed configuration and the planned chain, and are exactly what
+    training may execute after explicit approval — nothing beyond this list.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: StrictStr
+    configuration: FeatureSelectionConfig | None = None
+    policy_selected: bool = False
+
+
 class FeatureSelectionRecommendationResponse(BaseModel):
     """A proposal only; it cannot be passed to Core as an execution receipt."""
 
@@ -79,13 +94,24 @@ class FeatureSelectionRecommendationResponse(BaseModel):
     decision_inputs: dict[str, Any]
     estimated_transformed_width: int | None = Field(default=None, ge=0)
     planned_fallback_chain: list[StrictStr] = Field(default_factory=list)
+    planned_fallback_attempts: list[PlannedFallbackAttempt] = Field(
+        default_factory=list
+    )
     dataset_fingerprint: DatasetFingerprintRead
     applicability_status: Literal["applicable", "not_applicable", "unresolved"]
     applicability_reason: StrictStr
     proposal_status: Literal["proposal_only"] = "proposal_only"
-    execution_status: Literal["not_executed", "authorization_consumed"] = "not_executed"
+    execution_status: Literal[
+        "not_executed", "reserved_for_training", "authorization_consumed"
+    ] = "not_executed"
     lifecycle_status: Literal[
-        "pending", "approved", "rejected", "expired", "stale", "consumed"
+        "pending",
+        "approved",
+        "reserved",
+        "rejected",
+        "expired",
+        "stale",
+        "consumed",
     ] = "pending"
     created_at: datetime | None = None
     expires_at: datetime | None = None
@@ -97,4 +123,9 @@ class FeatureSelectionRecommendationResponse(BaseModel):
     stale_at: datetime | None = None
     stale_reason: StrictStr | None = None
     consumed_at: datetime | None = None
+    reserved_at: datetime | None = None
+    released_at: datetime | None = None
+    release_reason: StrictStr | None = None
+    reservation_count: int = Field(default=0, ge=0)
     training_run_id: StrictStr | None = None
+    last_training_run_id: StrictStr | None = None

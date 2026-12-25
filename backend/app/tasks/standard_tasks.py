@@ -216,6 +216,9 @@ def _safe_training_payload(training: dict[str, Any], configuration: ExecutionCon
         "final_test_metrics": training.get("final_test_metrics"),
         "preprocessing_operations": training.get("preprocessing_operations", []),
         "feature_selection": training.get("feature_selection", {"enabled": False}),
+        "feature_selection_config": training.get("feature_selection_config"),
+        "feature_selection_execution": training.get("feature_selection_execution"),
+        "feature_selection_shadow": training.get("feature_selection_shadow"),
         "training_controls": training.get("training_controls", {}),
         "preprocessing_config": training.get("preprocessing_config", {}),
         "memory_summary": training.get("memory_summary", {}),
@@ -253,7 +256,11 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
         db,
         session_id=session_id,
         op_type="eda",
-        details={"target": configuration.target_column, "task_type": configuration.task_type},
+        details={
+            "target": configuration.target_column,
+            "task_type": configuration.task_type,
+            "run_id": run_id,
+        },
     )
 
     data_description = describe(frame)
@@ -265,10 +272,23 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
     if profile_path.exists():
         data_description["profile"] = json.loads(profile_path.read_text(encoding="utf-8"))
 
-    operations = [
-        {"type": operation.op_type, "details": operation.details}
-        for operation in crud.list_operations(db, session_id)
-    ]
+    # Scope operations to this run: prefer the snapshot captured at training
+    # time, then operations tagged with this run id. Older untagged session
+    # operations are never attributed to this run.
+    snapshot_operations = report_state.get("operations")
+    if isinstance(snapshot_operations, list) and snapshot_operations:
+        operations = [
+            item for item in snapshot_operations if isinstance(item, dict)
+        ]
+        operations_scope = "training_run_snapshot"
+    else:
+        operations = [
+            {"type": operation.op_type, "details": operation.details}
+            for operation in crud.list_operations(db, session_id)
+            if isinstance(operation.details, dict)
+            and str(operation.details.get("run_id")) == str(run_id)
+        ]
+        operations_scope = "training_run_tagged"
     versions = crud.list_model_versions(db, session_id)
     version = next(
         (
@@ -284,6 +304,11 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
         "data": data_description,
         "eda": eda,
         "operations": operations,
+        "scope_notes": {
+            "operations": operations_scope,
+            "eda": "regenerated_for_this_run",
+            "registry": "training_run" if version is not None else "unavailable",
+        },
         "training": _safe_training_payload(training, configuration),
         "task_type": configuration.task_type,
         "target_column": configuration.target_column,

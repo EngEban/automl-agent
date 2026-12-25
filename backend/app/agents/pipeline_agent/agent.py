@@ -121,7 +121,13 @@ def _validate_mode_options(mode: str, analysis_options: dict[str, Any] | None) -
         return {}
 
     if mode != "advanced":
-        raise ValueError("Analysis options are available only in Advanced Mode.")
+        # Simple mode accepts exactly one option: opting out of the
+        # automatic feature selector. It only ever removes work.
+        if set(analysis_options) != {"feature_selection_opt_out"}:
+            raise ValueError("Analysis options are available only in Advanced Mode.")
+        if not isinstance(analysis_options["feature_selection_opt_out"], bool):
+            raise ValueError("feature_selection_opt_out must be a boolean.")
+        return {"feature_selection_opt_out": analysis_options["feature_selection_opt_out"]}
     supported = set(AnalysisOptions.model_fields)
     unsupported = set(analysis_options) - supported
     if unsupported:
@@ -169,10 +175,28 @@ def _apply_trusted_options(
             result.pop("target_column", None)
         if options.get("task_type"):
             result["task_type"] = options["task_type"]
-        if options.get("feature_selection") is not None:
+        # A recommendation reference is trusted only from the user's
+        # Advanced options, never from model-proposed tool arguments.
+        result.pop("feature_selection_recommendation_id", None)
+        if plan.feature_selection_opt_out or options.get("feature_selection_opt_out") is True:
+            # The user's refusal wins over any model-proposed selector.
+            result.pop("feature_selection", None)
+            result["feature_selection_opt_out"] = True
+        elif options.get("feature_selection_recommendation_id") is not None:
+            # The owner explicitly approved this stored recommendation; the
+            # executor reserves it and uses only the stored configuration.
+            if tool_name == "train_models":
+                result["feature_selection_recommendation_id"] = options[
+                    "feature_selection_recommendation_id"
+                ]
+            result.pop("feature_selection", None)
+            result.pop("feature_selection_opt_out", None)
+        elif options.get("feature_selection") is not None:
             result["feature_selection"] = options["feature_selection"]
+            result.pop("feature_selection_opt_out", None)
         else:
             result.pop("feature_selection", None)
+            result.pop("feature_selection_opt_out", None)
         if options.get("preprocessing") is not None:
             result["preprocessing"] = options["preprocessing"]
         else:
@@ -223,7 +247,7 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
             "metric", "results", "evaluation", "final_test_metrics",
             "anomaly_summary", "estimator_id", "dimensionality_reduction_summary",
             "report_status", "pdf_status", "report_path", "training_controls",
-            "preprocessing_config",
+            "preprocessing_config", "feature_selection_execution",
         ):
             if key in payload and payload[key] is not None:
                 summary[key] = payload[key]
@@ -320,6 +344,25 @@ async def run_agent(
         approved_dimensionality_reduction=approved_dr_options,
         approved_composition=approved_composition,
     )
+    if run_id and plan.feature_selection_opt_out:
+        # Persist the refusal on the run before any tool executes, so Core
+        # execution (which reads run config) cannot apply the Auto selector
+        # even if this turn is retried or replayed.
+        from app.db.models import AnalysisRun
+
+        persisted_run = db.get(AnalysisRun, run_id)
+        if persisted_run is not None:
+            updated_config = dict(persisted_run.config_json or {})
+            updated_config["feature_selection_opt_out"] = {
+                "opted_out": True,
+                "source": "user_request",
+                "reason": (
+                    "Automatic feature selection was turned off because the "
+                    "user asked to train without feature selection."
+                ),
+            }
+            persisted_run.config_json = updated_config
+            db.commit()
     if run_id:
         emit_event(
             db,

@@ -224,7 +224,12 @@ def test_policy_r2_precedes_r3_and_obeys_strict_minority_boundary():
         "method": "extra_trees", "top_k": 50, "min_features": 1, "n_estimators": 50
     }
     assert selected.fallback_plan == ("extra_trees", "univariate_test", "variance_filter", "baseline")
-    assert selected.fallback_attempts == ()
+    # Dead placeholder fields must not reappear: attempts belong to the
+    # execution record and no benchmark exists to reference yet.
+    assert not hasattr(selected, "fallback_attempts")
+    assert not hasattr(selected, "benchmark_reference")
+    assert "fallback_attempts" not in selected.to_dict()
+    assert "benchmark_reference" not in selected.to_dict()
     assert at_ten_percent.policy_rule_id == above_ten_percent.policy_rule_id == "R3"
 
 
@@ -379,12 +384,22 @@ def test_trainer_shadow_uses_only_outer_training_partition_and_does_not_change_m
         "classification",
         **options,
     )
+    supplied_fingerprint = {
+        "status": "available",
+        "algorithm": "sha256:melyron-dataframe-v1",
+        "sha256": "a" * 64,
+        "row_count": rows,
+        "column_count": 27,
+    }
     shadowed = trainer.train_and_evaluate(
         features,
         target,
         IntelligentPreprocessor(list(features.columns)),
         "classification",
-        feature_selection_shadow_request={"cv_folds": 2},
+        feature_selection_shadow_request={
+            "cv_folds": 2,
+            "dataset_fingerprint": supplied_fingerprint,
+        },
         **options,
     )
 
@@ -392,9 +407,68 @@ def test_trainer_shadow_uses_only_outer_training_partition_and_does_not_change_m
     assert resolver_inputs["y_train"] is split_parts["y_train"]
     assert resolver_inputs["X_train_raw"] is not split_parts["X_test"]
     assert len(resolver_inputs["X_train_raw"]) < len(features)
-    assert shadowed["feature_selection_shadow"]["applied"] is False
+    shadow = shadowed["feature_selection_shadow"]
+    assert shadow["applied"] is False
+    assert shadow["status"] == "resolved"
+    assert shadow["policy_rule_id"] == "R4"
+    assert shadow["decision_reason"]
+    assert shadow["policy_version"] == POLICY_VERSION
+    assert shadow["dataset_fingerprint"] == supplied_fingerprint
+    assert "fallback_attempts" not in shadow
+    assert "benchmark_reference" not in shadow
+    mapping = shadow["original_feature_mapping"]
+    assert mapping["available"] is True
+    assert {
+        item["original_feature"] for item in mapping["original_to_transformed"]
+    } == set(features.columns)
     assert shadowed["feature_selection"]["enabled"] is False
     assert "feature_selection" not in shadowed["best_model"].named_steps
     assert baseline["results"] == shadowed["results"]
     assert baseline["best_score"] == shadowed["best_score"]
     assert baseline["final_test_metrics"] == shadowed["final_test_metrics"]
+
+
+def test_manual_summary_source_features_come_from_fitted_mapping_not_name_parsing(monkeypatch):
+    # Column "x" is categorical with a category that makes its one-hot name
+    # ("cat__x_y_z") look like it belongs to numeric column "x_y" under any
+    # prefix heuristic. Fitted-metadata mapping must attribute it to "x".
+    rows = 80
+    rng = np.random.default_rng(7)
+    frame = pd.DataFrame({
+        "x": ["y_z", "other"] * (rows // 2),
+        "x_y": rng.normal(size=rows),
+        "signal": rng.normal(size=rows),
+    })
+    target = pd.Series([0, 1] * (rows // 2), name="target")
+    monkeypatch.setattr(
+        trainer,
+        "get_candidate_models",
+        lambda _task, **_kwargs: [("dummy", DummyClassifier(strategy="most_frequent"))],
+    )
+    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_args: "confusion")
+    monkeypatch.setattr(trainer, "_importance_chart", lambda *_args: "importance")
+    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_args: "comparison")
+
+    result = trainer.train_and_evaluate(
+        frame,
+        target,
+        IntelligentPreprocessor(list(frame.columns)),
+        "classification",
+        model_selection=["dummy"],
+        cv_folds=2,
+        tuning_enabled=False,
+        feature_selection_config={"method": "variance_filter", "threshold": 0.0},
+    )
+
+    summary = result["feature_selection"]
+    mapping = summary["original_feature_mapping"]
+    assert mapping["available"] is True
+    by_transformed = {
+        item["transformed_feature"]: item["original_feature"]
+        for item in mapping["transformed_to_original"]
+    }
+    assert by_transformed["cat__x_y_z"] == "x"
+    records = summary["selected_features"] + summary["excluded_features"]
+    source_by_name = {item["name"]: item["source_feature"] for item in records}
+    assert source_by_name["cat__x_y_z"] == "x"
+    assert source_by_name["num__x_y"] == "x_y"

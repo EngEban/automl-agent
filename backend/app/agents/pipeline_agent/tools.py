@@ -8,7 +8,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.core.model_catalog import get_estimator_spec, list_estimators, validate_estimator_parameters
-from app.schemas.execution_configuration import TargetlessExecutionOptions
+from app.schemas.execution_configuration import (
+    TargetlessExecutionOptions,
+    TargetlessFeatureSelectionConfig,
+)
 
 
 class ToolValidationError(ValueError):
@@ -39,6 +42,40 @@ _FEATURE_SELECTION_SCHEMA = {
     },
     "required": ["method"],
     "additionalProperties": False,
+}
+
+# P6: unsupervised tasks accept only the two label-free methods. Supervised
+# methods are deliberately absent so they are not executable options here.
+_TARGETLESS_FEATURE_SELECTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "method": {
+            "type": "string",
+            "enum": ["variance_filter", "correlation_filter"],
+            "description": (
+                "Label-free feature selection only. Supervised methods "
+                "(mutual_information, univariate_test, chi2, extra_trees, "
+                "l1_model, rfe, sfs) are not available for targetless tasks."
+            ),
+        },
+        "threshold": {
+            "type": "number",
+            "minimum": 0,
+            "description": (
+                "Variance threshold (prepared/scaled units) or correlation "
+                "threshold in [0, 1], depending on method."
+            ),
+        },
+        "top_k": {"type": "integer", "minimum": 1, "maximum": 300},
+        "min_features": {"type": "integer", "minimum": 1, "maximum": 300},
+    },
+    "required": ["method"],
+    "additionalProperties": False,
+    "description": (
+        "Optional targetless feature selection applied once to the shared "
+        "prepared features. If the selector cannot retain enough features, "
+        "the run falls back to the recorded baseline without selection."
+    ),
 }
 
 _MODEL_SELECTION_ITEMS = list(dict.fromkeys(
@@ -302,6 +339,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration. User settings override model-proposed values.",
                     },
+                    "feature_selection_opt_out": {
+                        "type": "boolean",
+                        "description": "Trusted user opt-out of the Simple-mode automatic feature selector. Set only by the backend from the user's request or UI toggle.",
+                    },
                     "feature_selection_recommendation_id": {
                         "type": "string",
                         "format": "uuid",
@@ -353,6 +394,9 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
                         "description": "Optional catalog-supported parameters; values are checked against the selected estimator's schema.",
                     },
+                    "feature_selection": copy.deepcopy(
+                        _TARGETLESS_FEATURE_SELECTION_SCHEMA
+                    ),
                 },
                 "required": ["estimator_id", "feature_columns"],
                 "additionalProperties": False,
@@ -400,6 +444,9 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_ANOMALY_PARAMETERS_SCHEMA),
                         "description": "Optional catalog-supported parameters; the backend validates them for the selected estimator.",
                     },
+                    "feature_selection": copy.deepcopy(
+                        _TARGETLESS_FEATURE_SELECTION_SCHEMA
+                    ),
                 },
                 "required": ["estimator_id", "feature_columns"],
                 "additionalProperties": False,
@@ -531,6 +578,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration.",
                     },
+                    "feature_selection_opt_out": {
+                        "type": "boolean",
+                        "description": "Trusted user opt-out of the Simple-mode automatic feature selector.",
+                    },
                     "preprocessing": {
                         **copy.deepcopy(_PREPROCESSING_SCHEMA),
                         "description": "Trusted Advanced Mode preprocessing configuration.",
@@ -589,6 +640,7 @@ _DR_TOOL_PARAMETERS = {
             },
             "description": "Explicit feature preprocessing. NMF requires nonnegative prepared values.",
         },
+        "feature_selection": copy.deepcopy(_TARGETLESS_FEATURE_SELECTION_SCHEMA),
     },
     "required": ["task_type", "estimator_id", "feature_columns"],
     "additionalProperties": False,
@@ -621,6 +673,7 @@ _COMPOSITION_PARAMETERS = {
         "clustering_estimator_id": {"type": "string", "enum": [entry.id for entry in _CLUSTERING_SPECS]},
         "clustering_parameters": copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
         "max_metric_rows": {"type": "integer", "minimum": 2, "maximum": 2000},
+        "feature_selection": copy.deepcopy(_TARGETLESS_FEATURE_SELECTION_SCHEMA),
     },
     "required": ["feature_columns", "preprocessing", "dr_estimator_id", "output_component_count", "clustering_estimator_id"],
     "additionalProperties": False,
@@ -732,6 +785,23 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
                 f"Argument '{name}' for '{tool_name}' must be one of: {choices}."
             )
 
+    if tool_name in {
+        "run_clustering",
+        "run_anomaly_detection",
+        "run_dimensionality_reduction",
+        "propose_dimensionality_reduction_plan",
+        "propose_composition_plan",
+    } and "feature_selection" in arguments:
+        # Strict contract: only the two label-free methods, no extra keys,
+        # no bool-as-number, method-specific threshold bounds.
+        try:
+            TargetlessFeatureSelectionConfig.model_validate(
+                arguments["feature_selection"]
+            )
+        except ValueError as exc:
+            raise ToolValidationError(
+                f"Invalid feature_selection for '{tool_name}': {exc}"
+            ) from exc
     if tool_name in {"run_dimensionality_reduction", "propose_dimensionality_reduction_plan"}:
         try:
             options = TargetlessExecutionOptions.model_validate({"operation_kind": "targetless", **arguments})
