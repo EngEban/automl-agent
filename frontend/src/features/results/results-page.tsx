@@ -406,23 +406,37 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
     <Card className="results-section-card">
       <div className="results-section-heading"><div><span className="section-overline">TRAINING FEATURE SELECTION</span><h2>Selected features</h2></div></div>
       {autoPolicy && (
-        <section className="results-auto-policy" aria-label="Simple Auto feature selection decision">
-          <h3>Simple Auto selection decision</h3>
+        <section className="results-auto-policy" aria-label="Feature selection decision">
+          <h3>{autoPolicy.source === "advanced_recommendation" ? "Approved recommendation decision" : "Simple Auto selection decision"}</h3>
           <p className="results-selection-summary">
             {autoPolicy.outcome === "selector_applied" ? (
-              <>Policy selected <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "a selector"}</strong> and it was applied to training data.</>
+              <>{autoPolicy.source === "advanced_recommendation" ? "Approved" : "Policy selected"} <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "a selector"}</strong> and it was applied to training data.</>
+            ) : autoPolicy.outcome === "selector_applied_after_fallback" ? (
+              <>The approved selector failed, so the planned fallback <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "selector"}</strong> was applied instead.</>
             ) : autoPolicy.outcome === "baseline_after_selection_failures" ? (
               <>Selector attempts failed and the baseline pipeline was used.</>
+            ) : autoPolicy.outcome === "baseline_approved" ? (
+              <>The approved recommendation kept the baseline pipeline.</>
             ) : autoPolicy.outcome === "no_selection_required" ? (
               <>The policy kept the baseline pipeline because the dataset did not need feature selection.</>
+            ) : autoPolicy.outcome === "opted_out" ? (
+              <>Automatic feature selection was turned off at your request; all features were kept.</>
             ) : (
               <>The policy selected the baseline pipeline.</>
             )}
             {autoPolicy.policyRuleId && ` · Policy ${autoPolicy.policyRuleId}`}
-            {autoPolicy.outcome === "selector_applied" && autoPolicy.selectedFeatureCount !== null && ` · ${autoPolicy.selectedFeatureCount} transformed features retained`}
+            {autoPolicy.policyVersion && ` · Policy version ${autoPolicy.policyVersion}`}
+            {autoPolicy.excludedFeatureCount !== null && autoPolicy.outcome.startsWith("selector_applied") && ` · ${autoPolicy.excludedFeatureCount} transformed features excluded`}
+            {autoPolicy.outcome.startsWith("selector_applied") && autoPolicy.selectedFeatureCount !== null && ` · ${autoPolicy.selectedFeatureCount} transformed features retained`}
             {autoPolicy.outcome === "baseline_after_selection_failures" && autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length > 0 && ` · ${autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length} selector attempts failed`}
           </p>
           {autoPolicy.decisionReason && <p className="results-selection-note">{autoPolicy.decisionReason}</p>}
+          {Object.keys(autoPolicy.parameters).length > 0 && (
+            <dl className="results-selection-config">{Object.entries(autoPolicy.parameters).map(([key, value]) => (
+              <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{String(value)}</dd></div>
+            ))}</dl>
+          )}
+          {autoPolicy.datasetFingerprint && <p className="results-selection-note">Dataset fingerprint: {autoPolicy.datasetFingerprint.slice(0, 16)}…</p>}
           {autoPolicy.attempts.some((attempt) => attempt.status === "selector_failed") && (
             <ul className="results-auto-policy-attempts">
               {autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").map((attempt, index) => (
@@ -433,7 +447,7 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
               ))}
             </ul>
           )}
-          {autoPolicy.outcome === "selector_applied" && autoPolicy.featureMappingAvailable && autoPolicy.selectedOriginalFeatureNames.length > 0 && (
+          {autoPolicy.outcome.startsWith("selector_applied") && autoPolicy.featureMappingAvailable && autoPolicy.selectedOriginalFeatureNames.length > 0 && (
             <p className="results-selection-note">
               Selected source features: {autoPolicy.selectedOriginalFeatureNames.slice(0, 15).join(", ")}
               {autoPolicy.selectedOriginalFeatureNames.length > 15 ? `, and ${autoPolicy.selectedOriginalFeatureNames.length - 15} more` : ""}.

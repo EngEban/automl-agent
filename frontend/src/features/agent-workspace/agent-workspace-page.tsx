@@ -45,6 +45,7 @@ import {
   submitStandardAutoML,
 } from "@/features/agent-workspace/standard-run-workflow";
 import {
+  analysisModeForOptions,
   buildAdvancedAnalysisOptions,
   buildSimpleAnalysisPrompt,
   featureSelectionMethodForTask,
@@ -58,6 +59,10 @@ import {
   type TrainingControlsDraft,
 } from "@/features/agent-workspace/analysis-studio-state";
 import { RunMonitorPanel } from "@/features/agent-workspace/run-monitor-panel";
+import {
+  optionsWithApprovedRecommendation,
+  recommendationMatchesOptions,
+} from "@/features/agent-workspace/feature-selection-recommendation-state";
 import { useRunMonitor } from "@/features/agent-workspace/use-run-monitor";
 import {
   clearWorkspaceState,
@@ -76,6 +81,7 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import { messageHistoryFailure } from "@/lib/api/cancellation-state";
 import type {
   AgentMessageRead,
+  AnalysisOptions,
   ExecutionPlanResponse,
   ModelSelection,
   SessionDetails,
@@ -212,6 +218,7 @@ function AgentWorkspacePageContent() {
   const [targetColumn, setTargetColumn] = useState("");
   const [taskType, setTaskType] = useState<AnalysisTaskType>("");
   const [featureSelectionEnabled, setFeatureSelectionEnabled] = useState(false);
+  const [featureSelectionAutoOptOut, setFeatureSelectionAutoOptOut] = useState(false);
   const [featureSelectionMethod, setFeatureSelectionMethod] = useState<FeatureSelectionDraft["method"]>("mutual_information");
   const [featureSelectionTopK, setFeatureSelectionTopK] = useState("20");
   const [featureSelectionMinimum, setFeatureSelectionMinimum] = useState("1");
@@ -222,6 +229,13 @@ function AgentWorkspacePageContent() {
   const [featureSelectionMaxIter, setFeatureSelectionMaxIter] = useState("");
   const [featureSelectionStep, setFeatureSelectionStep] = useState("");
   const [featureSelectionDirection, setFeatureSelectionDirection] = useState<FeatureSelectionDraft["direction"]>("forward");
+  const [approvedRecommendation, setApprovedRecommendation] = useState<{
+    id: string;
+    sessionId: string;
+    optionsKey: string;
+    /** Benchmark-adopted approvals train with the bound benchmark context. */
+    trainingOptions?: AnalysisOptions;
+  } | null>(null);
   const [modelSelection, setModelSelection] = useState<ModelSelection[]>([]);
   const [cvFolds, setCvFolds] = useState("");
   const [cvScoring, setCvScoring] = useState<TrainingControlsDraft["cvScoring"]>("");
@@ -694,6 +708,7 @@ function AgentWorkspacePageContent() {
 
     const featureSelection: FeatureSelectionDraft = {
       enabled: featureSelectionEnabled,
+      autoOptOut: featureSelectionAutoOptOut,
       method: featureSelectionMethod,
       topK: featureSelectionTopK,
       minimum: featureSelectionMinimum,
@@ -708,12 +723,14 @@ function AgentWorkspacePageContent() {
     const availableColumns = metadataColumns(session);
     const sourceFeatureCount = Math.max(0, availableColumns.length - (availableColumns.includes(targetColumn) ? 1 : 0));
     const sfsInnerFolds = Number(cvFolds) || 5;
-    const featureSelectionError = validateFeatureSelectionDraft(
-      featureSelection,
-      resolvedTaskType(taskType, session.task_type),
-      sourceFeatureCount,
-      sfsInnerFolds,
-    );
+    const featureSelectionError = approvedRecommendation?.sessionId === session.id
+      ? ""
+      : validateFeatureSelectionDraft(
+        featureSelection,
+        resolvedTaskType(taskType, session.task_type),
+        sourceFeatureCount,
+        sfsInnerFolds,
+      );
     if (featureSelectionError) {
       setRequestError(`Review the feature-selection values: ${featureSelectionError}`);
       return;
@@ -738,8 +755,30 @@ function AgentWorkspacePageContent() {
       return;
     }
     const draftState = { targetColumn, taskType, featureSelection, sourceFeatureCount, sfsInnerFolds, trainingControls, preprocessing };
-    const selectedOptions = buildAdvancedAnalysisOptions(draftState);
+    const draftOptions = buildAdvancedAnalysisOptions(draftState);
+    const approvedForSession = approvedRecommendation?.sessionId === session.id
+      ? approvedRecommendation
+      : null;
+    if (
+      approvedForSession
+      && !approvedForSession.trainingOptions
+      && !recommendationMatchesOptions(approvedForSession.optionsKey, draftOptions)
+    ) {
+      setRequestError(
+        "Advanced settings changed since the feature-selection recommendation was approved. Request and approve a new recommendation, or remove it from the next run.",
+      );
+      return;
+    }
+    const selectedOptions = approvedForSession
+      ? optionsWithApprovedRecommendation(
+        approvedForSession.trainingOptions ?? draftOptions,
+        approvedForSession.id,
+      )
+      : draftOptions;
     const hasAnalysisOptions = Object.keys(selectedOptions).length > 0;
+    const analysisMode = approvedForSession
+      ? "advanced"
+      : analysisModeForOptions(selectedOptions);
     sendLock.current = true;
     setIsSubmitting(true);
     setRequestError("");
@@ -747,7 +786,7 @@ function AgentWorkspacePageContent() {
     try {
       const response = await sendAgentMessage(accessToken, session.id, {
         message,
-        mode: hasAnalysisOptions ? "advanced" : "simple",
+        mode: analysisMode,
         ...(hasAnalysisOptions
           ? { analysis_options: selectedOptions }
           : {}),
@@ -756,6 +795,7 @@ function AgentWorkspacePageContent() {
         setMessages((current) => [...current, optimisticUserMessage(message)]);
         setDraft("");
       }
+      if (approvedForSession) setApprovedRecommendation(null);
       runMonitor.startRun(response.run_id, session.id);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -778,6 +818,12 @@ function AgentWorkspacePageContent() {
   }
 
   async function submitStandard() {
+    if (approvedRecommendation && session && approvedRecommendation.sessionId === session.id) {
+      setRequestError(
+        "An approved feature-selection recommendation is attached to the next Advanced run. Standard AutoML does not use it; start the Advanced analysis instead, or remove the recommendation from the next run.",
+      );
+      return;
+    }
     if (session?.archived_at) {
       setRequestError("This dataset is archived. Restore it from Datasets before starting a new analysis.");
       return;
@@ -786,6 +832,7 @@ function AgentWorkspacePageContent() {
 
     const featureSelection: FeatureSelectionDraft = {
       enabled: featureSelectionEnabled,
+      autoOptOut: featureSelectionAutoOptOut,
       method: featureSelectionMethod,
       topK: featureSelectionTopK,
       minimum: featureSelectionMinimum,
@@ -1129,6 +1176,7 @@ function AgentWorkspacePageContent() {
                 taskType={taskType}
                 featureSelection={{
                   enabled: featureSelectionEnabled,
+                  autoOptOut: featureSelectionAutoOptOut,
                   method: featureSelectionMethod,
                   topK: featureSelectionTopK,
                   minimum: featureSelectionMinimum,
@@ -1156,6 +1204,7 @@ function AgentWorkspacePageContent() {
                 }}
                 onFeatureSelectionChange={(change) => {
                   if (change.enabled !== undefined) setFeatureSelectionEnabled(change.enabled);
+                  if (change.autoOptOut !== undefined) setFeatureSelectionAutoOptOut(change.autoOptOut);
                   if (change.method !== undefined) setFeatureSelectionMethod(change.method);
                   if (change.topK !== undefined) setFeatureSelectionTopK(change.topK);
                   if (change.minimum !== undefined) setFeatureSelectionMinimum(change.minimum);
@@ -1188,6 +1237,18 @@ function AgentWorkspacePageContent() {
                 onStart={() => { void submitAnalysis(buildSimpleAnalysisPrompt({ targetColumn, taskType })); }}
                 onStartStandard={() => { void submitStandard(); }}
                 onStartTargetless={(configuration) => { void submitTargetless(configuration); }}
+                onRecommendationApproved={(recommendation, optionsKey, trainingOptions) => {
+                  setApprovedRecommendation(
+                    recommendation && session
+                      ? {
+                        id: recommendation.recommendation_id,
+                        sessionId: session.id,
+                        optionsKey,
+                        trainingOptions,
+                      }
+                      : null,
+                  );
+                }}
               />
 
               <div className="agent-context-note"><CheckCircle2 size={14} aria-hidden="true" /><span>Requests are sent securely through your authenticated workspace.</span></div>

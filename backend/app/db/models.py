@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
@@ -226,6 +227,14 @@ class FeatureSelectionRecommendation(Base):
 
     __tablename__ = "feature_selection_recommendations"
     __table_args__ = (
+        # Target of the benchmark candidate composite adoption FK, so a
+        # candidate can only link a recommendation of the same owner/session.
+        UniqueConstraint(
+            "id",
+            "session_id",
+            "user_id",
+            name="uq_feature_selection_recommendations_id_session_user",
+        ),
         ForeignKeyConstraint(
             ["session_id", "user_id"],
             ["sessions.id", "sessions.user_id"],
@@ -233,8 +242,18 @@ class FeatureSelectionRecommendation(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "status IN ('pending', 'approved', 'rejected', 'expired', 'stale', 'consumed')",
+            "status IN ('pending', 'approved', 'reserved', 'rejected', 'expired', "
+            "'stale', 'consumed')",
             name="ck_feature_selection_recommendations_status",
+        ),
+        # A reservation always names its run; only reserved/consumed rows may
+        # hold the run link, so a released approval is free to be reserved
+        # again. Consumed rows may lose the link if the run row is deleted.
+        CheckConstraint(
+            "(status = 'reserved' AND training_run_id IS NOT NULL) "
+            "OR (status = 'consumed') "
+            "OR (status NOT IN ('reserved', 'consumed') AND training_run_id IS NULL)",
+            name="ck_feature_selection_recommendations_run_link",
         ),
         CheckConstraint(
             "(dataset_fingerprint_status = 'available' AND dataset_fingerprint_sha256 IS NOT NULL) "
@@ -258,6 +277,12 @@ class FeatureSelectionRecommendation(Base):
             unique=True,
         ),
         Index("ix_feature_selection_recommendations_expires_at", "expires_at"),
+        # One run can hold at most one recommendation reservation/consumption.
+        Index(
+            "uq_feature_selection_recommendations_training_run",
+            "training_run_id",
+            unique=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -305,8 +330,438 @@ class FeatureSelectionRecommendation(Base):
     stale_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     stale_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Reserved for a run before training; finally consumed only after the
+    # training succeeds, or released back to approved on failure/cancel.
+    reserved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    release_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    reservation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     training_run_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey(
+            "analysis_runs.id",
+            ondelete="SET NULL",
+            name="fk_feature_selection_recommendations_training_run",
+        ),
+        nullable=True,
+    )
+    # Audit trail of the most recent reservation, kept after release.
+    last_training_run_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey(
+            "analysis_runs.id",
+            ondelete="SET NULL",
+            name="fk_feature_selection_recommendations_last_training_run",
+        ),
+        nullable=True,
+    )
+
+
+class FeatureSelectionBenchmark(Base):
+    """Durable, owner-scoped Feature Selection benchmark run (P3).
+
+    One row is one fair comparison: a server-added baseline candidate plus
+    the requested selector configurations, all evaluated with the same
+    model, preprocessing blueprint, CV folds (recorded seed), and scoring
+    on the training partition only. The holdout partition is reserved and
+    counted, never read by the benchmark engine. Results stay readable
+    after the dataset changes, but the run then becomes ``stale`` and its
+    candidates can no longer be adopted.
+    """
+
+    __tablename__ = "feature_selection_benchmarks"
+    __table_args__ = (
+        # Target of the candidate composite FK (benchmark + owner + session).
+        UniqueConstraint(
+            "id",
+            "session_id",
+            "user_id",
+            name="uq_feature_selection_benchmarks_id_session_user",
+        ),
+        ForeignKeyConstraint(
+            ["session_id", "user_id"],
+            ["sessions.id", "sessions.user_id"],
+            name="fk_feature_selection_benchmarks_owned_session",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'cancelling', 'completed', "
+            "'partial_success', 'failed', 'cancelled', 'stale')",
+            name="ck_feature_selection_benchmarks_status",
+        ),
+        CheckConstraint(
+            "task_type IN ('classification', 'regression')",
+            name="ck_feature_selection_benchmarks_task_type",
+        ),
+        CheckConstraint(
+            "cv_folds BETWEEN 2 AND 5",
+            name="ck_feature_selection_benchmarks_cv_folds",
+        ),
+        CheckConstraint(
+            "(dataset_fingerprint_status = 'available' "
+            "AND dataset_fingerprint_sha256 IS NOT NULL) "
+            "OR (dataset_fingerprint_status = 'unavailable' "
+            "AND dataset_fingerprint_sha256 IS NULL)",
+            name="ck_feature_selection_benchmarks_fingerprint",
+        ),
+        CheckConstraint(
+            "dataset_fingerprint_status IN ('available', 'unavailable')",
+            name="ck_feature_selection_benchmarks_fingerprint_status",
+        ),
+        CheckConstraint(
+            "progress_percent BETWEEN 0 AND 100",
+            name="ck_feature_selection_benchmarks_progress",
+        ),
+        CheckConstraint(
+            "total_units >= 0 AND completed_units >= 0 "
+            "AND completed_units <= total_units",
+            name="ck_feature_selection_benchmarks_units",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_feature_selection_benchmarks_attempt_count",
+        ),
+        Index(
+            "ix_feature_selection_benchmarks_owner_session_status",
+            "user_id",
+            "session_id",
+            "status",
+        ),
+        Index(
+            "ix_feature_selection_benchmarks_owner_created",
+            "user_id",
+            "created_at",
+        ),
+        Index(
+            "uq_feature_selection_benchmarks_owner_idempotency",
+            "user_id",
+            "idempotency_key_hash",
+            unique=True,
+        ),
+        Index(
+            "ix_feature_selection_benchmarks_status_heartbeat",
+            "status",
+            "heartbeat_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
+    schema_version: Mapped[str] = mapped_column(
+        String(100), default="melyron.feature_selection.benchmark.v1", nullable=False
+    )
+    # The exact client request and the server-resolved comparison contract.
+    request_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    config_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    # SHA-256 over dataset fingerprint + config fingerprint + schema version.
+    benchmark_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_column: Mapped[str] = mapped_column(String(255), nullable=False)
+    task_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    cv_folds: Mapped[int] = mapped_column(Integer, nullable=False)
+    cv_scoring: Mapped[str] = mapped_column(String(50), nullable=False)
+    random_state: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_fingerprint_algorithm: Mapped[str] = mapped_column(String(100), nullable=False)
+    dataset_fingerprint_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    dataset_fingerprint_sha256: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True
+    )
+    dataset_fingerprint_reason: Mapped[Optional[str]] = mapped_column(
+        String(200), nullable=True
+    )
+    dataset_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_column_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    holdout_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    feature_column_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    estimated_transformed_width: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True
+    )
+    idempotency_key_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # DB execution lease: the attempt token fences every worker write, and
+    # heartbeat_at lets a redelivered task reclaim a dead worker's run.
+    lease_attempt_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    progress_percent: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    current_step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    total_units: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    completed_units: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    error_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancel_requested_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stale_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stale_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+    candidates: Mapped[list["FeatureSelectionBenchmarkCandidate"]] = relationship(
+        "FeatureSelectionBenchmarkCandidate",
+        back_populates="benchmark",
+        cascade="all, delete-orphan",
+        order_by="FeatureSelectionBenchmarkCandidate.position",
+    )
+
+
+class FeatureSelectionBenchmarkCandidate(Base):
+    """One compared configuration: the baseline or one of the nine methods."""
+
+    __tablename__ = "feature_selection_benchmark_candidates"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "benchmark_id",
+            name="uq_feature_selection_benchmark_candidates_id_benchmark",
+        ),
+        UniqueConstraint(
+            "benchmark_id",
+            "position",
+            name="uq_feature_selection_benchmark_candidates_position",
+        ),
+        UniqueConstraint(
+            "benchmark_id",
+            "configuration_fingerprint",
+            name="uq_feature_selection_benchmark_candidates_configuration",
+        ),
+        ForeignKeyConstraint(
+            ["benchmark_id", "session_id", "user_id"],
+            [
+                "feature_selection_benchmarks.id",
+                "feature_selection_benchmarks.session_id",
+                "feature_selection_benchmarks.user_id",
+            ],
+            name="fk_feature_selection_benchmark_candidates_benchmark",
+            ondelete="CASCADE",
+        ),
+        # Adoption link: only a recommendation of the same owner/session.
+        ForeignKeyConstraint(
+            ["recommendation_id", "session_id", "user_id"],
+            [
+                "feature_selection_recommendations.id",
+                "feature_selection_recommendations.session_id",
+                "feature_selection_recommendations.user_id",
+            ],
+            name="fk_feature_selection_benchmark_candidates_recommendation",
+            # No SET NULL: it would null session_id/user_id too. A linked
+            # recommendation is an audit record and is never deleted while
+            # the candidate exists; session deletion cascades to both.
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+            name="ck_feature_selection_benchmark_candidates_status",
+        ),
+        CheckConstraint(
+            "method IN ('baseline', 'variance_filter', 'correlation_filter', "
+            "'mutual_information', 'univariate_test', 'chi2', 'extra_trees', "
+            "'l1_model', 'rfe', 'sfs')",
+            name="ck_feature_selection_benchmark_candidates_method",
+        ),
+        CheckConstraint(
+            "(method = 'baseline' AND configuration_json IS NULL) "
+            "OR (method <> 'baseline' AND configuration_json IS NOT NULL)",
+            name="ck_feature_selection_benchmark_candidates_configuration",
+        ),
+        CheckConstraint(
+            "position >= 0 AND adoption_attempts >= 0",
+            name="ck_feature_selection_benchmark_candidates_counts",
+        ),
+        CheckConstraint(
+            "rank IS NULL OR rank >= 1",
+            name="ck_feature_selection_benchmark_candidates_rank",
+        ),
+        Index(
+            "ix_feature_selection_benchmark_candidates_benchmark_status",
+            "benchmark_id",
+            "status",
+        ),
+        Index(
+            "uq_feature_selection_benchmark_candidates_recommendation",
+            "recommendation_id",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    benchmark_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    method: Mapped[str] = mapped_column(String(50), nullable=False)
+    # none_as_null: the baseline check constraint tests SQL NULL, and a
+    # JSON 'null' literal would not satisfy it.
+    configuration_json: Mapped[Optional[dict]] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    configuration_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
+    # {"metric": {"mean": ..., "std": ..., "fold_values": [...]}} per metric.
+    metrics_json: Mapped[Optional[dict]] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    primary_metric_mean: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    primary_metric_std: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    rank: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_best: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    selected_feature_count_mean: Mapped[Optional[float]] = mapped_column(
+        Float, nullable=True
+    )
+    selected_feature_count_min: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True
+    )
+    selected_feature_count_max: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True
+    )
+    # Mean pairwise Jaccard + per-feature selection frequency across folds.
+    stability_json: Mapped[Optional[dict]] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    runtime_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    recommendation_id: Mapped[Optional[str]] = mapped_column(
         UUID(as_uuid=False), nullable=True
+    )
+    adoption_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    adopted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    benchmark: Mapped["FeatureSelectionBenchmark"] = relationship(
+        "FeatureSelectionBenchmark", back_populates="candidates"
+    )
+    fold_results: Mapped[list["FeatureSelectionBenchmarkFoldResult"]] = relationship(
+        "FeatureSelectionBenchmarkFoldResult",
+        back_populates="candidate",
+        cascade="all, delete-orphan",
+        order_by="FeatureSelectionBenchmarkFoldResult.fold_index",
+    )
+
+
+class FeatureSelectionBenchmarkFoldResult(Base):
+    """One candidate's result on one CV fold, with the fold's signature.
+
+    ``fold_signature`` hashes the fold's train/validation row positions in
+    the training partition, so identical signatures across candidates prove
+    every candidate was scored on exactly the same folds.
+    """
+
+    __tablename__ = "feature_selection_benchmark_fold_results"
+    __table_args__ = (
+        UniqueConstraint(
+            "candidate_id",
+            "fold_index",
+            name="uq_feature_selection_benchmark_fold_results_candidate_fold",
+        ),
+        ForeignKeyConstraint(
+            ["candidate_id", "benchmark_id"],
+            [
+                "feature_selection_benchmark_candidates.id",
+                "feature_selection_benchmark_candidates.benchmark_id",
+            ],
+            name="fk_feature_selection_benchmark_fold_results_candidate",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "status IN ('completed', 'failed', 'cancelled')",
+            name="ck_feature_selection_benchmark_fold_results_status",
+        ),
+        CheckConstraint(
+            "fold_index >= 1 AND train_row_count >= 0 "
+            "AND validation_row_count >= 0 AND selected_feature_count >= 0",
+            name="ck_feature_selection_benchmark_fold_results_counts",
+        ),
+        Index(
+            "ix_feature_selection_benchmark_fold_results_benchmark",
+            "benchmark_id",
+            "fold_index",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    candidate_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    benchmark_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
+    fold_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    fold_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    train_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    validation_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    metrics_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    # Bounded list of selected feature names for this fold (transformed
+    # names, or original source columns for SFS); the full count is kept
+    # in selected_feature_count even when the list is truncated.
+    selected_features_json: Mapped[list] = mapped_column(
+        JSON, default=list, nullable=False
+    )
+    selected_feature_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    runtime_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    candidate: Mapped["FeatureSelectionBenchmarkCandidate"] = relationship(
+        "FeatureSelectionBenchmarkCandidate", back_populates="fold_results"
     )
 
 

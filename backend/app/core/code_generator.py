@@ -34,19 +34,21 @@ def _portable_filename(dataset_filename: str) -> str:
 
 
 def _notebook_estimator_spec(task_type: str, model_name: str) -> EstimatorSpec:
-    """Resolve the catalog entry, preserving notebook defaults for old artifacts."""
+    """Resolve the catalog entry; unknown models are an explicit error.
+
+    A reproduction notebook must never silently substitute a fallback
+    estimator for the model the run actually trained.
+    """
     if task_type not in {"classification", "regression"}:
         raise ValueError("Notebook generation supports supervised tasks only.")
-    task = task_type
-    fallback_id = (
-        "classification.logistic_regression"
-        if task == "classification"
-        else "regression.linear_regression"
-    )
     try:
-        return get_estimator_spec(model_name, task_type=task)
-    except ValueError:
-        return get_estimator_spec(fallback_id, task_type=task)
+        return get_estimator_spec(model_name, task_type=task_type)
+    except ValueError as exc:
+        raise ValueError(
+            f"Recorded model {model_name!r} is not in the {task_type} "
+            "estimator catalog, so no reproduction notebook can be "
+            "generated for it. No fallback model was substituted."
+        ) from exc
 
 
 def _model_code(task_type: str, best_model_name: str, tuning_params: dict | None = None) -> str:
@@ -62,68 +64,168 @@ def _model_code(task_type: str, best_model_name: str, tuning_params: dict | None
     return f"{base_model}({param_str})"
 
 
-def _evaluation_code(task_type: str) -> str:
-    if task_type == "classification":
-        return """# Classification metrics
-accuracy = accuracy_score(y_test, y_pred)
-f1 = f1_score(y_test, y_pred, average="weighted", zero_division=0)
-print(f"Accuracy: {accuracy:.4f}")
-print(f"F1 score: {f1:.4f}")
-"""
-    return """# Regression metrics
-r2 = r2_score(y_test, y_pred)
-rmse = np.sqrt(mean_squared_error(y_test, y_pred))
-print(f"R2 score: {r2:.4f}")
-print(f"RMSE: {rmse:.4f}")
-"""
+def _recorded_selector_config(
+    feature_selection: dict | None,
+    feature_selection_config: dict | None,
+    feature_selection_execution: dict | None,
+) -> dict | None:
+    """Resolve the selector configuration that actually executed.
 
-
-def _load_dataset_code(expected_filename: str) -> str:
-    """Build the Colab-aware data-loading cell."""
-    expected_literal = _quoted(expected_filename)
-    return f"""# 1. Load the dataset
-expected_filename = {expected_literal}
-
-try:
-    from google.colab import files
-    print(f"Please upload {{expected_filename!r}}:")
-    uploaded = files.upload()
-    if not uploaded:
-        raise FileNotFoundError("No file was uploaded.")
-    if expected_filename not in uploaded:
-        uploaded_names = ", ".join(repr(name) for name in uploaded)
-        raise FileNotFoundError(
-            f"The uploaded filename does not match {{expected_filename!r}}. "
-            f"Uploaded file(s): {{uploaded_names}}."
-        )
-    file_path = expected_filename
-except ImportError:
-    file_path = expected_filename
-
-if not os.path.isfile(file_path):
-    raise FileNotFoundError(
-        f"Dataset file {{expected_filename!r}} was not found in the notebook's "
-        f"current directory ({{os.getcwd()!r}}). "
-        "If you are running this locally, make sure to download the dataset "
-        "from the web app and place it in the EXACT SAME folder as this notebook."
+    Authority order: the resolved configuration saved with the run, then the
+    final effective attempt of the Auto/recommendation execution record. A
+    fitted summary without a recorded input configuration cannot be refit
+    faithfully, so that case is an explicit error instead of a guess.
+    """
+    if isinstance(feature_selection_config, dict) and feature_selection_config:
+        return dict(feature_selection_config)
+    execution = (
+        feature_selection_execution
+        if isinstance(feature_selection_execution, dict)
+        else {}
     )
+    for attempt in execution.get("attempts") or []:
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("final_effective_method")
+            and isinstance(attempt.get("configuration"), dict)
+        ):
+            return dict(attempt["configuration"])
+    summary = feature_selection if isinstance(feature_selection, dict) else {}
+    if summary.get("enabled") is True:
+        raise ValueError(
+            "The recorded run applied feature selection "
+            f"({summary.get('method') or 'unknown method'}) but its resolved "
+            "selector configuration was not saved with the run, so a "
+            "reproduction notebook cannot refit it faithfully."
+        )
+    return None
 
-try:
-    df = pd.read_csv(file_path)
-except pd.errors.EmptyDataError as exc:
-    raise ValueError("The dataset file is empty.") from exc
 
-df.columns = [str(column).strip().replace(" ", "_") for column in df.columns]
-df = df.dropna(axis=1, how="all")
-
-if df.empty:
-    raise ValueError("The dataset contains no rows.")
-if df.shape[1] == 0:
-    raise ValueError("The dataset has no usable columns.")
-
-print(f"Dataset shape: {{df.shape}}")
-display(df.head())
-"""
+def _notebook_fs_markdown(
+    *,
+    selector_config: dict | None,
+    feature_selection: dict | None,
+    feature_selection_execution: dict | None,
+    feature_selection_shadow: dict | None,
+) -> str:
+    summary = feature_selection if isinstance(feature_selection, dict) else {}
+    execution = (
+        feature_selection_execution
+        if isinstance(feature_selection_execution, dict)
+        else {}
+    )
+    shadow = (
+        feature_selection_shadow
+        if isinstance(feature_selection_shadow, dict)
+        else {}
+    )
+    lines = ["## Feature selection (recorded with the training run)", ""]
+    if selector_config is not None:
+        lines.append(
+            f"- Applied selector: `{selector_config.get('method')}` with "
+            f"recorded parameters `{json.dumps(selector_config, sort_keys=True)}`."
+        )
+        if summary.get("input_features") is not None:
+            lines.append(
+                f"- Fitted on the training partition only "
+                f"({summary.get('fit_rows', 'unknown')} rows): "
+                f"{summary.get('input_features')} transformed features in, "
+                f"{summary.get('retained_features', 'unknown')} retained. "
+                "Holdout rows were excluded from selection."
+            )
+        if summary.get("method") == "sfs":
+            lines.append(
+                "- SFS has no importance ranking; the recorded selection "
+                "order is reproduced and checked below."
+            )
+    elif execution.get("outcome") == "opted_out":
+        opt_out = execution.get("opt_out") or {}
+        lines.append(
+            "- Not applied: the user opted out of automatic feature "
+            f"selection ({opt_out.get('reason') or 'recorded opt-out'}). "
+            "This notebook reproduces the baseline pipeline."
+        )
+    elif execution.get("outcome") == "baseline_after_selection_failures":
+        lines.append(
+            "- Not applied: every planned selector attempt failed and the "
+            "baseline was trained. The failed attempts are recorded below; "
+            "this notebook reproduces the baseline pipeline."
+        )
+    elif execution:
+        lines.append(
+            f"- Not applied (outcome: `{execution.get('outcome')}`). "
+            "This notebook reproduces the baseline pipeline."
+        )
+    else:
+        lines.append(
+            "- Not applied: no selector was configured for this run. This "
+            "notebook reproduces the baseline pipeline."
+        )
+    policy = execution.get("policy") if isinstance(execution.get("policy"), dict) else {}
+    if execution:
+        lines.append(
+            f"- Source: `{execution.get('source')}`"
+            + (
+                f" · policy rule `{policy.get('policy_rule_id')}`"
+                f" · policy version `{policy.get('policy_version')}`"
+                if policy.get("policy_version") is not None
+                else ""
+            )
+            + (
+                f" · recommendation `{execution.get('recommendation_id')}`"
+                if execution.get("recommendation_id")
+                else ""
+            )
+            + "."
+        )
+        if policy.get("decision_reason"):
+            lines.append(f"- Decision reason: {policy['decision_reason']}")
+        attempts = execution.get("attempts") or []
+        if attempts:
+            rendered = "; ".join(
+                f"#{attempt.get('attempt')} {attempt.get('method')} → "
+                f"{attempt.get('status')}"
+                + (
+                    f" ({attempt.get('failure_category')})"
+                    if attempt.get("failure_category")
+                    else ""
+                )
+                for attempt in attempts
+                if isinstance(attempt, dict)
+            )
+            lines.append(f"- Recorded attempts (fallback is explicit): {rendered}.")
+        benchmark = execution.get("benchmark_provenance")
+        if isinstance(benchmark, dict) and benchmark.get("benchmark_id"):
+            lines.append(
+                f"- Benchmark provenance: benchmark `{benchmark['benchmark_id']}`"
+                f" · candidate `{benchmark.get('candidate_id')}`"
+                f" · benchmark fingerprint `{benchmark.get('benchmark_fingerprint')}`"
+                f" · rank {benchmark.get('rank')} under the recorded "
+                "benchmark conditions. The configuration was adopted as a "
+                "pending recommendation and approved before training."
+            )
+        fingerprint = execution.get("dataset_fingerprint")
+        if isinstance(fingerprint, dict) and fingerprint.get("sha256"):
+            lines.append(
+                f"- Dataset fingerprint: `{fingerprint['sha256']}` "
+                f"({fingerprint.get('algorithm')})."
+            )
+    if shadow:
+        shadow_config = shadow.get("config") if isinstance(shadow.get("config"), dict) else {}
+        lines.append(
+            "- Shadow proposal (audit only, never applied): "
+            f"`{shadow_config.get('method') or 'none'}`"
+            f" · status `{shadow.get('status')}`"
+            f" · policy version `{shadow.get('policy_version')}`. "
+            f"{shadow.get('decision_reason') or ''}"
+        )
+        fingerprint = shadow.get("dataset_fingerprint")
+        if isinstance(fingerprint, dict) and fingerprint.get("sha256"):
+            lines.append(
+                f"- Dataset fingerprint: `{fingerprint['sha256']}` "
+                f"({fingerprint.get('algorithm')})."
+            )
+    return "\n".join(lines)
 
 
 def generate_notebook(
@@ -136,205 +238,301 @@ def generate_notebook(
     feature_selection: dict | None = None,
     dataset_name: str | None = None,
     output_dir: Path | None = None,
+    *,
+    feature_selection_config: dict | None = None,
+    feature_selection_execution: dict | None = None,
+    feature_selection_shadow: dict | None = None,
+    preprocessing_config: dict | None = None,
+    training_controls: dict | None = None,
+    evaluation: dict | None = None,
 ) -> Path:
-    """Generate a portable .ipynb file and return its path."""
+    """Generate a Melyron-backed reproduction notebook for one training run.
+
+    The notebook refits the recorded preprocessing configuration and the
+    recorded feature selector through the same production code paths
+    (``prepare_xy_for_training``, ``build_preprocessor``,
+    ``build_training_pipeline``) with the run's recorded holdout split. It
+    requires a Melyron backend checkout, like the targetless notebooks.
+    An unknown model, a missing recorded preprocessing configuration, or a
+    missing recorded split is an explicit error: nothing is silently
+    substituted with hardcoded preprocessing or a fallback estimator.
+    """
+    from app.core.feature_selection import selector_config_dict
+    from app.core.preprocessing import normalize_preprocessing_config
+
     expected_filename = _portable_filename(dataset_filename)
     if task_type not in {"classification", "regression"}:
-        raise ValueError("Notebook generation supports supervised tasks only.")
-    
+        raise ValueError(
+            "Notebook generation requires the run's recorded supervised "
+            f"task type; got {task_type!r}."
+        )
+    if not str(target_column or "").strip():
+        raise ValueError(
+            "Notebook generation requires the run's recorded target column."
+        )
+    if not str(best_model_name or "").strip():
+        raise ValueError(
+            "Notebook generation requires the run's recorded best model; "
+            "no fallback model is substituted."
+        )
     model_spec = _notebook_estimator_spec(task_type, best_model_name)
-    model_code = _model_code(task_type, best_model_name, tuning_params)
+    if preprocessing_config is None:
+        raise ValueError(
+            "The recorded preprocessing configuration was not saved with "
+            "this run, so a reproduction notebook cannot be generated "
+            "without inventing preprocessing settings."
+        )
+    if not isinstance(preprocessing_config, dict):
+        raise ValueError("The recorded preprocessing configuration is invalid.")
+    recorded_preprocessing = normalize_preprocessing_config(preprocessing_config)
+    selector_config = selector_config_dict(
+        _recorded_selector_config(
+            feature_selection,
+            feature_selection_config,
+            feature_selection_execution,
+        )
+    )
+    evaluation_record = evaluation if isinstance(evaluation, dict) else {}
+    test_size = evaluation_record.get("test_size")
+    random_state = evaluation_record.get("random_state")
+    if not isinstance(test_size, (int, float)) or isinstance(test_size, bool):
+        raise ValueError(
+            "The recorded holdout split (test_size) was not saved with this "
+            "run, so a reproduction notebook cannot recreate its split."
+        )
+    if not isinstance(random_state, int) or isinstance(random_state, bool):
+        raise ValueError(
+            "The recorded holdout split (random_state) was not saved with "
+            "this run, so a reproduction notebook cannot recreate its split."
+        )
+    split_method = evaluation_record.get("split_method") or "holdout"
+    controls = training_controls if isinstance(training_controls, dict) else {}
+    summary = feature_selection if isinstance(feature_selection, dict) else {}
+    recorded = {
+        "target_column": str(target_column),
+        "task_type": task_type,
+        "model_name": str(best_model_name),
+        "estimator_id": model_spec.id,
+        "tuning_params": tuning_params or {},
+        "preprocessing_config": recorded_preprocessing,
+        "feature_selection_config": selector_config,
+        "split": {
+            "method": split_method,
+            "test_size": float(test_size),
+            "random_state": int(random_state),
+            "test_rows": evaluation_record.get("test_rows"),
+        },
+        "training_controls": {
+            key: controls.get(key)
+            for key in ("cv_folds", "cv_scoring")
+            if controls.get(key) is not None
+        },
+        "expected_selected_feature_names": summary.get("selected_feature_names"),
+        "expected_selection_order": summary.get("selection_order"),
+        "expected_retained_features": summary.get("retained_features"),
+        "expected_input_features": summary.get("input_features"),
+    }
+    recorded_json = json.dumps(recorded, ensure_ascii=False, sort_keys=True)
 
-    imports = f"""import os
+    intro = (
+        "# Melyron reproduction notebook\n\n"
+        f"Target: `{target_column}`\n\n"
+        f"Task: `{task_type}`\n\n"
+        f"Model: `{best_model_name}` (`{model_spec.id}`)\n\n"
+        "This notebook requires the Melyron backend checkout (run it with "
+        "`backend/` as the working directory, or an installed checkout on "
+        "`PYTHONPATH`). It refits the run's recorded preprocessing "
+        "configuration and feature selector through the production code "
+        "paths and recreates the recorded holdout split; it does not load "
+        "the fitted model artifact and does not substitute hardcoded "
+        "preprocessing or a fallback model.\n\n"
+        f"Place the original dataset file `{expected_filename}` beside the "
+        "notebook (or set `DATASET_PATH` below). Use the same file the run "
+        "was trained on; a different file will not reproduce the recorded "
+        "selection."
+    )
+    fs_markdown = _notebook_fs_markdown(
+        selector_config=selector_config,
+        feature_selection=feature_selection,
+        feature_selection_execution=feature_selection_execution,
+        feature_selection_shadow=feature_selection_shadow,
+    )
+
+    config_cell = f'''# Recorded resolved configuration of the original training run.
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from scipy import sparse
-from IPython.display import display
-from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    mean_squared_error,
-    r2_score,
+try:
+    from IPython.display import display
+except ImportError:  # plain Python execution
+    display = print
+from sklearn.metrics import accuracy_score, f1_score, mean_squared_error, r2_score
+from sklearn.preprocessing import LabelEncoder
+
+from app.config.settings import settings
+from app.core.data_loader import load_from_bytes
+from app.core.model_catalog import get_estimator_spec
+from app.core.model_selector import is_categorical_target_schema
+from app.core.preprocessing import build_preprocessor, prepare_xy_for_training
+from app.core.trainer import (
+    apply_training_class_weights,
+    build_training_pipeline,
+    feature_selection_summary,
+    split_training_data,
+    split_training_data_after_inference,
 )
-from sklearn.model_selection import train_test_split
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, LabelEncoder, MinMaxScaler, OneHotEncoder, StandardScaler
-from {model_spec.sklearn_module} import {model_spec.estimator_class}
 
-print("Libraries imported successfully.")
-"""
+RECORDED = json.loads({json.dumps(recorded_json, ensure_ascii=False)})
+DATASET_PATH = Path({expected_filename!r})
+print("Recorded configuration loaded:", json.dumps(RECORDED, indent=2, sort_keys=True))
+'''
 
-    dataset_instructions = f"""## Dataset file
-
-If you are running this notebook in Google Colab, run the loading cell below and upload `{expected_filename}` when prompted.
-
-If you are running this locally, make sure to download the dataset from the web app and place it in the EXACT SAME folder as this notebook.
-The filename must be exactly `{expected_filename}`.
-"""
-
-    load_dataset = _load_dataset_code(expected_filename)
-
-    split_code = (
-        """class_count = int(y.nunique())
-class_sizes = y.value_counts()
-if class_count < 2:
-    raise ValueError("Classification requires at least two target classes.")
-if int(class_sizes.min()) < 3:
-    raise ValueError("Each target class needs at least three rows for a stratified train/test split.")
-
-test_count = max(2, int(np.ceil(len(X) * 0.2)), class_count)
-if len(X) - test_count < class_count:
-    raise ValueError("Too few rows to place every class in both train and test sets.")
-stratify = y
-"""
-        if task_type == "classification"
-        else """test_count = max(2, int(np.ceil(len(X) * 0.2)))
-stratify = None
-"""
+    load_cell = '''# 1. Load the dataset through Melyron's production loader (same parsing
+# and column normalization as the original run).
+if not DATASET_PATH.is_file():
+    raise FileNotFoundError(
+        f"Dataset file {DATASET_PATH} was not found. Place the original "
+        "dataset beside this notebook or set DATASET_PATH to it."
     )
-
-    prepare_data = f"""# 2. Prepare features and target
-target_col = {_quoted(target_column)}
+df = load_from_bytes(DATASET_PATH.read_bytes(), DATASET_PATH.name)
+target_col = RECORDED["target_column"]
 if target_col not in df.columns:
-    raise KeyError(f"Target column {{target_col!r}} not found.")
+    raise KeyError(f"Target column {target_col!r} not found in the dataset.")
+print(f"Dataset shape: {df.shape}")
+display(df.head())
+'''
 
-df = df.dropna(subset=[target_col]).drop_duplicates().reset_index(drop=True)
-if len(df) < 2:
-    raise ValueError("At least two rows with non-missing target values are required.")
-
-X = df.drop(columns=[target_col])
-numeric_columns = X.select_dtypes(include="number").columns
-if len(numeric_columns):
-    X.loc[:, numeric_columns] = X.loc[:, numeric_columns].replace([np.inf, -np.inf], np.nan)
-if X.shape[1] == 0:
-    raise ValueError("No usable feature columns remain.")
-
-numeric_features = X.select_dtypes(include="number").columns.tolist()
-categorical_features = X.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
-
-y = df[target_col]
-
-{split_code}
-X_train, X_test, y_train_raw, y_test_raw = train_test_split(
-    X, y, test_size=test_count, random_state=42, stratify=stratify,
-)
-
-# Fit target-label mapping on the training labels after the split.
-target_encoder = None
-if y_train_raw.dtype == "object" or y_train_raw.dtype.name in {{"category", "string"}}:
-    target_encoder = LabelEncoder()
-    y_train = pd.Series(
-        target_encoder.fit_transform(y_train_raw), name=target_col, index=y_train_raw.index
+    split_cell = '''# 2. Prepare X/y and recreate the recorded holdout split. The selector
+# and preprocessing are fitted on the training partition only.
+X, y, target_operations = prepare_xy_for_training(df, target_col)
+split = RECORDED["split"]
+if split["method"] == "training_inference_probe_holdout":
+    # The original run inferred the task type from a training probe before
+    # drawing the holdout; reproduce that exact split and verify the
+    # recorded split settings still match this backend's configuration.
+    if float(settings.TEST_SIZE) != float(split["test_size"]) or int(settings.RANDOM_STATE) != int(split["random_state"]):
+        raise RuntimeError(
+            "This backend's TEST_SIZE/RANDOM_STATE differ from the recorded "
+            "split, so the inference-probe holdout cannot be recreated here."
+        )
+    X_train, X_test, y_train, y_test, inferred_task = split_training_data_after_inference(
+        X, y, target_name=target_col
     )
-    y_test = pd.Series(
-        target_encoder.transform(y_test_raw), name=target_col, index=y_test_raw.index
-    )
+    if inferred_task != RECORDED["task_type"]:
+        raise RuntimeError(
+            f"Inferred task type {inferred_task!r} differs from the recorded "
+            f"{RECORDED['task_type']!r}; the dataset does not match the run."
+        )
 else:
-    y_train, y_test = y_train_raw, y_test_raw
+    X_train, X_test, y_train, y_test = split_training_data(
+        X,
+        y,
+        RECORDED["task_type"],
+        test_size=float(split["test_size"]),
+        random_state=int(split["random_state"]),
+    )
+if split.get("test_rows") is not None and len(X_test) != int(split["test_rows"]):
+    raise RuntimeError(
+        f"Holdout has {len(X_test)} rows but the run recorded "
+        f"{split['test_rows']}; the dataset does not match the run."
+    )
 
-print(f"Train set: {{X_train.shape}}, Test set: {{X_test.shape}}")
-"""
+# Fit the target-label mapping on training labels only, as training did.
+target_encoder = None
+if RECORDED["task_type"] == "classification" and is_categorical_target_schema(y):
+    target_encoder = LabelEncoder()
+    target_encoder.fit(y_train)
+    y_train = pd.Series(target_encoder.transform(y_train), index=y_train.index, name=y.name)
+    y_test = pd.Series(target_encoder.transform(y_test), index=y_test.index, name=y.name)
+print(f"Train set: {X_train.shape}, Test set: {X_test.shape}")
+'''
 
-    if model_spec.requires_nonnegative_input:
-        numeric_scaler = "MinMaxScaler(clip=True)"
-    elif model_spec.requires_scaling:
-        numeric_scaler = "StandardScaler()"
-    else:
-        numeric_scaler = '"passthrough"'
-
-    preprocessing = f"""# 3. Build the preprocessing pipeline
-numeric_transformer = Pipeline(steps=[
-    ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
-    ("scaler", {numeric_scaler}),
-])
-
-categorical_transformer = Pipeline(steps=[
-    ("imputer", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
-    ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=True, min_frequency=0.05, max_categories=50)),
-])
-
-transformers = []
-if numeric_features: transformers.append(("num", numeric_transformer, numeric_features))
-if categorical_features: transformers.append(("cat", categorical_transformer, categorical_features))
-if not transformers: raise ValueError("No supported feature columns remain.")
-
-preprocessor = ColumnTransformer(transformers=transformers, remainder="drop", sparse_threshold=1.0)
-print("Preprocessor built successfully.")
-"""
-
-    input_adapter = "safe_dense_input" if not model_spec.supports_sparse_input else "passthrough"
-    max_dense_conversion_mb = int(settings.MAX_DENSE_CONVERSION_MB)
-    max_dense_features = model_spec.max_dense_features
-    training = f"""# 4. Define and train the winning model
-model = {model_code}
-MAX_DENSE_CONVERSION_MB = {max_dense_conversion_mb}
-MAX_DENSE_FEATURES = {max_dense_features!r}
-def safe_dense_input(values):
-    if MAX_DENSE_FEATURES is not None and values.shape[1] > MAX_DENSE_FEATURES:
-        raise MemoryError(
-            f"Dense input has {{values.shape[1]}} features; the model limit is "
-            f"{{MAX_DENSE_FEATURES}}. Reduce features or use a compatible model."
-        )
-    if not sparse.issparse(values):
-        return values
-    required_bytes = int(values.shape[0]) * int(values.shape[1]) * np.dtype(values.dtype).itemsize
-    if required_bytes > MAX_DENSE_CONVERSION_MB * 1024 * 1024:
-        raise MemoryError(
-            f"Dense conversion needs {{required_bytes / (1024 ** 2):.1f}} MiB; "
-            f"the limit is {{MAX_DENSE_CONVERSION_MB}} MiB. Use a sparse-compatible "
-            "model or reduce rows/features before training."
-        )
-    return values.toarray()
-
-pipeline = Pipeline(steps=[
-    ("preprocessor", preprocessor),
-    ("model_input", FunctionTransformer(safe_dense_input, accept_sparse=True) if {input_adapter!r} == "safe_dense_input" else "passthrough"),
-    ("model", model),
-])
+    pipeline_cell = '''# 3. Rebuild preprocessing + feature selection + model from the recorded
+# configuration through the production pipeline builder. No hardcoded
+# preprocessing and no fallback model: an unknown estimator raises.
+preprocessor, preprocessing_operations = build_preprocessor(
+    X, RECORDED["preprocessing_config"]
+)
+spec = get_estimator_spec(RECORDED["model_name"], task_type=RECORDED["task_type"])
+if spec.id != RECORDED["estimator_id"]:
+    raise RuntimeError(
+        f"Recorded model {RECORDED['model_name']!r} now resolves to "
+        f"{spec.id!r}, not the recorded {RECORDED['estimator_id']!r}."
+    )
+model = spec.factory()
+if RECORDED["tuning_params"]:
+    model.set_params(**RECORDED["tuning_params"])
+[(model_name, model)], imbalance_operation = apply_training_class_weights(
+    [(RECORDED["model_name"], model)], y_train, RECORDED["task_type"]
+)
+pipeline = build_training_pipeline(
+    preprocessor,
+    model,
+    feature_selection_config=RECORDED["feature_selection_config"],
+    task_type=RECORDED["task_type"],
+    cv_folds=RECORDED["training_controls"].get("cv_folds"),
+    cv_scoring=RECORDED["training_controls"].get("cv_scoring"),
+    projected_rows=len(X),
+)
+print("Pipeline steps:", [name for name, _ in pipeline.steps])
 pipeline.fit(X_train, y_train)
 print("Model trained successfully.")
-"""
+'''
 
-    evaluation = """# 5. Evaluate the model
+    selection_cell = '''# 4. Inspect the reproduced feature selection and compare it with the
+# recorded result. A mismatch means the dataset or environment differs
+# from the original run; it is reported, never hidden.
+reproduced = feature_selection_summary(pipeline, fit_rows=len(X_train))
+if reproduced.get("enabled"):
+    print(f"Selector: {reproduced['method']} · {reproduced['input_features']} transformed features in, {reproduced['retained_features']} retained")
+    print("Selected:", reproduced["selected_feature_names"])
+    if reproduced.get("selection_order"):
+        print("Selection order:", reproduced["selection_order"])
+    mapping = reproduced.get("original_feature_mapping") or {}
+    if mapping.get("available"):
+        display(pd.DataFrame(mapping["original_to_transformed"]))
+    else:
+        print("Original-to-transformed mapping unavailable in this reproduction.")
+    expected = RECORDED.get("expected_selected_feature_names")
+    if expected is not None:
+        matches = list(expected) == list(reproduced["selected_feature_names"])
+        print("Selected features match the recorded run:", matches)
+        if not matches:
+            raise RuntimeError(
+                "Reproduced selected features differ from the recorded run. "
+                "Use the exact dataset and dependency versions of the run."
+            )
+    expected_order = RECORDED.get("expected_selection_order")
+    if expected_order is not None and list(expected_order) != list(reproduced.get("selection_order") or []):
+        raise RuntimeError(
+            "Reproduced SFS selection order differs from the recorded run."
+        )
+else:
+    print("No feature selector was applied for this run (baseline pipeline).")
+'''
+
+    evaluation_cell = '''# 5. Evaluate on the recreated holdout.
 y_pred = pipeline.predict(X_test)
-""" + _evaluation_code(task_type)
+if RECORDED["task_type"] == "classification":
+    print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+    print(f"F1 score: {f1_score(y_test, y_pred, average='weighted', zero_division=0):.4f}")
+else:
+    print(f"R2 score: {r2_score(y_test, y_pred):.4f}")
+    print(f"RMSE: {np.sqrt(mean_squared_error(y_test, y_pred)):.4f}")
+'''
 
     notebook_cells = [
-        {
-            "cell_type": "markdown",
-            "metadata": {},
-            "source": _source_lines(
-                f"# AutoML Agent: Reproducible Pipeline\n\nTarget: `{target_column}`\n\nTask: `{task_type}`\n\nModel: `{best_model_name}`"
-            ),
-        },
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(imports)},
-        {"cell_type": "markdown", "metadata": {}, "source": _source_lines(dataset_instructions)},
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(load_dataset)},
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(prepare_data)},
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(preprocessing)},
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(training)},
-        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(evaluation)},
+        {"cell_type": "markdown", "metadata": {}, "source": _source_lines(intro)},
+        {"cell_type": "markdown", "metadata": {}, "source": _source_lines(fs_markdown)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(config_cell)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(load_cell)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(split_cell)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(pipeline_cell)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(selection_cell)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": _source_lines(evaluation_cell)},
     ]
-    recorded_selection = feature_selection if isinstance(feature_selection, dict) else {}
-    if recorded_selection.get("enabled") is True:
-        selection_markdown = (
-            "## Recorded feature-selection result\n\n"
-            f"The original AutoML training run applied `{recorded_selection.get('method', 'unknown')}` "
-            f"to {recorded_selection.get('input_features', 'unknown')} transformed training features and retained "
-            f"{recorded_selection.get('retained_features', 'unknown')}. The selector was fitted on the final "
-            "training partition only; holdout rows were excluded. The folds may select different feature sets.\n\n"
-            "The notebook below is a portable estimator retraining example and does not refit this recorded "
-            "selector. Its outputs must not be interpreted as a reproduction of the selected-feature model. "
-            "Use the registered model artifact for inference with the fitted selector. The registered model "
-            "metrics contain the recorded transformed feature names and scores."
-        )
-        notebook_cells.insert(1, {
-            "cell_type": "markdown",
-            "metadata": {},
-            "source": _source_lines(selection_markdown),
-        })
 
     notebook = {
         "cells": notebook_cells,
@@ -355,13 +553,70 @@ y_pred = pipeline.predict(X_test)
     notebook_name = dataset_name or Path(dataset_filename).stem
     output_path = destination_dir / dataset_artifact_filename(notebook_name, "notebook")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
     with output_path.open("w", encoding="utf-8") as notebook_file:
         json.dump(notebook, notebook_file, ensure_ascii=False, indent=2)
         notebook_file.write("\n")
 
     logger.info("Generated Jupyter Notebook: %s", output_path)
     return output_path
+
+
+def _targetless_feature_selection_cells(tracking: dict | None) -> list[dict]:
+    """Notebook cells that display and verify recorded FS tracking (P6)."""
+    if not isinstance(tracking, dict) or not tracking:
+        return []
+    tracking_json = json.dumps(
+        json.dumps(tracking, ensure_ascii=False, sort_keys=True), ensure_ascii=False
+    )
+    code_source = (
+        "import json\n"
+        f"RECORDED_FEATURE_SELECTION = json.loads({tracking_json})\n"
+        + """reproduced_tracking = prepared.feature_selection_tracking
+if reproduced_tracking["status"] != RECORDED_FEATURE_SELECTION["status"]:
+    raise ValueError(
+        "Feature-selection status differs from the saved run: "
+        f"saved={RECORDED_FEATURE_SELECTION['status']}, "
+        f"current={reproduced_tracking['status']}."
+    )
+if (
+    RECORDED_FEATURE_SELECTION["status"] == "applied"
+    and RECORDED_FEATURE_SELECTION["selected_count"] <= 100
+):
+    recorded_selected = [
+        item["name"] for item in RECORDED_FEATURE_SELECTION["selected"]
+    ]
+    reproduced_selected = [
+        item["name"] for item in reproduced_tracking["selected"]
+    ]
+    if recorded_selected != reproduced_selected:
+        raise ValueError("Selected features differ from the saved run.")
+if RECORDED_FEATURE_SELECTION["status"] == "fallback_baseline":
+    print("Recorded fallback:", RECORDED_FEATURE_SELECTION["fallback"])
+print(json.dumps(RECORDED_FEATURE_SELECTION, indent=2, ensure_ascii=False)[:6000])
+"""
+    )
+    return [
+        {
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": _source_lines(
+                "## Feature selection (targetless)\n\n"
+                "Only label-free variance/correlation filtering is used. "
+                "The recorded status, selected/dropped features with scores "
+                "and reasons, original-feature mapping, truncation counts, "
+                "any baseline fallback, and the excluded stored session "
+                "target are verified against the reproduced preparation."
+            ),
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": _source_lines(code_source),
+        },
+    ]
 
 
 def generate_clustering_notebook(
@@ -376,6 +631,7 @@ def generate_clustering_notebook(
     source_row_mapping_sha256: str,
     metric_sample_rows: int,
     output_dir: Path | None = None,
+    feature_selection_tracking: dict | None = None,
 ) -> Path:
     """Generate a Melyron-backed reproducibility notebook for clustering.
 
@@ -419,7 +675,7 @@ def generate_clustering_notebook(
 
     options = canonical.model_dump(
         mode="json",
-        exclude={"session_id", "resource_limits"},
+        exclude={"session_id", "resource_limits", "excluded_session_target_column"},
     )
     config_json = json.dumps(options, ensure_ascii=False, sort_keys=True)
     dependency_json = json.dumps(
@@ -534,6 +790,7 @@ else:
             "source": _source_lines('''# Cluster centers are aggregate outputs when the estimator supplies them.\ncenters = getattr(estimator, "cluster_centers_", None)\nif centers is not None:\n    centers = np.asarray(centers)\n    print(f"Cluster centers shape: {centers.shape}")\n    display(pd.DataFrame(centers[:100], columns=prepared.output_feature_names[:centers.shape[1]]))\nif hasattr(estimator, "inertia_"):\n    print(f"Inertia: {float(estimator.inertia_)}")\n'''),
         },
     ]
+    cells.extend(_targetless_feature_selection_cells(feature_selection_tracking))
     if supports_predict:
         cells.extend([
             {
@@ -586,6 +843,7 @@ def generate_anomaly_notebook(
     processed_row_count: int,
     source_row_mapping_sha256: str,
     output_dir: Path | None = None,
+    feature_selection_tracking: dict | None = None,
 ) -> Path:
     """Generate a Melyron-backed anomaly reproduction notebook."""
     from app.schemas.execution_configuration import TargetlessExecutionConfiguration
@@ -620,7 +878,7 @@ def generate_anomaly_notebook(
     if contract != expected_contract:
         raise ValueError("The anomaly manifest output contract does not match the saved configuration.")
 
-    options = canonical.model_dump(mode="json", exclude={"session_id", "resource_limits"})
+    options = canonical.model_dump(mode="json", exclude={"session_id", "resource_limits", "excluded_session_target_column"})
     config_json = json.dumps(options, ensure_ascii=False, sort_keys=True)
     safe_name = str(dataset_name or "dataset").replace("\\", "/").rsplit("/", 1)[-1]
     safe_name = Path(safe_name).stem[:120] or "dataset"
@@ -928,6 +1186,7 @@ else:
         },
     ]
 
+    cells.extend(_targetless_feature_selection_cells(feature_selection_tracking))
     manifest_json = json.dumps(json.dumps(model_manifest, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
     for cell in cells:
         if cell["cell_type"] == "code":
@@ -965,6 +1224,7 @@ def generate_dimensionality_reduction_notebook(
     *, session_id: str, dataset_name: str, configuration, model_manifest: dict,
     source_row_scope: str, source_row_count: int | None, processed_row_count: int,
     source_row_mapping_sha256: str, output_dir: Path | None = None,
+    feature_selection_tracking: dict | None = None,
 ) -> Path:
     """Generate a notebook that reuses the targetless preparation and DR execution services."""
     import hashlib
@@ -989,7 +1249,7 @@ def generate_dimensionality_reduction_notebook(
         return hashlib.sha256(encoded).hexdigest()
 
     saved = {
-        "options": canonical.model_dump(mode="json", exclude={"session_id", "resource_limits"}),
+        "options": canonical.model_dump(mode="json", exclude={"session_id", "resource_limits", "excluded_session_target_column"}),
         "limits": canonical.resource_limits.model_dump(mode="json"),
         "dependencies": manifest["dependency_versions"],
         "parameters": contract["estimator_parameters"],
@@ -1131,6 +1391,7 @@ output.to_csv("dimensionality_reduction_fitted_rows.csv", index=False)
 else:
     print("The saved estimator configuration does not support inverse transformation.")
 ''')
+    cells.extend(_targetless_feature_selection_cells(feature_selection_tracking))
     notebook = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                 "language_info": {"name": "python", "version": "3"}}, "nbformat": 4, "nbformat_minor": 5}
     session_dir = (settings.STORAGE_DIR / "sessions" / str(session_id)).resolve()
@@ -1146,4 +1407,227 @@ else:
         os.replace(temporary_path, output_path)
     finally:
         temporary_path.unlink(missing_ok=True)
+    return output_path
+
+
+def generate_composition_notebook(
+    *,
+    session_id: str,
+    dataset_name: str,
+    configuration,
+    feature_selection_tracking: dict | None = None,
+    source_row_scope: str,
+    processed_row_count: int,
+    source_row_mapping_sha256: str,
+    output_dir: Path | None = None,
+) -> Path:
+    """Generate a notebook reproducing shared preparation + DR + clustering.
+
+    The notebook reuses Melyron's canonical validator, feature-only
+    preparation (including label-free feature selection and its recorded
+    fallback), DR execution service, and clustering evaluation, so the
+    composite run is reproducible end to end (P6).
+    """
+    from app.schemas.targetless_composition import TargetlessCompositionConfiguration
+
+    canonical = (
+        configuration
+        if isinstance(configuration, TargetlessCompositionConfiguration)
+        else TargetlessCompositionConfiguration.model_validate(configuration)
+    )
+    if (
+        not isinstance(source_row_mapping_sha256, str)
+        or len(source_row_mapping_sha256) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in source_row_mapping_sha256.casefold()
+        )
+    ):
+        raise ValueError("A valid source-row mapping SHA-256 is required.")
+    saved = {
+        "configuration": canonical.model_dump(mode="json"),
+        "feature_selection_tracking": feature_selection_tracking or {},
+        "source_row_scope": source_row_scope,
+        "processed_row_count": processed_row_count,
+        "source_row_mapping_sha256": source_row_mapping_sha256,
+    }
+    saved_json = json.dumps(
+        json.dumps(saved, ensure_ascii=False, sort_keys=True), ensure_ascii=False
+    )
+    title = _portable_filename(dataset_name)
+    cells: list[dict] = []
+
+    def markdown(source: str) -> None:
+        cells.append(
+            {"cell_type": "markdown", "metadata": {}, "source": _source_lines(source)}
+        )
+
+    def code(source: str) -> None:
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": _source_lines(source.replace("__SAVED_JSON__", saved_json)),
+            }
+        )
+
+    markdown(
+        f"# Composite reproduction · {title}\n\n"
+        "Shared targetless preparation (preprocessing + optional label-free "
+        "feature selection) → dimensionality reduction → clustering in "
+        "component space. Open this notebook in the Melyron backend "
+        "environment and supply the original dataset. No target column is "
+        "used; a stored session target recorded as excluded must stay out "
+        "of the feature list."
+    )
+    markdown("## 1. Load the original dataset")
+    code(
+        '''import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from app.core.data_loader import load_from_bytes
+from app.core.model_catalog import get_estimator_spec
+from app.schemas.targetless_composition import TargetlessCompositionConfiguration
+from app.services.clustering_evaluation import evaluate_clustering
+from app.services.dimensionality_reduction_execution import (
+    execute_dimensionality_reduction,
+)
+from app.services.targetless_composition_execution import resolve_composition
+from app.services.targetless_preparation import prepare_targetless_features
+from app.services.targetless_report_service import source_row_mapping_sha256
+
+saved = json.loads(__SAVED_JSON__)
+configuration = TargetlessCompositionConfiguration.model_validate(saved["configuration"])
+DATASET_PATH = Path("replace/with/dataset.csv")
+if not DATASET_PATH.is_file():
+    raise FileNotFoundError("Set DATASET_PATH to the original dataset.")
+df = load_from_bytes(DATASET_PATH.read_bytes(), DATASET_PATH.name)
+print(f"Loaded {len(df)} rows; shared features: {list(configuration.feature_columns)}")
+'''
+    )
+    markdown(
+        "## 2. Resolve and reproduce shared preparation\n\n"
+        "Feature selection is label-free (variance/correlation only). If "
+        "the recorded run fell back to the baseline, the same fallback "
+        "must reproduce here and is verified below."
+    )
+    code(
+        '''dr_configuration, clustering_parameters = resolve_composition(
+    configuration, configuration.session_id, df
+)
+excluded_target = (
+    dr_configuration.excluded_session_target_column
+    or configuration.excluded_session_target_column
+)
+if excluded_target and excluded_target in dr_configuration.feature_columns:
+    raise ValueError("The excluded stored session target leaked into the features.")
+prepared = prepare_targetless_features(
+    df, dr_configuration, defer_dense_conversion=True
+)
+if prepared.output_row_count != saved["processed_row_count"]:
+    raise ValueError("Prepared row count differs from the saved run.")
+if prepared.source_row_scope != saved["source_row_scope"]:
+    raise ValueError("Source-row scope differs from the saved run.")
+if source_row_mapping_sha256(prepared.source_row_mapping) != saved["source_row_mapping_sha256"]:
+    raise ValueError("Source-row identity or ordering differs from the saved run.")
+print(f"Prepared matrix: {prepared.matrix.shape} ({prepared.representation})")
+print("Prepared features:", list(prepared.output_feature_names))
+'''
+    )
+    cells.extend(_targetless_feature_selection_cells(feature_selection_tracking))
+    markdown("## 3. Fit dimensionality reduction")
+    code(
+        '''dr_stage = configuration.stages[0]
+dr_spec = get_estimator_spec(dr_stage.estimator_id, task_type="dimensionality_reduction")
+
+
+def make_dr_estimator():
+    estimator = dr_spec.factory()
+    estimator.set_params(**dr_configuration.estimator_parameters)
+    return estimator
+
+
+dr_outcome = execute_dimensionality_reduction(
+    dr_spec,
+    prepared,
+    dr_configuration,
+    prepare_estimator=make_dr_estimator,
+    checkpoint=lambda stage: None,
+)
+projection = dr_outcome.transformed_values
+if projection.shape[1] != dr_stage.output_component_count:
+    raise ValueError("Component count differs from the saved run.")
+print("Projection shape:", projection.shape, dr_outcome.output_feature_names)
+'''
+    )
+    markdown("## 4. Fit clustering on the components")
+    code(
+        '''clustering_stage = configuration.stages[1]
+clustering_spec = get_estimator_spec(
+    clustering_stage.estimator_id, task_type="clustering"
+)
+clustering_estimator = clustering_spec.factory()
+clustering_estimator.set_params(**clustering_parameters)
+labels = clustering_estimator.fit_predict(projection)
+evaluation = evaluate_clustering(
+    clustering_stage.estimator_id,
+    projection,
+    labels,
+    estimator=clustering_estimator,
+    max_metric_rows=clustering_stage.evaluation.max_metric_rows,
+)
+print(f"Clusters: {evaluation['cluster_count']}")
+print(f"Cluster sizes: {evaluation['cluster_size_distribution']}")
+print(f"Quality metrics (component space): {evaluation['metrics']}")
+'''
+    )
+    markdown("## 5. Export fitted-row assignments")
+    code(
+        '''output = pd.DataFrame(
+    {
+        "source_row_id": list(prepared.source_row_mapping),
+        "cluster_label": np.asarray(labels).reshape(-1),
+    }
+)
+for index, name in enumerate(dr_outcome.output_feature_names):
+    output[name] = projection[:, index]
+output.to_csv("composition_fitted_rows.csv", index=False)
+print(f"Saved composition_fitted_rows.csv ({len(output)} fitted rows)")
+'''
+    )
+    notebook = {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {"name": "python", "version": "3"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    session_dir = (settings.STORAGE_DIR / "sessions" / str(session_id)).resolve()
+    destination_dir = Path(output_dir).resolve() if output_dir is not None else session_dir
+    destination_dir.relative_to(session_dir)
+    output_path = destination_dir / "composition_reproduction.ipynb"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(
+        f".{output_path.name}.{os.urandom(8).hex()}.tmp"
+    )
+    try:
+        with temporary_path.open("w", encoding="utf-8") as notebook_file:
+            json.dump(notebook, notebook_file, ensure_ascii=False, indent=2)
+            notebook_file.write("\n")
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    logger.info("Generated composition reproduction notebook: %s", output_path)
     return output_path

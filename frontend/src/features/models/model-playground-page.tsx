@@ -42,6 +42,12 @@ import {
   type PlaygroundResult,
 } from "@/features/models/model-playground-state";
 import { modelRegistryFailureMessage } from "@/features/models/model-registry-state";
+import {
+  featureSelectionDisplay,
+  playgroundBadgeLabel,
+  playgroundFeatureSelectionBadges,
+  truncationNote,
+} from "@/features/models/feature-selection-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse, SessionListItem } from "@/types/api";
 import styles from "./model-playground-page.module.css";
@@ -303,6 +309,8 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
   const featureForm = selectedModel
     ? getFeatureInputFields(selectedModel.feature_schema, selectedModel.feature_metadata)
     : null;
+  const fsDisplay = selectedModel ? featureSelectionDisplay(selectedModel) : null;
+  const fsBadges = fsDisplay ? playgroundFeatureSelectionBadges(fsDisplay) : new Map();
   const canPredict = Boolean(
     accessToken
       && selectedModel
@@ -704,12 +712,19 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                   <span>{featureForm.fields.length} required feature{featureForm.fields.length === 1 ? "" : "s"}</span>
                 </div>
                 <p className="playground-hint">Every feature name is required by the model schema. Leave a value blank to send it as missing; the fitted preprocessing pipeline will impute it when supported.</p>
+                {fsDisplay && fsBadges.size > 0 && (
+                  <p className="playground-hint">
+                    Feature selection: {fsDisplay.statusLabel}. Fields are marked Selected, Partially selected, or Excluded by feature selection from the recorded run; excluded original columns are still required by the schema and are dropped inside the fitted pipeline.
+                    {fsDisplay.summary && truncationNote(fsDisplay.summary.selected) ? ` ${truncationNote(fsDisplay.summary.selected)}` : ""}
+                    {fsDisplay.summary && truncationNote(fsDisplay.summary.excluded) ? ` ${truncationNote(fsDisplay.summary.excluded)}` : ""}
+                  </p>
+                )}
                 <form onSubmit={submitPrediction} noValidate>
                   <div className="playground-feature-grid">
                     {featureForm.fields.map((field) => field.kind === "boolean" ? (
                       <SelectField
                         key={field.name}
-                        label={`${field.name} · ${field.dtype}`}
+                        label={`${field.name} · ${field.dtype}${fsBadges.has(field.name) ? ` · ${playgroundBadgeLabel(fsBadges.get(field.name)!)}` : ""}`}
                         hint={field.hint}
                         error={fieldErrors[field.name]}
                         value={values[field.name] ?? ""}
@@ -720,7 +735,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
                     ) : (
                       <TextInput
                         key={field.name}
-                        label={`${field.name} · ${field.dtype}`}
+                        label={`${field.name} · ${field.dtype}${fsBadges.has(field.name) ? ` · ${playgroundBadgeLabel(fsBadges.get(field.name)!)}` : ""}`}
                         hint={field.hint}
                         error={fieldErrors[field.name]}
                         type={field.kind === "number" ? "number" : "text"}

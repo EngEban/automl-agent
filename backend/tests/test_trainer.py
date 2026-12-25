@@ -621,6 +621,9 @@ def test_generated_notebook_splits_before_target_encoding_and_compiles(monkeypat
         target_column="label",
         task_type="classification",
         best_model_name="DecisionTree",
+        preprocessing_config={"scaling": "standard"},
+        evaluation={"test_size": 0.2, "random_state": 42,
+                    "split_method": "holdout"},
     )
     assert notebook_path.name == "sample_notebook.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
@@ -629,20 +632,19 @@ def test_generated_notebook_splits_before_target_encoding_and_compiles(monkeypat
         for cell in notebook["cells"]
         if cell["cell_type"] == "code"
     ]
-    prepare_cell = code_cells[2]
-    preprocessing_cell = code_cells[3]
-
     for index, source in enumerate(code_cells):
         compile(source, f"generated_notebook_cell_{index}", "exec")
-    assert prepare_cell.index("train_test_split(") < prepare_cell.index(
-        "target_encoder.fit_transform"
-    )
-    assert "dropna(axis=1, how='all')" not in prepare_cell
-    assert "keep_empty_features=True" in preprocessing_cell
-    assert "max_categories=50" in preprocessing_cell
+    code = "\n".join(code_cells)
+    # Recorded split first, target encoding fitted on training labels only,
+    # preprocessing rebuilt from the recorded configuration (not hardcoded).
+    assert code.index("split_training_data(") < code.index("target_encoder.fit(")
+    assert "build_preprocessor" in code
+    assert "build_training_pipeline" in code
+    assert "SimpleImputer" not in code
+    assert "ColumnTransformer" not in code
 
 
-def test_generated_notebook_labels_recorded_selection_without_claiming_to_refit_it(monkeypatch, tmp_path):
+def test_generated_notebook_refits_recorded_selection(monkeypatch, tmp_path):
     monkeypatch.setattr(code_generator.settings, "STORAGE_DIR", tmp_path)
     notebook_path = code_generator.generate_notebook(
         session_id="notebook-selection",
@@ -656,7 +658,13 @@ def test_generated_notebook_labels_recorded_selection_without_claiming_to_refit_
             "input_features": 8,
             "retained_features": 3,
             "fit_rows": 64,
+            "selected_feature_names": ["num__a", "num__b", "num__c"],
         },
+        feature_selection_config={"method": "mutual_information", "top_k": 3,
+                                  "min_features": 1},
+        preprocessing_config={},
+        evaluation={"test_size": 0.2, "random_state": 42,
+                    "split_method": "holdout"},
     )
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     markdown = "\n".join(
@@ -664,10 +672,16 @@ def test_generated_notebook_labels_recorded_selection_without_claiming_to_refit_
         for cell in notebook["cells"]
         if cell["cell_type"] == "markdown"
     )
+    code = "\n".join(
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    )
 
     assert "mutual_information" in markdown
-    assert "holdout rows were excluded" in markdown
-    assert "does not refit this recorded selector" in markdown
+    assert "Holdout rows were excluded" in markdown
+    assert "does not refit this recorded selector" not in markdown
+    assert "feature_selection_config=RECORDED" in code
 
 
 def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(

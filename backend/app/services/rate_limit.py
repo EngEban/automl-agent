@@ -23,6 +23,8 @@ _EXPENSIVE_MARKERS = (
     "/api/runs/targetless",
     "/api/predict",
     "/ai-providers/test",
+    # Recommendation creation/approval recompute fingerprints and proposals.
+    "/api/feature-selection/",
 )
 
 

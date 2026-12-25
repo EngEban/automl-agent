@@ -268,6 +268,36 @@ def build_agent_user_response(
 
     if training_ready:
         achievements.append("Model training completed.")
+        for item in tool_results:
+            if not _confirmed(item):
+                continue
+            execution = item["result"].get("feature_selection_execution")
+            if not isinstance(execution, dict):
+                continue
+            outcome = execution.get("outcome")
+            effective = execution.get("effective") or {}
+            policy = execution.get("policy") or {}
+            method = effective.get("method")
+            rule = policy.get("policy_rule_id")
+            version = policy.get("policy_version")
+            if outcome == "selector_applied" and isinstance(method, str):
+                achievements.append(
+                    "Automatic feature selection applied "
+                    f"{method.replace('_', ' ')}"
+                    + (f" (policy {rule}, version {version})" if rule else "")
+                    + "."
+                )
+            elif outcome == "opted_out":
+                achievements.append(
+                    "Automatic feature selection was turned off at your request; "
+                    "all features were kept."
+                )
+            elif outcome == "baseline_after_selection_failures":
+                limitations.append(
+                    "Automatic feature selection could not complete safely, "
+                    "so the baseline pipeline without a selector was used."
+                )
+            break
     if clustering_ready:
         achievements.append("Clustering completed on the fitted dataset.")
     if anomaly_ready:

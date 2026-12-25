@@ -494,18 +494,23 @@ def test_notebook_model_mapping_uses_catalog_for_ids_and_legacy_names():
         _model_code("clustering", "clustering.kmeans")
 
 
-def test_notebook_generation_uses_catalog_scaling_and_dense_feature_limits(monkeypatch, tmp_path):
+def test_notebook_generation_uses_recorded_model_and_no_fallback(monkeypatch, tmp_path):
     from app.config.settings import settings
     from app.core.code_generator import generate_notebook
 
     storage = tmp_path / "storage"
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     session_dir = storage / "sessions" / "session-1"
+    recorded = {
+        "preprocessing_config": {},
+        "evaluation": {"test_size": 0.2, "random_state": 42,
+                       "split_method": "holdout"},
+    }
 
     complement_path = generate_notebook(
         "session-1", "sample.csv", "target", "classification",
         "classification.complement_naive_bayes", output_dir=session_dir,
-        dataset_name="complement",
+        dataset_name="complement", **recorded,
     )
     complement = json.loads(complement_path.read_text(encoding="utf-8"))
     complement_source = "\n".join(
@@ -513,13 +518,18 @@ def test_notebook_generation_uses_catalog_scaling_and_dense_feature_limits(monke
         for cell in complement["cells"]
         if cell["cell_type"] == "code"
     )
-    assert "MinMaxScaler(clip=True)" in complement_source
-    assert "MAX_DENSE_FEATURES = None" in complement_source
+    # The recorded estimator is rebuilt through the catalog factory and the
+    # production pipeline builder (which owns scaling/dense-input guards);
+    # no hardcoded scaler or fallback estimator is embedded.
+    assert "classification.complement_naive_bayes" in complement_source
+    assert "build_training_pipeline" in complement_source
+    assert "MinMaxScaler" not in complement_source
+    assert "LogisticRegression" not in complement_source
 
     qda_path = generate_notebook(
         "session-1", "sample.csv", "target", "classification",
         "classification.quadratic_discriminant_analysis", output_dir=session_dir,
-        dataset_name="qda",
+        dataset_name="qda", **recorded,
     )
     qda = json.loads(qda_path.read_text(encoding="utf-8"))
     qda_source = "\n".join(
@@ -527,8 +537,14 @@ def test_notebook_generation_uses_catalog_scaling_and_dense_feature_limits(monke
         for cell in qda["cells"]
         if cell["cell_type"] == "code"
     )
-    assert "MAX_DENSE_FEATURES = 2000" in qda_source
-    assert "values.shape[1] > MAX_DENSE_FEATURES" in qda_source
+    assert "classification.quadratic_discriminant_analysis" in qda_source
+
+    with pytest.raises(ValueError, match="No fallback model"):
+        generate_notebook(
+            "session-1", "sample.csv", "target", "classification",
+            "classification.no_such_model", output_dir=session_dir,
+            dataset_name="unknown", **recorded,
+        )
 
 
 def test_execution_configuration_accepts_stable_ids_and_serializes_legacy_values():

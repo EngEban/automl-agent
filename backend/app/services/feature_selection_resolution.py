@@ -24,7 +24,17 @@ _EXTRA_TREES_PROPOSED_ESTIMATORS = 50
 
 @dataclass(frozen=True)
 class ResolvedFeatureSelectionConfig:
-    """Resolved policy proposal, deliberately distinct from a public request."""
+    """Resolved policy proposal, deliberately distinct from a public request.
+
+    ``applied`` describes this proposal only: the resolver never applies a
+    selector, so it always resolves with ``applied=False``. An execution layer
+    that actually runs the proposal may set ``applied=True`` on the persisted
+    copy of ``to_dict()`` once a selector has really been fitted; shadow
+    records keep ``applied=False`` because nothing was applied. Actual fallback
+    attempts are recorded by the execution layer (``attempts`` in the
+    execution record), not on this proposal, and there is no benchmark
+    reference until a benchmark exists, so neither is modelled here.
+    """
 
     config: FeatureSelectionConfig | None
     source: str
@@ -33,8 +43,6 @@ class ResolvedFeatureSelectionConfig:
     policy_version: str
     applied: bool
     fallback_plan: tuple[str, ...] = ()
-    fallback_attempts: tuple[str, ...] = ()
-    benchmark_reference: str | None = None
     decision_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -50,8 +58,6 @@ class ResolvedFeatureSelectionConfig:
             "policy_version": self.policy_version,
             "applied": bool(self.applied),
             "fallback_plan": list(self.fallback_plan),
-            "fallback_attempts": list(self.fallback_attempts),
-            "benchmark_reference": self.benchmark_reference,
             "decision_reason": self.decision_reason,
         }
 
@@ -393,6 +399,19 @@ def feature_selection_attempt_plan(
     return attempts
 
 
+def fallback_configuration_for(
+    method: str,
+    proposal: FeatureSelectionConfig,
+) -> FeatureSelectionConfig:
+    """Derive the deterministic fallback configuration for a planned method.
+
+    This is the single derivation used by the Simple Auto attempt plan and
+    by Advanced approved recommendations, so the configurations shown for
+    approval are exactly the configurations training may execute.
+    """
+    return _fallback_configuration(method, proposal)
+
+
 def _fallback_configuration(
     method: str,
     proposal: FeatureSelectionConfig,
@@ -677,8 +696,6 @@ def _resolved(
         policy_version=POLICY_VERSION,
         applied=False,
         fallback_plan=fallback,
-        fallback_attempts=(),
-        benchmark_reference=None,
         decision_reason=reason,
     )
 

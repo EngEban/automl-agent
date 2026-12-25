@@ -52,9 +52,232 @@ _CONFIG_FIELDS = frozenset({
     "task_type",
     "target",
     "feature_selection",
+    "feature_selection_execution",
+    "feature_selection_shadow",
     "preprocessing_config",
     "training_controls",
 })
+
+
+def _feature_selection_execution_projection(value: object) -> dict[str, Any] | None:
+    """Allowlisted Feature Selection decision summary for Registry responses.
+
+    Covers the Simple Auto policy and Advanced approved recommendations.
+    Carries why a selector was chosen (or refused), the fallback attempts,
+    policy version, parameters, excluded count, and dataset fingerprint —
+    without the full original-feature mapping or any sensitive payload.
+    """
+    if not isinstance(value, dict) or value.get("source") not in {
+        "simple_agent_auto_policy",
+        "advanced_recommendation",
+    }:
+        return None
+    policy = value.get("policy") if isinstance(value.get("policy"), dict) else {}
+    effective = value.get("effective") if isinstance(value.get("effective"), dict) else {}
+    fingerprint = (
+        value.get("dataset_fingerprint")
+        if isinstance(value.get("dataset_fingerprint"), dict)
+        else {}
+    )
+    attempts = []
+    for attempt in value.get("attempts") or []:
+        if not isinstance(attempt, dict):
+            continue
+        attempts.append({
+            key: _safe_json(attempt.get(key))
+            for key in (
+                "attempt", "method", "configuration", "policy_selected",
+                "status", "failure_phase", "failure_category",
+                "final_effective_method",
+            )
+            if attempt.get(key) is not None
+        })
+    projection = {
+        "schema_version": _safe_json(value.get("schema_version")),
+        "source": value.get("source"),
+        "outcome": _safe_text(value.get("outcome"), limit=100),
+        "opt_out": _safe_json(value.get("opt_out")),
+        "recommendation_id": _safe_text(value.get("recommendation_id"), limit=64),
+        "fallback_used": _safe_json(value.get("fallback_used")),
+        "policy": {
+            key: _safe_json(policy.get(key))
+            for key in (
+                "config", "policy_rule_id", "policy_version", "applied",
+                "fallback_plan", "decision_reason",
+            )
+            if policy.get(key) is not None
+        },
+        "attempts": attempts,
+        "effective": {
+            key: _safe_json(effective.get(key))
+            for key in (
+                "applied", "method", "configuration",
+                "selected_feature_count", "excluded_feature_count",
+                "feature_mapping_available",
+            )
+            if effective.get(key) is not None
+        },
+        "dataset_fingerprint": {
+            key: _safe_json(fingerprint.get(key))
+            for key in ("status", "algorithm", "sha256", "row_count", "column_count")
+            if fingerprint.get(key) is not None
+        },
+    }
+    benchmark = value.get("benchmark_provenance")
+    if isinstance(benchmark, dict) and benchmark.get("benchmark_id"):
+        projection["benchmark_provenance"] = {
+            key: _safe_json(benchmark.get(key))
+            for key in (
+                "benchmark_id", "candidate_id", "benchmark_fingerprint",
+                "config_fingerprint", "dataset_fingerprint_sha256", "method",
+                "rank", "is_best", "primary_metric", "primary_metric_mean",
+                "primary_metric_std", "selected_feature_count_mean",
+                "mean_pairwise_jaccard", "runtime_seconds",
+            )
+            if benchmark.get(key) is not None
+        }
+    return projection
+
+
+_FS_PROJECTION_LIMIT = 100
+
+
+def _fs_projection_rows(records: object, recorded_truncated: object) -> dict[str, Any]:
+    raw = records if isinstance(records, list) else []
+    rows = []
+    for item in raw[:_FS_PROJECTION_LIMIT]:
+        if not isinstance(item, dict) or item.get("name") is None:
+            continue
+        row = {
+            key: _safe_json(item.get(key))
+            for key in ("name", "source_feature", "score", "rank", "reason")
+            if item.get(key) is not None
+        }
+        if row.get("name") is not None:
+            rows.append(row)
+    truncated = (
+        recorded_truncated
+        if isinstance(recorded_truncated, int)
+        and not isinstance(recorded_truncated, bool)
+        and recorded_truncated > 0
+        else 0
+    )
+    return {
+        "rows": rows,
+        "shown": len(rows),
+        "recorded": len(raw),
+        "total": len(raw) + truncated,
+        "recorded_truncated": truncated,
+        "display_truncated": max(0, len(raw) - len(rows)),
+    }
+
+
+def _feature_selection_summary_projection(value: object) -> dict[str, Any] | None:
+    """Structured, bounded fitted-selector summary for Registry responses.
+
+    Replaces the raw summary JSON (which the generic safe-JSON budget
+    truncated silently) with explicit fields and explicit truncation
+    counts. SFS carries selection_order and no invented ranking.
+    """
+    if not isinstance(value, dict) or "enabled" not in value:
+        return None
+    projection: dict[str, Any] = {
+        "enabled": value.get("enabled") is True,
+    }
+    for key in (
+        "method", "fit_partition", "fit_rows", "original_source_features",
+        "input_features", "retained_features", "importance_scores_available",
+    ):
+        if value.get(key) is not None:
+            projection[key] = _safe_json(value.get(key))
+    if isinstance(value.get("configuration"), dict):
+        projection["configuration"] = {
+            key: _safe_json(item)
+            for key, item in value["configuration"].items()
+            if item is not None
+        }
+    projection["selected"] = _fs_projection_rows(
+        value.get("selected_features"),
+        value.get("selected_feature_names_truncated"),
+    )
+    projection["excluded"] = _fs_projection_rows(
+        value.get("excluded_features"),
+        value.get("excluded_features_truncated"),
+    )
+    order = value.get("selection_order")
+    if isinstance(order, list) and order:
+        projection["selection_order"] = [
+            {
+                key: _safe_json(step.get(key))
+                for key in ("step", "action", "feature")
+                if step.get(key) is not None
+            }
+            for step in order[:_FS_PROJECTION_LIMIT]
+            if isinstance(step, dict) and step.get("feature") is not None
+        ]
+    mapping = value.get("original_feature_mapping")
+    if isinstance(mapping, dict):
+        raw_rows = mapping.get("original_to_transformed")
+        raw_rows = raw_rows if isinstance(raw_rows, list) else []
+        rows = []
+        for item in raw_rows[:_FS_PROJECTION_LIMIT]:
+            if not isinstance(item, dict) or item.get("original_feature") is None:
+                continue
+            transformed = item.get("transformed_features")
+            rows.append({
+                "original_feature": _safe_json(item.get("original_feature")),
+                "transformed_features": (
+                    [
+                        name
+                        for name in (
+                            _safe_json(entry) for entry in transformed[:100]
+                        )
+                        if name is not None
+                    ]
+                    if isinstance(transformed, list)
+                    else []
+                ),
+                "status": _safe_json(item.get("status")),
+            })
+        projection["original_feature_mapping"] = {
+            "available": mapping.get("available") is True,
+            "mapping_method": _safe_json(mapping.get("mapping_method")),
+            "rows": rows,
+            "shown": len(rows),
+            "total": len(raw_rows),
+            "display_truncated": max(0, len(raw_rows) - len(rows)),
+            "uncertainties": _safe_json(mapping.get("uncertainties")) or [],
+        }
+    return projection
+
+
+def _feature_selection_shadow_projection(value: object) -> dict[str, Any] | None:
+    """Allowlisted shadow-proposal summary (audit only, never applied)."""
+    if not isinstance(value, dict) or "applied" not in value:
+        return None
+    config = value.get("config") if isinstance(value.get("config"), dict) else {}
+    fingerprint = (
+        value.get("dataset_fingerprint")
+        if isinstance(value.get("dataset_fingerprint"), dict)
+        else {}
+    )
+    return {
+        "status": _safe_text(value.get("status"), limit=50),
+        "applied": False,
+        "source": _safe_text(value.get("source"), limit=100),
+        "proposed_method": _safe_text(config.get("method"), limit=100),
+        "proposed_configuration": {
+            key: _safe_json(item) for key, item in config.items() if item is not None
+        },
+        "decision_reason": _safe_text(value.get("decision_reason"), limit=1000),
+        "policy_rule_id": _safe_text(value.get("policy_rule_id"), limit=50),
+        "policy_version": _safe_text(value.get("policy_version"), limit=50),
+        "dataset_fingerprint": {
+            key: _safe_json(fingerprint.get(key))
+            for key in ("status", "algorithm", "sha256", "reason")
+            if fingerprint.get(key) is not None
+        },
+    }
 
 
 def _safe_text(value: object, *, limit: int = 500) -> str | None:
@@ -150,6 +373,15 @@ def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]
         sanitized = (
             task_type if key == "task_type"
             else target if key == "target"
+            else _feature_selection_execution_projection(raw)
+            if key == "feature_selection_execution"
+            else _feature_selection_shadow_projection(raw)
+            if key == "feature_selection_shadow"
+            else (
+                _feature_selection_summary_projection(raw)
+                or _safe_json(raw)
+            )
+            if key == "feature_selection"
             else _safe_json(raw)
         )
         if sanitized is not None:
@@ -324,6 +556,21 @@ def _serialize_item(
         for key in _METRIC_FIELDS
         if (sanitized := _safe_json(metrics_source.get(key))) is not None
     }
+    execution_projection = _feature_selection_execution_projection(
+        metrics_source.get("feature_selection_execution")
+    )
+    if execution_projection is not None:
+        metrics["feature_selection_execution"] = execution_projection
+    summary_projection = _feature_selection_summary_projection(
+        metrics_source.get("feature_selection")
+    )
+    if summary_projection is not None:
+        metrics["feature_selection"] = summary_projection
+    shadow_projection = _feature_selection_shadow_projection(
+        metrics_source.get("feature_selection_shadow")
+    )
+    if shadow_projection is not None:
+        metrics["feature_selection_shadow"] = shadow_projection
     artifact_metadata = _artifact_metadata_fields(model, task_type)
     return {
         "id": str(model.id),

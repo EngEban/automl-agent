@@ -46,9 +46,18 @@ class CompositionResourceError(ValueError):
 
 
 def resolve_composition(
-    configuration: TargetlessCompositionConfiguration, session_id: str, frame
+    configuration: TargetlessCompositionConfiguration,
+    session_id: str,
+    frame,
+    *,
+    stored_target_column: str | None = None,
 ):
-    """Resolve the shared features through the existing targetless validator."""
+    """Resolve the shared features through the existing targetless validator.
+
+    P6 leakage guard: the stored session target is excluded from the shared
+    feature list (recorded on the resolved DR configuration) even when the
+    composition explicitly listed it.
+    """
     if configuration.session_id != str(session_id):
         raise ValueError("Composition session does not match the selected dataset.")
     dr_parameters, cluster_parameters = composition_stage_parameters(configuration)
@@ -62,11 +71,52 @@ def resolve_composition(
         preprocessing=configuration.preprocessing,
         feature_selection=configuration.feature_selection,
     )
-    resolved = validate_targetless_execution_configuration(session_id, options, frame)
+    resolved = validate_targetless_execution_configuration(
+        session_id, options, frame, stored_target_column=stored_target_column
+    )
+    if (
+        resolved.excluded_session_target_column is None
+        and configuration.excluded_session_target_column is not None
+        and configuration.excluded_session_target_column
+        not in resolved.feature_columns
+    ):
+        resolved = resolved.model_copy(
+            update={
+                "excluded_session_target_column": (
+                    configuration.excluded_session_target_column
+                )
+            }
+        )
     resolved = resolved.model_copy(
         update={"resource_limits": configuration.resource_limits}
     )
     return resolved, cluster_parameters
+
+
+def exclude_stored_target_from_composition(configuration, stored_target_column):
+    """Return the composition with the stored session target removed (P6)."""
+    stored = (
+        stored_target_column.strip()
+        if isinstance(stored_target_column, str) and stored_target_column.strip()
+        else None
+    )
+    if stored is None or stored not in configuration.feature_columns:
+        return configuration
+    remaining = tuple(
+        column for column in configuration.feature_columns if column != stored
+    )
+    if not remaining:
+        raise ValueError(
+            "Targetless composition requires at least one eligible feature "
+            "after excluding the stored session target column."
+        )
+    return TargetlessCompositionConfiguration.model_validate(
+        {
+            **configuration.model_dump(mode="json"),
+            "feature_columns": list(remaining),
+            "excluded_session_target_column": stored,
+        }
+    )
 
 
 def _update(snapshot: CompositionProvenance, **changes) -> CompositionProvenance:
@@ -239,7 +289,10 @@ def execute_targetless_composition(
     publication = StagePublication(db)
     try:
         dr_config, cluster_parameters = resolve_composition(
-            configuration, str(session.id), frame
+            configuration,
+            str(session.id),
+            frame,
+            stored_target_column=getattr(session, "target_column", None),
         )
         dr_spec = model_catalog.get_estimator_spec(
             dr_config.estimator_id, task_type="dimensionality_reduction"
@@ -268,7 +321,10 @@ def execute_targetless_composition(
         if progress:
             progress("preprocessing", 20, "Preparing shared features.")
         prepared = prepare_targetless_features(
-            frame, dr_config, defer_dense_conversion=True
+            frame,
+            dr_config,
+            defer_dense_conversion=True,
+            stored_target_column=getattr(session, "target_column", None),
         )
         resources = _resource_plan(
             prepared, dr_spec, dr_config, cluster_config, source_extra
@@ -281,6 +337,9 @@ def execute_targetless_composition(
                 id_kind=prepared.source_row_id_kind,
                 row_count=prepared.output_row_count,
             ),
+        )
+        snapshot = _update(
+            snapshot, feature_selection=prepared.feature_selection_tracking
         )
         snapshot = _stage_update(
             snapshot, 0, input_dimensions=resources.prepared_dimensions
@@ -415,6 +474,25 @@ def execute_targetless_composition(
         )
         completed_snapshot = snapshot.transition("clustering", "completed", utcnow())
         summary = _bounded_clustering_summary(clustered.evaluation)
+        from app.services.targetless_execution_service import _artifact_directory
+        from app.services.targetless_report_service import (
+            register_composition_deliverables,
+        )
+
+        deliverables = register_composition_deliverables(
+            db,
+            run=run,
+            session=session,
+            configuration=configuration,
+            dr_configuration=dr_config,
+            clustering_parameters=cluster_parameters,
+            prepared=prepared,
+            dr_outcome=dr,
+            clustering_summary=summary,
+            warnings=[*prepared.warnings, *clustered.warnings],
+            output_directory=_artifact_directory(str(session.id), str(run.id)),
+            publication=publication,
+        )
         result = {
             "operation_kind": "targetless",
             "task_type": "clustering",
@@ -440,7 +518,11 @@ def execute_targetless_composition(
             "executed_operations": list(clustered.executed_operations),
             "warnings": [
                 str(value)[:400]
-                for value in (*prepared.warnings, *clustered.warnings)[:100]
+                for value in (
+                    *prepared.warnings,
+                    *clustered.warnings,
+                    *deliverables["warnings"],
+                )[:100]
             ],
             "output_summary": {
                 "fit_predict": {
@@ -460,6 +542,9 @@ def execute_targetless_composition(
                 "source_row_scope": dr.source_row_scope,
                 "source_row_id_kind": dr.source_row_id_kind,
                 "duration_seconds": max(0.0, monotonic() - started_clock),
+                "feature_selection": prepared.feature_selection_tracking,
+                "report_artifact_id": deliverables["report_artifact_id"],
+                "notebook_artifact_id": deliverables["notebook_artifact_id"],
             },
             "artifact_id": cluster_artifacts["model_artifact_id"],
             **{

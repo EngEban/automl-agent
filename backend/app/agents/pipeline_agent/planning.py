@@ -167,8 +167,8 @@ _COMPARE_RESULTS = re.compile(
 # action before precedence is applied. Quoted commands are discussion, not
 # authorization, unless an unquoted command also appears.
 _NEGATION = (
-    r"(?:do\s+not|don't|dont|never|avoid|stop|refrain\s+from|"
-    r"لا\s+تقم\s+ب|لا|ما\s+بدي|مش\s+عايز|مش|مو|بدون|ممنوع)"
+    r"(?:do\s+not|don't|dont|never|avoid|stop|refrain\s+from|without|"
+    r"لا\s+تقم\s+ب|لا|ما\s+بدي|مش\s+عايز|مش|مو|من\s+دون|بدون|ممنوع)"
 )
 _ACTION_STEMS = {
     "train": r"(?:train|fit|build|training|درب|درّب|تدريب|ابن|ابنِ|بناء)",
@@ -180,7 +180,7 @@ _ACTION_STEMS = {
     "report": r"(?:report|pdf|notebook|تقرير|ريبورت)",
     "profile": r"(?:profile|eda|explore|inspect|استكشف|استكشاف)",
     "plan": r"(?:plan|planning|خطة|خطط)",
-    "feature_selection": r"(?:feature\s+selection|اختيار\s+(?:الميزات|الخصائص))",
+    "feature_selection": r"(?:feature\s+selection|اختيار\s+(?:ال)?(?:ميزات|خصائص))",
 }
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'|«[^»]*»|“[^”]*”")
 
@@ -204,6 +204,26 @@ def _denied_categories(text: str) -> frozenset[str]:
     return frozenset(denied)
 
 
+_FEATURE_SELECTION_OPT_OUT = re.compile(
+    r"(?:without|no|disable|turn\s+off|skip|omit|exclude|do\s+not\s+(?:use|apply|run)|don't\s+(?:use|apply|run))"
+    r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:feature\s+selection)"
+    r"|(?:بدون|من\s+دون|لا\s+(?:تستخدم|تطبق|تطبّق|تشغل|تشغّل)|عطّل|عطل|أوقف|اوقف|تخطَّ|تخطى|استبعد)"
+    r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:اختيار\s+(?:ال)?(?:ميزات|خصائص)|feature\s+selection)",
+    re.IGNORECASE,
+)
+
+
+def feature_selection_opt_out_requested(text: str) -> bool:
+    """True when the user explicitly refuses feature selection.
+
+    Covers English ("train without feature selection", "disable feature
+    selection") and Arabic ("درّب بدون اختيار ميزات", "لا تستخدم اختيار
+    الخصائص"). Quoted text is discussion, not an instruction, matching the
+    denial guard above.
+    """
+    return bool(_FEATURE_SELECTION_OPT_OUT.search(_without_quoted(text)))
+
+
 BASE_TOOLS = frozenset({"get_session_status", "inspect_dataset", "get_operations_log"})
 TRAIN_TOOLS = frozenset({"train_models"})
 FULL_PIPELINE_TOOLS = frozenset({"rerun_pipeline"})
@@ -224,6 +244,7 @@ class RequestPlan:
     requires_expensive_execution: bool
     approved_dimensionality_reduction: dict[str, Any] | None = None
     approved_composition: dict[str, Any] | None = None
+    feature_selection_opt_out: bool = False
 
     def to_prompt_dict(self) -> dict[str, Any]:
         result = {
@@ -241,6 +262,8 @@ class RequestPlan:
             result["approved_dimensionality_reduction"] = self.approved_dimensionality_reduction
         if self.approved_composition is not None:
             result["approved_composition"] = self.approved_composition
+        if self.feature_selection_opt_out:
+            result["feature_selection_opt_out"] = True
         return result
 
 
@@ -287,6 +310,9 @@ def prepare_request_plan(
     explicit_feature_selection_recommendation = (
         mode == "advanced"
         and not asks_for_explanation
+        # An already-approved recommendation in trusted options means
+        # "train with it", not "create another proposal".
+        and not options.get("feature_selection_recommendation_id")
         and bool(_FEATURE_SELECTION_RECOMMENDATION.search(intent_text))
     )
     cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", intent_text, re.IGNORECASE)
@@ -323,6 +349,15 @@ def prepare_request_plan(
     if "plan" in denied:
         explicit_plan = False
     if "feature_selection" in denied:
+        explicit_feature_selection_recommendation = False
+    # A user refusal of feature selection is an opt-out of the Simple Auto
+    # policy (and of any recommendation), never just a missing intent. The
+    # structured UI toggle arrives through trusted analysis options.
+    fs_opt_out = (
+        feature_selection_opt_out_requested(intent_text)
+        or options.get("feature_selection_opt_out") is True
+    )
+    if fs_opt_out:
         explicit_feature_selection_recommendation = False
 
     if explicit_feature_selection_recommendation:
@@ -455,4 +490,5 @@ def prepare_request_plan(
         requires_expensive_execution=expensive,
         approved_dimensionality_reduction=approved_dimensionality_reduction,
         approved_composition=approved_composition,
+        feature_selection_opt_out=fs_opt_out,
     )

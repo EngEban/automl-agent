@@ -10,6 +10,8 @@ export type AnalysisTaskType = "" | "classification" | "regression";
 
 export interface FeatureSelectionDraft {
   enabled: boolean;
+  /** User opt-out of the Simple-mode automatic selector. */
+  autoOptOut?: boolean;
   method: FeatureSelectionConfig["method"];
   topK: string;
   minimum: string;
@@ -23,6 +25,16 @@ export interface FeatureSelectionDraft {
 }
 
 export const SFS_ESTIMATOR_FIT_BUDGET = 20_000;
+
+/**
+ * P3 benchmark budgets (server defaults; the server re-checks every limit
+ * and its 422 response is authoritative). The baseline candidate is extra.
+ */
+export const BENCHMARK_MAX_CANDIDATES = 6;
+export const BENCHMARK_MAX_FEATURE_COLUMNS = 300;
+export const BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS = 20_000;
+export const BENCHMARK_RFE_MAX_TOTAL_CYCLES = 250;
+export const RFE_MAX_ELIMINATION_CYCLES_PER_FIT = 50;
 
 export function estimateSfsFitCost(
   featureCount: number,
@@ -101,6 +113,7 @@ export function validateFeatureSelectionDraft(
   taskType: AnalysisTaskType = "",
   featureCount?: number,
   innerFolds = 5,
+  options: { benchmark?: boolean } = {},
 ): string {
   if (!draft.enabled) return "";
   if (draft.method === "chi2" && taskType === "regression") {
@@ -118,9 +131,23 @@ export function validateFeatureSelectionDraft(
       if (featureCount < 1 || topK > featureCount) {
         return `SFS top_k must be between 1 and the ${featureCount} available source features.`;
       }
-      const estimate = estimateSfsFitCost(featureCount, topK, draft.direction, innerFolds);
-      if (estimate?.overBudget) {
-        return `This SFS setup is estimated to require up to ${estimate.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit budget. Adjust top_k or the selection direction.`;
+      if (options.benchmark) {
+        // P3 budgets: per-fold fits (with convergence retries) and the
+        // total across all benchmark folds, not the training-run estimate.
+        const benchmarkEstimate = estimateBenchmarkSfsFits(
+          featureCount, topK, draft.direction, innerFolds,
+        );
+        if (benchmarkEstimate?.overPerFitBudget) {
+          return `This SFS candidate is estimated to require ${benchmarkEstimate.fitsPerFold.toLocaleString()} estimator fits per fold, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit per-fit budget with convergence retries. Reduce top_k, source features, or folds.`;
+        }
+        if (benchmarkEstimate?.overTotalBudget) {
+          return `This SFS candidate is estimated to require ${benchmarkEstimate.totalFits.toLocaleString()} estimator fits across ${innerFolds} benchmark folds, above the benchmark budget of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString()}. Reduce top_k, source features, or folds.`;
+        }
+      } else {
+        const estimate = estimateSfsFitCost(featureCount, topK, draft.direction, innerFolds);
+        if (estimate?.overBudget) {
+          return `This SFS setup is estimated to require up to ${estimate.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit budget. Adjust top_k or the selection direction.`;
+        }
       }
     }
     return "";
@@ -173,9 +200,10 @@ export function featureSelectionConfigFromDraft(
   taskType: AnalysisTaskType = "",
   featureCount?: number,
   innerFolds = 5,
+  options: { benchmark?: boolean } = {},
 ): FeatureSelectionConfig | undefined {
   if (!draft.enabled) return undefined;
-  const error = validateFeatureSelectionDraft(draft, taskType, featureCount, innerFolds);
+  const error = validateFeatureSelectionDraft(draft, taskType, featureCount, innerFolds, options);
   if (error) return undefined;
 
   if (draft.method === "sfs") {
@@ -197,6 +225,164 @@ export function featureSelectionConfigFromDraft(
     ...(draft.method === "l1_model" && draft.maxIter.trim() ? { max_iter: Number(draft.maxIter) } : {}),
     ...(draft.method === "rfe" && draft.step.trim() ? { step: Number(draft.step) } : {}),
   };
+}
+
+/**
+ * Benchmark (P4 Compare Methods) candidate drafts reuse the Advanced
+ * FeatureSelectionDraft shape and validation above; only the SFS budget
+ * accounting differs, because a benchmark fits the selector once per CV
+ * fold under the P3 budgets instead of once per training partition.
+ */
+export function estimateBenchmarkSfsFits(
+  featureCount: number,
+  topK: number,
+  direction: "forward" | "backward",
+  cvFolds: number,
+) {
+  const estimate = estimateSfsFitCost(featureCount, topK, direction, cvFolds);
+  if (!estimate) return null;
+  // One selector fit per benchmark fold: candidate sets × inner folds.
+  const fitsPerFold = estimate.candidateFeatureSets * cvFolds;
+  const totalFits = fitsPerFold * cvFolds;
+  return {
+    candidateFeatureSets: estimate.candidateFeatureSets,
+    fitsPerFold,
+    totalFits,
+    overPerFitBudget: fitsPerFold * 2 > SFS_ESTIMATOR_FIT_BUDGET,
+    overTotalBudget: totalFits > BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS,
+    nearBudget: totalFits > BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS / 2,
+  };
+}
+
+/**
+ * RFE elimination-cycle estimate mirroring the P3 server simulation. The
+ * server estimates from the transformed width; the studio only knows the
+ * source column count, so this is an advisory estimate and the server's
+ * 422 remains authoritative.
+ */
+export function estimateBenchmarkRfeCycles(
+  featureCount: number,
+  topK: number,
+  step: number | null,
+  cvFolds: number,
+) {
+  if (!Number.isInteger(featureCount) || featureCount < 1
+    || !Number.isInteger(topK) || topK < 1
+    || !Number.isInteger(cvFolds) || cvFolds < 2 || cvFolds > 5) return null;
+  const resolvedStep = step == null || !Number.isFinite(step) || step <= 0 ? 0.1 : step;
+  let remaining = Math.max(featureCount, 1);
+  const target = Math.max(topK, 1);
+  let cyclesPerFold = 0;
+  while (remaining > target && cyclesPerFold < 10_000) {
+    const remove = resolvedStep < 1
+      ? Math.max(1, Math.floor(resolvedStep * remaining))
+      : Math.floor(resolvedStep);
+    remaining -= Math.min(remove, remaining - target);
+    cyclesPerFold += 1;
+  }
+  const totalCycles = cyclesPerFold * cvFolds;
+  return {
+    cyclesPerFold,
+    totalCycles,
+    overPerFitCap: cyclesPerFold > RFE_MAX_ELIMINATION_CYCLES_PER_FIT,
+    overTotalBudget: totalCycles > BENCHMARK_RFE_MAX_TOTAL_CYCLES,
+    nearBudget: totalCycles > BENCHMARK_RFE_MAX_TOTAL_CYCLES / 2,
+  };
+}
+
+export function defaultBenchmarkCandidateDraft(
+  method: FeatureSelectionDraft["method"],
+  manualDraft?: FeatureSelectionDraft | null,
+): FeatureSelectionDraft {
+  if (manualDraft?.enabled && manualDraft.method === method) {
+    return { ...manualDraft, enabled: true };
+  }
+  return {
+    enabled: true,
+    method,
+    topK: "20",
+    minimum: "1",
+    threshold: method === "variance_filter" ? "0" : "0.95",
+    trees: "50",
+    alpha: "",
+    cValue: "",
+    maxIter: "",
+    step: "",
+    direction: "forward",
+  };
+}
+
+export function validateBenchmarkCandidates(
+  drafts: FeatureSelectionDraft[],
+  taskType: AnalysisTaskType,
+  featureCount: number,
+  cvFolds: number,
+): string {
+  if (drafts.length === 0) {
+    return "Choose at least one selector method to compare against the baseline.";
+  }
+  if (drafts.length > BENCHMARK_MAX_CANDIDATES) {
+    return `A benchmark compares at most ${BENCHMARK_MAX_CANDIDATES} selector configurations plus the baseline; ${drafts.length} are selected. Remove methods or split the comparison.`;
+  }
+  if (featureCount > BENCHMARK_MAX_FEATURE_COLUMNS) {
+    return `Benchmarks are limited to ${BENCHMARK_MAX_FEATURE_COLUMNS} feature columns; this dataset has ${featureCount} source features. The server enforces this limit before queueing.`;
+  }
+  const seen = new Set<string>();
+  for (const draft of drafts) {
+    const error = validateFeatureSelectionDraft(
+      { ...draft, enabled: true }, taskType, featureCount, cvFolds, { benchmark: true },
+    );
+    if (error) return error;
+    const config = featureSelectionConfigFromDraft(
+      { ...draft, enabled: true }, taskType, featureCount, cvFolds, { benchmark: true },
+    );
+    if (!config) return "Review the selected method settings before running the benchmark.";
+    const key = JSON.stringify(config);
+    if (seen.has(key)) {
+      return `The ${config.method.replaceAll("_", " ")} configuration is selected twice; each configuration can be compared only once per benchmark.`;
+    }
+    seen.add(key);
+  }
+  return "";
+}
+
+/** Advisory budget warnings shown before queueing; the server re-checks. */
+export function benchmarkCandidateWarnings(
+  drafts: FeatureSelectionDraft[],
+  featureCount: number,
+  cvFolds: number,
+): string[] {
+  const warnings: string[] = [];
+  for (const draft of drafts) {
+    if (draft.method === "sfs") {
+      const estimate = estimateBenchmarkSfsFits(
+        featureCount, Number(draft.topK), draft.direction, cvFolds,
+      );
+      if (estimate?.nearBudget && !estimate.overTotalBudget) {
+        warnings.push(
+          `SFS uses over half the benchmark fit budget (estimated ${estimate.totalFits.toLocaleString()} of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString()} fits across ${cvFolds} folds).`,
+        );
+      }
+    }
+    if (draft.method === "rfe") {
+      const estimate = estimateBenchmarkRfeCycles(
+        featureCount,
+        Number(draft.topK),
+        draft.step.trim() ? Number(draft.step) : null,
+        cvFolds,
+      );
+      if (estimate?.overPerFitCap || estimate?.overTotalBudget) {
+        warnings.push(
+          `RFE is estimated at ${estimate.cyclesPerFold} elimination cycles per fold (${estimate.totalCycles} across ${cvFolds} folds) from the ${featureCount} source columns, above the benchmark budget of ${BENCHMARK_RFE_MAX_TOTAL_CYCLES} total cycles / ${RFE_MAX_ELIMINATION_CYCLES_PER_FIT} per fit. The server estimates from the transformed width and may refuse this candidate with a 422; increase step or top_k to be safe.`,
+        );
+      } else if (estimate?.nearBudget) {
+        warnings.push(
+          `RFE is estimated at ${estimate.totalCycles} elimination cycles across ${cvFolds} folds, over half the benchmark budget of ${BENCHMARK_RFE_MAX_TOTAL_CYCLES}.`,
+        );
+      }
+    }
+  }
+  return warnings;
 }
 
 export function validateTrainingControlsDraft(draft: TrainingControlsDraft): string {
@@ -284,6 +470,9 @@ export function buildAdvancedAnalysisOptions(draft: AnalysisStudioDraft): Analys
     ...(draft.targetColumn ? { target_column: draft.targetColumn.trim() } : {}),
     ...(draft.taskType ? { task_type: draft.taskType } : {}),
     ...(featureSelection ? { feature_selection: featureSelection } : {}),
+    ...(!featureSelection && draft.featureSelection.autoOptOut
+      ? { feature_selection_opt_out: true }
+      : {}),
     ...(preprocessing ? { preprocessing } : {}),
     ...(controls && controls.modelSelection.length > 0 ? { model_selection: controls.modelSelection } : {}),
     ...(controls && controls.cvFolds.trim() ? { cv_folds: Number(controls.cvFolds) } : {}),
@@ -291,6 +480,15 @@ export function buildAdvancedAnalysisOptions(draft: AnalysisStudioDraft): Analys
     ...(controls && controls.tuningEnabled !== null ? { tuning_enabled: controls.tuningEnabled } : {}),
     ...(controls && controls.tuningEnabled === true ? { tuning_trials: Number(controls.tuningTrials) } : {}),
   };
+}
+
+/** Simple mode may carry only the opt-out; any other option is Advanced. */
+export function analysisModeForOptions(options: AnalysisOptions): "simple" | "advanced" {
+  const keys = Object.keys(options);
+  return keys.length === 0
+    || (keys.length === 1 && keys[0] === "feature_selection_opt_out")
+    ? "simple"
+    : "advanced";
 }
 
 export function buildSimpleAnalysisPrompt(draft: Pick<AnalysisStudioDraft, "targetColumn" | "taskType">): string {

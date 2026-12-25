@@ -336,6 +336,12 @@ def test_simple_agent_applies_resolved_selector_and_persists_actual_method(
     assert execution["outcome"] == "selector_applied"
     assert execution["effective"]["method"] == "univariate_test"
     assert execution["effective"]["applied"] is True
+    # The persisted policy copy may claim applied only because a selector
+    # really was fitted; the resolver proposal itself never applies.
+    assert execution["policy"]["applied"] is True
+    assert "fallback_attempts" not in execution["policy"]
+    assert "benchmark_reference" not in execution["policy"]
+    assert execution["effective"]["original_feature_mapping"]["available"] is True
     assert execution["attempts"][-1]["status"] == "selector_applied"
     assert execution["selector_timing"]["fit_calls"] > 0
     assert model.metrics_json["feature_selection_execution"] == execution
@@ -704,3 +710,69 @@ def test_report_artifact_failure_keeps_confirmed_model_outcome(
         # The run orchestrator receives the failed report result and decides
         # whether the final status is partially_completed.
         assert db.get(AnalysisRun, run_id).status == "running"
+
+
+def test_non_auto_run_records_shadow_without_applying_it(
+    execution_store, monkeypatch, tmp_path
+):
+    """P0: production caller records Shadow when Auto does not apply."""
+    import json
+
+    import joblib
+
+    _install_fast_real_candidate(monkeypatch)
+    frame = _wide_auto_policy_frame(seed=45)
+    # No Simple Agent config: Auto policy must not apply, Shadow must record.
+    run_id = _run(execution_store)
+    session_dir = tmp_path / "shadow-production"
+    saved_state = {}
+    context = core_execution_service.CoreExecutionContext(
+        **{
+            **_execution_context(frame, session_dir, execution_store).__dict__,
+            "load_state": lambda _session_id: {"feature_selection_execution": {"stale": True}},
+            "save_state": lambda _session_id, value: saved_state.update(value),
+        }
+    )
+
+    with execution_store.factory() as db:
+        result = core_execution_service.execute_training(
+            execution_store.session_id,
+            {
+                "target_column": "label",
+                "task_type": "classification",
+                "model_selection": ["LogisticRegression"],
+                "cv_folds": 2,
+                "tuning_enabled": False,
+            },
+            db,
+            run_id=run_id,
+            user_id=execution_store.owner_id,
+            context=context,
+        )
+        experiment = db.scalar(select(Experiment).where(Experiment.run_id == run_id))
+        model = db.scalar(select(ModelVersion).where(ModelVersion.experiment_id == experiment.id))
+
+    shadow = result["feature_selection_shadow"]
+    assert shadow["status"] == "resolved"
+    assert shadow["applied"] is False
+    assert shadow["policy_rule_id"] == "R4"
+    assert shadow["decision_reason"]
+    assert shadow["config"]["method"] == "univariate_test"
+    assert shadow["dataset_fingerprint"]["status"] == "available"
+    assert shadow["dataset_fingerprint"]["sha256"]
+    assert shadow["original_feature_mapping"]["available"] is True
+    assert "fallback_attempts" not in shadow
+    assert "benchmark_reference" not in shadow
+    # Nothing was applied: no selector in the summary or the pipeline, and no
+    # Auto execution record (the stale one must not survive in state).
+    assert result["feature_selection"] == {"enabled": False}
+    assert "feature_selection_execution" not in result
+    assert saved_state["feature_selection_shadow"] == shadow
+    assert "feature_selection_execution" not in saved_state
+    assert model.metrics_json["feature_selection_shadow"] == shadow
+    assert experiment.config_json["feature_selection_shadow"] == shadow
+    bundle = joblib.load(model.artifact_uri)
+    assert bundle["feature_selection_shadow"] == shadow
+    assert "feature_selection" not in bundle["pipeline"].named_steps
+    results_json = json.loads((session_dir / "training_results.json").read_text(encoding="utf-8"))
+    assert results_json["feature_selection_shadow"] == shadow

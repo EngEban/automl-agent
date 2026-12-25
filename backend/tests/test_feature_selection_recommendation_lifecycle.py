@@ -164,7 +164,7 @@ def test_owner_read_and_session_binding_are_checked(lifecycle_db):
     lifecycle_db.commit()
     other_run = _running_advanced_run(lifecycle_db, other_owner, other_dataset)
     with pytest.raises(service.RecommendationLifecycleError, match="not available"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=response.recommendation_id,
             owner_id=other_owner.id,
@@ -288,7 +288,7 @@ def test_unavailable_fingerprint_and_policy_change_cannot_be_approved(lifecycle_
     ).stale_reason == "policy_version_changed"
 
 
-def test_consumption_uses_stored_configuration_once_and_rejects_substitution(lifecycle_db):
+def test_reservation_uses_stored_configuration_once_and_rejects_substitution(lifecycle_db):
     owner, dataset = _owner_session(lifecycle_db)
     frame = _frame()
     pending = _create(lifecycle_db, owner, dataset, frame)
@@ -300,7 +300,7 @@ def test_consumption_uses_stored_configuration_once_and_rejects_substitution(lif
     )
     run = _running_advanced_run(lifecycle_db, owner, dataset)
     with pytest.raises(service.RecommendationLifecycleError, match="cannot replace"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=pending.recommendation_id,
             owner_id=owner.id,
@@ -318,7 +318,7 @@ def test_consumption_uses_stored_configuration_once_and_rejects_substitution(lif
 
     stored = lifecycle_db.get(FeatureSelectionRecommendation, pending.recommendation_id)
     expected = stored.proposed_configuration_json
-    config = service.consume_recommendation_for_training(
+    reserved = service.reserve_recommendation_for_training(
         lifecycle_db,
         recommendation_id=pending.recommendation_id,
         owner_id=owner.id,
@@ -330,29 +330,60 @@ def test_consumption_uses_stored_configuration_once_and_rejects_substitution(lif
         },
         frame=frame,
     )
-    actual = config.model_dump(mode="json", exclude_none=True) if config is not None else None
+    actual = (
+        reserved.configuration.model_dump(mode="json", exclude_none=True)
+        if reserved.configuration is not None
+        else None
+    )
     assert actual == expected
-    consumed = lifecycle_db.get(FeatureSelectionRecommendation, pending.recommendation_id)
-    assert consumed.status == "consumed"
-    assert consumed.training_run_id == run.id
-    assert consumed.consumed_at is not None
+    assert reserved.attempts[0]["configuration"] == expected
+    assert reserved.attempts[-1]["method"] == "baseline"
+    held = lifecycle_db.get(FeatureSelectionRecommendation, pending.recommendation_id)
+    # Reserved for the run, not yet consumed: consumption waits for success.
+    assert held.status == "reserved"
+    assert held.training_run_id == run.id
+    assert held.reserved_at is not None
+    assert held.consumed_at is None
+    assert held.reservation_count == 1
     assert lifecycle_db.get(AnalysisRun, run.id).config_json[
         "feature_selection_recommendation_id"
     ] == pending.recommendation_id
 
+    # Re-reserving for the same run is an idempotent tool retry.
+    again = service.reserve_recommendation_for_training(
+        lifecycle_db,
+        recommendation_id=pending.recommendation_id,
+        owner_id=owner.id,
+        session_id=dataset.id,
+        run_id=run.id,
+        training_arguments={"target_column": "target"},
+        frame=frame,
+    )
+    assert again.reservation_count == 1
+    # A different run cannot take the held approval.
+    replay_run = _running_advanced_run(lifecycle_db, owner, dataset)
     with pytest.raises(service.RecommendationLifecycleError, match="approved"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=pending.recommendation_id,
             owner_id=owner.id,
             session_id=dataset.id,
-            run_id=run.id,
+            run_id=replay_run.id,
             training_arguments={"target_column": "target"},
             frame=frame,
         )
-    replay_run = _running_advanced_run(lifecycle_db, owner, dataset)
+    # Final consumption happens only after training succeeds.
+    assert service.finalize_reserved_recommendation(
+        lifecycle_db,
+        recommendation_id=pending.recommendation_id,
+        owner_id=owner.id,
+        run_id=run.id,
+    )
+    consumed = lifecycle_db.get(FeatureSelectionRecommendation, pending.recommendation_id)
+    assert consumed.status == "consumed"
+    assert consumed.consumed_at is not None
     with pytest.raises(service.RecommendationLifecycleError, match="approved"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=pending.recommendation_id,
             owner_id=owner.id,
@@ -363,7 +394,7 @@ def test_consumption_uses_stored_configuration_once_and_rejects_substitution(lif
         )
 
 
-def test_approved_recommendation_that_expires_cannot_be_consumed(lifecycle_db):
+def test_approved_recommendation_that_expires_cannot_be_reserved(lifecycle_db):
     owner, dataset = _owner_session(lifecycle_db)
     frame = _frame()
     pending = _create(lifecycle_db, owner, dataset, frame)
@@ -379,7 +410,7 @@ def test_approved_recommendation_that_expires_cannot_be_consumed(lifecycle_db):
     run = _running_advanced_run(lifecycle_db, owner, dataset)
 
     with pytest.raises(service.RecommendationLifecycleError, match="approved"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=pending.recommendation_id,
             owner_id=owner.id,
@@ -406,7 +437,7 @@ def test_training_context_change_marks_approved_recommendation_stale(lifecycle_d
     run = _running_advanced_run(lifecycle_db, owner, dataset)
 
     with pytest.raises(service.RecommendationLifecycleError, match="training context"):
-        service.consume_recommendation_for_training(
+        service.reserve_recommendation_for_training(
             lifecycle_db,
             recommendation_id=pending.recommendation_id,
             owner_id=owner.id,

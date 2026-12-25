@@ -1636,6 +1636,11 @@ class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
         self.support_[selected_indices] = True
         self.selected_indices_ = selected_indices
         self.n_features_selected_ = int(len(selected_indices))
+        # P6 tracking: per-feature variance of the prepared (post-scaling)
+        # matrix. Variance is the score for variance_filter and the ranking
+        # score for correlation_filter; both are label-free and deterministic.
+        self.scores_ = np.asarray(variances, dtype=float)
+        self.score_kind_ = "variance"
         return self
 
     def _correlation_mask(

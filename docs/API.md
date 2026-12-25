@@ -114,6 +114,18 @@ The Agent's `train_models` tool may include `feature_selection_recommendation_id
 
 Allowed transitions are `pending → approved`, `pending → rejected`, `pending → expired`, `pending → stale`, and `approved → consumed`, `approved → expired`, or `approved → stale`. Rejected, expired, stale, and consumed records are terminal.
 
+## Feature Selection benchmarks
+
+Owner-scoped fair comparison of selector configurations against a server-added baseline, executed by Celery on the training partition only; the holdout is reserved and never used for selection. See [feature-selection-benchmarks.md](feature-selection-benchmarks.md) for the fairness contract, lifecycle, and resource budgets.
+
+| Method and path | Main request/query | Response and important errors |
+| --- | --- | --- |
+| `POST /api/feature-selection/benchmarks` | JSON `{session_id, candidates, options}`; optional `Idempotency-Key`. `candidates` are explicit `FeatureSelectionConfig` entries from the nine methods; `options` holds target/task/preprocessing, at most one model, `cv_folds`, `cv_scoring`. | `202` queued benchmark with fingerprints, resolved config, and baseline candidate. `404` unowned session; `409` archived/unavailable data or idempotency conflict; `422` invalid context or resource budget exceeded; `429` active/daily quota; `503` dispatch failed (stays queued, replay re-dispatches). |
+| `GET /api/feature-selection/benchmarks` | Query `session_id`, `status`, `limit`, `offset`. | Caller's benchmarks, newest first, without per-fold rows. `404` for an unowned `session_id` filter. |
+| `GET /api/feature-selection/benchmarks/{benchmark_id}` | Benchmark UUID. | Status/progress/heartbeat, candidates with CV mean/std, stability, selected counts, runtime, rank/best, and per-fold results with fold signatures. `404` for invalid, missing, or unowned IDs. |
+| `POST /api/feature-selection/benchmarks/{benchmark_id}/cancel` | No body. | Queued benchmarks cancel immediately; running benchmarks move to `cancelling` and stop cooperatively. `409` for terminal benchmarks. |
+| `POST /api/feature-selection/benchmarks/{benchmark_id}/candidates/{candidate_id}/adopt` | No body. | Creates (or returns) a pending P2 recommendation for a completed candidate, with benchmark id/fingerprints in its provenance; never approves or executes. `409` stale/not adoptable; `422` baseline candidate. |
+
 ## Run configuration and execution provenance
 
 All routes below require access to an owned, active dataset.
@@ -166,7 +178,7 @@ All routes below require access to the owned session. File responses use safe do
 | `POST /api/artifacts/{session_id}/report` | JSON `report_mode` (`standard` only; defaults to `standard`), optional `run_id`. AI and unknown report modes return `422` with a validation message that only standard reports are supported. | `ReportGenerationResponse`: report/artifact/run IDs, `report_mode: "standard"`, generation status/formats, filenames, timestamp, and safe error fields. `409` if analysis is active or required saved training output is missing; generation failure can return `502`. |
 | `GET /api/artifacts/{session_id}/report` | Optional `run_id`. | Latest PDF report for the session/run; `404` when unavailable. |
 | `GET /api/artifacts/{session_id}/report-html` | Optional `run_id`. | Registered HTML report when present; `404` when unavailable. |
-| `GET /api/artifacts/{session_id}/notebook` | Optional `run_id`. | Generated notebook file; `404` when unavailable. For clustering, the notebook uses the saved stable estimator ID, effective parameters, canonical feature order, Melyron loader/preprocessor/evaluation services, dependency versions, and a source-row mapping hash. It requires the Melyron backend environment and a dataset matching the original loaded rows; new-row prediction code is included only when the artifact manifest declares `predict`. |
+| `GET /api/artifacts/{session_id}/notebook` | Optional `run_id`. | Generated notebook file; `404` when unavailable. For supervised runs, the notebook is Melyron-backed: it refits the run's recorded preprocessing configuration and feature selector (with policy/fallback/benchmark provenance stated) through the production pipeline builder and recreates the recorded holdout split; an unknown recorded model or missing recorded configuration produces no notebook rather than a substituted fallback. For clustering, the notebook uses the saved stable estimator ID, effective parameters, canonical feature order, Melyron loader/preprocessor/evaluation services, dependency versions, and a source-row mapping hash. It requires the Melyron backend environment and a dataset matching the original loaded rows; new-row prediction code is included only when the artifact manifest declares `predict`. |
 | `GET /api/artifacts/{session_id}/dataset` | Session ID. | Original uploaded data file when that session has one; `404` for other source types or unavailable data. |
 | `GET /api/artifacts/{session_id}/cleaned-dataset` | Optional `run_id`. | Latest cleaned, unscaled CSV; `404` when unavailable. |
 

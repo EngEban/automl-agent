@@ -25,6 +25,9 @@ _TRAINING_FIELDS = (
     "final_test_metrics",
     "preprocessing_operations",
     "feature_selection",
+    "feature_selection_config",
+    "feature_selection_execution",
+    "feature_selection_shadow",
     "memory_summary",
     "training_failures",
     "training_controls",
@@ -34,6 +37,11 @@ _TRAINING_FIELDS = (
     "task_type",
     "target_column",
     "report_figures",
+    # Run-scoped EDA/profile/operations captured at training time so report
+    # regeneration never mixes in a later run's session state.
+    "eda_summary",
+    "dataset_profile",
+    "operations",
 )
 
 

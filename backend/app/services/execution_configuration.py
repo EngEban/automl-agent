@@ -43,9 +43,11 @@ def adapt_analysis_options(options: Mapping[str, Any] | BaseModel | None) -> Exe
     """Translate current AnalysisOptions without changing its public schema."""
     if options is None:
         return ExecutionOptions()
-    return ExecutionOptions.model_validate(
-        _mapping_from(options, name="Analysis options")
-    )
+    payload = _mapping_from(options, name="Analysis options")
+    # The recommendation reference is an Advanced lifecycle handle, not a
+    # Core training option; the executor reserves it separately.
+    payload.pop("feature_selection_recommendation_id", None)
+    return ExecutionOptions.model_validate(payload)
 
 
 def adapt_legacy_analysis_options(
@@ -361,21 +363,37 @@ def validate_targetless_execution_configuration(
     | TargetlessExecutionConfiguration
     | Mapping[str, Any],
     frame: pd.DataFrame,
+    *,
+    stored_target_column: str | None = None,
 ) -> TargetlessExecutionConfiguration:
     """Resolve an explicit targetless request without target inference or fitting.
 
     Only stable IDs present in the implemented catalog and marked targetless
     are accepted. Callers must verify ownership before loading or passing the
     dataset, as with supervised config.
+
+    Leakage guard (P6): when ``stored_target_column`` (the session's stored
+    supervised target) is supplied and exists in the dataset, it is always
+    excluded from the resolved features — for ``feature_columns=None`` /
+    ``"all"`` and for explicit lists alike — and the exclusion is recorded
+    on the canonical configuration as ``excluded_session_target_column``.
     """
+    recorded_excluded_target: str | None = None
     if isinstance(options, TargetlessExecutionConfiguration):
         if str(options.session_id) != str(session_id):
             raise ValueError(
                 "Targetless execution configuration session_id does not match "
                 "the selected session."
             )
+        recorded_excluded_target = options.excluded_session_target_column
         source_options = TargetlessExecutionOptions.model_validate(
-            options.model_dump(exclude={"session_id", "resource_limits"})
+            options.model_dump(
+                exclude={
+                    "session_id",
+                    "resource_limits",
+                    "excluded_session_target_column",
+                }
+            )
         )
     elif isinstance(options, TargetlessExecutionOptions):
         source_options = options
@@ -468,8 +486,30 @@ def validate_targetless_execution_configuration(
             raise ValueError(
                 "evaluation_target_column cannot be selected as a training feature."
             )
+    # P6 leakage guard: the stored session target never enters targetless
+    # fitting, however the feature list was supplied.
+    excluded_session_target = recorded_excluded_target
+    stored_target = (
+        stored_target_column.strip()
+        if isinstance(stored_target_column, str) and stored_target_column.strip()
+        else None
+    )
+    if stored_target is not None and stored_target in columns:
+        if stored_target in resolved_features:
+            resolved_features = [
+                column for column in resolved_features if column != stored_target
+            ]
+            excluded_session_target = stored_target
+        elif source_options.feature_columns is None:
+            # "all eligible columns" would have included the stored target;
+            # record that it was deliberately withheld.
+            excluded_session_target = stored_target
     if not resolved_features:
-        raise ValueError("Targetless execution requires at least one eligible feature.")
+        raise ValueError(
+            "Targetless execution requires at least one eligible feature "
+            "after excluding the evaluation label and the stored session "
+            "target column."
+        )
 
     if estimator.task_type == "clustering":
         requested_clusters = parameters.get("n_clusters")
@@ -571,5 +611,6 @@ def validate_targetless_execution_configuration(
         estimator_parameters=parameters,
         preprocessing=source_options.preprocessing,
         feature_selection=source_options.feature_selection,
+        excluded_session_target_column=excluded_session_target,
         resource_limits=limits,
     )

@@ -112,6 +112,28 @@ class Settings(BaseSettings):
     TARGETLESS_MAX_MEMORY_MB: int = Field(default=512, gt=0, le=16_384)
     TARGETLESS_MAX_EXECUTION_SECONDS: int = Field(default=1_800, gt=0, le=7_200)
     TARGETLESS_MAX_ESTIMATOR_JOBS: int = Field(default=2, ge=1, le=8)
+    # ---------- Feature Selection benchmark (P3) ----------
+    # Server-only conservative ceilings for one benchmark run. The request
+    # schema does not accept overrides for any of these values; a request
+    # that would exceed a ceiling is rejected explicitly before queueing
+    # instead of starting work that can explode in cost. The baseline
+    # candidate is always added by the server on top of MAX_CANDIDATES.
+    FS_BENCHMARK_MAX_CANDIDATES: int = Field(default=6, gt=0, le=9)
+    FS_BENCHMARK_MAX_FOLDS: int = Field(default=5, ge=2, le=5)
+    FS_BENCHMARK_MAX_ROWS: int = Field(default=50_000, gt=0, le=1_000_000)
+    FS_BENCHMARK_MAX_FEATURE_COLUMNS: int = Field(default=300, gt=0, le=2_000)
+    FS_BENCHMARK_MAX_RUNTIME_SECONDS: int = Field(default=1_800, gt=0, le=7_200)
+    FS_BENCHMARK_MAX_MEMORY_MB: int = Field(default=512, gt=0, le=16_384)
+    # Total estimated SFS estimator fits across every outer fold of one
+    # benchmark (the per-selector-fit cap in core.feature_selection still
+    # applies inside each fold). RFE is bounded by total elimination
+    # cycles across folds, on top of its per-fit cycle cap.
+    FS_BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS: int = Field(
+        default=20_000, gt=0, le=200_000
+    )
+    FS_BENCHMARK_RFE_MAX_TOTAL_CYCLES: int = Field(default=250, gt=0, le=5_000)
+    FS_BENCHMARK_MAX_ACTIVE_PER_USER: int = Field(default=1, gt=0, le=100)
+    FS_BENCHMARK_MAX_PER_USER_PER_DAY: int = Field(default=20, gt=0, le=10_000)
     # ---------- Agent LLM Defaults ----------
 
     # These are fallback defaults. Each user can override temperature/max_tokens

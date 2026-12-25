@@ -62,6 +62,9 @@ class TargetlessCompositionConfiguration(CompositionContract):
     )
     preprocessing: TargetlessPreprocessingConfig | None = None
     feature_selection: TargetlessFeatureSelectionConfig | None = None
+    # Server-recorded leakage guard (P6): stored session target excluded
+    # from feature_columns before the shared preparation stage.
+    excluded_session_target_column: Identifier | None = None
     resource_limits: TargetlessResourceLimits
     stages: tuple[ReductionStageConfiguration, ClusteringStageConfiguration]
 
@@ -73,6 +76,14 @@ class TargetlessCompositionConfiguration(CompositionContract):
             raise ValueError("feature_columns must contain non-empty names.")
         if len(set(self.feature_columns)) != len(self.feature_columns):
             raise ValueError("feature_columns must be unique.")
+        if (
+            self.excluded_session_target_column is not None
+            and self.excluded_session_target_column in self.feature_columns
+        ):
+            raise ValueError(
+                "The stored session target column cannot be selected as a "
+                "targetless training feature."
+            )
         validate_composition_configuration(self)
         return self
 
@@ -157,6 +168,9 @@ class CompositionProvenance(CompositionContract):
     capabilities: CompositionCapabilityRequirements | None = None
     resources: CompositionResourceProvenance | None = None
     component_schema: ComponentSchemaProvenance | None = None
+    # Bounded fitted feature-selection tracking (P6), recorded after the
+    # shared preparation stage; None for runs recorded before P6.
+    feature_selection: dict[str, object] | None = None
 
     @classmethod
     def from_configuration(cls, configuration: TargetlessCompositionConfiguration, run_id: str):

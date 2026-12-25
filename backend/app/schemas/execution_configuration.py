@@ -65,6 +65,9 @@ class ExecutionOptions(BaseModel):
     target_column: str | None = Field(default=None, min_length=1)
     task_type: TaskType | None = None
     feature_selection: FeatureSelectionConfig | None = None
+    # Explicit user opt-out of the Simple-mode automatic selector. It is the
+    # one option Simple mode accepts, because it only ever removes work.
+    feature_selection_opt_out: bool | None = None
     preprocessing: PreprocessingConfig | None = None
     model_selection: list[ModelCandidate] | None = Field(default=None, min_length=1)
     cv_folds: int | None = Field(default=None, ge=2, le=5)
@@ -94,6 +97,11 @@ class ExecutionOptions(BaseModel):
 
     @model_validator(mode="after")
     def validate_training_options(self):
+        if self.feature_selection_opt_out and self.feature_selection is not None:
+            raise ValueError(
+                "feature_selection_opt_out cannot be combined with a manual "
+                "feature_selection configuration."
+            )
         if self.tuning_trials is not None and self.tuning_enabled is False:
             raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
         if self.task_type == "classification":
@@ -318,6 +326,12 @@ class TargetlessExecutionConfiguration(BaseModel):
     estimator_parameters: dict[StrictStr, object] = Field(default_factory=dict)
     preprocessing: TargetlessPreprocessingConfig | None = None
     feature_selection: TargetlessFeatureSelectionConfig | None = None
+    # Server-recorded leakage guard (P6): the session's stored supervised
+    # target column that was automatically excluded from feature_columns.
+    # Clients cannot set this; it is only produced by canonical validation.
+    excluded_session_target_column: StrictStr | None = Field(
+        default=None, min_length=1
+    )
     resource_limits: TargetlessResourceLimits
 
     @field_validator("feature_columns")
@@ -344,6 +358,14 @@ class TargetlessExecutionConfiguration(BaseModel):
         ):
             raise ValueError(
                 "evaluation_target_column cannot also be selected as a training feature."
+            )
+        if (
+            self.excluded_session_target_column is not None
+            and self.excluded_session_target_column in self.feature_columns
+        ):
+            raise ValueError(
+                "The stored session target column cannot be selected as a "
+                "targetless training feature."
             )
         if (
             self.evaluation_anomaly_label_value is not None
