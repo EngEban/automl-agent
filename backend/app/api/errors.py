@@ -239,6 +239,43 @@ _SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
         "Prediction records are invalid.",
     }),
 }
+# Notebook-handoff (Colab/Kaggle) outcomes the frontend branches on by
+# code; messages are fixed strings from the service, never user input or
+# provider response text.
+_SAFE_NOTEBOOK_HANDOFF_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
+    "not_configured": (503, frozenset({
+        "Google Drive notebook handoff is not configured on this server.",
+        "Kaggle notebook handoff is not configured on this server.",
+    })),
+    "not_connected": (409, frozenset({
+        "Connect your Google Drive account before opening this notebook in Colab.",
+        "Connect your Kaggle account before opening this notebook in Kaggle.",
+    })),
+    "provider_auth_expired": (409, frozenset({
+        "Your Google Drive connection has expired or was revoked. "
+        "Reconnect it and try again.",
+        "Your Kaggle token was rejected. Reconnect Kaggle with a valid "
+        "token and try again.",
+    })),
+    "provider_unavailable": (502, frozenset({
+        "The notebook provider could not be reached. Try again later.",
+    })),
+    "run_not_completed": (409, frozenset({
+        "Wait for the run to finish before opening its notebook.",
+        "Wait for the run to finish before exporting its notebook.",
+    })),
+    "missing_reproducibility_metadata": (422, frozenset({
+        "This run is missing the recorded configuration needed to "
+        "reproduce it in a notebook.",
+    })),
+    "unsupported_run_configuration": (422, frozenset({
+        "This run's recorded configuration cannot be reproduced in a "
+        "portable notebook.",
+    })),
+    "invalid_kaggle_token": (422, frozenset({
+        "Kaggle rejected this username and token. Check them and try again.",
+    })),
+}
 # Dataset-deletion conflicts the frontend branches on by code; messages are
 # fixed strings from the route, never user input.
 _SAFE_DATASET_DELETE_DETAILS: dict[str, str] = {
@@ -273,6 +310,17 @@ def _error_for_status(status_code: int) -> tuple[str, str]:
 def _safe_http_detail(status_code: int, detail: Any) -> Any:
     """Preserve only explicitly recognized legacy details."""
     code, message = _error_for_status(status_code)
+    if isinstance(detail, dict):
+        detail_code = detail.get("code")
+        detail_message = detail.get("message")
+        if (
+            isinstance(detail_code, str)
+            and detail_code in _SAFE_NOTEBOOK_HANDOFF_DETAILS
+            and isinstance(detail_message, str)
+            and _SAFE_NOTEBOOK_HANDOFF_DETAILS[detail_code][0] == status_code
+            and detail_message in _SAFE_NOTEBOOK_HANDOFF_DETAILS[detail_code][1]
+        ):
+            return {"code": detail_code, "message": detail_message}
     if status_code >= 500:
         if isinstance(detail, dict):
             detail_code = detail.get("code")

@@ -16,6 +16,7 @@ from app.api.routes import (
     feature_selection,
     health,
     model_registry,
+    notebook_handoff,
     predict,
     prediction_history,
     runs,
@@ -56,4 +57,9 @@ router.include_router(
     ai_providers.router,
     prefix="/settings/ai-providers",
     tags=["ai-providers"],
+)
+router.include_router(
+    notebook_handoff.router,
+    prefix="/notebook-handoff",
+    tags=["notebook-handoff"],
 )
