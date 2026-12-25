@@ -14,6 +14,7 @@ from app.api.errors import install_error_handlers
 from app.api.router import router
 from app.config.settings import is_remote_deployment, settings, validate_security_settings
 from app.db.session import SessionLocal
+from app.services.rate_limit import check_rate_limit
 from app.services.session_service import reconcile_abandoned_uploads
 from app.utils.logging import configure_logging
 
@@ -54,6 +55,22 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None,
 )
+
+
+@app.middleware("http")
+async def rate_limit_sensitive_requests(request, call_next):
+    client_id = request.client.host if request.client else "unknown"
+    if not check_rate_limit(
+        path=request.url.path, method=request.method, client_id=client_id
+    ):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many requests. Please wait and try again."},
+            headers={"Retry-After": "60"},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")

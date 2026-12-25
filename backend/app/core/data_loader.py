@@ -269,6 +269,14 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
     original_row_count = int(loading_metadata.get("original_row_count", len(df)))
     if df.empty:
         raise DataLoadError("Dataset is empty.")
+    if df.shape[1] > settings.MAX_DATASET_COLUMNS:
+        raise DataLoadError(
+            f"Dataset has too many columns (limit {settings.MAX_DATASET_COLUMNS})."
+        )
+    if df.shape[0] * df.shape[1] > settings.MAX_DATASET_CELLS:
+        raise DataLoadError(
+            f"Dataset has too many cells (limit {settings.MAX_DATASET_CELLS})."
+        )
 
     df = _clean_columns(df)
     if isinstance(source_non_null_mask, list) and len(source_non_null_mask) == df.shape[1]:
