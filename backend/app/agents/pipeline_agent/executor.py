@@ -151,6 +151,7 @@ def _tool_get_session_status(session_id: str, args: dict, db: DBSession) -> dict
         "session_id": session_id,
         "name": session.name,
         "status": session.status,
+        "modality": getattr(session, "modality", "tabular") or "tabular",
         "target_column": session.target_column,
         "task_type": session.task_type,
         "steps_run": {
@@ -955,6 +956,26 @@ def _tool_generate_report(
         ):
             raise PermissionError("Analysis run is not available to its session owner.")
         emit_report_events = run.status in ACTIVE_RUN_STATUSES
+    if (getattr(session, "modality", "tabular") or "tabular") == "image":
+        from app.services.image_agent_service import latest_image_run
+        from app.services.image_report_service import generate_image_report
+
+        image_run = latest_image_run(db, session_id)
+        if image_run is None or image_run.status not in {
+            "succeeded", "partially_completed", "completed",
+        }:
+            raise ValueError(
+                "An image report needs a completed image training run; "
+                "finish training first. No metrics are invented."
+            )
+        result = generate_image_report(
+            db, session=session, run=image_run, user_id=owner_id
+        )
+        return {
+            **result,
+            "modality": "image",
+            "report_status": result.get("status"),
+        }
     session_dir = _session_dir(session_id)
     state = {} if allow_eda_only else _load_state(session_id)
     legacy_run_state = False
@@ -1710,6 +1731,139 @@ def _tool_recommend_feature_selection(
     return result.model_dump(mode="json")
 
 
+# ---------- image classification tools (Phase 10) ----------
+# Same unified Agent, same dispatch.  Every helper re-checks modality
+# and ownership; training is proposal-first with an explicit approval
+# gate, and no tool uploads externally, registers, or deletes a model.
+def _image_session(session_id: str, db: DBSession, user_id: str | None):
+    from app.services.image_agent_service import require_image_session
+
+    session = get_session(db, session_id)
+    if session is None or (
+        user_id is not None and str(session.user_id) != str(user_id)
+    ):
+        raise PermissionError("Session is not available to the authenticated user.")
+    require_image_session(session)
+    return session
+
+
+def _tool_inspect_image_dataset(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import inspect_image_dataset
+
+    return inspect_image_dataset(_image_session(session_id, db, user_id))
+
+
+def _tool_recommend_image_config(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import recommend_image_config
+
+    session = _image_session(session_id, db, user_id)
+    return recommend_image_config(session, args.get("preference", "balanced"))
+
+
+def _tool_propose_image_training_plan(
+    session_id, args, db, *, run_id=None, user_id=None
+):
+    from app.services.image_agent_service import PLAN_KIND, build_plan_config
+
+    session = _image_session(session_id, db, user_id)
+    run = get_run(db, run_id) if run_id else get_latest_run_for_session(db, session_id)
+    if run is None or str(run.session_id) != str(session_id):
+        raise ValueError("No active run found for this session.")
+    if user_id is not None and str(run.requested_by) != str(user_id):
+        raise PermissionError("The analysis plan does not belong to this user.")
+    config = build_plan_config(session, args)
+    plan = create_plan(
+        db,
+        run_id=run.id,
+        plan_json={
+            "kind": PLAN_KIND,
+            "task_type": "image_classification",
+            "modality": "image",
+            "image_config": config.model_dump(mode="json"),
+            "requires_explicit_approval": True,
+        },
+        approval_status="pending",
+    )
+    emit_event(
+        db,
+        run.id,
+        "run.awaiting_approval",
+        step="awaiting_approval",
+        progress=int(run.progress_percent or 0),
+        message="The image training plan is waiting for user approval.",
+        payload={"plan_id": plan.id, "kind": PLAN_KIND},
+    )
+    return {
+        "status": "awaiting_approval",
+        "plan_id": plan.id,
+        "modality": "image",
+        "architecture": config.architecture,
+        "epochs": config.epochs,
+        "batch_size": config.batch_size,
+        "image_size": config.preprocessing.image_size,
+        "class_names": list(config.class_names),
+        "message": (
+            f"I prepared an image training plan ({config.architecture}, "
+            f"{config.epochs} epochs, {len(config.class_names)} classes). "
+            "Training will not start until you explicitly approve this plan."
+        ),
+    }
+
+
+def _tool_start_image_training(session_id, args, db, *, run_id=None, user_id=None):
+    from app.services.image_agent_service import start_approved_image_training
+
+    session = _image_session(session_id, db, user_id)
+    return start_approved_image_training(
+        db,
+        session=session,
+        user_id=str(user_id or session.user_id),
+        agent_run_id=run_id,
+    )
+
+
+def _tool_get_image_training_status(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import image_training_status
+
+    return image_training_status(db, _image_session(session_id, db, user_id))
+
+
+def _tool_explain_image_results(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import explain_image_results
+
+    return explain_image_results(db, _image_session(session_id, db, user_id))
+
+
+def _tool_list_image_models(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import list_registered_image_models
+
+    session = _image_session(session_id, db, user_id)
+    return list_registered_image_models(
+        db, session, str(user_id or session.user_id)
+    )
+
+
+def _tool_image_prediction_help(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import image_prediction_guidance
+
+    session = _image_session(session_id, db, user_id)
+    return image_prediction_guidance(db, session, str(user_id or session.user_id))
+
+
+def _tool_generate_image_notebook(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import generate_image_notebook_info
+
+    return generate_image_notebook_info(db, _image_session(session_id, db, user_id))
+
+
+_IMAGE_TOOLS = frozenset({
+    "inspect_image_dataset", "recommend_image_config",
+    "propose_image_training_plan", "start_image_training",
+    "get_image_training_status", "explain_image_results",
+    "list_image_models", "image_prediction_help", "generate_image_notebook",
+})
+
+
 # ---------- dispatcher ----------
 _DISPATCH = {
     "get_session_status": _tool_get_session_status,
@@ -1730,6 +1884,15 @@ _DISPATCH = {
     "rerun_pipeline": _tool_rerun_pipeline,
     "propose_plan": _tool_propose_plan,
     "load_from_kaggle": _tool_load_from_kaggle,
+    "inspect_image_dataset": _tool_inspect_image_dataset,
+    "recommend_image_config": _tool_recommend_image_config,
+    "propose_image_training_plan": _tool_propose_image_training_plan,
+    "start_image_training": _tool_start_image_training,
+    "get_image_training_status": _tool_get_image_training_status,
+    "explain_image_results": _tool_explain_image_results,
+    "list_image_models": _tool_list_image_models,
+    "image_prediction_help": _tool_image_prediction_help,
+    "generate_image_notebook": _tool_generate_image_notebook,
 }
 
 
@@ -1764,7 +1927,33 @@ def execute_tool(
                     or str(run.requested_by) != str(user_id)
                 ):
                     raise PermissionError("AnalysisRun not found for the authenticated session.")
-        if tool_name in {"train_models", "recommend_feature_selection", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
+        _session_row = get_session(db, session_id)
+        if (
+            _session_row is not None
+            and (getattr(_session_row, "modality", "tabular") or "tabular") == "image"
+            and tool_name in {
+                "inspect_dataset", "run_eda", "run_preprocessing",
+                "train_models", "recommend_feature_selection",
+                "run_clustering", "run_anomaly_detection",
+                "run_dimensionality_reduction",
+                "propose_dimensionality_reduction_plan",
+                "propose_composition_plan", "run_composition",
+                "set_target_column", "rerun_pipeline", "propose_plan",
+                "load_from_kaggle",
+            }
+        ):
+            raise ValueError(
+                "This is an image classification dataset; tabular tools "
+                "do not apply. Use the image tools instead."
+            )
+        if tool_name in _IMAGE_TOOLS:
+            if tool_name in {"propose_image_training_plan", "start_image_training"}:
+                result = function(
+                    session_id, arguments, db, run_id=run_id, user_id=user_id,
+                )
+            else:
+                result = function(session_id, arguments, db, user_id=user_id)
+        elif tool_name in {"train_models", "recommend_feature_selection", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "propose_dimensionality_reduction_plan", "propose_composition_plan", "run_composition", "rerun_pipeline", "propose_plan", "generate_report", "run_preprocessing"}:
             if tool_name == "train_models":
                 arguments = dict(arguments)
             if tool_name == "generate_report":

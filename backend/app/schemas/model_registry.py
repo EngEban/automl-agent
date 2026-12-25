@@ -5,12 +5,19 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.image_classification import (
+    ImageEvaluationSummary,
+    ImageModelMetadata,
+    ImageTrainingConfig,
+)
+
 
 class ModelRegistryItemRead(BaseModel):
     id: str
     model_name: str | None
     version: int
     lifecycle_status: str
+    modality: Literal["tabular", "image"] = "tabular"
     experiment_id: str
     experiment_name: str | None
     experiment_created_at: datetime
@@ -34,6 +41,10 @@ class ModelRegistryItemRead(BaseModel):
     new_row_inference: bool = False
     dependency_versions: dict[str, str] = Field(default_factory=dict)
     dependency_compatibility: Literal["verified", "unverified", "incompatible"] = "unverified"
+    # Image models only (modality="image"): architecture and ordered class
+    # names for selection UIs; full contracts live on the detail response.
+    image_architecture: str | None = None
+    image_class_names: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -48,6 +59,14 @@ class ModelRegistryDetailRead(ModelRegistryItemRead):
     training_configuration: dict[str, Any]
     hyperparameters: dict[str, Any]
     versions: list[ModelRegistryItemRead] = Field(default_factory=list)
+    # Image models only: the full recorded contracts (architecture,
+    # preprocessing, state_dict checkpoint identity, provenance, training
+    # config, evaluation).  None for tabular models, and None with
+    # dependency_compatibility="incompatible" when the stored image
+    # metadata no longer validates.
+    image_model: ImageModelMetadata | None = None
+    image_config: ImageTrainingConfig | None = None
+    image_evaluation: ImageEvaluationSummary | None = None
 
 
 class ModelRegistryPageRead(BaseModel):

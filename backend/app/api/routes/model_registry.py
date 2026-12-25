@@ -22,6 +22,7 @@ from app.services.model_registry import (
     promote_model_version,
     restore_model_version,
 )
+from app.services.image_model_registry import ImageModelError
 from app.services.model_catalog import list_model_catalog
 
 router = APIRouter()
@@ -52,7 +53,10 @@ def list_registered_models(
     run_id: UUID | None = None,
     session_id: UUID | None = None,
     search: str | None = Query(default=None, max_length=100),
-    task_type: Literal["classification", "regression"] | None = None,
+    task_type: Literal[
+        "classification", "regression", "image_classification"
+    ] | None = None,
+    modality: Literal["tabular", "image"] | None = None,
     active_only: bool = False,
     sort_by: Literal["created_at", "model_name", "version"] = "created_at",
     sort_order: Literal["asc", "desc"] = "desc",
@@ -66,6 +70,7 @@ def list_registered_models(
         session_id=str(session_id) if session_id is not None else None,
         search=search,
         task_type=task_type,
+        modality=modality,
         active_only=active_only,
         sort_by=sort_by,
         sort_order=sort_order,
@@ -94,15 +99,22 @@ def download_registered_model_artifact(
     model = get_model_registry_detail(db, str(current_user.id), model_id)
     if model is None:
         raise HTTPException(status_code=404, detail="Model version not found.")
-    artifact_path = get_model_registry_artifact_path(
-        db, str(current_user.id), model_id
-    )
+    try:
+        artifact_path = get_model_registry_artifact_path(
+            db, str(current_user.id), model_id
+        )
+    except ImageModelError as exc:
+        # Integrity/metadata failure on an image checkpoint: fail closed.
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     if artifact_path is None:
         raise HTTPException(status_code=404, detail="Model artifact is unavailable.")
+    # Image checkpoints are PyTorch state_dict files (.pt); tabular
+    # bundles keep their historical .pkl download name.
+    suffix = ".pt" if model.modality == "image" else ".pkl"
     return FileResponse(
         artifact_path,
         media_type="application/octet-stream",
-        filename=f"model_{model_id}.pkl",
+        filename=f"model_{model_id}{suffix}",
     )
 
 
@@ -146,4 +158,30 @@ def restore_registered_model(
 ) -> ModelRegistryItemRead:
     return _apply_lifecycle_action(
         restore_model_version, model_version_id, db, current_user
+    )
+
+
+# Activate/deactivate are the lifecycle verbs image (and tabular) UIs use:
+# activate promotes a version to production within its family (demoting
+# the previous production version), deactivate archives it.  Archived
+# versions must be restored before they can be activated again.
+@router.post("/{model_version_id}/activate", response_model=ModelRegistryItemRead)
+def activate_registered_model(
+    model_version_id: UUID,
+    db: DB,
+    current_user: CurrentUser,
+) -> ModelRegistryItemRead:
+    return _apply_lifecycle_action(
+        promote_model_version, model_version_id, db, current_user
+    )
+
+
+@router.post("/{model_version_id}/deactivate", response_model=ModelRegistryItemRead)
+def deactivate_registered_model(
+    model_version_id: UUID,
+    db: DB,
+    current_user: CurrentUser,
+) -> ModelRegistryItemRead:
+    return _apply_lifecycle_action(
+        archive_model_version, model_version_id, db, current_user
     )

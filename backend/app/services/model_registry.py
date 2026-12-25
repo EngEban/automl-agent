@@ -19,10 +19,20 @@ from app.core.artifact_manifest import (
 from app.core.model_catalog import get_estimator_spec, operation_capabilities
 from app.core.model_feature_schema import unpack_stored_feature_schema
 from app.db.models import AnalysisRun, Experiment, ModelVersion, Session
+from app.schemas.image_classification import ImageTrainingConfig
 from app.schemas.model_registry import (
     ModelRegistryDetailRead,
     ModelRegistryItemRead,
     ModelRegistryPageRead,
+)
+from app.services.image_contracts import ImageContractError, parse_model_metadata
+from app.services.image_model_registry import (
+    ImageModelError,
+    image_checkpoint_available,
+    image_dependency_compatibility,
+    parse_image_config,
+    parse_image_evaluation,
+    resolve_image_checkpoint_path,
 )
 from app.utils.artifact_paths import resolve_artifact_path
 
@@ -47,6 +57,9 @@ _METRIC_FIELDS = (
         "evaluation",
         "final_test_metrics",
         "feature_selection",
+        # Flat headline metrics recorded for image models.
+        "accuracy",
+        "macro_f1",
 )
 _CONFIG_FIELDS = frozenset({
     "task_type",
@@ -368,6 +381,17 @@ def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]
     task_type = _safe_text(task_type, limit=50)
     target = _safe_text(value.get("target"), limit=255)
     config: dict[str, Any] = {}
+    # Image training config is a strict, secret-free contract; surface it
+    # validated (never the raw stored JSON) so registry detail shows the
+    # exact recorded architecture/preprocessing/splits/seed.
+    raw_image = value.get("image")
+    if isinstance(raw_image, dict):
+        try:
+            config["image"] = ImageTrainingConfig.model_validate(
+                raw_image
+            ).model_dump(mode="json")
+        except Exception:
+            pass
     for key in _CONFIG_FIELDS:
         raw = value.get(key)
         sanitized = (
@@ -389,11 +413,66 @@ def _safe_config(value: object) -> tuple[str | None, str | None, dict[str, Any]]
     return task_type, target, config
 
 
+def _image_metadata_or_none(model: ModelVersion):
+    """Validated image metadata for an image row, else None (incl. corrupt)."""
+    if getattr(model, "modality", "tabular") != "image":
+        return None
+    try:
+        return parse_model_metadata(model.schema_json)
+    except ImageContractError:
+        return None
+
+
 def _artifact_metadata_fields(
     model: ModelVersion,
     task_type: str | None,
 ) -> dict[str, Any]:
     """Project compact persisted capabilities without opening the artifact."""
+    if getattr(model, "modality", "tabular") == "image":
+        # Image checkpoints are state_dict files, not tabular bundles: no
+        # manifest/estimator catalog applies.  Capabilities come from the
+        # validated image contract instead.
+        metadata = _image_metadata_or_none(model)
+        compatibility, dependency_versions = image_dependency_compatibility(
+            metadata
+        )
+        architecture = metadata.architecture if metadata else None
+        return {
+            "bundle_format_version": None,
+            "artifact_format_version": None,
+            "manifest_schema_version": (
+                metadata.schema_version if metadata else None
+            ),
+            "estimator_id": f"image.{architecture}" if architecture else None,
+            "legacy_model_name": architecture or _safe_text(
+                model.model_name, limit=100
+            ),
+            "supported_operations": {
+                "training_operations": ["fit"],
+                "inference_operations": ["predict", "predict_proba"],
+                "new_row_operations": ["predict", "predict_proba"],
+                "fitted_dataset_outputs": [],
+            }
+            if metadata
+            else {
+                "training_operations": [],
+                "inference_operations": [],
+                "new_row_operations": [],
+                "fitted_dataset_outputs": [],
+            },
+            "output_semantics": {
+                "predict": "class_label",
+                "predict_proba": "class_probability",
+            }
+            if metadata
+            else {},
+            "probability_available": True if metadata else None,
+            "new_row_inference": bool(metadata),
+            "dependency_versions": dependency_versions,
+            "dependency_compatibility": compatibility,
+            "image_architecture": architecture,
+            "image_class_names": list(metadata.class_names) if metadata else [],
+        }
     metrics_source = model.metrics_json if isinstance(model.metrics_json, dict) else {}
     metadata = metrics_source.get("artifact_metadata")
     artifact_format_version = None
@@ -508,7 +587,17 @@ def _artifact_metadata_fields(
     }
 
 
-def _artifact_available(artifact_uri: object, session_id: str) -> bool:
+def _artifact_available(
+    model: ModelVersion, session_id: str, run_id: str
+) -> bool:
+    if getattr(model, "modality", "tabular") == "image":
+        # Image checkpoints live under MODEL_DIR/image/<run_id>/, never in
+        # the session folder; availability is path+filename+size only
+        # (SHA-256 is verified on download/load, not per listing row).
+        return image_checkpoint_available(
+            model, run_id, _image_metadata_or_none(model)
+        )
+    artifact_uri = model.artifact_uri
     if not isinstance(artifact_uri, str) or not artifact_uri:
         return False
     try:
@@ -571,12 +660,30 @@ def _serialize_item(
     )
     if shadow_projection is not None:
         metrics["feature_selection_shadow"] = shadow_projection
+    if getattr(model, "modality", "tabular") == "image":
+        # Headline evaluation only in listings; the full per-class /
+        # confusion / curve payload is on the detail response.
+        evaluation = parse_image_evaluation(metrics_source)
+        if evaluation is not None:
+            metrics["image"] = {
+                "evaluated_on": evaluation.evaluated_on,
+                "accuracy": evaluation.accuracy,
+                "macro_precision": evaluation.macro_precision,
+                "macro_recall": evaluation.macro_recall,
+                "macro_f1": evaluation.macro_f1,
+                "weighted_f1": evaluation.weighted_f1,
+                "loss": evaluation.loss,
+                "roc_auc": evaluation.roc_auc,
+                "pr_auc": evaluation.pr_auc,
+                "sample_count": evaluation.sample_count,
+            }
     artifact_metadata = _artifact_metadata_fields(model, task_type)
     return {
         "id": str(model.id),
         "model_name": _safe_text(model.model_name, limit=100),
         "version": model.version,
         "lifecycle_status": model.lifecycle_status,
+        "modality": getattr(model, "modality", "tabular") or "tabular",
         "experiment_id": str(experiment.id),
         "experiment_name": _safe_text(experiment.name, limit=255),
         "experiment_created_at": experiment.created_at,
@@ -588,7 +695,9 @@ def _serialize_item(
         "created_at": model.created_at,
         "metrics": metrics,
         "version_count": version_count,
-        "artifact_available": _artifact_available(model.artifact_uri, str(session.id)),
+        "artifact_available": _artifact_available(
+            model, str(session.id), str(run.id)
+        ),
         **artifact_metadata,
     }
 
@@ -665,6 +774,7 @@ def list_model_registry(
     session_id: str | None = None,
     search: str | None = None,
     task_type: str | None = None,
+    modality: Literal["tabular", "image"] | None = None,
     active_only: bool = False,
     sort_by: Literal["created_at", "model_name", "version"] = "created_at",
     sort_order: Literal["asc", "desc"] = "desc",
@@ -703,6 +813,9 @@ def list_model_registry(
         predicate = Experiment.config_json["task_type"].as_string() == task_type
         base_query = base_query.where(predicate)
         count_query = count_query.where(predicate)
+    if modality:
+        base_query = base_query.where(ModelVersion.modality == modality)
+        count_query = count_query.where(ModelVersion.modality == modality)
     if active_only:
         active_predicate = ModelVersion.lifecycle_status != "archived"
         base_query = base_query.where(active_predicate)
@@ -780,6 +893,56 @@ def get_model_registry_detail(
         model.schema_json
     )
     feature_schema = _safe_features(raw_feature_schema)
+    is_image = getattr(model, "modality", "tabular") == "image"
+    image_metadata = _image_metadata_or_none(model) if is_image else None
+    image_config = (
+        parse_image_config(model.parameters_json, experiment.config_json)
+        if is_image
+        else None
+    )
+    image_evaluation = (
+        parse_image_evaluation(model.metrics_json) if is_image else None
+    )
+    if is_image:
+        # Bounded training summary; the full config is image_config and
+        # provenance paths/secrets never ride along.
+        parameters = (
+            model.parameters_json
+            if isinstance(model.parameters_json, dict)
+            else {}
+        )
+        training_summary = parameters.get("image_training")
+        hyperparameters = {
+            "image": image_config.model_dump(mode="json")
+            if image_config
+            else None,
+            "image_training": _safe_json(
+                {
+                    key: training_summary.get(key)
+                    for key in (
+                        "best_epoch",
+                        "best_metric_name",
+                        "best_metric_value",
+                        "stopped_early",
+                        "device",
+                        "effective_batch_size",
+                        "history",
+                        "split_provenance",
+                    )
+                    if isinstance(training_summary, dict)
+                    and training_summary.get(key) is not None
+                }
+            ),
+        }
+        hyperparameters = {
+            key: value for key, value in hyperparameters.items() if value
+        }
+    else:
+        hyperparameters = (
+            _safe_json(model.parameters_json)
+            if isinstance(_safe_json(model.parameters_json), dict)
+            else {}
+        )
     # The detail response uses the exact metadata persisted on this version.
     return ModelRegistryDetailRead.model_validate(
         {
@@ -791,9 +954,10 @@ def get_model_registry_detail(
                 raw_feature_metadata, set(feature_schema)
             ),
             "training_configuration": training_config,
-            "hyperparameters": _safe_json(model.parameters_json)
-            if isinstance(_safe_json(model.parameters_json), dict)
-            else {},
+            "hyperparameters": hyperparameters,
+            "image_model": image_metadata,
+            "image_config": image_config,
+            "image_evaluation": image_evaluation,
             "versions": [
                 _serialize_item(
                     version_model,
@@ -819,7 +983,17 @@ def get_model_registry_artifact_path(
     ).first()
     if row is None:
         return None
-    model, _experiment, session, _run = row
+    model, _experiment, session, run = row
+    if getattr(model, "modality", "tabular") == "image":
+        # Verified download: containment, filename, size, and SHA-256 all
+        # checked; integrity failures raise ImageModelError (409) instead
+        # of silently serving a tampered checkpoint.
+        metadata = _image_metadata_or_none(model)
+        if metadata is None:
+            raise ImageModelError(
+                "The registered image model metadata is invalid."
+            )
+        return resolve_image_checkpoint_path(model, str(run.id), metadata)
     try:
         return resolve_artifact_path(
             model.artifact_uri,

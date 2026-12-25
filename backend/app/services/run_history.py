@@ -23,7 +23,7 @@ _ALLOWED_STATUSES = ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES
 _MAX_PAGE = 1_000_000
 _MAX_PAGE_SIZE = 100
 _MAX_SEARCH_LENGTH = 100
-_TASK_TYPES = {"classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition"}
+_TASK_TYPES = {"classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition", "image_classification"}
 
 
 def _safe_error_summary(status: str, raw_response: Any) -> str | None:
@@ -65,6 +65,15 @@ def _operation_metadata(config_json: Any, session_task_type: str | None) -> dict
             "operation_kind": "targetless",
             "task_type": str(execution.get("task_type") or "clustering"),
             "estimator_id": str(execution["estimator_id"]) if isinstance(execution.get("estimator_id"), str) else None,
+        }
+    if kind == "image_classification":
+        image = config.get("image")
+        image = image if isinstance(image, dict) else {}
+        architecture = image.get("architecture")
+        return {
+            "operation_kind": "image_classification",
+            "task_type": "image_classification",
+            "estimator_id": architecture if isinstance(architecture, str) else None,
         }
     if kind == "standard_automl":
         return {
@@ -209,6 +218,7 @@ def list_run_history(
             (and_(kind == "targetless", config["execution_configuration"]["operation_kind"].as_string() == "targetless_composition"), "targetless_composition"),
             (agent_task.in_(["clustering", "anomaly_detection", "dimensionality_reduction"]), agent_task),
             (kind == "targetless", func.coalesce(execution_task, "clustering")),
+            (kind == "image_classification", "image_classification"),
             (kind == "standard_automl", func.coalesce(execution_task, SessionModel.task_type, "supervised")),
             else_=SessionModel.task_type,
         )

@@ -14,6 +14,7 @@ import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail } from "@/types/api";
 import { featureSelectionDisplay, truncationNote } from "@/features/models/feature-selection-registry-state";
 import styles from "./model-version-detail-page.module.css";
+import { ImageEvaluationPanel } from "@/features/image/image-panels";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -297,7 +298,15 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
               <div><dt>Lifecycle status</dt><dd><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></dd></div>
               <div><dt>Experiment ID</dt><dd><code>{model.experiment_id}</code></dd></div>
               <div><dt>Associated run</dt><dd><Link href={modelResultsHref(model)}>{model.run_id}<ExternalLink size={13} aria-hidden="true" /></Link></dd></div>
-              <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
+              <div><dt>Modality</dt><dd>{model.modality === "image" ? "Image classification" : "Tabular"}</dd></div>
+              {model.modality === "image" ? (
+                <>
+                  <div><dt>Architecture</dt><dd>{model.image_architecture ?? "Not recorded"}</dd></div>
+                  <div><dt>Classes</dt><dd>{model.image_class_names.join(", ") || "Not recorded"}</dd></div>
+                </>
+              ) : (
+                <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
+              )}
               <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
             </dl>
             <p className="model-detail-download">
@@ -371,7 +380,20 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
                 ))}</tbody>
               </table></div>}
           </Card>
-          <FeatureSelectionCard model={model} />
+          {model.modality === "image" && model.image_evaluation && (
+            <Card className="model-detail-card">
+              <span className="section-overline">IMAGE EVALUATION</span>
+              <h2>Evaluation results</h2>
+              <ImageEvaluationPanel evaluation={model.image_evaluation} />
+            </Card>
+          )}
+          {model.modality === "image" && model.image_config && (
+            <MetadataTable
+              title="Image training configuration"
+              values={model.image_config as unknown as Record<string, unknown>}
+            />
+          )}
+          {model.modality !== "image" && <FeatureSelectionCard model={model} />}
           <MetadataTable title="Evaluation metrics" values={Object.fromEntries(Object.entries(model.metrics).filter(([key]) => !key.startsWith("feature_selection")))} />
           <MetadataTable title="Training configuration" values={Object.fromEntries(Object.entries(model.training_configuration).filter(([key]) => !key.startsWith("feature_selection")))} />
           <MetadataTable title="Hyperparameters" values={model.hyperparameters} />

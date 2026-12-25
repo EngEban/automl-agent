@@ -171,7 +171,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
     <tr>
       <th scope="row">
         <span className="runs-history-dataset">{run.dataset_name}</span>
-        <small className="runs-history-current-stage">{composition ? "Composite · Reduction + Clustering" : run.operation_kind === "targetless" ? `Unsupervised · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "agent_targetless" ? `Agent · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "standard_automl" ? "Standard AutoML" : "Agent run"}{run.estimator_id ? ` · ${run.estimator_id}` : ""}</small>
+        <small className="runs-history-current-stage">{composition ? "Composite · Reduction + Clustering" : run.operation_kind === "targetless" ? `Unsupervised · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "agent_targetless" ? `Agent · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "image_classification" ? "Image classification" : run.operation_kind === "standard_automl" ? "Standard AutoML" : "Agent run"}{run.estimator_id ? ` · ${run.estimator_id}` : ""}</small>
         {composition && <details><summary>Composite stages</summary>
           <p>Original features · {composition.original_feature_count} · Prepared · {composition.prepared_dimensions?.columns ?? "Unavailable"} · Components · {composition.component_count ?? "Unavailable"} · Fitted rows · {composition.fitted_row_count ?? "Unavailable"}</p>
           {composition.stages.map((stage) => <p key={stage.stage}>{stage.estimator_id} · {stage.status}
@@ -211,7 +211,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
         ) : "—"}
         {run.current_step && <small className="runs-history-current-stage">Stage · {run.current_step.replaceAll("_", " ")}</small>}
       </td>
-      <td>{run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
+      <td>{run.task_type === "image_classification" ? "Image classification" : run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
       <td>{presentation.targetColumn || "—"}</td>
       <td><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
       <td>{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>

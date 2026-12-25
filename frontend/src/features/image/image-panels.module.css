@@ -1,0 +1,43 @@
+/* Carbon & Citrus tokens only (globals.css variables); no hard-coded palette. */
+.panel { display: grid; gap: 16px; }
+.switch { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-muted); flex-wrap: wrap; }
+.switch button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 14px; border-radius: var(--radius-control-small); cursor: pointer; font: inherit; }
+.switch button[aria-pressed="true"] { background: var(--brand-lemon); color: var(--on-color); font-weight: 600; }
+.switch button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.metric { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; background: var(--surface); }
+.metric span { color: var(--text-muted); font-size: .82rem; display: block; }
+.metric strong { color: var(--text-primary); font-size: 1.25rem; }
+.bars { display: grid; gap: 8px; }
+.barRow { display: grid; grid-template-columns: minmax(90px, 180px) 1fr 110px; gap: 10px; align-items: center; }
+.barTrack { height: 12px; border-radius: 999px; background: var(--surface-muted); overflow: hidden; }
+.barFill { height: 100%; background: var(--chart-1); border-radius: 999px; }
+.barRow:nth-child(2n) .barFill { background: var(--chart-2); }
+.barRow:nth-child(3n) .barFill { background: var(--chart-3); }
+.previews { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; }
+.preview { margin: 0; display: grid; gap: 4px; }
+.preview img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--radius-control); border: 1px solid var(--border); background: var(--surface-muted); }
+.preview figcaption { color: var(--text-muted); font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.formGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.progressTrack { height: 12px; border-radius: 999px; background: var(--surface-muted); overflow: hidden; }
+.progressFill { height: 100%; background: var(--brand-lemon); transition: width .4s var(--motion-ease-standard); }
+.tableWrap { overflow-x: auto; }
+.table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+.table th, .table td { border: 1px solid var(--border); padding: 6px 10px; text-align: center; color: var(--text-primary); }
+.table th { background: var(--surface-muted); color: var(--text-secondary); }
+.confusion td { min-width: 44px; font-variant-numeric: tabular-nums; }
+.curves { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.curve { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; background: var(--surface); }
+.curve svg { width: 100%; height: auto; }
+.curve polyline { fill: none; stroke: var(--chart-1); stroke-width: 2; }
+.curve .secondary { stroke: var(--chart-2); }
+.curve .diagonal { stroke: var(--border-strong); stroke-width: 1; stroke-dasharray: 4 4; }
+.note { color: var(--text-secondary); }
+.results { display: grid; gap: 12px; }
+.resultCard { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; background: var(--surface); display: grid; gap: 8px; }
+.probRow { display: grid; grid-template-columns: minmax(90px, 160px) 1fr 70px; gap: 10px; align-items: center; }
+@media (max-width: 640px) {
+  .barRow { grid-template-columns: minmax(70px, 110px) 1fr 84px; }
+  .probRow { grid-template-columns: minmax(70px, 110px) 1fr 60px; }
+}

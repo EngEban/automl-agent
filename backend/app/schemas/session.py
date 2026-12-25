@@ -84,6 +84,7 @@ class SessionRead(BaseModel):
     """Full session view."""
     id: str
     name: str
+    modality: Literal["tabular", "image"] = "tabular"
     source_type: str
     target_column: Optional[str] = None
     task_type: Optional[str] = None
@@ -101,6 +102,7 @@ class SessionListItem(BaseModel):
     """Lightweight session view for list endpoints."""
     id: str
     name: str
+    modality: Literal["tabular", "image"] = "tabular"
     source_type: str
     status: str
     target_column: Optional[str] = None

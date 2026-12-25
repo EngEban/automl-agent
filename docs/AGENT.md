@@ -36,6 +36,16 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | `generate_report` | Generate and register a report using the standard report service and saved pipeline facts. |
 | `get_operations_log` | Read recorded preprocessing/analysis operations. |
 | `load_from_kaggle` | Load a dataset through the configured Kaggle connector for an owned session. |
+| `inspect_image_dataset` | Image sessions only: class distribution, imbalance, duplicates, dimensions, and quality issues. Read-only. |
+| `recommend_image_config` | Recommend a V1 image architecture/config with rationale; does not train and never enables pretrained downloads silently. |
+| `propose_image_training_plan` | Save an image training workflow as a pending plan for explicit owner approval; never starts training. |
+| `start_image_training` | Queue training only from the owner-approved plan of the current run, unchanged; refuses without durable approval. |
+| `get_image_training_status` | Monitor the latest image run (status, progress, epoch metrics). |
+| `explain_image_results` | Explain the newest registered image model's recorded evaluation and top confusions. |
+| `list_image_models` / `image_prediction_help` | List registered image versions; explain Playground single/batch prediction (chat does not run inference). |
+| `generate_image_notebook` | Generate the portable notebook locally from a completed run's recorded config; no external upload. Colab/Kaggle handoff needs explicit user action. |
+
+The same Agent serves both modalities: trusted planning reads the session's explicit `modality` and only enables that modality's tools (Arabic and English image requests are both recognized). Tabular tools refuse image sessions and image tools refuse tabular sessions. No Agent tool uploads data externally, registers/activates/archives/deletes a model, or deletes/relabels data.
 
 Tool parameter schemas disallow additional properties and bound user-selectable values. Dataset paths and artifacts are validated by their owning services; the Agent does not execute model-produced Python or shell commands.
 

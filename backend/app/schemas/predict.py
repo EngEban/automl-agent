@@ -73,3 +73,58 @@ class BatchCsvPredictionResponse(BaseModel):
     ignored_columns: list[str]
     class_labels: list[Union[str, float, int, bool]] | None = None
     rows: list[BatchCsvPredictionRow]
+
+
+# ---------------------------------------------------------------------------
+# Image classification Playground (Phase 8).  Uploaded images are decoded
+# in memory only: no dataset/session/run is created and no image bytes are
+# retained; only bounded result metadata enters prediction history.
+# ---------------------------------------------------------------------------
+
+
+class ImageClassProbability(BaseModel):
+    class_name: str
+    probability: float = Field(ge=0.0, le=1.0)
+
+
+class ImagePredictionItem(BaseModel):
+    index: int = Field(ge=0)
+    filename: str
+    status: Literal["success", "error"]
+    predicted_class: str | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    probabilities: list[ImageClassProbability] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ImagePredictionResponse(BaseModel):
+    model_version_id: str
+    model_name: str | None = None
+    model_version: int
+    architecture: str
+    class_names: list[str]
+    total_images: int = Field(ge=1)
+    successful_images: int = Field(ge=0)
+    failed_images: int = Field(ge=0)
+    predictions: list[ImagePredictionItem]
+    # Prediction-history operation id when the bounded result metadata was
+    # recorded; None only if history persistence itself failed (the
+    # prediction result above is still valid).
+    history_id: str | None = None
+    duration_ms: int = Field(ge=0)
+
+
+class ImageModelOption(BaseModel):
+    """One selectable image model version for the Playground."""
+
+    model_version_id: str
+    model_name: str | None = None
+    version: int
+    lifecycle_status: str
+    architecture: str
+    class_names: list[str]
+    session_id: str
+    dataset_name: str | None = None
+    accuracy: float | None = None
+    macro_f1: float | None = None
+    artifact_available: bool

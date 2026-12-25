@@ -703,6 +703,139 @@ TOOL_SCHEMAS = (*TOOL_SCHEMAS,
     }},
 )
 
+# --- Image classification tools (Phase 10, unified Agent) -------------
+# Same registry/loop as tabular; planning only enables these for image
+# sessions.  Training is proposal-first: propose_image_training_plan
+# saves a pending plan and start_image_training executes only an
+# owner-approved plan, so a chat message alone never starts costly
+# training, uploads anything externally, registers, or deletes a model.
+_IMAGE_PLAN_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "preference": {
+            "type": "string",
+            "enum": ["balanced", "speed", "accuracy"],
+            "description": "Recommendation preference before overrides.",
+        },
+        "architecture": {
+            "type": "string",
+            "enum": ["resnet18", "mobilenet_v3_small", "efficientnet_b0"],
+        },
+        "epochs": {"type": "integer", "minimum": 1, "maximum": 50},
+        "batch_size": {"type": "integer", "minimum": 1, "maximum": 64},
+        "image_size": {"type": "integer", "minimum": 32, "maximum": 384},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "weight_decay": {"type": "number", "minimum": 0, "maximum": 1},
+        "optimizer": {"type": "string", "enum": ["adamw", "sgd"]},
+        "training_mode": {
+            "type": "string",
+            "enum": ["transfer", "feature_extraction", "fine_tuning"],
+        },
+        "loss": {"type": "string", "enum": ["cross_entropy", "focal"]},
+        "label_smoothing": {"type": "number", "minimum": 0, "maximum": 0.99},
+        "class_weighting": {"type": "string", "enum": ["none", "balanced"]},
+        "freeze_backbone_epochs": {"type": "integer", "minimum": 0, "maximum": 50},
+        "early_stopping_patience": {"type": "integer", "minimum": 1, "maximum": 100},
+        "device": {"type": "string", "enum": ["auto", "cpu", "cuda"]},
+        "seed": {"type": "integer", "minimum": 0},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
+TOOL_SCHEMAS = (*TOOL_SCHEMAS,
+    {"type": "function", "function": {
+        "name": "inspect_image_dataset",
+        "description": (
+            "Inspect an image classification dataset: class distribution, "
+            "imbalance, formats, dimensions, duplicates, and data-quality "
+            "issues. Read-only; never deletes or relabels anything."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "recommend_image_config",
+        "description": (
+            "Recommend an image architecture and training configuration "
+            "for this dataset with rationale. Does not train. Pretrained "
+            "weights stay off unless the user explicitly chooses them."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "preference": {
+                    "type": "string",
+                    "enum": ["balanced", "speed", "accuracy"],
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "propose_image_training_plan",
+        "description": (
+            "Save an image training workflow (recommended config plus "
+            "bounded overrides) as a pending plan for explicit user "
+            "approval. This never starts training."
+        ),
+        "parameters": copy.deepcopy(_IMAGE_PLAN_PARAMETERS),
+    }},
+    {"type": "function", "function": {
+        "name": "start_image_training",
+        "description": (
+            "Queue image training from the already owner-approved plan "
+            "for this run, without changes. Refuses when no approved "
+            "plan exists."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "get_image_training_status",
+        "description": (
+            "Monitor the latest image training run: status, progress, "
+            "and recorded per-epoch metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "explain_image_results",
+        "description": (
+            "Explain the newest registered image model's recorded "
+            "evaluation: accuracy, macro F1, per-class metrics, and top "
+            "confusions. Never invents metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "list_image_models",
+        "description": (
+            "List registered image model versions for this dataset. "
+            "Read-only; activation/archiving/deletion need explicit "
+            "user action in the registry."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_prediction_help",
+        "description": (
+            "Explain how to predict with a registered image model in "
+            "the Playground (single/batch) and which models are ready. "
+            "Chat itself does not run image inference."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "generate_image_notebook",
+        "description": (
+            "Generate the portable notebook locally from a completed "
+            "image run's recorded configuration. Never uploads the "
+            "dataset or notebook externally; Colab/Kaggle handoff needs "
+            "explicit user action."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+)
+
 _TOOLS_BY_NAME = {
     item["function"]["name"]: item
     for item in TOOL_SCHEMAS

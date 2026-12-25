@@ -52,6 +52,7 @@ def test_owner_can_list_models_without_internal_artifact_fields(monkeypatch) -> 
             "id": "model-1",
             "model_name": "Classifier",
             "version": 1,
+            "modality": "tabular",
             "metrics": {"accuracy": 0.9},
             "status": "candidate",
         }

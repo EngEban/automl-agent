@@ -15,6 +15,7 @@ celery_app = Celery(
         "app.tasks.standard_tasks",
         "app.tasks.targetless_tasks",
         "app.tasks.feature_selection_benchmark_tasks",
+        "app.tasks.image_tasks",
     ],
 )
 

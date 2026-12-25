@@ -15,8 +15,11 @@ from app.core import model_catalog
 from app.core.portable_notebook import (
     Environment,
     PortableNotebookError,
+    build_image_portable_notebook,
     build_portable_notebook,
 )
+from app.services.image_contracts import ImageContractError, parse_run_config
+from app.services.image_training import KNOWN_PRETRAINED_WEIGHTS
 from app.services.report_training_state import load_report_training_state
 
 
@@ -289,9 +292,55 @@ def _targetless_recorded(session, run) -> dict[str, Any] | None:
     }
 
 
+def _image_recorded(session, run) -> dict[str, Any] | None:
+    """Recorded image config only; never current session/UI settings."""
+    config_json = run.config_json if isinstance(run.config_json, dict) else {}
+    if config_json.get("execution_kind") != "image_classification":
+        return None
+    try:
+        config = parse_run_config(config_json)
+    except ImageContractError as exc:
+        raise PortableNotebookError(
+            "The recorded image training configuration is invalid, so a "
+            "faithful notebook cannot be generated.",
+            code="missing_reproducibility_metadata",
+        ) from exc
+    if len(config.class_names) < 2 or not config.dataset_fingerprint:
+        raise PortableNotebookError(
+            "The recorded image class names/dataset fingerprint were not "
+            "saved with this run; no settings are invented from the "
+            "current session.",
+            code="missing_reproducibility_metadata",
+        )
+    if config.pretrained and (
+        config.pretrained_weights
+        not in KNOWN_PRETRAINED_WEIGHTS.get(config.architecture, {})
+    ):
+        raise PortableNotebookError(
+            f"Recorded pretrained weights {config.pretrained_weights!r} "
+            f"are not a known identifier for {config.architecture}; no "
+            "fallback weights are substituted."
+        )
+    return {
+        "task_type": "image_classification",
+        "config": config.model_dump(mode="json"),
+        "dataset": {
+            "layout": "one folder per class (optional single wrapper or ZIP)",
+            "class_names": list(config.class_names),
+            "dataset_fingerprint": config.dataset_fingerprint,
+            "extensions": ["jpg", "jpeg", "png", "webp", "bmp"],
+        },
+        "seed": config.seed,
+    }
+
+
 def recorded_configuration(session, run) -> dict[str, Any]:
     """Return the recorded configuration or raise an explicit export error."""
-    recorded = _targetless_recorded(session, run) or _supervised_recorded(session, run)
+    recorded = (
+        _image_recorded(session, run)
+        or _targetless_recorded(session, run)
+        or _supervised_recorded(session, run)
+    )
     if recorded is None:
         raise PortableNotebookError(
             "Full reproduction is unavailable for this run: its recorded "
@@ -303,20 +352,35 @@ def recorded_configuration(session, run) -> dict[str, Any]:
 
 
 def export_notebook(session, run, environment: Environment) -> tuple[dict[str, Any], str]:
-    """Return (notebook dict, download filename) for an owned run."""
-    metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
-    dataset_filename = (
-        metadata.get("original_filename")
-        or metadata.get("filename")
-        or Path(str(session.source_path or "data.csv")).name
-        or "data.csv"
-    )
-    notebook = build_portable_notebook(
-        environment=environment,
-        run_id=str(run.id),
-        dataset_filename=str(dataset_filename),
-        recorded=recorded_configuration(session, run),
-    )
+    """Return (notebook dict, download filename) for an owned run.
+
+    Download, Colab, and Kaggle all render through this one function, so
+    the direct handoff (Drive/Kaggle transfer of the notebook file only,
+    never the dataset) works for image runs exactly as for tabular runs.
+    """
+    recorded = recorded_configuration(session, run)
+    if recorded.get("task_type") == "image_classification":
+        notebook = build_image_portable_notebook(
+            environment=environment,
+            run_id=str(run.id),
+            recorded=recorded,
+        )
+    else:
+        metadata = (
+            session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
+        )
+        dataset_filename = (
+            metadata.get("original_filename")
+            or metadata.get("filename")
+            or Path(str(session.source_path or "data.csv")).name
+            or "data.csv"
+        )
+        notebook = build_portable_notebook(
+            environment=environment,
+            run_id=str(run.id),
+            dataset_filename=str(dataset_filename),
+            recorded=recorded,
+        )
     suffix = {"download": "notebook", "colab": "colab", "kaggle": "kaggle"}[environment]
     filename = f"melyron-{suffix}-{str(run.id)[:8]}.ipynb"
     return notebook, filename

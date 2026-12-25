@@ -21,6 +21,8 @@ from app.core.model_feature_schema import unpack_stored_feature_schema
 from app.schemas.predict import (
     BatchCsvPredictionResponse,
     BatchCsvPredictionRow,
+    ImageModelOption,
+    ImagePredictionResponse,
     LocalPredictionExplanationRequest,
     LocalPredictionExplanationResponse,
     PredictRequest,
@@ -28,6 +30,13 @@ from app.schemas.predict import (
     PredictSingleRequest,
 )
 from app.services import inference_service
+from app.services.image_model_registry import ImageModelError
+from app.services.image_playground import (
+    ImagePlaygroundError,
+    UploadedImage,
+    list_image_model_options,
+    predict_images,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -68,6 +77,17 @@ def _owned_model_version_or_404(
         raise HTTPException(
             status_code=409,
             detail="Archived model versions must be restored before use.",
+        )
+    if getattr(model_version, "modality", "tabular") == "image":
+        # Tabular record inference can never serve an image model; point
+        # at the image Playground endpoints instead of failing obscurely
+        # inside the tabular artifact loader.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This is an image classification model. Use the image "
+                "prediction endpoints (/predict/image/...) with image uploads."
+            ),
         )
     return model_version
 
@@ -162,6 +182,119 @@ def _predict_records(
             status_code=500,
             detail="Prediction failed due to an internal error.",
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Image classification Playground (Phase 8)
+# ---------------------------------------------------------------------------
+
+_IMAGE_READ_CHUNK_SIZE = 64 * 1024
+
+
+def _read_image_upload(file: UploadFile) -> UploadedImage:
+    """Read one upload with a hard per-image byte ceiling (memory only)."""
+    max_bytes = settings.IMAGE_PREDICT_MAX_IMAGE_SIZE_MB * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    oversized = False
+    try:
+        while chunk := file.file.read(_IMAGE_READ_CHUNK_SIZE):
+            total += len(chunk)
+            if total > max_bytes:
+                oversized = True
+                break
+            chunks.append(chunk)
+    finally:
+        file.file.close()
+    return UploadedImage(
+        filename=file.filename or "image",
+        data=b"".join(chunks),
+        oversized=oversized,
+    )
+
+
+def _predict_images_or_http(
+    model_version_id: str,
+    uploads: list[UploadedImage],
+    operation_type: str,
+    db: DB,
+    current_user: CurrentUser,
+) -> ImagePredictionResponse:
+    try:
+        return predict_images(
+            db,
+            owner_id=str(current_user.id),
+            model_version_id=model_version_id,
+            uploads=uploads,
+            operation_type=operation_type,
+        )
+    except (ImageModelError, ImagePlaygroundError) as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=str(exc)
+        ) from exc
+
+
+@router.get("/image/models", response_model=list[ImageModelOption])
+def list_image_models(
+    db: DB,
+    current_user: CurrentUser,
+    session_id: str | None = None,
+) -> list[ImageModelOption]:
+    """Selectable owned image model versions for the Playground."""
+    if session_id is not None:
+        _owned_session_or_404(db, session_id, current_user.id)
+    return list_image_model_options(
+        db, str(current_user.id), session_id=session_id
+    )
+
+
+@router.post(
+    "/image/{model_version_id}/single",
+    response_model=ImagePredictionResponse,
+)
+def predict_image_single(
+    model_version_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+) -> ImagePredictionResponse:
+    """Predict one uploaded image; invalid images are a clear 422."""
+    response = _predict_images_or_http(
+        model_version_id, [_read_image_upload(file)], "single", db, current_user
+    )
+    item = response.predictions[0]
+    if item.status == "error":
+        raise HTTPException(status_code=422, detail=item.error)
+    return response
+
+
+@router.post(
+    "/image/{model_version_id}/batch",
+    response_model=ImagePredictionResponse,
+)
+def predict_image_batch(
+    model_version_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    files: list[UploadFile] = File(...),
+) -> ImagePredictionResponse:
+    """Predict a batch of uploaded images with per-image results.
+
+    Count/total-size ceilings reject the whole request (413); individual
+    invalid images are reported inline without affecting successes.
+    """
+    if len(files) > settings.IMAGE_PREDICT_MAX_IMAGES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Too many images. Maximum "
+                f"{settings.IMAGE_PREDICT_MAX_IMAGES} per request."
+            ),
+        )
+    uploads = [_read_image_upload(file) for file in files]
+    return _predict_images_or_http(
+        model_version_id, uploads, "batch", db, current_user
+    )
 
 
 @router.post(
@@ -448,6 +581,7 @@ def list_models_for_session(
             "id": model.id,
             "model_name": model.model_name,
             "version": model.version,
+            "modality": getattr(model, "modality", "tabular") or "tabular",
             "metrics": model.metrics_json,
             "status": model.lifecycle_status,
         }
