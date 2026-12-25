@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     RATE_LIMIT_EXPENSIVE_PER_MINUTE: int = Field(default=60, gt=0, le=10_000)
     MAX_ACTIVE_RUNS_PER_USER: int = Field(default=3, gt=0, le=100)
     MAX_DATASETS_PER_USER: int = Field(default=100, gt=0, le=10_000)
+    # Per-user stored-bytes ceiling enforced at dataset import time (see
+    # session_service.user_storage_usage_bytes for exactly what is counted).
+    MAX_STORAGE_BYTES_PER_USER: int = Field(
+        default=5 * 1024 * 1024 * 1024, gt=0, le=1024 * 1024 * 1024 * 1024
+    )
     STALE_QUEUED_RUN_SECONDS: int = Field(default=3600, gt=0, le=604_800)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
     DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
@@ -133,6 +138,10 @@ class Settings(BaseSettings):
     REQUIRE_SIGNED_ARTIFACTS: bool = False
     ALLOW_LOCAL_PROVIDER_ENDPOINTS: bool = False
     ENABLE_API_DOCS: bool = False
+    # /metrics follows the API-docs pattern: on for local deployments,
+    # off for remote/hosted ones unless explicitly enabled (then keep it
+    # behind network controls; it is not authenticated).
+    ENABLE_METRICS: bool = False
     MAX_ARTIFACT_SIZE_MB: int = Field(default=2048, gt=0, le=16384)
 
     # ---------- Google OAuth ----------

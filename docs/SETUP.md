@@ -30,7 +30,7 @@ The main settings to configure are:
 | User-managed provider credentials | Backend-only `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`. Provider credential create/replace requires usable encryption configuration; production startup validates a strong key. |
 | Optional Google sign-in | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`. The redirect URI must match the Google OAuth client configuration. |
 | Email verification | `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`, `EMAIL_VERIFY_SUBJECT`. |
-| Data and worker bounds | `MAX_FILE_SIZE_MB`, `UPLOAD_RECONCILIATION_GRACE_SECONDS`, `MAX_ROWS_SAMPLE`, `CSV_CHUNK_SIZE`, `DATASET_MEMORY_WARNING_MB`, `RUN_WORKER_HEARTBEAT_SECONDS`, and `RUN_WORKER_LEASE_SECONDS`. |
+| Data and worker bounds | `MAX_FILE_SIZE_MB`, `MAX_DATASETS_PER_USER` (default 100), `MAX_STORAGE_BYTES_PER_USER` (default 5 GiB, enforced at import with HTTP 429), `UPLOAD_RECONCILIATION_GRACE_SECONDS`, `MAX_ROWS_SAMPLE`, `CSV_CHUNK_SIZE`, `DATASET_MEMORY_WARNING_MB`, `RUN_WORKER_HEARTBEAT_SECONDS`, and `RUN_WORKER_LEASE_SECONDS`. |
 | ML defaults and Agent limits | `RANDOM_STATE`, `TEST_SIZE`, `VALIDATION_SIZE`, `MAX_CANDIDATE_MODELS` (automatic shortlist only), `MAX_MANUAL_MODEL_RESOURCE_UNITS`, `MAX_DENSE_CONVERSION_MB`, `PREDICTION_BATCH_SIZE`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_TIMEOUT_SECONDS`, `AGENT_TOOL_TIMEOUT_SECONDS`, `LLM_TEMPERATURE`, and `LLM_MAX_TOKENS`. |
 | Targetless execution ceilings | `TARGETLESS_MAX_ROWS`, `TARGETLESS_MAX_FEATURES`, `TARGETLESS_MAX_MEMORY_MB`, `TARGETLESS_MAX_EXECUTION_SECONDS`, and `TARGETLESS_MAX_ESTIMATOR_JOBS` are server-side limits for the explicit targetless API and worker. The request contract cannot override them. Clustering and anomaly estimators also have catalog row limits; pairwise/kernel work, Isolation Forest state, Elliptic Envelope dense dimensions, and estimator concurrency are checked before fitting. |
 
@@ -68,6 +68,13 @@ python -m pip install -r requirements-dev.txt
 ~~~
 
 `requirements-dev.txt` includes the pinned runtime dependencies and adds pytest and Ruff. Production/runtime installation uses `python -m pip install -r requirements.txt`.
+
+Hash-locked installs are available via `requirements.lock.txt` (runtime) and
+`requirements-dev.lock.txt` (development), generated with
+`pip-compile --generate-hashes` (Python 3.12). Install with
+`python -m pip install --require-hashes -r requirements.lock.txt`.
+Regenerate both lockfiles in the same change whenever a `requirements*.txt`
+pin changes.
 
 ### Apply database migrations
 

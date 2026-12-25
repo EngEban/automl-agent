@@ -14,6 +14,7 @@ from app.api.errors import install_error_handlers
 from app.api.router import router
 from app.config.settings import is_remote_deployment, settings, validate_security_settings
 from app.db.session import SessionLocal
+from app.services import metrics as metrics_service
 from app.services.rate_limit import check_rate_limit
 from app.services.session_service import reconcile_abandoned_uploads
 from app.utils.logging import configure_logging
@@ -55,6 +56,24 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None,
 )
+
+
+@app.middleware("http")
+async def record_operational_metrics(request, call_next):
+    import time
+
+    started = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        template = getattr(route, "path", None) or "unmatched"
+        metrics_service.record_request(
+            request.method, template, status, time.perf_counter() - started
+        )
 
 
 @app.middleware("http")
@@ -121,6 +140,24 @@ async def root() -> dict:
         "status": "ok",
         **({"docs": "/docs"} if _docs_enabled else {}),
     }
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    """Prometheus metrics; local-only unless ENABLE_METRICS is set.
+
+    Mirrors the API-docs exposure rule so hosted deployments never
+    publish operational data by default. Labels contain route templates
+    only — no user data or secrets (see app/services/metrics.py).
+    """
+    from fastapi.responses import PlainTextResponse
+
+    if is_remote_deployment(settings) and not settings.ENABLE_METRICS:
+        return PlainTextResponse("Not found", status_code=404)
+    return PlainTextResponse(
+        metrics_service.render_prometheus(),
+        media_type="text/plain; version=0.0.4",
+    )
 
 
 @app.get("/health")

@@ -37,7 +37,34 @@ test("evaluation keeps zero values, rejects malformed metrics, and distinguishes
     method: null,
     testRows: null,
     metrics: {},
+    perClass: [],
+    confusion: null,
   });
+});
+
+test("evaluation parses per-class metrics and confusion matrix, rejecting malformed shapes", () => {
+  const evaluation = readEvaluation({
+    evaluation: {
+      available: true,
+      metrics: { Accuracy: 0.5 },
+      per_class: [
+        { label: "a", precision: 1 / 3, recall: 0.5, f1: 0.4, support: 2 },
+        { label: 7, precision: 0, recall: 0, f1: 0, support: 0 },
+        { label: "broken", precision: "high", recall: 0, f1: 0, support: 1 },
+      ],
+      confusion_matrix: { labels: ["a", "b"], matrix: [[1, 1], [2, 0]] },
+    },
+  });
+  assert.deepEqual(evaluation.perClass.map((row) => row.label), ["a", "7"]);
+  assert.deepEqual(evaluation.confusion, { labels: ["a", "b"], matrix: [[1, 1], [2, 0]] });
+  const malformed = readEvaluation({
+    evaluation: {
+      available: true,
+      metrics: { Accuracy: 0.5 },
+      confusion_matrix: { labels: ["a", "b"], matrix: [[1]] },
+    },
+  });
+  assert.equal(malformed.confusion, null);
 });
 
 test("metric presentation respects the stored task type for classification and regression", () => {
