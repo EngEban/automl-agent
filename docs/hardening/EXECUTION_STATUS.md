@@ -47,7 +47,7 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 | 1.5 | Local provider SSRF | Loopback providers in hosted deployments | Complete | 63c955f | Phase 1 PR pending | endpoint tests 20 passed | Explicit flag only for isolated single-tenant |
 | 1.6 | API visibility/headers | Public docs/tools, missing headers | Complete | bd8700f | Phase 1 PR pending | API visibility 5 passed; frontend typecheck passed | CSP allows Next inline scripts |
 | 1.7 | Celery limits | Unbounded long tasks | Complete | 7669521 | Phase 1 PR pending | time-limit test 1 passed | Hard kill relies on lease/sweeper recovery (Phase 4) |
-| 2 | Testing, CI, reproducible builds | Audit P0/P1 | Pending |  |  |  |  |
+| 2 | Testing, CI, reproducible builds | Audit P0/P1 | Complete locally; push blocked by expired GitHub approval | 4447611 + CI/Docker commit | Pending approval | Baseline failures fixed (2 passed); YAML validated; Docker runtime unavailable locally, CI builds images | CI not yet run on GitHub |
 | 3 | Auth/accounts/session reliability | Audit P1 | Pending |  |  |  |  |
 | 4 | Resource limits and abuse protection | Audit P1 | Pending |  |  |  |  |
 | 5 | Production operations and DR | Audit P1/P3 | Pending |  |  |  |  |
