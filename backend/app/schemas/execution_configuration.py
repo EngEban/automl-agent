@@ -74,6 +74,11 @@ class ExecutionOptions(BaseModel):
     cv_scoring: CVScoring | None = None
     tuning_enabled: bool | None = None
     tuning_trials: int | None = Field(default=None, ge=1, le=10)
+    # Explicit leakage-safe splitting (group/time design). Absent fields
+    # preserve the historical random/stratified holdout exactly.
+    split_strategy: Literal["random", "group", "time"] | None = None
+    group_column: str | None = Field(default=None, min_length=1)
+    time_column: str | None = Field(default=None, min_length=1)
 
     @field_validator("model_selection")
     @classmethod
@@ -104,6 +109,19 @@ class ExecutionOptions(BaseModel):
             )
         if self.tuning_trials is not None and self.tuning_enabled is False:
             raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
+        from app.core.split_strategy import normalize_split_options
+
+        strategy, _ = normalize_split_options(
+            self.split_strategy, self.group_column, self.time_column
+        )
+        if strategy != "random" and self.task_type is None:
+            raise ValueError(
+                "split_strategy 'group'/'time' requires an explicit task_type "
+                "so the task-inference probe cannot leak across the split."
+            )
+        split_column = self.group_column or self.time_column
+        if split_column is not None and split_column == self.target_column:
+            raise ValueError("The split column cannot be the target column.")
         if self.task_type == "classification":
             incompatible_metrics = {"R2", "RMSE", "MAE"}
         elif self.task_type == "regression":

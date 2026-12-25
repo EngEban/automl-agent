@@ -29,7 +29,7 @@ from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, TimeSeriesSplit
 
 from app.core import trainer as trainer_mod
 from app.core.feature_selection import METHODS, FeatureSelectionError
@@ -108,6 +108,8 @@ def build_cv_folds(
     task_type: str,
     cv_folds: int,
     random_state: int,
+    split_strategy: str = "random",
+    groups: Any = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Materialize the shared folds once, exactly as the trainer splits.
 
@@ -118,7 +120,13 @@ def build_cv_folds(
     """
     if not 2 <= int(cv_folds) <= 5:
         raise ValueError("cv_folds must be between 2 and 5.")
-    if task_type == "classification":
+    if split_strategy == "group":
+        if groups is None:
+            raise ValueError("Group benchmark folds require groups.")
+        splitter = GroupKFold(n_splits=int(cv_folds))
+    elif split_strategy == "time":
+        splitter = TimeSeriesSplit(n_splits=int(cv_folds))
+    elif task_type == "classification":
         splitter = StratifiedKFold(
             n_splits=int(cv_folds), shuffle=True, random_state=int(random_state)
         )
@@ -131,7 +139,7 @@ def build_cv_folds(
     positions = np.arange(len(y_train))
     return [
         (np.asarray(train_idx), np.asarray(validation_idx))
-        for train_idx, validation_idx in splitter.split(positions, y_train)
+        for train_idx, validation_idx in splitter.split(positions, y_train, groups=groups)
     ]
 
 
@@ -265,6 +273,8 @@ def run_benchmark(
     on_fold_outcome: Callable[[BenchmarkCandidateSpec, BenchmarkFoldOutcome], None]
     | None = None,
     on_candidate_outcome: Callable[[BenchmarkCandidateOutcome], None] | None = None,
+    split_strategy: str = "random",
+    groups: Any = None,
 ) -> list[BenchmarkCandidateOutcome]:
     """Evaluate every candidate on the same folds; return all outcomes.
 
@@ -285,8 +295,17 @@ def run_benchmark(
                 "The baseline candidate has no configuration; every other "
                 "candidate requires an explicit configuration."
             )
+    if split_strategy != "random" and any(
+        spec.method == "sfs" for spec in candidates
+    ):
+        raise ValueError(
+            "SFS inner cross-validation does not support group/time "
+            "splitting; remove the SFS candidate or use split_strategy "
+            "'random' instead of leaking across the split."
+        )
     folds = build_cv_folds(
-        y_train, task_type=task_type, cv_folds=cv_folds, random_state=random_state
+        y_train, task_type=task_type, cv_folds=cv_folds,
+        random_state=random_state, split_strategy=split_strategy, groups=groups,
     )
     signatures = [fold_signature(train_idx, val_idx) for train_idx, val_idx in folds]
     skip = set(skip_positions or set())

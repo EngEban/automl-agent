@@ -798,6 +798,9 @@ def _execute_training(
             "cv_scoring",
             "tuning_enabled",
             "tuning_trials",
+            "split_strategy",
+            "group_column",
+            "time_column",
         )
         if getattr(configuration, key) is not None
     }
@@ -810,6 +813,14 @@ def _execute_training(
     X = prepared.X
     y = prepared.y
     preprocessor = prepared.preprocessor
+    _split_column = configuration.group_column or configuration.time_column
+    if _split_column is not None and _split_column in X.columns:
+        # The split identity is never a predictor: extract it for the
+        # trainer's leakage-safe split and rebuild the preprocessor
+        # blueprint without it.
+        training_controls["split_values"] = X[_split_column].tolist()
+        X = X.drop(columns=[_split_column])
+        preprocessor, _ = prep_mod.build_preprocessor(X, preprocessing_config)
     preprocessing_config = prepared.preprocessing_config
     load_state_fn = _port(context, "load_state", _load_state)
     save_state_fn = _port(context, "save_state", _save_state)
@@ -997,6 +1008,8 @@ def _execute_training(
             trainer_options["feature_selection_config"] = feature_selection_config
         trainer_options["preprocessing_config"] = preprocessing_config
         trainer_options.update(training_controls)
+        # Split values are row data: never persist them in run state.
+        training_controls.pop("split_values", None)
         feature_selection_execution = None
         feature_selection_shadow = None
         if feature_selection_auto_enabled and auto_policy_resolution is not None:

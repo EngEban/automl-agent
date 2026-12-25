@@ -1033,6 +1033,33 @@ export function AnalysisStudioSettings({
                 onChange={(event) => onTrainingControlsChange({ cvScoring: event.currentTarget.value as TrainingControlsDraft["cvScoring"] })}
               />
             </div>
+            <div className="analysis-studio-fields">
+              <SelectField
+                label="Holdout split strategy"
+                hint="Group keeps each entity on one side; time keeps the holdout strictly in the future. Requires an explicit task type."
+                value={trainingControls.splitStrategy ?? ""}
+                disabled={!session || isSubmitting}
+                options={[
+                  { label: "Random / stratified (default)", value: "" },
+                  { label: "Group (entity-safe)", value: "group" },
+                  { label: "Time (future holdout)", value: "time" },
+                ]}
+                onChange={(event) => onTrainingControlsChange({ splitStrategy: event.currentTarget.value as TrainingControlsDraft["splitStrategy"], splitColumn: "" })}
+              />
+              {trainingControls.splitStrategy && (
+                <SelectField
+                  label={trainingControls.splitStrategy === "group" ? "Group (entity) column" : "Time column"}
+                  hint="This column drives the split and is excluded from training features."
+                  value={trainingControls.splitColumn ?? ""}
+                  disabled={!session || isSubmitting}
+                  options={[{ label: "Choose a column", value: "" }, ...columns.filter((column) => column !== targetColumn).map((column) => ({ label: column, value: column }))]}
+                  onChange={(event) => onTrainingControlsChange({ splitColumn: event.currentTarget.value })}
+                />
+              )}
+            </div>
+            {trainingControls.splitStrategy
+              ? <p className="analysis-studio-note">Leakage-safe split: cross-validation follows the same strategy, and SFS is refused with group/time splitting.</p>
+              : <p className="analysis-studio-note">If the same entity repeats across rows or the data is time-ordered, a random split can leak and overstate performance — consider group or time splitting.</p>}
             <p className="analysis-studio-note">The independent holdout is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
           <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>

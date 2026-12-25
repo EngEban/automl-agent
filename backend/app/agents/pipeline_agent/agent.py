@@ -156,6 +156,9 @@ _STRUCTURED_TRAINING_OPTIONS = (
     "cv_scoring",
     "tuning_enabled",
     "tuning_trials",
+    "split_strategy",
+    "group_column",
+    "time_column",
 )
 
 

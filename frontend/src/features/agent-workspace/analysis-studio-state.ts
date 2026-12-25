@@ -68,6 +68,8 @@ export interface TrainingControlsDraft {
   cvScoring: CvScoring | "";
   tuningEnabled: boolean | null;
   tuningTrials: string;
+  splitStrategy?: "" | "group" | "time";
+  splitColumn?: string;
 }
 
 export interface PreprocessingDraft {
@@ -395,6 +397,11 @@ export function validateTrainingControlsDraft(draft: TrainingControlsDraft): str
       return "Use automatic cross-validation or choose between 2 and 5 folds.";
     }
   }
+  if (draft.splitStrategy && !draft.splitColumn?.trim()) {
+    return draft.splitStrategy === "group"
+      ? "Choose the entity (group) column for group splitting."
+      : "Choose the time column for time splitting.";
+  }
   if (draft.tuningEnabled) {
     const trials = Number(draft.tuningTrials);
     if (!Number.isInteger(trials) || trials < 1 || trials > 10) {
@@ -479,6 +486,14 @@ export function buildAdvancedAnalysisOptions(draft: AnalysisStudioDraft): Analys
     ...(controls && controls.cvScoring ? { cv_scoring: controls.cvScoring } : {}),
     ...(controls && controls.tuningEnabled !== null ? { tuning_enabled: controls.tuningEnabled } : {}),
     ...(controls && controls.tuningEnabled === true ? { tuning_trials: Number(controls.tuningTrials) } : {}),
+    ...(controls?.splitStrategy
+      ? {
+          split_strategy: controls.splitStrategy,
+          ...(controls.splitStrategy === "group"
+            ? { group_column: controls.splitColumn?.trim() }
+            : { time_column: controls.splitColumn?.trim() }),
+        }
+      : {}),
   };
 }
 

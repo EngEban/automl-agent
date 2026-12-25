@@ -161,6 +161,9 @@ export interface AnalysisOptions {
   cv_scoring?: CvScoring;
   tuning_enabled?: boolean;
   tuning_trials?: number;
+  split_strategy?: "random" | "group" | "time";
+  group_column?: string;
+  time_column?: string;
 }
 
 export interface PreprocessingConfig {
