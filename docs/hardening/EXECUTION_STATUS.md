@@ -73,3 +73,13 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 - GitHub: PR #1 is open for Phase 0. Creating the Phase 1 remote branch hit an expired system approval; Phases 1-10 remain local stacked commits/branches until the user approves the GitHub write again.
 
 - Final review: per-user active-run quota added. Backend full suite 1551 passed, 1 failed, 7 skipped; failure fixed and rerun with quota tests successfully. Morning report: `docs/hardening/MORNING_REPORT_AR.md`.
+
+## Final review (2026-12-24/25, branch feature/hardening-final-review)
+- Dataset-count quota per user (MAX_DATASETS_PER_USER=100), enforced under the user-row lock in `_finish_create`, mapped to HTTP 429. Byte-level storage quota remains future work.
+- Stale queued-run sweeper: owner-scoped, only queued runs with no Celery task ID older than STALE_QUEUED_RUN_SECONDS are failed; dispatched/running runs are never touched. Runs on run-history listing.
+- Classification probability metrics: ROC_AUC/PR_AUC (binary) and macro OvR ROC_AUC (multiclass) reported on the holdout when aligned predict_proba exists; selection unchanged.
+- Frontend: added App Router error.tsx (retry), loading.tsx (aria-busy skeleton), not-found.tsx.
+- Focused tests: tests/test_final_review_hardening.py (3) + quota/trainer boundary tests passed.
+- Planning reports added: PROFESSIONALIZATION_ROADMAP_AR.md, DESKTOP_APP_STUDY_AR.md (no features implemented).
+- Final verification after final-review fixes: Ruff passed; backend full suite **1555 passed, 7 skipped, 88 warnings** (160.31s); frontend 257/257 Node tests, lint, typecheck, production build passed (routes include /_not-found).
+- GitHub push retry 2026-12-24: direct git push has no credentials in VM; connector `create_branch` for Phase 1 hit `approval_expired` again and was not performed. Phases 1-10 + final-review remain local stacked branches; PR #1 (Phase 0) is the only published PR. Next step requires the user to approve the GitHub write card, then push branches/PRs in order and run CI.

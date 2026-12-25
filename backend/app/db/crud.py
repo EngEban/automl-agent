@@ -408,6 +408,48 @@ def reconcile_orphaned_queued_runs(
         db.commit()
     return runs
 
+def sweep_stale_queued_runs(
+    db: DBSession,
+    *,
+    requested_by: str,
+    older_than_seconds: int,
+    limit: int = 100,
+    now: datetime | None = None,
+) -> list[AnalysisRun]:
+    """Fail owner-scoped queued runs that were never dispatched and are stale.
+
+    Only runs with no Celery task ID are touched, so a live or recoverable
+    execution (which always carries a task ID and a Redis lease) can never be
+    failed by this sweeper. Rows are locked before transition.
+    """
+    from datetime import timedelta
+
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=older_than_seconds)
+    stmt = (
+        select(AnalysisRun)
+        .where(
+            AnalysisRun.requested_by == requested_by,
+            AnalysisRun.status == "queued",
+            AnalysisRun.task_id.is_(None),
+            AnalysisRun.created_at < cutoff,
+        )
+        .order_by(AnalysisRun.created_at.asc())
+        .limit(max(1, min(limit, 500)))
+        .with_for_update()
+    )
+    runs = list(db.scalars(stmt).all())
+    for run in runs:
+        transition_run_status(run, "failed")
+        run.error_code = "task_dispatch_failed"
+        run.error_message = "The run was never dispatched to Celery."
+        run.message = run.error_message
+        run.current_step = "dispatch"
+        run.finished_at = now or datetime.now(timezone.utc)
+    if runs:
+        db.commit()
+    return runs
+
+
 def list_runs_for_session(db: DBSession, session_id: str) -> list[AnalysisRun]:
     stmt = (
         select(AnalysisRun)

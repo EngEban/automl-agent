@@ -79,6 +79,10 @@ class UploadRecoveryError(Exception):
     """A recovery marker is invalid and cannot be safely acted on."""
 
 
+class DatasetQuotaExceeded(Exception):
+    """The owner already holds the configured maximum number of datasets."""
+
+
 class SessionNotFound(Exception):
     """The requested session does not exist for the authenticated owner."""
 
@@ -1744,6 +1748,15 @@ def _finish_create(
     # long-running import may finish parsing after deactivation, but it cannot
     # create new owned data once the account is inactive.
     lock_active_user(db, user_id)
+    # The user-row lock above serializes concurrent imports for this owner,
+    # so the count check and the insert below are atomic per user.
+    owned = int(db.scalar(
+        select(func.count(SessionModel.id)).where(SessionModel.user_id == user_id)
+    ) or 0)
+    if owned >= settings.MAX_DATASETS_PER_USER:
+        raise DatasetQuotaExceeded(
+            "Dataset quota reached. Delete an existing dataset before importing another."
+        )
     session_id = forced_id or str(uuid.uuid4())
     sdir = _session_dir(session_id)
     

@@ -36,3 +36,15 @@
 
 ## الحكم
 جاهزية private Beta: **قريبة لكن غير مكتملة**. لا أنصح بدعوة مستخدمين قبل إغلاق بنود الدفع/CI/staging/restore والquota/sweeper الأساسية.
+
+## المراجعة النهائية الإضافية
+- أُضيفت quota لعدد datasets لكل مستخدم (افتراضي 100، HTTP 429 عند التجاوز) تحت قفل صف المستخدم.
+- أُضيف sweeper آمن: يُفشل فقط queued runs القديمة بلا Celery task ID؛ لا يمس dispatched/running أبداً.
+- أُضيفت مقاييس ROC_AUC/PR_AUC على holdout عند توفر احتمالات متوافقة، دون تغيير اختيار النموذج.
+- Frontend: حدود error/loading/not-found جديدة مع retry وaria-busy.
+- تقارير تخطيط مستقلة: [تحسينات الاحترافية](PROFESSIONALIZATION_ROADMAP_AR.md) و[دراسة تطبيق Desktop](DESKTOP_APP_STUDY_AR.md).
+
+## التحقق النهائي والعائق المتبقي
+- Backend: Ruff ناجح، وfull suite كامل بعد الإصلاحات: **1555 passed, 7 skipped**.
+- Frontend: 257/257 tests وlint وtypecheck وproduction build ناجحة.
+- إعادة محاولة دفع Phase 1 عبر GitHub connector انتهت مرة أخرى بانتهاء بطاقة موافقة النظام (`approval_expired`) دون تنفيذ؛ لذلك الفروع جاهزة محلياً وPR #1 وحده منشور. الخطوة التالية تحتاج موافقتك على بطاقة GitHub write، ثم دفع الفروع وفتح PRs بالترتيب وتشغيل CI.
