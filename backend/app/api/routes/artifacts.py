@@ -1611,24 +1611,50 @@ def create_report(
             )
         if latest_run is not None and latest_run.status in {"succeeded", "partially_completed"}:
             report_run_id = str(latest_run.id)
-    from app.agents.pipeline_agent.executor import (
-        ReportPrerequisiteError,
-        _tool_generate_report,
-    )
-
-    try:
-        result = _tool_generate_report(
-            session_id,
-            {"report_mode": payload.report_mode},
-            db,
-            run_id=report_run_id,
-            user_id=str(current_user.id),
-            allow_eda_only=report_run_id is None,
+    if getattr(session, "modality", "tabular") == "image":
+        # Image reports come from the recorded image run facts, inside
+        # the same report artifact/download structure as tabular reports.
+        if report_run_id is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Train an image model first; the image report is "
+                    "generated from a completed training run."
+                ),
+            )
+        from app.services.image_report_service import (
+            ImageReportError,
+            generate_image_report,
         )
-    except PermissionError:
-        raise HTTPException(status_code=404, detail="Session or analysis run not found") from None
-    except ReportPrerequisiteError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+        run = crud.get_run(db, report_run_id)
+        try:
+            result = generate_image_report(
+                db, session=session, run=run, user_id=str(current_user.id)
+            )
+        except ImageReportError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=str(exc)
+            ) from exc
+    else:
+        from app.agents.pipeline_agent.executor import (
+            ReportPrerequisiteError,
+            _tool_generate_report,
+        )
+
+        try:
+            result = _tool_generate_report(
+                session_id,
+                {"report_mode": payload.report_mode},
+                db,
+                run_id=report_run_id,
+                user_id=str(current_user.id),
+                allow_eda_only=report_run_id is None,
+            )
+        except PermissionError:
+            raise HTTPException(status_code=404, detail="Session or analysis run not found") from None
+        except ReportPrerequisiteError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     status_value = result.get("status")
     if status_value not in {"success", "html_only", "failed"}:

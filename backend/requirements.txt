@@ -31,6 +31,17 @@ kaggle==2.2.5
 # transitively by python-jose, removed in the PyJWT migration.
 six==1.17.0
 
+# Image classification (PyTorch).  CPU wheels only: the +cpu local
+# version exists solely on the PyTorch CPU index, so pip can never
+# silently pull multi-GB CUDA builds from PyPI.  GPU deployments must
+# deliberately override these pins with the matching CUDA index.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.7.1+cpu
+torchvision==0.22.1+cpu
+
+# Image decoding (image classification dataset ingestion)
+pillow==13.0.0
+
 # Visualization
 matplotlib==3.10.8
 seaborn==0.13.2

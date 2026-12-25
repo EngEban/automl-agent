@@ -8,6 +8,7 @@ import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
+import { ModalitySwitch } from "@/features/image/image-panels";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { DatasetPicker } from "@/features/datasets/dataset-picker";
@@ -101,11 +102,15 @@ function ModelVersionRow({
       </th>
       <td>
         <code className="model-registry-estimator" title={model.estimator_id ? "Estimator ID" : "Legacy model identity"}>
-          {model.estimator_id ?? model.legacy_model_name ?? "Estimator identity unavailable"}
+          {model.modality === "image"
+            ? model.image_architecture ?? "Image architecture unavailable"
+            : model.estimator_id ?? model.legacy_model_name ?? "Estimator identity unavailable"}
         </code>
       </td>
       <td>{model.task_type ?? "Task type unavailable"}</td>
-      <td>{model.target_column ?? "Target unavailable"}</td>
+      <td>{model.modality === "image"
+        ? model.image_class_names.join(", ") || "Classes unavailable"
+        : model.target_column ?? "Target unavailable"}</td>
       <td><Link href={modelResultsHref(model)}>{model.run_id}</Link></td>
       <td>{modelMetricSummary(model.metrics)}</td>
       <td><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></td>
@@ -115,6 +120,9 @@ function ModelVersionRow({
           <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
           <Badge tone={model.dependency_compatibility === "verified" ? "green" : model.dependency_compatibility === "incompatible" ? "red" : "amber"}>
             {model.dependency_compatibility === "verified" ? "Dependencies verified" : model.dependency_compatibility === "incompatible" ? "Incompatible" : "Compatibility unverified"}
+          </Badge>
+          <Badge tone={model.modality === "image" ? "brand" : "neutral"}>
+            {model.modality === "image" ? "Image" : "Tabular"}
           </Badge>
           <Badge tone={model.new_row_inference ? "green" : "neutral"}>
             {model.new_row_inference ? "New-row inference" : "New-row inference unavailable"}
@@ -161,6 +169,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
     pageSize: PAGE_SIZE,
     search: "",
     taskType: "",
+    modality: "",
     activeOnly: false,
     ...(initialRunId ? { runId: initialRunId } : {}),
     sortBy: "created_at",
@@ -351,6 +360,11 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
             <Button type="submit" leadingIcon={<Search size={14} aria-hidden="true" />}>Search</Button>
           </form>
           <div className="model-registry-filters">
+            <ModalitySwitch
+              label="Model modality"
+              value={filters.modality === "image" ? "image" : filters.modality === "tabular" ? "tabular" : "all"}
+              onChange={(modality) => updateFilter("modality", modality === "all" ? "" : modality)}
+            />
             <SelectField
               label="Task type"
               value={filters.taskType}
@@ -358,6 +372,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
                 { label: "All task types", value: "" },
                 { label: "Classification", value: "classification" },
                 { label: "Regression", value: "regression" },
+                { label: "Image classification", value: "image_classification" },
               ]}
               onChange={(event) => updateFilter("taskType", event.currentTarget.value as ModelRegistryQuery["taskType"])}
             />

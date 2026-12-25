@@ -133,6 +133,10 @@ class Session(Base):
             name="ck_sessions_upload_idempotency_pair",
         ),
         Index("uq_sessions_upload_idempotency_key", "upload_idempotency_key", unique=True),
+        CheckConstraint(
+            "modality IN ('tabular', 'image')", name="ck_sessions_modality"
+        ),
+        Index("ix_sessions_user_modality", "user_id", "modality"),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -143,6 +147,12 @@ class Session(Base):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Explicit dataset modality so filtering never scans dataset_meta JSON.
+    # Image datasets reuse this table (source_type='image_zip'); their
+    # detail lives in dataset_meta["image"] (see schemas.image_classification).
+    modality: Mapped[str] = mapped_column(
+        String(20), default="tabular", server_default=text("'tabular'"), nullable=False
+    )
     source_type: Mapped[str] = mapped_column(String(20), nullable=False)
     source_path: Mapped[str] = mapped_column(Text, nullable=False)
     target_column: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -968,6 +978,10 @@ class ModelVersion(Base):
             "lifecycle_status IN ('candidate', 'production', 'archived')",
             name="ck_model_versions_lifecycle_status",
         ),
+        CheckConstraint(
+            "modality IN ('tabular', 'image')", name="ck_model_versions_modality"
+        ),
+        Index("ix_model_versions_modality", "modality"),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -975,6 +989,10 @@ class ModelVersion(Base):
         UUID(as_uuid=False), ForeignKey("experiments.id", ondelete="CASCADE"), nullable=False
     )
     version: Mapped[int] = mapped_column(default=1, nullable=False)
+    # Explicit model modality; image detail lives in schema_json["image"].
+    modality: Mapped[str] = mapped_column(
+        String(20), default="tabular", server_default=text("'tabular'"), nullable=False
+    )
     model_name: Mapped[str] = mapped_column(String(100), nullable=False)
     artifact_uri: Mapped[str] = mapped_column(Text, nullable=False)
     schema_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

@@ -1,0 +1,280 @@
+"""Image classification evaluation metrics (Phase 6).
+
+Pure-Python (no torch/sklearn dependency at import) so metric math is
+unit-testable anywhere and identical in worker, API, and reports:
+
+- accuracy, per-class precision/recall/F1/support, macro and weighted
+  precision/recall/F1, confusion matrix;
+- mean cross-entropy (log loss) from predicted probabilities;
+- ROC AUC and PR AUC (average precision): binary directly, multiclass
+  as macro one-vs-rest; ``None`` when mathematically undefined (a class
+  with no positive or no negative examples contributes nothing);
+- ROC/PR curve points for binary problems, downsampled to a bounded
+  payload;
+- training curves extracted from epoch history for results/reports.
+
+Zero-division follows the sklearn ``zero_division=0`` convention.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Sequence
+
+from app.schemas.image_classification import (
+    ImageCurvePoint,
+    ImageEvaluationSummary,
+    ImagePerClassMetrics,
+)
+
+_MAX_CURVE_POINTS = 100
+
+
+class ImageEvaluationError(ValueError):
+    """Predictions cannot be evaluated (shape/label mismatch)."""
+
+
+def _validate(
+    y_true: Sequence[int], y_prob: Sequence[Sequence[float]], num_classes: int
+) -> None:
+    if num_classes < 2:
+        raise ImageEvaluationError("Evaluation needs at least 2 classes.")
+    if len(y_true) != len(y_prob):
+        raise ImageEvaluationError("y_true and y_prob length mismatch.")
+    if not y_true:
+        raise ImageEvaluationError("Cannot evaluate zero predictions.")
+    for label, probs in zip(y_true, y_prob):
+        if not 0 <= int(label) < num_classes:
+            raise ImageEvaluationError(f"Label {label} outside class range.")
+        if len(probs) != num_classes:
+            raise ImageEvaluationError("Probability row width != class count.")
+        if any(not math.isfinite(p) or p < 0.0 or p > 1.0 for p in probs):
+            raise ImageEvaluationError("Probabilities must be finite in [0, 1].")
+
+
+def confusion_matrix(
+    y_true: Sequence[int], y_pred: Sequence[int], num_classes: int
+) -> list[list[int]]:
+    matrix = [[0] * num_classes for _ in range(num_classes)]
+    for true_label, pred_label in zip(y_true, y_pred):
+        matrix[int(true_label)][int(pred_label)] += 1
+    return matrix
+
+
+def _binary_roc_auc(labels: Sequence[int], scores: Sequence[float]) -> float | None:
+    """Rank-statistic ROC AUC with tie handling; None if undefined."""
+    positives = sum(1 for label in labels if label == 1)
+    negatives = len(labels) - positives
+    if positives == 0 or negatives == 0:
+        return None
+    order = sorted(range(len(scores)), key=lambda i: scores[i])
+    ranks = [0.0] * len(scores)
+    index = 0
+    while index < len(order):
+        end = index
+        while end + 1 < len(order) and scores[order[end + 1]] == scores[order[index]]:
+            end += 1
+        average_rank = (index + end) / 2.0 + 1.0  # 1-based
+        for position in range(index, end + 1):
+            ranks[order[position]] = average_rank
+        index = end + 1
+    rank_sum = sum(rank for rank, label in zip(ranks, labels) if label == 1)
+    return (rank_sum - positives * (positives + 1) / 2.0) / (positives * negatives)
+
+
+def _binary_average_precision(
+    labels: Sequence[int], scores: Sequence[float]
+) -> float | None:
+    positives = sum(1 for label in labels if label == 1)
+    if positives == 0:
+        return None
+    order = sorted(range(len(scores)), key=lambda i: -scores[i])
+    true_positives = 0
+    precision_sum = 0.0
+    for rank, position in enumerate(order, start=1):
+        if labels[position] == 1:
+            true_positives += 1
+            precision_sum += true_positives / rank
+    return precision_sum / positives
+
+
+def _downsample(points: list[ImageCurvePoint]) -> list[ImageCurvePoint]:
+    if len(points) <= _MAX_CURVE_POINTS:
+        return points
+    step = (len(points) - 1) / (_MAX_CURVE_POINTS - 1)
+    sampled = [points[round(i * step)] for i in range(_MAX_CURVE_POINTS)]
+    sampled[-1] = points[-1]
+    return sampled
+
+
+def _binary_curves(
+    labels: Sequence[int], scores: Sequence[float]
+) -> tuple[list[ImageCurvePoint], list[ImageCurvePoint]]:
+    positives = sum(1 for label in labels if label == 1)
+    negatives = len(labels) - positives
+    if positives == 0 or negatives == 0:
+        return [], []
+    order = sorted(range(len(scores)), key=lambda i: -scores[i])
+    roc: list[ImageCurvePoint] = [ImageCurvePoint(x=0.0, y=0.0)]
+    pr: list[ImageCurvePoint] = [ImageCurvePoint(x=0.0, y=1.0)]
+    true_positives = false_positives = 0
+    for position in order:
+        if labels[position] == 1:
+            true_positives += 1
+        else:
+            false_positives += 1
+        roc.append(
+            ImageCurvePoint(
+                x=false_positives / negatives, y=true_positives / positives
+            )
+        )
+        pr.append(
+            ImageCurvePoint(
+                x=true_positives / positives,
+                y=true_positives / (true_positives + false_positives),
+            )
+        )
+    return _downsample(roc), _downsample(pr)
+
+
+def evaluate_predictions(
+    y_true: Sequence[int],
+    y_prob: Sequence[Sequence[float]],
+    *,
+    class_names: Sequence[str],
+    evaluated_on: str = "test",
+) -> ImageEvaluationSummary:
+    """Full evaluation summary for one split's predictions."""
+    num_classes = len(class_names)
+    _validate(y_true, y_prob, num_classes)
+    if evaluated_on not in ("val", "test"):
+        raise ImageEvaluationError(f"Unknown evaluation split {evaluated_on!r}.")
+    y_pred = [
+        max(range(num_classes), key=lambda i: probs[i]) for probs in y_prob
+    ]
+    matrix = confusion_matrix(y_true, y_pred, num_classes)
+    total = len(y_true)
+    accuracy = sum(1 for t, p in zip(y_true, y_pred) if t == p) / total
+
+    per_class: dict[str, ImagePerClassMetrics] = {}
+    precisions, recalls, f1s, supports = [], [], [], []
+    for index, name in enumerate(class_names):
+        true_positive = matrix[index][index]
+        support = sum(matrix[index])
+        predicted = sum(matrix[row][index] for row in range(num_classes))
+        precision = true_positive / predicted if predicted else 0.0
+        recall = true_positive / support if support else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall > 0
+            else 0.0
+        )
+        per_class[name] = ImagePerClassMetrics(
+            precision=precision, recall=recall, f1=f1, support=support
+        )
+        precisions.append(precision)
+        recalls.append(recall)
+        f1s.append(f1)
+        supports.append(support)
+
+    def macro(values: list[float]) -> float:
+        return sum(values) / len(values)
+
+    def weighted(values: list[float]) -> float:
+        return (
+            sum(value * support for value, support in zip(values, supports)) / total
+        )
+
+    epsilon = 1e-15
+    loss = -sum(
+        math.log(min(1.0 - epsilon, max(epsilon, probs[int(label)])))
+        for label, probs in zip(y_true, y_prob)
+    ) / total
+
+    roc_aucs: list[float] = []
+    pr_aucs: list[float] = []
+    for index in range(num_classes):
+        labels = [1 if int(label) == index else 0 for label in y_true]
+        scores = [float(probs[index]) for probs in y_prob]
+        roc = _binary_roc_auc(labels, scores)
+        if roc is not None:
+            roc_aucs.append(roc)
+        pr = _binary_average_precision(labels, scores)
+        if pr is not None:
+            pr_aucs.append(pr)
+    roc_curve: list[ImageCurvePoint] = []
+    pr_curve: list[ImageCurvePoint] = []
+    if num_classes == 2:
+        labels = [1 if int(label) == 1 else 0 for label in y_true]
+        scores = [float(probs[1]) for probs in y_prob]
+        roc_curve, pr_curve = _binary_curves(labels, scores)
+        # Binary AUCs are reported for the positive class, not averaged
+        # with its mirror image.
+        roc_auc = _binary_roc_auc(labels, scores)
+        pr_auc = _binary_average_precision(labels, scores)
+    else:
+        roc_auc = macro(roc_aucs) if roc_aucs else None
+        pr_auc = macro(pr_aucs) if pr_aucs else None
+
+    return ImageEvaluationSummary(
+        evaluated_on=evaluated_on,  # type: ignore[arg-type]
+        accuracy=accuracy,
+        macro_precision=macro(precisions),
+        macro_recall=macro(recalls),
+        macro_f1=macro(f1s),
+        weighted_precision=weighted(precisions),
+        weighted_recall=weighted(recalls),
+        weighted_f1=weighted(f1s),
+        loss=loss,
+        sample_count=total,
+        roc_auc=roc_auc,
+        pr_auc=pr_auc,
+        roc_curve=roc_curve,
+        pr_curve=pr_curve,
+        per_class=per_class,
+        confusion_matrix=matrix,
+        class_names=list(class_names),
+    )
+
+
+def training_curves(history: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Columnar training/validation curves for results and reports."""
+    curves: dict[str, Any] = {
+        "epochs": [],
+        "train_loss": [],
+        "train_accuracy": [],
+        "val_loss": [],
+        "val_accuracy": [],
+        "best_epoch": None,
+    }
+    for record in history:
+        curves["epochs"].append(record.get("epoch"))
+        curves["train_loss"].append(record.get("train_loss"))
+        curves["train_accuracy"].append(record.get("train_accuracy"))
+        curves["val_loss"].append(record.get("val_loss"))
+        curves["val_accuracy"].append(record.get("val_accuracy"))
+        if record.get("is_best"):
+            curves["best_epoch"] = record.get("epoch")
+    return curves
+
+
+def evaluation_report_payload(
+    *,
+    summary: ImageEvaluationSummary,
+    history: Sequence[dict[str, Any]],
+    run_id: str,
+    session_id: str,
+    architecture: str,
+    model_version_id: str | None = None,
+) -> dict[str, Any]:
+    """Self-contained evaluation document stored as a run artifact."""
+    return {
+        "kind": "image_classification_evaluation",
+        "schema_version": 1,
+        "run_id": run_id,
+        "session_id": session_id,
+        "architecture": architecture,
+        "model_version_id": model_version_id,
+        "evaluation": summary.model_dump(mode="json"),
+        "training_curves": training_curves(history),
+        "history": [dict(record) for record in history],
+    }

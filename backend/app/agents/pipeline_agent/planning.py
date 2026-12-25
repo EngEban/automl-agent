@@ -230,6 +230,68 @@ BASE_TOOLS = frozenset({"get_session_status", "inspect_dataset", "get_operations
 TRAIN_TOOLS = frozenset({"train_models"})
 FULL_PIPELINE_TOOLS = frozenset({"rerun_pipeline"})
 
+# --- Image classification intents (Phase 10, unified Agent) -----------
+_IMAGE_TERMS = re.compile(
+    r"\b(?:image|images|photo|photos|picture|pictures|cnn|resnet|mobilenet|"
+    r"efficientnet)\b|(?:صور|صورة|تصنيف\s+الصور|الصور)",
+    re.IGNORECASE,
+)
+_IMAGE_TRAIN = re.compile(
+    r"\b(?:train|fit|build|start|run)\b.{0,60}\b(?:image|images|cnn|resnet|"
+    r"mobilenet|efficientnet|classifier|model|training)\b"
+    r"|\bclassify\b.{0,40}\b(?:image|images|photos?|pictures?)\b"
+    r"|(?:درب|درّب|تدريب|ابن|ابني|بناء|شغل|شغّل|نفذ|نفّذ).{0,60}"
+    r"(?:صور|الصور|نموذج|موديل|تصنيف)"
+    r"|(?:صنف|صنّف|تصنيف)\s+(?:ال)?صور",
+    re.IGNORECASE,
+)
+_IMAGE_RECOMMEND = re.compile(
+    r"\b(?:recommend|suggest|which|what|best|choose|architecture|config|"
+    r"configuration|hyperparameters?)\b.{0,60}\b(?:architecture|model|config|"
+    r"configuration|resnet|mobilenet|efficientnet|epochs?|settings?)\b"
+    r"|(?:اقترح|رشح|رشّح|توصية|أي|اي|أفضل|افضل|اختار|اختر).{0,50}"
+    r"(?:معمارية|نموذج|موديل|إعدادات|اعدادات|architecture|config)"
+    r"|(?:معمارية|إعدادات|اعدادات)\s+(?:التدريب|النموذج|مناسبة)",
+    re.IGNORECASE,
+)
+_IMAGE_STATUS = re.compile(
+    r"\b(?:status|progress|monitor|how\s+is|finished|done|running)\b.{0,50}"
+    r"\b(?:training|run|epoch|model)\b"
+    r"|\b(?:training|run)\s+(?:status|progress)\b"
+    r"|(?:حالة|تقدم|تقدّم|راقب|مراقبة|خلص|انتهى|اكتمل).{0,40}"
+    r"(?:التدريب|تدريب|التشغيل|النموذج|الموديل)",
+    re.IGNORECASE,
+)
+_IMAGE_RESULTS = re.compile(
+    r"\b(?:explain|interpret|results?|metrics?|accuracy|confusion|"
+    r"per[- ]class|evaluation|performance)\b"
+    r"|(?:اشرح|فسر|وضح|نتائج|النتائج|دقة|الدقة|مقاييس|تقييم|"
+    r"مصفوفة\s+(?:الارتباك|الخلط)|أداء|اداء)",
+    re.IGNORECASE,
+)
+_IMAGE_MODELS = re.compile(
+    r"\b(?:registered|registry|saved|available|list|show)\b.{0,40}\bmodels?\b"
+    r"|\bmodels?\b.{0,30}\b(?:registry|registered|versions?)\b"
+    r"|(?:النماذج|الموديلات|نماذج)\s+(?:المسجلة|المتاحة|المحفوظة)"
+    r"|(?:سجل|ريجستري|registry)\s+(?:النماذج|الموديلات)",
+    re.IGNORECASE,
+)
+_IMAGE_NOTEBOOK = re.compile(
+    r"\b(?:notebook|colab|kaggle)\b|(?:دفتر|نوت\s*بوك|كولاب|كاجل)",
+    re.IGNORECASE,
+)
+_IMAGE_INSPECT = re.compile(
+    r"\b(?:inspect|profile|explore|distribution|classes|quality|imbalance|"
+    r"duplicates?|check|examine|summary|summari[sz]e)\b"
+    r"|(?:افحص|فحص|استكشف|توزيع|الفئات|الكلاسات|classes|جودة|الجودة|"
+    r"عدم\s+توازن|تكرار|مكرر|ملخص|وصف)\s*(?:الصور|الداتا|البيانات|الفئات|الكلاسات)?",
+    re.IGNORECASE,
+)
+IMAGE_READ_TOOLS = frozenset({
+    "get_session_status", "inspect_image_dataset",
+    "get_image_training_status", "explain_image_results", "list_image_models",
+})
+
 
 @dataclass(frozen=True)
 class RequestPlan:
@@ -247,11 +309,14 @@ class RequestPlan:
     approved_dimensionality_reduction: dict[str, Any] | None = None
     approved_composition: dict[str, Any] | None = None
     feature_selection_opt_out: bool = False
+    modality: str = "tabular"
+    approved_image_training: bool = False
 
     def to_prompt_dict(self) -> dict[str, Any]:
         result = {
             "intent": self.intent,
             "mode": self.mode,
+            "modality": self.modality,
             "selected_session": self.session_id,
             "target_column": self.target_column,
             "task_type": self.task_type or "automatic Task 07 inference at training time",
@@ -269,6 +334,133 @@ class RequestPlan:
         return result
 
 
+def _image_request_plan(
+    *,
+    session_id: str,
+    mode: str,
+    intent_text: str,
+    denied: frozenset[str],
+    asks_for_explanation: bool,
+    explicit_report: bool,
+    approved_image_training: bool,
+) -> RequestPlan:
+    """Trusted intent for image sessions in the same unified Agent.
+
+    Costly training is never directly authorized by a chat message: an
+    explicit train request only enables proposing a plan, and
+    ``start_image_training`` is enabled solely for the approved-plan
+    execution turn (the executor re-checks the durable approval).
+    External upload, registration, and deletion have no tools at all.
+    """
+    def plan(intent, allowed, order, expensive=False, missing=()):
+        return RequestPlan(
+            intent=intent,
+            mode=mode,
+            session_id=session_id,
+            target_column=None,
+            task_type="image_classification",
+            allowed_tools=frozenset(allowed),
+            execution_order=tuple(order),
+            missing_information=tuple(missing),
+            requires_expensive_execution=expensive,
+            modality="image",
+            approved_image_training=approved_image_training,
+        )
+
+    if approved_image_training and "train" not in denied:
+        return plan(
+            "start_image_training",
+            {"inspect_image_dataset", "start_image_training"},
+            ("inspect_image_dataset", "start_image_training"),
+            expensive=True,
+        )
+    # "Recommend an architecture for image classification" mentions the
+    # task, not a command to train; an explicit train verb still wins.
+    recommend_requested = bool(_IMAGE_RECOMMEND.search(intent_text)) and not re.search(
+        r"\b(?:train|fit|start|run)\b|(?:درب|درّب|شغل|شغّل|نفذ|نفّذ)",
+        intent_text, re.IGNORECASE,
+    )
+    train_requested = (
+        not asks_for_explanation
+        and not recommend_requested
+        and "train" not in denied
+        and bool(_IMAGE_TRAIN.search(intent_text) or _TRAIN.search(intent_text))
+    )
+    if train_requested:
+        return plan(
+            "propose_image_training",
+            {"inspect_image_dataset", "recommend_image_config",
+             "propose_image_training_plan"},
+            ("inspect_image_dataset", "propose_image_training_plan"),
+            missing=(
+                "explicit user approval of the proposed image training "
+                "plan before training starts",
+            ),
+        )
+    if _IMAGE_NOTEBOOK.search(intent_text) and "report" not in denied:
+        return plan(
+            "generate_image_notebook",
+            {"get_image_training_status", "generate_image_notebook"},
+            ("generate_image_notebook",),
+        )
+    if explicit_report and re.search(
+        r"\b(?:report|pdf)\b|(?:تقرير|ريبورت)", intent_text, re.IGNORECASE
+    ) and "report" not in denied:
+        return plan(
+            "generate_image_report",
+            {"get_session_status", "generate_report"},
+            ("get_session_status", "generate_report"),
+            expensive=True,
+        )
+    if _PREDICTION.search(intent_text):
+        return plan(
+            "image_prediction_help",
+            {"list_image_models", "image_prediction_help"},
+            ("image_prediction_help",),
+        )
+    if _IMAGE_MODELS.search(intent_text):
+        return plan(
+            "list_image_models",
+            {"list_image_models"},
+            ("list_image_models",),
+        )
+    if _IMAGE_STATUS.search(intent_text):
+        return plan(
+            "image_training_status",
+            {"get_image_training_status"},
+            ("get_image_training_status",),
+        )
+    if _IMAGE_RECOMMEND.search(intent_text) or (
+        _PLAN.search(intent_text) and "plan" not in denied
+    ):
+        return plan(
+            "recommend_image_config",
+            {"inspect_image_dataset", "recommend_image_config",
+             "propose_image_training_plan"},
+            ("inspect_image_dataset", "recommend_image_config"),
+            missing=(
+                "explicit user approval before any training starts",
+            ),
+        )
+    if _IMAGE_RESULTS.search(intent_text):
+        return plan(
+            "explain_image_results",
+            {"explain_image_results", "get_image_training_status"},
+            ("explain_image_results",),
+        )
+    if _IMAGE_INSPECT.search(intent_text) or _PROFILE.search(intent_text):
+        return plan(
+            "inspect_image_dataset",
+            {"inspect_image_dataset"},
+            ("inspect_image_dataset",),
+        )
+    return plan(
+        "answer_or_retrieve_image",
+        set(IMAGE_READ_TOOLS),
+        ("inspect_image_dataset",),
+    )
+
+
 def prepare_request_plan(
     *,
     session_id: str,
@@ -278,6 +470,8 @@ def prepare_request_plan(
     current_target: str | None = None,
     approved_dimensionality_reduction: dict[str, Any] | None = None,
     approved_composition: dict[str, Any] | None = None,
+    modality: str = "tabular",
+    approved_image_training: bool = False,
 ) -> RequestPlan:
     """Restrict model tool access using the user's actual request and trusted options."""
     text = user_message.strip()
@@ -400,6 +594,17 @@ def prepare_request_plan(
         train_requested = False
         explicit_target = None
         current_target = None
+
+    if modality == "image":
+        return _image_request_plan(
+            session_id=session_id,
+            mode=mode,
+            intent_text=intent_text,
+            denied=denied,
+            asks_for_explanation=asks_for_explanation,
+            explicit_report=explicit_report,
+            approved_image_training=approved_image_training,
+        )
 
     # Two distinct expensive operations in one message: clarify instead
     # of silently dropping one of them. DR+clustering composition and

@@ -35,6 +35,18 @@ import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/ty
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
 import {
+  ImageDatasetPanel,
+  ImageTrainingPanel,
+  ModalitySwitch,
+} from "@/features/image/image-panels";
+import { uploadImageDataset } from "@/features/image/image-api";
+import {
+  filterSessionsByModality,
+  sessionModality,
+  type ModalityFilter,
+} from "@/features/image/image-state";
+import type { ImageDatasetMeta } from "@/types/api";
+import {
   isDatasetDetailLoading,
   selectionAfterCancelledDetailRequest,
 } from "@/lib/api/cancellation-state";
@@ -131,6 +143,8 @@ function DatasetDetails({
   onUnauthorized: () => void;
 }) {
   const metadata = session.dataset_meta ?? {};
+  const [imageMeta, setImageMeta] = useState<ImageDatasetMeta | null>(null);
+  const isImage = sessionModality(session) === "image";
   const columns = metadataColumns(metadata);
   const dtypes = typeof metadata.dtypes === "object" && metadata.dtypes !== null && !Array.isArray(metadata.dtypes)
     ? metadata.dtypes as Record<string, unknown>
@@ -152,6 +166,7 @@ function DatasetDetails({
           <h3>{session.name}</h3>
           <p>Created {formatDate(session.created_at)}</p>
         </div>
+        <Badge tone={isImage ? "brand" : "neutral"}>{isImage ? "Image classification" : "Tabular"}</Badge>
         <Badge tone={statusTone(session.status)}>{session.status.replaceAll("_", " ")}</Badge>
       </div>
 
@@ -198,12 +213,26 @@ function DatasetDetails({
         </section>
       )}
 
-      <FeatureExplorationPanel
-        key={session.id}
-        session={session}
-        token={token}
-        onUnauthorized={onUnauthorized}
-      />
+      {isImage ? (
+        <>
+          <ImageDatasetPanel
+            key={session.id}
+            token={token}
+            sessionId={session.id}
+            onSummary={setImageMeta}
+          />
+          {imageMeta && (
+            <ImageTrainingPanel token={token} sessionId={session.id} meta={imageMeta} />
+          )}
+        </>
+      ) : (
+        <FeatureExplorationPanel
+          key={session.id}
+          session={session}
+          token={token}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
     </div>
   );
 }
@@ -224,6 +253,12 @@ function DatasetsPageContent() {
   const [sort, setSort] = useState<DatasetSortOrder>("newest");
   const [archivedView, setArchivedView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [modalityFilter, setModalityFilter] = useState<ModalityFilter>("all");
+  const [imageUploadOpen, setImageUploadOpen] = useState(false);
+  const [imageName, setImageName] = useState("");
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imageUploadBusy, setImageUploadBusy] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState("");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -331,9 +366,38 @@ function DatasetsPageContent() {
   }, [accessToken, detailRetry, logout, selectedSessionId]);
 
   const filteredSessions = useMemo(
-    () => filterAndSortSessions(datasetsForLifecycleView(sessions, archivedView), search, sort),
-    [archivedView, search, sessions, sort],
+    () => filterSessionsByModality(
+      filterAndSortSessions(datasetsForLifecycleView(sessions, archivedView), search, sort),
+      modalityFilter,
+    ),
+    [archivedView, modalityFilter, search, sessions, sort],
   );
+
+  async function submitImageUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!accessToken || !imageFile || !imageName.trim()) return;
+    setImageUploadBusy(true);
+    setImageUploadError("");
+    try {
+      const created = await uploadImageDataset(accessToken, {
+        name: imageName.trim(),
+        file: imageFile,
+      });
+      setImageUploadOpen(false);
+      setImageName("");
+      setImageFile(null);
+      setModalityFilter("image");
+      handleSessionCreated(created);
+    } catch (error) {
+      setImageUploadError(
+        error instanceof ApiError
+          ? error.message
+          : "The image dataset could not be uploaded. Check the ZIP layout (one folder per class) and try again.",
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
 
   const requestPage = useCallback((offset: number) => {
     setListError("");
@@ -558,9 +622,14 @@ function DatasetsPageContent() {
         homeHref="/workspace"
         statusLabel="Private workspace"
         actions={(
-          <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-            Import dataset
-          </Button>
+          <>
+            <Button variant="outline" onClick={() => { setUploadNotice(""); setImageUploadError(""); setImageUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
+              Upload image dataset
+            </Button>
+            <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
+              Import dataset
+            </Button>
+          </>
         )}
       >
         <div className="datasets-page">
@@ -584,6 +653,7 @@ function DatasetsPageContent() {
                 hint="Search covers loaded names, IDs, and sources. Load more to include older sessions."
               />
             </div>
+            <ModalitySwitch value={modalityFilter} onChange={setModalityFilter} />
             <div className="datasets-lifecycle-switch" role="group" aria-label="Dataset lifecycle filter">
               <button
                 type="button"
@@ -663,10 +733,15 @@ function DatasetsPageContent() {
                             <span className="datasets-name" title={session.name}>{session.name}</span>
                             <code className="datasets-session-id" title={session.id}>{session.id}</code>
                           </th>
-                          <td><Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge></td>
+                          <td>
+                            <Badge className="datasets-source-badge" tone={sessionModality(session) === "image" ? "brand" : "neutral"}>
+                              {sessionModality(session) === "image" ? "Image" : "Tabular"}
+                            </Badge>{" "}
+                            <Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge>
+                          </td>
                           <td><Badge tone={statusTone(session.status)} marker="dot">{session.status.replaceAll("_", " ")}</Badge></td>
                           <td>{session.target_column || <span className="datasets-muted">—</span>}</td>
-                          <td>{session.task_type || <span className="datasets-muted">—</span>}</td>
+                          <td>{sessionModality(session) === "image" ? "image classification" : session.task_type || <span className="datasets-muted">—</span>}</td>
                           <td><time dateTime={session.created_at}>{formatDate(session.created_at)}</time></td>
                           <td>
                             <div className="datasets-row-actions">
@@ -784,6 +859,40 @@ function DatasetsPageContent() {
         ) : selectedSession && accessToken ? (
           <DatasetDetails session={selectedSession} token={accessToken} onUnauthorized={logout} />
         ) : null}
+      </Modal>
+
+      <Modal
+        open={imageUploadOpen}
+        onClose={() => { if (!imageUploadBusy) setImageUploadOpen(false); }}
+        title="Upload image classification dataset"
+        description="ZIP with one folder per class (jpg, png, webp, or bmp images directly inside each class folder; one optional wrapper folder)."
+      >
+        <form className="dataset-management-form" onSubmit={submitImageUpload}>
+          <TextInput
+            label="Dataset name"
+            value={imageName}
+            maxLength={255}
+            required
+            disabled={imageUploadBusy}
+            onChange={(event) => setImageName(event.currentTarget.value)}
+          />
+          <TextInput
+            label="Image ZIP archive"
+            type="file"
+            accept=".zip,application/zip"
+            required
+            disabled={imageUploadBusy}
+            onChange={(event) => setImageFile(event.currentTarget.files?.[0] ?? null)}
+            hint="Classes are discovered from folder names. Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
+          />
+          {imageUploadError && <Alert tone="error" title="Upload failed">{imageUploadError}</Alert>}
+          <div className="dataset-management-actions">
+            <Button type="button" variant="ghost" disabled={imageUploadBusy} onClick={() => setImageUploadOpen(false)}>Cancel</Button>
+            <Button type="submit" loading={imageUploadBusy} disabled={imageUploadBusy || !imageFile || !imageName.trim()}>
+              Upload image dataset
+            </Button>
+          </div>
+        </form>
       </Modal>
 
       <Modal

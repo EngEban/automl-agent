@@ -1794,7 +1794,266 @@ _TARGETLESS_REPORT_LABELS = {
     "anomaly": "Anomaly detection report",
     "dimensionality_reduction": "Dimensionality reduction report",
     "composition": "Composite DR + clustering report",
+    "image_classification": "Image classification report",
 }
+
+
+IMAGE_REPORT_TEMPLATE = _document("Image Classification Report", r"""
+{{ banner(
+  kicker='Image classification report',
+  title='Image classification results',
+  subtitle='Recorded training configuration, held-out evaluation, and model provenance. Only facts saved with the run are reported.',
+  meta=[('Dataset', dataset_name, false), ('Run reference', report_reference, true), ('Generated', timestamp, false)]) }}
+
+<div class="kpis kpis-4">
+  {{ kpi('Architecture', model.architecture, 'Version ' ~ (model.version|number) ~ ' · ' ~ model.lifecycle_status, tone='hero') }}
+  {{ kpi('Accuracy', evaluation.accuracy|fraction_percent, 'Evaluated on ' ~ evaluation.evaluated_on ~ ' split (' ~ (evaluation.sample_count|number) ~ ' images)') }}
+  {{ kpi('Macro F1', evaluation.macro_f1|number, 'Weighted F1 ' ~ (evaluation.weighted_f1|number)) }}
+  {{ kpi('Dataset images', dataset.total_images|number, (dataset.class_count|number) ~ ' classes · imbalance ' ~ (dataset.imbalance_ratio|number)) }}
+</div>
+{% call callout('How to read this report') %}<p>Metrics describe the recorded held-out split only. The checkpoint is a PyTorch <code>state_dict</code> identified by SHA-256; preprocessing at inference is the recorded eval transform, so Playground predictions use exactly the pipeline evaluated here.</p>{% endcall %}
+
+<section class="section-block">
+  {{ section_head('dataset', 'Image dataset') }}
+  <p>{{ dataset.total_images|number }} images across {{ dataset.class_count|number }} classes. Duplicate groups recorded: {{ dataset.duplicate_group_count|number }} (cross-class: {{ dataset.cross_class_duplicate_count|number }}); exact duplicates were grouped into a single split so they cannot leak across train/validation/test.</p>
+  <table><thead><tr><th>Class</th><th class="num">Images</th></tr></thead><tbody>
+    {% for entry in dataset.classes %}<tr><td>{{ entry.name }}</td><td class="num">{{ entry.count|number }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if dataset.classes_truncated %}<p class="muted">Class list truncated for display; the complete recorded list is in the model registry detail.</p>{% endif %}
+  <p>Dataset fingerprint (SHA-256): <code>{{ dataset.dataset_fingerprint }}</code></p>
+</section>
+
+<section class="section-block">
+  {{ section_head('configuration', 'Recorded training configuration') }}
+  <table class="kv"><thead><tr><th>Setting</th><th>Recorded value</th></tr></thead><tbody>
+    {% for key, value in config.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+
+<section class="section-block">
+  {{ section_head('evaluation', 'Held-out evaluation') }}
+  {% if evaluation.available %}
+  <table class="kv"><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>
+    <tr><td>Accuracy</td><td class="mono">{{ evaluation.accuracy|number }}</td></tr>
+    <tr><td>Macro precision / recall / F1</td><td class="mono">{{ evaluation.macro_precision|number }} / {{ evaluation.macro_recall|number }} / {{ evaluation.macro_f1|number }}</td></tr>
+    <tr><td>Weighted precision / recall / F1</td><td class="mono">{{ evaluation.weighted_precision|number }} / {{ evaluation.weighted_recall|number }} / {{ evaluation.weighted_f1|number }}</td></tr>
+    <tr><td>Log loss</td><td class="mono">{{ evaluation.loss|number }}</td></tr>
+    <tr><td>ROC AUC</td><td class="mono">{{ evaluation.roc_auc|number }}</td></tr>
+    <tr><td>PR AUC (average precision)</td><td class="mono">{{ evaluation.pr_auc|number }}</td></tr>
+  </tbody></table>
+  <table><thead><tr><th>Class</th><th class="num">Precision</th><th class="num">Recall</th><th class="num">F1</th><th class="num">Support</th></tr></thead><tbody>
+    {% for entry in evaluation.per_class %}<tr><td>{{ entry.name }}</td><td class="num">{{ entry.precision|number }}</td><td class="num">{{ entry.recall|number }}</td><td class="num">{{ entry.f1|number }}</td><td class="num">{{ entry.support|number }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if evaluation.confusion_matrix %}
+  <p>Confusion matrix (rows = true class, columns = predicted class, recorded class order):</p>
+  <table><thead><tr><th></th>{% for name in evaluation.class_names %}<th class="num">{{ name }}</th>{% endfor %}</tr></thead><tbody>
+    {% for row in evaluation.confusion_matrix %}<tr><td>{{ evaluation.class_names[loop.index0] }}</td>{% for value in row %}<td class="num">{{ value|number }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody></table>
+  {% elif evaluation.confusion_truncated %}<p class="muted">Confusion matrix omitted for display (too many classes); it remains in the evaluation artifact.</p>{% endif %}
+  {% else %}
+  <p>No held-out evaluation was recorded for this run (training completed without an evaluation split or evaluation failed); no metric is invented here.</p>
+  {% endif %}
+</section>
+
+<section class="section-block">
+  {{ section_head('training', 'Training history') }}
+  {% if history %}
+  <table><thead><tr><th class="num">Epoch</th><th class="num">Train loss</th><th class="num">Train accuracy</th><th class="num">Val loss</th><th class="num">Val accuracy</th><th>Best</th></tr></thead><tbody>
+    {% for record in history %}<tr><td class="num">{{ record.epoch|number }}</td><td class="num">{{ record.train_loss|number }}</td><td class="num">{{ record.train_accuracy|number }}</td><td class="num">{{ record.val_loss|number }}</td><td class="num">{{ record.val_accuracy|number }}</td><td>{% if record.is_best %}yes{% endif %}</td></tr>{% endfor %}
+  </tbody></table>
+  {% else %}<p>No per-epoch history was recorded.</p>{% endif %}
+</section>
+
+<section class="section-block">
+  {{ section_head('provenance', 'Model provenance and limitations') }}
+  <table class="kv"><thead><tr><th>Fact</th><th>Recorded value</th></tr></thead><tbody>
+    {% for key, value in provenance.items() %}<tr><td>{{ key|replace('_',' ')|title }}</td><td>{{ value|display }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if warnings %}<ul class="rec flag">{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+  <p class="footer">Run reference {{ report_reference }} · Reproduce this run from its recorded configuration with the portable notebook export; the dataset itself is never embedded in reports or notebooks.</p>
+</section>
+""")
+
+
+def _bounded_flat_config(raw: Any, *, limit: int = 40) -> dict[str, Any]:
+    """Flatten one level of a recorded config dict into display scalars."""
+    result: dict[str, Any] = {}
+    if not isinstance(raw, dict):
+        return result
+    for key, value in list(raw.items())[:limit]:
+        key_text = str(key)[:80]
+        if isinstance(value, dict):
+            for sub_key, sub_value in list(value.items())[:20]:
+                if isinstance(sub_value, (str, int, float, bool)) or sub_value is None:
+                    result[f"{key_text}.{str(sub_key)[:60]}"] = (
+                        str(sub_value)[:200]
+                        if isinstance(sub_value, str)
+                        else sub_value
+                    )
+        elif isinstance(value, (list, tuple)):
+            result[key_text] = ", ".join(str(item)[:80] for item in value[:20])
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            result[key_text] = str(value)[:300] if isinstance(value, str) else value
+    return result
+
+
+def generate_image_report(
+    task_id: str, payload: dict[str, Any]
+) -> tuple[Path | None, Path]:
+    """Render an image classification report from recorded run facts.
+
+    HTML is the durable fallback when the Playwright PDF renderer is
+    unavailable, exactly like the targetless reports.  The payload is
+    built by the image report service from records saved with the run;
+    this renderer additionally bounds every collection it displays.
+    """
+    raw = payload if isinstance(payload, dict) else {}
+    raw_dataset = raw.get("dataset") if isinstance(raw.get("dataset"), dict) else {}
+    raw_model = raw.get("model") if isinstance(raw.get("model"), dict) else {}
+    raw_evaluation = (
+        raw.get("evaluation") if isinstance(raw.get("evaluation"), dict) else {}
+    )
+    classes = []
+    raw_classes = raw_dataset.get("classes")
+    if isinstance(raw_classes, list):
+        for entry in raw_classes[:100]:
+            if isinstance(entry, dict) and entry.get("name") is not None:
+                classes.append(
+                    {
+                        "name": str(entry["name"])[:200],
+                        "count": _optional_non_negative_int(entry.get("count")) or 0,
+                    }
+                )
+    per_class = []
+    raw_per_class = raw_evaluation.get("per_class")
+    if isinstance(raw_per_class, dict):
+        for name, metrics in list(raw_per_class.items())[:100]:
+            if isinstance(metrics, dict):
+                per_class.append(
+                    {
+                        "name": str(name)[:200],
+                        "precision": metrics.get("precision"),
+                        "recall": metrics.get("recall"),
+                        "f1": metrics.get("f1"),
+                        "support": _optional_non_negative_int(
+                            metrics.get("support")
+                        )
+                        or 0,
+                    }
+                )
+    class_names = [
+        str(name)[:200]
+        for name in (raw_evaluation.get("class_names") or [])[:100]
+    ]
+    confusion = raw_evaluation.get("confusion_matrix")
+    confusion_truncated = False
+    if (
+        isinstance(confusion, list)
+        and confusion
+        and len(class_names) <= 30
+        and len(confusion) == len(class_names)
+        and all(
+            isinstance(row, list) and len(row) == len(class_names)
+            for row in confusion
+        )
+    ):
+        confusion_matrix = [
+            [_optional_non_negative_int(value) or 0 for value in row]
+            for row in confusion
+        ]
+    else:
+        confusion_matrix = []
+        confusion_truncated = bool(confusion)
+    history = []
+    raw_history = raw.get("history")
+    if isinstance(raw_history, list):
+        for record in raw_history[:200]:
+            if isinstance(record, dict):
+                history.append(
+                    {
+                        key: record.get(key)
+                        for key in (
+                            "epoch",
+                            "train_loss",
+                            "train_accuracy",
+                            "val_loss",
+                            "val_accuracy",
+                            "is_best",
+                        )
+                    }
+                )
+    evaluation = {
+        "available": bool(raw_evaluation),
+        "evaluated_on": str(raw_evaluation.get("evaluated_on") or "test")[:20],
+        "accuracy": raw_evaluation.get("accuracy"),
+        "macro_precision": raw_evaluation.get("macro_precision"),
+        "macro_recall": raw_evaluation.get("macro_recall"),
+        "macro_f1": raw_evaluation.get("macro_f1"),
+        "weighted_precision": raw_evaluation.get("weighted_precision"),
+        "weighted_recall": raw_evaluation.get("weighted_recall"),
+        "weighted_f1": raw_evaluation.get("weighted_f1"),
+        "loss": raw_evaluation.get("loss"),
+        "roc_auc": raw_evaluation.get("roc_auc"),
+        "pr_auc": raw_evaluation.get("pr_auc"),
+        "sample_count": _optional_non_negative_int(
+            raw_evaluation.get("sample_count")
+        )
+        or 0,
+        "per_class": per_class,
+        "class_names": class_names,
+        "confusion_matrix": confusion_matrix,
+        "confusion_truncated": confusion_truncated,
+    }
+    environment = _make_environment()
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    safe_reference = _safe_report_reference(task_id)
+    html = environment.from_string(IMAGE_REPORT_TEMPLATE).render(
+        timestamp=timestamp,
+        report_reference=safe_reference,
+        dataset_name=str(raw.get("dataset_name") or "Dataset")
+        .replace("\\", "/")
+        .split("/")[-1][:200],
+        dataset={
+            "total_images": _optional_non_negative_int(
+                raw_dataset.get("total_images")
+            ),
+            "class_count": _optional_non_negative_int(
+                raw_dataset.get("class_count")
+            )
+            or len(classes),
+            "classes": classes,
+            "classes_truncated": bool(
+                isinstance(raw_classes, list) and len(raw_classes) > len(classes)
+            ),
+            "imbalance_ratio": raw_dataset.get("imbalance_ratio"),
+            "duplicate_group_count": _optional_non_negative_int(
+                raw_dataset.get("duplicate_group_count")
+            )
+            or 0,
+            "cross_class_duplicate_count": _optional_non_negative_int(
+                raw_dataset.get("cross_class_duplicate_count")
+            )
+            or 0,
+            "dataset_fingerprint": str(
+                raw_dataset.get("dataset_fingerprint") or "N/A"
+            )[:64],
+        },
+        model={
+            "architecture": str(raw_model.get("architecture") or "unknown")[:80],
+            "version": _optional_non_negative_int(raw_model.get("version")),
+            "lifecycle_status": str(
+                raw_model.get("lifecycle_status") or "candidate"
+            )[:40],
+        },
+        config=_bounded_flat_config(raw.get("config")),
+        evaluation=evaluation,
+        history=history,
+        provenance=_bounded_flat_config(raw.get("provenance")),
+        warnings=_normalize_text_list(raw.get("warnings"), limit=20),
+    )
+    return _write_targetless_report(
+        safe_reference, "image_classification", html
+    )
 
 
 COMPOSITION_REPORT_TEMPLATE = _document("Composite Report", r"""

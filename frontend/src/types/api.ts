@@ -31,6 +31,7 @@ export interface RegisterResponse {
 export interface SessionListItem {
   id: string;
   name: string;
+  modality?: "tabular" | "image";
   source_type?: string;
   status: string;
   target_column: string | null;
@@ -1131,6 +1132,7 @@ export interface ModelRegistryItem {
   model_name: string | null;
   version: number;
   lifecycle_status: string;
+  modality: "tabular" | "image";
   experiment_id: string;
   experiment_name: string | null;
   experiment_created_at: string;
@@ -1154,6 +1156,30 @@ export interface ModelRegistryItem {
   new_row_inference: boolean;
   dependency_versions: Record<string, string>;
   dependency_compatibility: "verified" | "unverified" | "incompatible";
+  /** Image models only; null/empty for tabular models. */
+  image_architecture: string | null;
+  image_class_names: string[];
+}
+
+/** Recorded image model contract (detail only; null for tabular models). */
+export interface ImageModelMetadata {
+  schema_version: number;
+  kind: string;
+  architecture: string;
+  class_names: string[];
+  preprocessing: Record<string, unknown>;
+  checkpoint: {
+    format: string;
+    filename: string;
+    sha256: string;
+    size_bytes: number;
+    architecture: string;
+    class_names: string[];
+    epoch: number;
+    best_metric_name: string | null;
+    best_metric_value: number | null;
+  };
+  provenance: Record<string, unknown>;
 }
 
 export interface ModelRegistryDetail extends ModelRegistryItem {
@@ -1162,6 +1188,119 @@ export interface ModelRegistryDetail extends ModelRegistryItem {
   training_configuration: Record<string, unknown>;
   hyperparameters: Record<string, unknown>;
   versions: ModelRegistryItem[];
+  image_model: ImageModelMetadata | null;
+  image_config: ImageTrainingConfig | null;
+  image_evaluation: ImageEvaluationSummary | null;
+}
+
+/** GET /api/sessions/{id}/image-summary (ImageDatasetMeta). */
+export interface ImageDatasetMeta {
+  schema_version: number;
+  kind: string;
+  classes: Array<{ name: string; count: number }>;
+  total_images: number;
+  total_bytes: number;
+  format_counts: Record<string, number>;
+  dimensions: {
+    min_width: number | null;
+    max_width: number | null;
+    mean_width: number | null;
+    min_height: number | null;
+    max_height: number | null;
+    mean_height: number | null;
+  };
+  imbalance_ratio: number;
+  duplicate_group_count: number;
+  duplicate_image_count: number;
+  cross_class_duplicate_count: number;
+  dataset_fingerprint: string;
+  manifest_filename: string;
+  preview: Array<{ class_name: string; relative_path: string }>;
+}
+
+export type ImageArchitecture = "resnet18" | "mobilenet_v3_small" | "efficientnet_b0";
+
+/** ImageTrainingConfig snapshot; class order/fingerprint pinned server-side. */
+export interface ImageTrainingConfig {
+  schema_version?: number;
+  kind?: string;
+  architecture: ImageArchitecture;
+  pretrained: boolean;
+  pretrained_weights: string | null;
+  epochs: number;
+  batch_size: number;
+  learning_rate: number;
+  weight_decay: number;
+  optimizer: "adamw" | "sgd";
+  training_mode: "transfer" | "feature_extraction" | "fine_tuning";
+  loss: "cross_entropy" | "focal";
+  label_smoothing: number;
+  class_weighting: "none" | "balanced";
+  freeze_backbone_epochs: number;
+  early_stopping_patience: number | null;
+  early_stopping_min_delta?: number;
+  device: "auto" | "cpu" | "cuda";
+  seed: number;
+  preprocessing: {
+    image_size: number;
+    normalize_mean?: [number, number, number];
+    normalize_std?: [number, number, number];
+    interpolation?: "bilinear" | "bicubic" | "nearest";
+    augmentation?: {
+      horizontal_flip_p: number;
+      rotation_degrees: number;
+      color_jitter_brightness: number;
+      color_jitter_contrast: number;
+      color_jitter_saturation: number;
+      random_resized_crop_scale_min: number;
+    };
+  };
+  splits: {
+    train_ratio: number;
+    val_ratio: number;
+    test_ratio: number;
+    seed: number;
+    stratify?: boolean;
+    group_duplicates?: boolean;
+  };
+  class_names?: string[];
+  dataset_fingerprint?: string | null;
+}
+
+/** POST /api/runs/image response. */
+export interface ImageRunAccepted {
+  run_id: string;
+  status: string;
+  status_url: string;
+}
+
+export interface ImagePerClassMetrics {
+  precision: number;
+  recall: number;
+  f1: number;
+  support: number;
+}
+
+/** Recorded evaluation at ModelVersion.metrics_json["image"]. */
+export interface ImageEvaluationSummary {
+  schema_version: number;
+  evaluated_on: "val" | "test";
+  accuracy: number;
+  macro_precision: number;
+  macro_recall: number;
+  macro_f1: number;
+  weighted_precision: number;
+  weighted_recall: number;
+  weighted_f1: number;
+  loss: number | null;
+  sample_count: number;
+  roc_auc: number | null;
+  pr_auc: number | null;
+  roc_curve: Array<{ x: number; y: number }>;
+  pr_curve: Array<{ x: number; y: number }>;
+  per_class: Record<string, ImagePerClassMetrics>;
+  confusion_matrix: number[][];
+  class_names: string[];
 }
 
 export interface ModelRegistryPage {
@@ -1367,6 +1506,45 @@ export interface PredictResponse {
   confidences?: number[] | null;
   model_version_id: string;
   model_name: string;
+}
+
+/** Image Playground (POST /api/predict/image/{modelVersionId}/single|batch). */
+export interface ImagePredictionItem {
+  index: number;
+  filename: string;
+  status: "success" | "error";
+  predicted_class: string | null;
+  confidence: number | null;
+  probabilities: Array<{ class_name: string; probability: number }>;
+  error: string | null;
+}
+
+export interface ImagePredictionResponse {
+  model_version_id: string;
+  model_name: string | null;
+  model_version: number;
+  architecture: string;
+  class_names: string[];
+  total_images: number;
+  successful_images: number;
+  failed_images: number;
+  predictions: ImagePredictionItem[];
+  history_id: string | null;
+  duration_ms: number;
+}
+
+export interface ImageModelOption {
+  model_version_id: string;
+  model_name: string | null;
+  version: number;
+  lifecycle_status: string;
+  architecture: string;
+  class_names: string[];
+  session_id: string;
+  dataset_name: string | null;
+  accuracy: number | null;
+  macro_f1: number | null;
+  artifact_available: boolean;
 }
 
 export interface ApiErrorBody {

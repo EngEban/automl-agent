@@ -722,3 +722,799 @@ def build_portable_notebook(
         "nbformat": 4,
         "nbformat_minor": 5,
     }
+
+
+# ---------------------------------------------------------------------------
+# Image classification reproduction notebooks (Phase 9)
+#
+# Same rules as the tabular builder: only the configuration recorded with
+# the run is embedded; no dataset images, credentials, tokens, or server
+# paths.  The user supplies the original folder-per-class dataset (or its
+# ZIP) explicitly in Colab/Kaggle/local Jupyter; nothing is uploaded by
+# Melyron.  The split/preprocessing/training code below mirrors the
+# backend contracts (deterministic stratified duplicate-grouped splits,
+# eval transform == inference transform, state_dict checkpoint).
+# ---------------------------------------------------------------------------
+
+_IMAGE_SETUP_CELL = '''# Environment setup. Colab and Kaggle preinstall torch/torchvision;
+# the install line below is only a fallback and needs internet access.
+import importlib
+import sys
+
+print("Python:", sys.version)
+_missing = []
+for _pkg in ("torch", "torchvision", "PIL", "numpy"):
+    try:
+        _mod = importlib.import_module(_pkg)
+        print(_pkg, getattr(_mod, "__version__", "installed"))
+    except ImportError:
+        _missing.append(_pkg)
+if _missing:
+    print("Missing packages:", _missing)
+    print("If internet is available, run:")
+    print("%pip install -q torch torchvision pillow numpy --index-url https://download.pytorch.org/whl/cpu")
+    print("On Kaggle, enable Internet in Settings first; otherwise use the preinstalled versions.")
+'''
+
+_IMAGE_RUNTIME_CODE = r'''
+import hashlib
+import json
+import math
+import os
+import random
+import zipfile
+from pathlib import Path
+
+RECORDED = json.loads(__RECORDED_JSON__)
+CONFIG = RECORDED["config"]
+CLASS_NAMES = list(CONFIG["class_names"])
+EXPECTED_FINGERPRINT = CONFIG.get("dataset_fingerprint")
+ENVIRONMENT = __ENVIRONMENT__
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+# Set this to your dataset folder (one subfolder per class) or to the
+# original ZIP file.  Nothing was uploaded automatically.
+DATASET_PATH = os.environ.get("MELYRON_IMAGE_DATASET_ROOT", "")
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed % (2**32))
+    except ImportError:
+        pass
+    import torch
+
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    return seed
+
+
+def select_device(requested):
+    import torch
+
+    if requested == "cuda":
+        if torch.cuda.is_available():
+            return "cuda"
+        print("Recorded device was CUDA but it is unavailable here; falling back to CPU.")
+        return "cpu"
+    if requested == "cpu":
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _class_dirs(root):
+    return sorted(
+        [p for p in Path(root).iterdir() if p.is_dir() and not p.name.startswith(".")],
+        key=lambda p: p.name,
+    )
+
+
+def _find_dataset_root():
+    candidates = []
+    if DATASET_PATH:
+        candidates.append(Path(DATASET_PATH))
+    candidates += [Path("dataset"), Path("data")]
+    if ENVIRONMENT == "kaggle":
+        kaggle_input = Path("/kaggle/input")
+        if kaggle_input.is_dir():
+            candidates += sorted(p for p in kaggle_input.iterdir() if p.is_dir())
+    for candidate in candidates:
+        if candidate.is_file() and candidate.suffix.casefold() == ".zip":
+            extracted = Path("dataset_extracted")
+            extracted.mkdir(exist_ok=True)
+            with zipfile.ZipFile(candidate) as bundle:
+                for member in bundle.namelist():
+                    target = (extracted / member).resolve()
+                    if extracted.resolve() not in target.parents and target != extracted.resolve():
+                        raise ValueError(f"Unsafe ZIP entry: {member!r}")
+                bundle.extractall(extracted)
+            candidate = extracted
+        if not candidate.is_dir():
+            continue
+        dirs = _class_dirs(candidate)
+        names = [p.name for p in dirs]
+        if set(names) == set(CLASS_NAMES):
+            return candidate
+        if len(dirs) == 1:  # single wrapper folder, as in Melyron ingestion
+            inner = _class_dirs(dirs[0])
+            if set(p.name for p in inner) == set(CLASS_NAMES):
+                return dirs[0]
+    raise FileNotFoundError(
+        "Dataset not found. Set DATASET_PATH (or the "
+        "MELYRON_IMAGE_DATASET_ROOT environment variable) to the folder "
+        f"containing one subfolder per class: {CLASS_NAMES}. "
+        "In Colab upload the original ZIP/folder first; on Kaggle use "
+        "Add Input and point DATASET_PATH at /kaggle/input/<dataset>."
+    )
+
+
+def discover_dataset():
+    root = _find_dataset_root()
+    items = []
+    for class_name in CLASS_NAMES:
+        seen_hashes = set()
+        class_dir = root / class_name
+        for path in sorted(class_dir.iterdir(), key=lambda p: p.name):
+            if not path.is_file() or path.suffix.casefold() not in IMAGE_EXTENSIONS:
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest in seen_hashes:
+                continue  # within-class duplicates stored once, as recorded
+            seen_hashes.add(digest)
+            items.append(
+                {
+                    "relative_path": f"{class_name}/{path.name}",
+                    "class_name": class_name,
+                    "sha256": digest,
+                    "path": str(path),
+                }
+            )
+    if not items:
+        raise ValueError(f"No images found under {root} for classes {CLASS_NAMES}.")
+    fingerprint = hashlib.sha256(
+        "".join(
+            f"{item['class_name']}\0{item['sha256']}\n"
+            for item in sorted(items, key=lambda i: (i["class_name"], i["sha256"]))
+        ).encode("utf-8")
+    ).hexdigest()
+    counts = {name: sum(1 for i in items if i["class_name"] == name) for name in CLASS_NAMES}
+    print(f"Dataset root: {root}")
+    print(f"Images: {len(items)}  per class: {counts}")
+    print(f"Dataset fingerprint: {fingerprint}")
+    if EXPECTED_FINGERPRINT and fingerprint != EXPECTED_FINGERPRINT:
+        print(
+            "WARNING: fingerprint differs from the recorded run "
+            f"({EXPECTED_FINGERPRINT}); this is not the exact recorded "
+            "dataset, so metrics will differ."
+        )
+    return items, fingerprint
+
+
+SPLIT_NAMES = ("train", "val", "test")
+
+
+def _class_targets(count, ratios):
+    positive = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    targets = {name: 0 for name in SPLIT_NAMES}
+    if count <= 0:
+        return targets
+    remaining = count
+    if count >= len(positive):
+        for name in positive:
+            targets[name] = 1
+        remaining -= len(positive)
+    raw = {name: remaining * ratios[name] for name in positive}
+    for name in positive:
+        targets[name] += int(raw[name])
+    leftover = count - sum(targets.values())
+    by_remainder = sorted(
+        positive,
+        key=lambda name: (-(raw[name] - int(raw[name])), SPLIT_NAMES.index(name)),
+    )
+    index = 0
+    while leftover > 0:
+        targets[by_remainder[index % len(by_remainder)]] += 1
+        leftover -= 1
+        index += 1
+    return targets
+
+
+def split_images(items):
+    """Deterministic stratified splits; duplicates grouped (no leakage)."""
+    split_config = CONFIG["splits"]
+    ratios = {
+        "train": split_config["train_ratio"],
+        "val": split_config["val_ratio"],
+        "test": split_config["test_ratio"],
+    }
+    class_counts = {name: 0 for name in CLASS_NAMES}
+    for item in items:
+        class_counts[item["class_name"]] += 1
+    targets = {name: _class_targets(class_counts[name], ratios) for name in CLASS_NAMES}
+    remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
+    groups = {}
+    for item in items:
+        key = item["sha256"] if split_config.get("group_duplicates", True) else item["relative_path"]
+        groups.setdefault(key, []).append(item)
+
+    def seeded_order(key):
+        return hashlib.sha256(f"{split_config['seed']}\0{key}".encode("utf-8")).hexdigest()
+
+    def group_key(group):
+        first = group[0]
+        return seeded_order(
+            first["sha256"] if split_config.get("group_duplicates", True) else first["relative_path"]
+        )
+
+    ordered = sorted(groups.values(), key=group_key)
+    ordered.sort(key=lambda g: 0 if len({i["class_name"] for i in g}) > 1 else 1)
+    splits = {name: [] for name in SPLIT_NAMES}
+    for group in ordered:
+        group_classes = [item["class_name"] for item in group]
+
+        def deficit(split):
+            score = 0.0
+            for class_name in group_classes:
+                target = targets[class_name][split]
+                if target > 0:
+                    score += remaining[class_name][split] / target
+                elif ratios[split] > 0:
+                    score -= 1.0
+            return score
+
+        candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
+        chosen = max(candidates, key=lambda s: (deficit(s), -SPLIT_NAMES.index(s)))
+        splits[chosen].extend(group)
+        for item in group:
+            remaining[item["class_name"]][chosen] -= 1
+    for split in SPLIT_NAMES:
+        splits[split].sort(key=lambda item: item["relative_path"])
+    counts = {
+        split: {name: sum(1 for i in splits[split] if i["class_name"] == name) for name in CLASS_NAMES}
+        for split in SPLIT_NAMES
+    }
+    print("Split counts:", json.dumps(counts, sort_keys=True))
+    return splits
+
+
+def convert_to_rgb(image):
+    return image.convert("RGB")
+
+
+def _interpolation(name):
+    from torchvision.transforms import InterpolationMode
+
+    return {
+        "bilinear": InterpolationMode.BILINEAR,
+        "bicubic": InterpolationMode.BICUBIC,
+        "nearest": InterpolationMode.NEAREST,
+    }[name]
+
+
+def build_train_transform():
+    from torchvision import transforms
+
+    pre = CONFIG["preprocessing"]
+    aug = pre["augmentation"]
+    return transforms.Compose(
+        [
+            transforms.Lambda(convert_to_rgb),
+            transforms.RandomResizedCrop(
+                pre["image_size"],
+                scale=(aug["random_resized_crop_scale_min"], 1.0),
+                ratio=(0.9, 1.1),
+                interpolation=_interpolation(pre["interpolation"]),
+            ),
+            transforms.RandomHorizontalFlip(p=aug["horizontal_flip_p"]),
+            transforms.RandomRotation(aug["rotation_degrees"]),
+            transforms.ColorJitter(
+                brightness=aug["color_jitter_brightness"],
+                contrast=aug["color_jitter_contrast"],
+                saturation=aug["color_jitter_saturation"],
+            ),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=list(pre["normalize_mean"]), std=list(pre["normalize_std"])),
+        ]
+    )
+
+
+def build_eval_transform():
+    from torchvision import transforms
+
+    pre = CONFIG["preprocessing"]
+    resize_size = int(round(pre["image_size"] * 1.14))
+    return transforms.Compose(
+        [
+            transforms.Lambda(convert_to_rgb),
+            transforms.Resize(resize_size, interpolation=_interpolation(pre["interpolation"])),
+            transforms.CenterCrop(pre["image_size"]),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=list(pre["normalize_mean"]), std=list(pre["normalize_std"])),
+        ]
+    )
+
+
+class ImageDataset:
+    def __init__(self, items, transform):
+        self.items = items
+        self.transform = transform
+        self.class_to_index = {name: i for i, name in enumerate(CLASS_NAMES)}
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        from PIL import Image
+
+        item = self.items[index]
+        with Image.open(item["path"]) as image:
+            loaded = image.copy()
+        return self.transform(loaded), self.class_to_index[item["class_name"]]
+
+
+KNOWN_PRETRAINED = {
+    "resnet18": {"ResNet18_Weights.IMAGENET1K_V1": "ResNet18_Weights"},
+    "mobilenet_v3_small": {"MobileNet_V3_Small_Weights.IMAGENET1K_V1": "MobileNet_V3_Small_Weights"},
+    "efficientnet_b0": {"EfficientNet_B0_Weights.IMAGENET1K_V1": "EfficientNet_B0_Weights"},
+}
+
+
+def build_model():
+    from torch import nn
+    from torchvision import models
+
+    architecture = CONFIG["architecture"]
+    num_classes = len(CLASS_NAMES)
+    weights = None
+    if CONFIG.get("pretrained"):
+        enum_name = KNOWN_PRETRAINED[architecture][CONFIG["pretrained_weights"]]
+        weights = getattr(models, enum_name).IMAGENET1K_V1
+        print(f"Loading recorded pretrained weights: {CONFIG['pretrained_weights']}")
+    builder = {
+        "resnet18": models.resnet18,
+        "mobilenet_v3_small": models.mobilenet_v3_small,
+        "efficientnet_b0": models.efficientnet_b0,
+    }[architecture]
+    model = builder(weights=weights)
+    if architecture == "resnet18":
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    else:
+        last = model.classifier[-1]
+        model.classifier[-1] = nn.Linear(last.in_features, num_classes)
+    return model
+
+
+def set_backbone_frozen(model, frozen):
+    architecture = CONFIG["architecture"]
+    head = [model.fc] if architecture == "resnet18" else [model.classifier]
+    head_params = {id(p) for module in head for p in module.parameters()}
+    for param in model.parameters():
+        param.requires_grad = True if id(param) in head_params else not frozen
+
+
+def backbone_frozen_for_epoch(epoch):
+    mode = CONFIG["training_mode"]
+    if mode == "feature_extraction":
+        return True
+    if mode == "fine_tuning":
+        return False
+    return epoch < CONFIG.get("freeze_backbone_epochs", 0)
+
+
+def build_optimizer(model):
+    import torch
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    if CONFIG["optimizer"] == "sgd":
+        return torch.optim.SGD(
+            params, lr=CONFIG["learning_rate"], momentum=0.9,
+            nesterov=True, weight_decay=CONFIG["weight_decay"],
+        )
+    return torch.optim.AdamW(
+        params, lr=CONFIG["learning_rate"], weight_decay=CONFIG["weight_decay"]
+    )
+
+
+def build_loss(class_weights):
+    import torch
+    from torch import nn
+
+    weight = (
+        torch.tensor(list(class_weights), dtype=torch.float32)
+        if class_weights else None
+    )
+    if CONFIG["loss"] == "focal":
+        gamma = 2.0
+        label_smoothing = CONFIG.get("label_smoothing", 0.0)
+
+        class FocalLoss(nn.Module):
+            def forward(self, logits, targets):
+                log_probs = torch.log_softmax(logits, dim=1)
+                probs = log_probs.exp()
+                one_hot = torch.zeros_like(probs).scatter_(1, targets.unsqueeze(1), 1.0)
+                if label_smoothing:
+                    one_hot = one_hot * (1 - label_smoothing) + (
+                        label_smoothing / logits.shape[1]
+                    )
+                focal = (1 - probs) ** gamma
+                per_sample = -(focal * one_hot * log_probs).sum(dim=1)
+                if weight is not None:
+                    per_sample = per_sample * weight.to(logits.device)[targets]
+                return per_sample.mean()
+
+        return FocalLoss()
+    return nn.CrossEntropyLoss(
+        weight=weight, label_smoothing=CONFIG.get("label_smoothing", 0.0)
+    )
+
+
+def balanced_class_weights(counts):
+    total = sum(counts)
+    weights = [total / (len(counts) * count) for count in counts]
+    mean = sum(weights) / len(weights)
+    return [w / mean for w in weights]
+'''
+
+_IMAGE_TRAINING_CELL = r'''
+import torch
+from torch.utils.data import DataLoader
+
+seed_everything(CONFIG["seed"])
+device = select_device(CONFIG.get("device", "auto"))
+print("Device:", device)
+items, dataset_fingerprint = discover_dataset()
+splits = split_images(items)
+has_val = bool(splits["val"])
+monitor_name = "val_loss" if has_val else "train_loss"
+
+train_dataset = ImageDataset(splits["train"], build_train_transform())
+val_dataset = ImageDataset(splits["val"], build_eval_transform()) if has_val else None
+model = build_model().to(device)
+
+class_weights = None
+if CONFIG.get("class_weighting") == "balanced":
+    counts = [
+        sum(1 for i in splits["train"] if i["class_name"] == name)
+        for name in CLASS_NAMES
+    ]
+    class_weights = balanced_class_weights(counts)
+criterion = build_loss(class_weights)
+if hasattr(criterion, "to"):
+    criterion = criterion.to(device)
+
+
+def run_epoch(loader, optimizer=None):
+    training = optimizer is not None
+    model.train(training)
+    total_loss = correct = seen = 0
+    for inputs, targets in loader:
+        inputs, targets = inputs.to(device), targets.to(device)
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+        with torch.set_grad_enabled(training):
+            logits = model(inputs)
+            loss = criterion(logits, targets)
+            if training:
+                loss.backward()
+                optimizer.step()
+        total_loss += float(loss.detach().cpu()) * len(targets)
+        correct += int((logits.argmax(dim=1) == targets).sum().cpu())
+        seen += len(targets)
+    return total_loss / seen, correct / seen
+
+
+history = []
+best_value = None
+best_epoch = None
+epochs_without_improvement = 0
+checkpoint_path = Path("best.pt")
+current_frozen = None
+optimizer = None
+for epoch in range(CONFIG["epochs"]):
+    frozen = backbone_frozen_for_epoch(epoch)
+    if frozen != current_frozen:
+        set_backbone_frozen(model, frozen)
+        optimizer = build_optimizer(model)
+        current_frozen = frozen
+    generator = torch.Generator()
+    generator.manual_seed(CONFIG["seed"] + epoch)
+    train_loader = DataLoader(
+        train_dataset, batch_size=CONFIG["batch_size"], shuffle=True,
+        generator=generator,
+    )
+    train_loss, train_accuracy = run_epoch(train_loader, optimizer)
+    val_loss = val_accuracy = None
+    if val_dataset is not None:
+        val_loader = DataLoader(
+            val_dataset, batch_size=CONFIG["batch_size"], shuffle=False
+        )
+        val_loss, val_accuracy = run_epoch(val_loader)
+    monitor_value = val_loss if has_val else train_loss
+    improved = best_value is None or monitor_value < best_value - CONFIG.get(
+        "early_stopping_min_delta", 0.0
+    )
+    if improved:
+        best_value, best_epoch = monitor_value, epoch
+        epochs_without_improvement = 0
+        torch.save(
+            {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            checkpoint_path,
+        )
+    else:
+        epochs_without_improvement += 1
+    history.append(
+        {
+            "epoch": epoch, "train_loss": train_loss,
+            "train_accuracy": train_accuracy, "val_loss": val_loss,
+            "val_accuracy": val_accuracy, "is_best": improved,
+        }
+    )
+    print(
+        f"Epoch {epoch + 1}/{CONFIG['epochs']}: train_loss={train_loss:.4f} "
+        f"train_acc={train_accuracy:.4f}"
+        + (f" val_loss={val_loss:.4f} val_acc={val_accuracy:.4f}" if has_val else "")
+        + (" (best)" if improved else "")
+    )
+    patience = CONFIG.get("early_stopping_patience")
+    if patience is not None and epochs_without_improvement >= patience:
+        print(f"Early stopping at epoch {epoch + 1}.")
+        break
+
+checkpoint_sha256 = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+print(f"Best epoch: {best_epoch} ({monitor_name}={best_value:.4f})")
+print(f"Checkpoint: {checkpoint_path} sha256={checkpoint_sha256}")
+'''
+
+_IMAGE_EVALUATION_CELL = r'''
+# Evaluate the best checkpoint on the recorded held-out split.
+eval_split = "test" if splits["test"] else "val" if splits["val"] else None
+if eval_split is None:
+    raise ValueError("No held-out split is available for evaluation.")
+eval_model = build_model()
+eval_model.load_state_dict(
+    torch.load(checkpoint_path, map_location=device, weights_only=True)
+)
+eval_model.to(device)
+eval_model.eval()
+eval_dataset = ImageDataset(splits[eval_split], build_eval_transform())
+eval_loader = DataLoader(
+    eval_dataset, batch_size=CONFIG["batch_size"], shuffle=False
+)
+y_true, y_prob = [], []
+with torch.no_grad():
+    for inputs, targets in eval_loader:
+        logits = eval_model(inputs.to(device))
+        y_prob.extend(torch.softmax(logits, dim=1).cpu().tolist())
+        y_true.extend(int(v) for v in targets)
+y_pred = [max(range(len(row)), key=row.__getitem__) for row in y_prob]
+num_classes = len(CLASS_NAMES)
+confusion = [[0] * num_classes for _ in range(num_classes)]
+for truth, predicted in zip(y_true, y_pred):
+    confusion[truth][predicted] += 1
+accuracy = sum(t == p for t, p in zip(y_true, y_pred)) / len(y_true)
+per_class = {}
+for index, name in enumerate(CLASS_NAMES):
+    tp = confusion[index][index]
+    fp = sum(confusion[row][index] for row in range(num_classes)) - tp
+    fn = sum(confusion[index]) - tp
+    support = sum(confusion[index])
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    per_class[name] = {
+        "precision": precision, "recall": recall, "f1": f1, "support": support,
+    }
+macro_f1 = sum(v["f1"] for v in per_class.values()) / num_classes
+log_loss = -sum(
+    math.log(max(y_prob[i][y_true[i]], 1e-15)) for i in range(len(y_true))
+) / len(y_true)
+
+
+def roc_auc_binary(labels, scores):
+    positives = [s for label, s in zip(labels, scores) if label == 1]
+    negatives = [s for label, s in zip(labels, scores) if label == 0]
+    if not positives or not negatives:
+        return None
+    wins = sum(
+        1.0 if p > n else 0.5 if p == n else 0.0
+        for p in positives for n in negatives
+    )
+    return wins / (len(positives) * len(negatives))
+
+
+def average_precision_binary(labels, scores):
+    positives = sum(labels)
+    if not positives:
+        return None
+    order = sorted(range(len(labels)), key=lambda i: -scores[i])
+    hits = 0
+    total = 0.0
+    for rank, index in enumerate(order, start=1):
+        if labels[index] == 1:
+            hits += 1
+            total += hits / rank
+    return total / positives
+
+
+roc_values, pr_values = [], []
+for index in range(num_classes):
+    labels = [1 if truth == index else 0 for truth in y_true]
+    scores = [row[index] for row in y_prob]
+    roc = roc_auc_binary(labels, scores)
+    pr = average_precision_binary(labels, scores)
+    if roc is not None:
+        roc_values.append(roc)
+    if pr is not None:
+        pr_values.append(pr)
+evaluation = {
+    "evaluated_on": eval_split,
+    "accuracy": accuracy,
+    "macro_f1": macro_f1,
+    "log_loss": log_loss,
+    "roc_auc": sum(roc_values) / len(roc_values) if roc_values else None,
+    "pr_auc": sum(pr_values) / len(pr_values) if pr_values else None,
+    "sample_count": len(y_true),
+    "per_class": per_class,
+    "confusion_matrix": confusion,
+    "class_names": CLASS_NAMES,
+}
+print(json.dumps(evaluation, indent=2, sort_keys=True))
+'''
+
+_IMAGE_PROVENANCE_CELL = r'''
+import platform
+
+import PIL
+import torch
+import torchvision
+
+print(json.dumps({
+    "run_id": RECORDED.get("run_id"),
+    "task_type": RECORDED.get("task_type"),
+    "environment": ENVIRONMENT,
+    "python": platform.python_version(),
+    "torch": torch.__version__,
+    "torchvision": torchvision.__version__,
+    "pillow": PIL.__version__,
+    "device": device,
+    "seed": CONFIG["seed"],
+    "architecture": CONFIG["architecture"],
+    "class_names": CLASS_NAMES,
+    "dataset_fingerprint_recorded": EXPECTED_FINGERPRINT,
+    "dataset_fingerprint_supplied": dataset_fingerprint,
+    "checkpoint_sha256": checkpoint_sha256,
+    "best_epoch": best_epoch,
+    "history": history,
+}, indent=2, sort_keys=True))
+'''
+
+
+def build_image_portable_notebook(
+    *,
+    environment: Environment,
+    run_id: str,
+    recorded: dict[str, Any],
+) -> dict[str, Any]:
+    """Render a self-contained image-classification reproduction notebook.
+
+    ``recorded`` must carry the run's recorded image training config
+    (validated by the caller against the image contract); anything else
+    is an explicit error, never a substituted default.
+    """
+    if environment not in ENVIRONMENTS:
+        raise PortableNotebookError(f"Unsupported notebook environment: {environment!r}.")
+    if not isinstance(recorded, dict) or recorded.get("task_type") != "image_classification":
+        raise PortableNotebookError(
+            "This run has no recorded image classification configuration, "
+            "so a portable notebook cannot be generated without inventing settings.",
+            code="missing_reproducibility_metadata",
+        )
+    config = recorded.get("config")
+    if not isinstance(config, dict) or not config.get("class_names"):
+        raise PortableNotebookError(
+            "The recorded image class names were not saved with this run.",
+            code="missing_reproducibility_metadata",
+        )
+    clean = sanitize_recorded(recorded)
+    clean.setdefault("run_id", str(run_id))
+    env_title = _ENV_TITLES[environment]
+    class_names = list(clean["config"]["class_names"])
+    handoff = {
+        "download": (
+            "Run it in any Jupyter environment. Set `DATASET_PATH` in the "
+            "runtime cell to the original dataset folder (one subfolder "
+            "per class) or its ZIP file."
+        ),
+        "colab": (
+            "This notebook contains no dataset. In Colab, upload the "
+            "original dataset ZIP (Files panel or `files.upload()`), then "
+            "set `DATASET_PATH` in the runtime cell to the uploaded ZIP "
+            "or extracted folder. Melyron did not send your images to "
+            "Google; uploading them is your explicit decision."
+        ),
+        "kaggle": (
+            "This notebook contains no dataset. In Kaggle, attach your "
+            "dataset with Add Input, then set `DATASET_PATH` in the "
+            "runtime cell to `/kaggle/input/<your-dataset>` (the loader "
+            "also scans `/kaggle/input` for the recorded class folders). "
+            "Melyron did not send your images to Kaggle."
+        ),
+    }[environment]
+    runtime = _IMAGE_RUNTIME_CODE.replace(
+        "__RECORDED_JSON__",
+        json.dumps(json.dumps(clean, ensure_ascii=False, sort_keys=True), ensure_ascii=False),
+    ).replace("__ENVIRONMENT__", json.dumps(environment))
+    cells = [
+        _md(
+            f"# Melyron image classification reproduction — {env_title}\n\n"
+            f"- Run ID: `{run_id}`\n"
+            f"- Task: `image_classification`\n"
+            f"- Architecture: `{clean['config'].get('architecture')}`\n"
+            f"- Classes (recorded order): `{class_names}`\n\n"
+            "This notebook reproduces the recorded training run from its "
+            "saved configuration only: architecture, preprocessing, "
+            "augmentation, splits, seed, optimizer, and checkpointing. "
+            "It does not contain your dataset images, credentials, or any "
+            "Melyron server access, and it does not need the Melyron "
+            f"backend.\n\n{handoff}"
+        ),
+        _md(
+            "## Dataset expectations\n\n"
+            "Provide the **original** dataset: one folder per class "
+            f"({', '.join(f'`{name}`' for name in class_names)}), images "
+            "directly inside each class folder (jpg/jpeg/png/webp/bmp), "
+            "optionally wrapped in a single parent folder or supplied as "
+            "the original ZIP. The loader verifies the class set, hashes "
+            "every image, and compares the dataset fingerprint with the "
+            "recorded one — a different dataset warns loudly instead of "
+            "silently producing different metrics."
+        ),
+        _code(_IMAGE_SETUP_CELL),
+        _code(runtime),
+        _md(
+            "## Training\n\n"
+            "Deterministic stratified splits (exact duplicates grouped "
+            "into one split, so they cannot leak), train-only "
+            "augmentation, the recorded architecture/training mode/loss/"
+            "optimizer, early stopping, and a best-epoch `state_dict` "
+            "checkpoint (`best.pt`) with its SHA-256."
+        ),
+        _code(_IMAGE_TRAINING_CELL),
+        _md(
+            "## Evaluation\n\n"
+            "The best checkpoint is reloaded with `weights_only=True` "
+            "and evaluated on the recorded held-out split with the same "
+            "eval preprocessing used at inference: accuracy, per-class "
+            "precision/recall/F1, confusion matrix, log loss, and ROC/PR "
+            "AUC (binary directly, multiclass macro one-vs-rest)."
+        ),
+        _code(_IMAGE_EVALUATION_CELL),
+        _md(
+            "## Provenance\n\n"
+            "Compare these facts with the Melyron run. Small metric "
+            "differences can come from library versions or device; a "
+            "fingerprint mismatch means a different dataset was supplied."
+        ),
+        _code(_IMAGE_PROVENANCE_CELL),
+    ]
+    return {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python", "version": "3.12"},
+            "melyron": {
+                "run_id": str(run_id),
+                "task_type": "image_classification",
+                "environment": environment,
+                "portable": True,
+            },
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }

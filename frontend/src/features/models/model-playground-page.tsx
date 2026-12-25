@@ -25,6 +25,7 @@ import { AnomalyScoringPanel } from "@/features/models/anomaly-scoring-panel";
 import { DimensionalityReductionPlaygroundPanel } from "@/features/models/dimensionality-reduction-playground-panel";
 import { CompositePlaygroundPanel } from "@/features/models/composite-playground-panel";
 import { PredictionHistoryPanel } from "@/features/models/prediction-history-panel";
+import { ImagePlaygroundPanel, ModalitySwitch } from "@/features/image/image-panels";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
 import { buildSingleHistoryInput, historyErrorCodeFrom } from "@/features/models/prediction-history-state";
 import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
@@ -267,7 +268,7 @@ function LocalExplanationCard({ explanation }: { explanation: LocalPredictionExp
 
 export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = "", initialDrSessionId = "", initialDrMode = "transform", initialCompositeRunId = "", initialCompositeSessionId = "", selectionError = "" }: { initialModelId?: string; initialDrModelId?: string; initialDrSessionId?: string; initialDrMode?: "transform" | "inverse_transform"; initialCompositeRunId?: string; initialCompositeSessionId?: string; selectionError?: string }) {
   const { accessToken, user, logout } = useAuth();
-  const [playgroundMode, setPlaygroundMode] = useState<"single" | "comparison" | "batch-csv" | "cluster-assignment" | "anomaly-scoring" | "dimensionality-reduction" | "composite" | "history">(initialCompositeRunId ? "composite" : initialDrModelId ? "dimensionality-reduction" : "single");
+  const [playgroundMode, setPlaygroundMode] = useState<"single" | "comparison" | "batch-csv" | "cluster-assignment" | "anomaly-scoring" | "dimensionality-reduction" | "composite" | "history" | "image">(initialCompositeRunId ? "composite" : initialDrModelId ? "dimensionality-reduction" : "single");
   const [selectedModelId, setSelectedModelId] = useState(initialModelId);
   const [selectedDataset, setSelectedDataset] = useState<SessionListItem | null>(null);
   const [modelsPage, setModelsPage] = useState(1);
@@ -299,6 +300,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
     search,
     sessionId: selectedSessionId ?? undefined,
     taskType: "" as const,
+    modality: "tabular" as const,
     activeOnly: true,
     sortBy: "created_at" as const,
     sortOrder: "desc" as const,
@@ -578,6 +580,15 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       statusLabel="Private workspace"
     >
       <div className={`model-playground-page ${styles.page}`}>
+        <ModalitySwitch
+          label="Playground modality"
+          includeAll={false}
+          value={playgroundMode === "image" ? "image" : "tabular"}
+          onChange={(modality) => setPlaygroundMode(modality === "image" ? "image" : "single")}
+        />
+        {playgroundMode === "image" ? (
+          accessToken ? <ImagePlaygroundPanel token={accessToken} /> : <Skeleton />
+        ) : (<>
         <div className="playground-mode-switch" role="group" aria-label="Playground mode">
           <Button
             type="button"
@@ -841,6 +852,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
             onUnauthorized={logout}
           />
         )}
+        </>)}
       </div>
     </AppShell>
   );

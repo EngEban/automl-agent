@@ -94,6 +94,44 @@ class Settings(BaseSettings):
     )
     STALE_QUEUED_RUN_SECONDS: int = Field(default=3600, gt=0, le=604_800)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
+    # ---------- Image classification dataset limits (V1) ----------
+    # Server-only ceilings for image ZIP ingestion.  The request schema
+    # does not accept overrides; an archive that would exceed a ceiling
+    # is rejected before/without partial extraction (full rollback).
+    IMAGE_MAX_ARCHIVE_SIZE_MB: int = Field(default=500, gt=0, le=2_048)
+    IMAGE_MAX_UNCOMPRESSED_SIZE_MB: int = Field(default=1_024, gt=0, le=8_192)
+    IMAGE_MAX_IMAGES: int = Field(default=20_000, gt=0, le=200_000)
+    IMAGE_MAX_CLASSES: int = Field(default=200, gt=1, le=2_000)
+    IMAGE_MIN_IMAGES_PER_CLASS: int = Field(default=3, gt=0, le=1_000)
+    IMAGE_MAX_IMAGE_SIZE_MB: int = Field(default=20, gt=0, le=200)
+    IMAGE_MAX_PIXELS: int = Field(default=25_000_000, gt=0, le=200_000_000)
+    IMAGE_MAX_DIMENSION: int = Field(default=8_192, gt=0, le=65_535)
+    # Per-entry and whole-archive uncompressed/compressed ceilings
+    # (zip-bomb guard); tiny entries are exempt via a size floor in code.
+    IMAGE_MAX_COMPRESSION_RATIO: int = Field(default=100, gt=1, le=10_000)
+    IMAGE_PREVIEW_PER_CLASS: int = Field(default=4, ge=0, le=50)
+    # Conservative server-only training ceilings (Phase 4).  A run config
+    # above any ceiling is rejected at queue time, before any compute.
+    IMAGE_TRAIN_MAX_EPOCHS: int = Field(default=50, gt=0, le=200)
+    IMAGE_TRAIN_MAX_BATCH_SIZE: int = Field(default=64, gt=0, le=512)
+    IMAGE_TRAIN_MAX_IMAGE_SIZE: int = Field(default=384, ge=32, le=512)
+    IMAGE_TRAIN_MAX_RUNTIME_SECONDS: int = Field(default=3_600, gt=0, le=7_200)
+    IMAGE_TRAIN_MAX_DATALOADER_WORKERS: int = Field(default=2, ge=0, le=8)
+    IMAGE_TRAIN_MAX_CHECKPOINT_MB: int = Field(default=256, gt=0, le=2_048)
+    IMAGE_TRAIN_MAX_ACTIVE_PER_USER: int = Field(default=1, gt=0, le=100)
+    # CPU/GPU resource policy (Phase 5).  CUDA is used only when present
+    # and allowed; otherwise training falls back to CPU and records why.
+    IMAGE_TRAIN_ALLOW_CUDA: bool = True
+    IMAGE_TRAIN_MAX_CPU_THREADS: int = Field(default=4, gt=0, le=64)
+    IMAGE_TRAIN_MEMORY_BUDGET_MB: int = Field(default=2_048, gt=0, le=65_536)
+    IMAGE_TRAIN_CUDA_MEMORY_FRACTION: float = Field(default=0.8, gt=0.0, le=1.0)
+    # Playground inference ceilings (Phase 8).  Uploads are decoded in
+    # memory only and never stored; per-image pixel/dimension limits
+    # reuse IMAGE_MAX_PIXELS / IMAGE_MAX_DIMENSION above.
+    IMAGE_PREDICT_MAX_IMAGES: int = Field(default=32, gt=0, le=256)
+    IMAGE_PREDICT_MAX_IMAGE_SIZE_MB: int = Field(default=10, gt=0, le=100)
+    IMAGE_PREDICT_MAX_TOTAL_SIZE_MB: int = Field(default=50, gt=0, le=500)
+    IMAGE_PREDICT_BATCH_SIZE: int = Field(default=16, gt=0, le=128)
     DATASET_MEMORY_WARNING_MB: int = Field(default=512, gt=0)
 
     # ---------- ML ----------

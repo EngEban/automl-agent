@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 import pandas as pd
 
 from app.core.artifact_signing import verify_artifact
@@ -61,7 +62,8 @@ from app.schemas.session import (
     SessionRecentDismissalResult,
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
-from app.services import session_service
+from app.schemas.image_classification import ImageDatasetMeta
+from app.services import image_dataset_service, session_service
 from app.services.account_service import AccountServiceError
 from app.services.uci_import_service import (
     URLPreviewNotFound,
@@ -355,6 +357,174 @@ async def create_from_upload(
         await file.close()
     return SessionRead.model_validate(obj)
 
+
+@router.post("/image-upload", response_model=SessionRead, status_code=201)
+async def create_image_dataset_from_upload(
+    db: DB,
+    current_user: CurrentUser,
+    name: str = Form(..., min_length=1, max_length=255),
+    file: UploadFile = File(...),
+    notes: Optional[str] = Form(None, max_length=5000),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+) -> SessionRead:
+    """Create an image-classification dataset from a class-folder ZIP.
+
+    Layout: one folder per class with jpg/png/webp/bmp images directly
+    inside, optionally under a single wrapper folder.  The archive is
+    treated as untrusted (traversal/symlink/zip-bomb/magic-byte/Pillow
+    validation in the service) and any failure rolls back fully.
+    """
+    max_bytes = settings.IMAGE_MAX_ARCHIVE_SIZE_MB * 1024 * 1024
+    partial_path: Path | None = None
+    try:
+        if not name.strip():
+            raise HTTPException(status_code=400, detail="Dataset name is required")
+        original_filename = Path(str(file.filename or "")).name
+        if not original_filename.lower().endswith(".zip"):
+            raise HTTPException(
+                status_code=422,
+                detail="Image datasets must be uploaded as a .zip archive "
+                "with one folder per class.",
+            )
+        canonical_key: str | None = None
+        if idempotency_key is not None:
+            try:
+                canonical_key = str(uuid.UUID(idempotency_key))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="Idempotency-Key is invalid"
+                ) from exc
+        declared_size = getattr(file, "size", None)
+        if declared_size is not None and declared_size > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Archive exceeds {settings.IMAGE_MAX_ARCHIVE_SIZE_MB} MB.",
+            )
+        settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=".image-upload-",
+            suffix=".part",
+            dir=settings.UPLOAD_DIR,
+            delete=False,
+        ) as partial_file:
+            partial_path = Path(partial_file.name)
+            total_bytes = 0
+            digest = hashlib.sha256()
+            prefix = bytearray()
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "Archive exceeds "
+                            f"{settings.IMAGE_MAX_ARCHIVE_SIZE_MB} MB."
+                        ),
+                    )
+                partial_file.write(chunk)
+                digest.update(chunk)
+                if len(prefix) < 4:
+                    prefix.extend(chunk[: 4 - len(prefix)])
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="The uploaded archive is empty")
+        if bytes(prefix[:2]) != b"PK":
+            raise HTTPException(
+                status_code=422, detail="The uploaded file is not a ZIP archive."
+            )
+        request_hash = None
+        if canonical_key is not None:
+            request_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "content_sha256": digest.hexdigest(),
+                        "name": name.strip(),
+                        "original_filename": original_filename,
+                        "notes": notes,
+                        "modality": "image",
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+        obj = image_dataset_service.create_image_session_from_zip(
+            db,
+            user_id=current_user.id,
+            name=name.strip(),
+            archive_path=partial_path,
+            original_filename=original_filename,
+            notes=notes,
+            idempotency_key=canonical_key,
+            request_hash=request_hash,
+        )
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    except session_service.DatasetQuotaExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
+    except AccountServiceError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _session_creation_error(exc) from None
+    finally:
+        if partial_path is not None:
+            try:
+                partial_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Could not remove a partial image upload (error_type=%s)",
+                    type(exc).__name__,
+                )
+        await file.close()
+    return SessionRead.model_validate(obj)
+
+
+@router.get("/{session_id}/image-summary", response_model=ImageDatasetMeta)
+def get_image_dataset_summary(
+    session_id: str, db: DB, current_user: CurrentUser
+) -> ImageDatasetMeta:
+    """Class distribution / dimensions / duplicates for an image dataset."""
+    session = image_dataset_service.get_owned_image_session(
+        db, session_id=session_id, user_id=current_user.id
+    )
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    try:
+        return image_dataset_service.image_summary(session)
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.get("/{session_id}/image-preview")
+def get_image_dataset_preview(
+    session_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    relative_path: str = Query(..., min_length=1, max_length=1024),
+) -> FileResponse:
+    """Serve one dataset image, allowlisted by the dataset manifest."""
+    session = image_dataset_service.get_owned_image_session(
+        db, session_id=session_id, user_id=current_user.id
+    )
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    try:
+        path, media_type = image_dataset_service.resolve_preview_image(
+            session, relative_path
+        )
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+            "Content-Disposition": "inline",
+        },
+    )
 
 @router.post("/kaggle", response_model=SessionRead, status_code=201)
 def create_from_kaggle(

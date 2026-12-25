@@ -27,6 +27,8 @@ import {
   notebookExportNotice,
 } from "@/features/results/notebook-export-state";
 import { NotebookHandoffPanel } from "@/features/results/notebook-handoff-panel";
+import { ImageResultsPanel } from "@/features/image/image-panels";
+import { sessionModality } from "@/features/image/image-state";
 import {
   evaluationMetricBars,
   latestArtifactsForRun,
@@ -1094,6 +1096,19 @@ export function ResultsPage({
         ) : visibleData?.session && (
           <>
             {visibleData.run && <RunStatusCard run={visibleData.run} sessionId={visibleData.session.id} runError={visibleData.runError} />}
+            {sessionModality(visibleData.session) === "image" && accessToken && (
+              <Card className="results-section-card">
+                <div className="results-section-heading">
+                  <div><span className="section-overline">IMAGE CLASSIFICATION</span><h2>Evaluation results</h2></div>
+                  <Badge tone="brand">Image</Badge>
+                </div>
+                <ImageResultsPanel
+                  token={accessToken}
+                  sessionId={visibleData.session.id}
+                  runId={selectedRunId}
+                />
+              </Card>
+            )}
             {(sessionLevelArtifacts.length > 0 || Boolean(selectedRunId && visibleData.artifactsError))
               && (!selectedRunId || (visibleData.run && !visibleData.runError)) && (
               <Alert tone="info" title="Run-specific model registry">
@@ -1271,7 +1286,7 @@ export function ResultsPage({
               </Card>
             )}
 
-            {canShowFinalResults && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
+            {canShowFinalResults && sessionModality(visibleData.session) !== "image" && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
               <>
                 <Card className="results-overview-card">
                   <div className="results-overview-heading">

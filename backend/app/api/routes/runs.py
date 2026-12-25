@@ -71,8 +71,11 @@ from app.services.run_service import (
     provider_attributions_from_config,
     schedule_queued_dispatch_retry,
 )
+from app.schemas.image_classification import ImageTrainingConfig
+from app.services.image_run_service import ImageRunError, queue_image_training_run
 from app.tasks.analyze import analyze_dataset
 from app.tasks.agent_tasks import run_agent_task
+from app.tasks.image_tasks import run_image_training_task
 from app.tasks.standard_tasks import run_standard_automl_task
 from app.tasks.targetless_tasks import run_targetless_task
 
@@ -111,6 +114,29 @@ class TargetlessRunAcceptedResponse(BaseModel):
     run_id: str
     status: str = "queued"
     status_url: str
+
+
+class ImageRunAcceptedResponse(BaseModel):
+    run_id: str
+    status: str = "queued"
+    status_url: str
+
+
+class ImageRunRequest(BaseModel):
+    """Image training controls; class order/fingerprint are pinned server-side."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: StrictStr = Field(min_length=1, max_length=128)
+    config: ImageTrainingConfig = Field(default_factory=ImageTrainingConfig)
+
+    @field_validator("session_id")
+    @classmethod
+    def session_id_must_be_uuid(cls, value: str) -> str:
+        try:
+            return str(uuid.UUID(value))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("session_id must be a valid UUID") from None
 
 
 class StandardRunRequest(BaseModel):
@@ -454,6 +480,59 @@ def start_standard_run(
 
     return StandardRunAcceptedResponse(
         run_id=run.id,
+        status_url=f"/api/runs/{run.id}",
+    )
+
+
+@router.post(
+    "/image",
+    response_model=ImageRunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_image_run(
+    payload: ImageRunRequest,
+    db: DB,
+    current_user: CurrentUser,
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", max_length=255
+    ),
+) -> ImageRunAcceptedResponse:
+    """Queue image classification training for an owned image dataset."""
+    try:
+        lock_active_user(db, str(current_user.id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    from app.api.routes.chat import lock_active_session_for_new_analysis
+
+    session = lock_active_session_for_new_analysis(
+        db, payload.session_id, str(current_user.id)
+    )
+    if idempotency_key is not None:
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise HTTPException(400, "Idempotency-Key cannot be blank")
+    try:
+        run = queue_image_training_run(
+            db,
+            session=session,
+            user_id=str(current_user.id),
+            config=payload.config,
+            idempotency_key=idempotency_key,
+            dispatch=lambda run_id: run_image_training_task.apply_async(
+                args=[run_id], task_id=run_id
+            ),
+        )
+    except ImageRunError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    except Exception:
+        logger.exception("Image training run could not be queued")
+        raise HTTPException(
+            status_code=503,
+            detail="The image training run remains queued and can be safely dispatched again.",
+        ) from None
+    return ImageRunAcceptedResponse(
+        run_id=run.id,
+        status=run.status,
         status_url=f"/api/runs/{run.id}",
     )
 

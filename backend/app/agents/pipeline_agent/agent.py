@@ -39,6 +39,7 @@ execute_tool = executor.execute_tool
 _EXPENSIVE_TOOLS = frozenset({
     "train_models", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "run_composition",
     "rerun_pipeline", "generate_report", "load_from_kaggle",
+    "start_image_training",
 })
 
 
@@ -251,6 +252,8 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
             "anomaly_summary", "estimator_id", "dimensionality_reduction_summary",
             "report_status", "pdf_status", "report_path", "training_controls",
             "preprocessing_config", "feature_selection_execution",
+            "modality", "architecture", "training_run_id", "plan_id",
+            "accuracy", "macro_f1", "total_images", "class_count",
         ):
             if key in payload and payload[key] is not None:
                 summary[key] = payload[key]
@@ -328,10 +331,13 @@ async def run_agent(
         )
     approved_dr_options = None
     approved_composition = None
+    approved_image_training = False
     if run_id and user_message == "Execute the approved analysis plan.":
         saved_plan = get_latest_plan_for_run(db, run_id)
         if saved_plan is not None and saved_plan.approval_status == "approved" and isinstance(saved_plan.plan_json, dict):
-            if saved_plan.plan_json.get("task_type") == "dimensionality_reduction":
+            if saved_plan.plan_json.get("kind") == "image_classification_training":
+                approved_image_training = True
+            elif saved_plan.plan_json.get("task_type") == "dimensionality_reduction":
                 approved_dr_options = {
                     key: value for key, value in saved_plan.plan_json.get("options", {}).items()
                     if key != "operation_kind"
@@ -346,6 +352,9 @@ async def run_agent(
         current_target=target,
         approved_dimensionality_reduction=approved_dr_options,
         approved_composition=approved_composition,
+        modality=(getattr(session, "modality", "tabular") or "tabular")
+        if session is not None else "tabular",
+        approved_image_training=approved_image_training,
     )
     if run_id and plan.feature_selection_opt_out:
         # Persist the refusal on the run before any tool executes, so Core
@@ -508,7 +517,7 @@ async def run_agent(
                     tool_name in plan.execution_order
                     and len(plan.execution_order) > 1
                     and tool_name != plan.execution_order[0]
-                    and plan.execution_order[0] in {"inspect_dataset", "get_session_status"}
+                    and plan.execution_order[0] in {"inspect_dataset", "get_session_status", "inspect_image_dataset"}
                     and plan.execution_order[0] not in successful_tools
                 ):
                     raise _PrerequisiteRequired(
@@ -684,7 +693,7 @@ async def run_agent(
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
             break
 
-        if any(item.get("name") in {"propose_dimensionality_reduction_plan", "propose_composition_plan"} and item.get("success") for item in completed):
+        if any(item.get("name") in {"propose_dimensionality_reduction_plan", "propose_composition_plan", "propose_image_training_plan"} and item.get("success") for item in completed):
             terminal_status = "awaiting_approval"
             final_content = "The analysis plan is ready for approval."
             break

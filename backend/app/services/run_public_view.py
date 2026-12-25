@@ -35,6 +35,8 @@ _STAGE_ALIASES = {
     "train_models": "training",
     "rerun_pipeline": "training",
     "training": "training",
+    "image_training": "training",
+    "image_evaluation": "evaluation",
     "generate_report": "report",
     "report": "report",
     "run_preprocessing": "preprocessing",
@@ -144,11 +146,79 @@ def public_agent_response(value: Any, run_status: str | None = None) -> AgentUse
         return None
 
 
+_IMAGE_EVENT_MESSAGES = {
+    "image.training_started": "Image training started.",
+    "image.epoch": "Image training epoch completed.",
+    "image.evaluation": "Image model evaluation completed.",
+}
+_IMAGE_EPOCH_NUMERIC_KEYS = (
+    "epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy",
+    "learning_rate", "duration_seconds",
+)
+_IMAGE_EPOCH_BOOL_KEYS = ("backbone_frozen", "is_best")
+_IMAGE_EVALUATION_NUMERIC_KEYS = (
+    "accuracy", "macro_precision", "macro_recall", "macro_f1",
+    "weighted_f1", "loss", "roc_auc", "pr_auc", "sample_count",
+)
+
+
+def _finite_number(value: Any) -> int | float | None:
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def _public_image_event_payload(raw_type: str, raw_payload: dict) -> dict:
+    """Allowlisted numeric image-training facts for the public event feed.
+
+    Resource snapshots, device details, and any other persisted payload
+    fields stay internal; only the epoch curve / evaluation headline the
+    UI renders is exposed, with strict type checks.
+    """
+    if raw_type == "image.epoch":
+        history = raw_payload.get("history")
+        if not isinstance(history, dict):
+            return {}
+        public_history: dict[str, Any] = {}
+        for key in _IMAGE_EPOCH_NUMERIC_KEYS:
+            number = _finite_number(history.get(key))
+            if number is not None:
+                public_history[key] = number
+        for key in _IMAGE_EPOCH_BOOL_KEYS:
+            if type(history.get(key)) is bool:
+                public_history[key] = history[key]
+        return {"history": public_history} if public_history else {}
+    if raw_type == "image.evaluation":
+        payload: dict[str, Any] = {}
+        if raw_payload.get("evaluated_on") in {"test", "val", "validation"}:
+            payload["evaluated_on"] = raw_payload["evaluated_on"]
+        for key in _IMAGE_EVALUATION_NUMERIC_KEYS:
+            number = _finite_number(raw_payload.get(key))
+            if number is not None:
+                payload[key] = number
+        return payload
+    if raw_type == "image.training_started":
+        payload = {}
+        for key in ("architecture", "training_mode", "device"):
+            value = raw_payload.get(key)
+            if isinstance(value, str) and len(value) <= 64:
+                payload[key] = value
+        for key in ("epochs", "batch_size"):
+            number = _finite_number(raw_payload.get(key))
+            if number is not None:
+                payload[key] = number
+        return payload
+    return {}
+
+
 def to_public_run_event(event: Any) -> RunEventRead:
     raw_type = str(event.event_type or "")
     if raw_type in _LIFECYCLE_MESSAGES:
         event_type = raw_type
         message = _LIFECYCLE_MESSAGES[raw_type]
+    elif raw_type in _IMAGE_EVENT_MESSAGES:
+        event_type = raw_type
+        message = _IMAGE_EVENT_MESSAGES[raw_type]
     else:
         suffix = raw_type.rsplit(".", 1)[-1]
         event_type = f"stage.{suffix}" if suffix in {"started", "completed", "failed", "cancelled"} else "stage.progress"
@@ -166,6 +236,8 @@ def to_public_run_event(event: Any) -> RunEventRead:
         for key in ("success", "operation_still_running")
         if type((value := raw_payload.get(key))) is bool
     }
+    if raw_type in _IMAGE_EVENT_MESSAGES:
+        payload.update(_public_image_event_payload(raw_type, raw_payload))
     return RunEventRead(
         id=str(event.id),
         run_id=str(event.run_id),

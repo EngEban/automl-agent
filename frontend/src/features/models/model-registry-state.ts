@@ -10,7 +10,8 @@ export interface ModelRegistryQuery {
   page: number;
   pageSize: number;
   search: string;
-  taskType: "" | "classification" | "regression";
+  taskType: "" | "classification" | "regression" | "image_classification";
+  modality?: "" | "tabular" | "image";
   runId?: string;
   sessionId?: string;
   activeOnly?: boolean;
@@ -33,6 +34,7 @@ export function buildModelRegistryQuery(query: ModelRegistryQuery): string {
   });
   if (query.search.trim()) params.set("search", query.search.trim());
   if (query.taskType) params.set("task_type", query.taskType);
+  if (query.modality) params.set("modality", query.modality);
   if (query.runId) params.set("run_id", query.runId);
   if (query.sessionId) params.set("session_id", query.sessionId);
   if (query.activeOnly) params.set("active_only", "true");
