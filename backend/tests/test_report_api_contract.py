@@ -38,7 +38,7 @@ def test_unsupported_report_mode_error_is_clear_and_safe():
         "type": "literal_error",
     }])
     assert detail == [{
-        "loc": ["body"],
+        "loc": ["body", "report_mode"],
         "msg": "Only standard report generation is supported.",
         "type": "literal_error",
     }]

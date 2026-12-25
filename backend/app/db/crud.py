@@ -372,6 +372,15 @@ def get_active_run_for_session(
     )
     return db.scalars(stmt).first()
 
+def count_active_runs_for_user(db: DBSession, requested_by: str) -> int:
+    return int(db.scalar(
+        select(func.count()).select_from(AnalysisRun).where(
+            AnalysisRun.requested_by == requested_by,
+            AnalysisRun.status.in_(ACTIVE_RUN_STATUSES),
+        )
+    ) or 0)
+
+
 def reconcile_orphaned_queued_runs(
     db: DBSession,
     session_id: str,

@@ -55,7 +55,7 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 | 7 | ML and Agent reliability | Audit P2 | Partially complete locally | Phase 7 commit | Pending GitHub approval | Optuna seeded; Balanced_Accuracy added; refit ADR; Ruff passed, focused selection had 34 deselected | Group/time splits, ROC/PR-AUC/calibration, nested-CV decision remain |
 | 8 | Frontend performance and UX | Audit P2/P3 | Partially complete locally | Phase 8 commit | Pending GitHub approval | Skip link, visible focus, reduced-motion; typecheck+lint passed; earlier frontend 257/257 | Bundle/Web Vitals measurement, query cache, virtualization, full E2E journeys remain |
 | 9 | Maintainability/dependencies/docs | Audit P3 | Partially complete locally | Phase 9 commit | Pending GitHub approval | Removed unused langgraph/passlib after import search; declared dnspython==2.9.2; setup hardening docs; app import ok | Lockfile hashes, module splits, full docs reconciliation remain |
-| 10 | Controlled Beta readiness | Launch gate | Pending |  |  |  |  |
+| 10 | Controlled Beta readiness | Launch gate | Assessment complete; not ready | Phase 10 commit | Pending GitHub approval | `docs/hardening/PRIVATE_BETA_READINESS.md` | Push/CI/Docker/staging/restore/load/quota blockers listed |
 
 ## Rules applied
 
@@ -63,3 +63,13 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 - One logical task at a time; focused tests, relevant regression tests, full diff review, then commit.
 - No production/user database, secrets, public deployment, public registration, or spending.
 - High-risk changes require design, compatibility/rollback analysis, and disposable-data tests first.
+
+## Final local verification (Phase 10 branch)
+- Backend Ruff: passed.
+- Backend full suite before final contract/sidecar fixes: 1546 passed, 5 failed, 7 skipped, 88 warnings, 162.92s.
+- The 5 failures were fixed and rerun individually: all 5 passed. Full suite was not rerun after those fixes.
+- Frontend: 257/257 Node tests passed; lint passed; typecheck passed; production build passed.
+- Docker/E2E/PostgreSQL migration/load/backup: not executed locally (Docker unavailable; no staging/production authorization). CI workflow is defined to build Docker images and run backend/frontend/security jobs once pushed.
+- GitHub: PR #1 is open for Phase 0. Creating the Phase 1 remote branch hit an expired system approval; Phases 1-10 remain local stacked commits/branches until the user approves the GitHub write again.
+
+- Final review: per-user active-run quota added. Backend full suite 1551 passed, 1 failed, 7 skipped; failure fixed and rerun with quota tests successfully. Morning report: `docs/hardening/MORNING_REPORT_AR.md`.

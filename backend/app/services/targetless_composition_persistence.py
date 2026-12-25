@@ -43,6 +43,7 @@ class StagePublication:
         for path in self.paths:
             try:
                 path.unlink(missing_ok=True)
+                path.with_name(path.name + ".sig.json").unlink(missing_ok=True)
             except OSError:
                 logger.exception("Could not remove an unpublished stage file")
         self.paths.clear()

@@ -571,6 +571,7 @@ def _persist_dimensionality_reduction_artifacts(
             for path in published_paths + temporary_paths:
                 try:
                     path.unlink(missing_ok=True)
+                    path.with_name(path.name + ".sig.json").unlink(missing_ok=True)
                 except OSError:
                     logger.exception("Could not clean an unpublished dimensionality reduction artifact")
         raise
