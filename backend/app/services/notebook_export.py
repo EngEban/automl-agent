@@ -1,0 +1,322 @@
+"""Build portable notebook exports from a run's recorded configuration.
+
+Sources, in authority order, are only records saved with the run itself:
+the supervised report-training snapshot, the canonical
+``execution_configuration`` in ``AnalysisRun.config_json``, and the
+targetless/composition provenance recorded with the run. Current session
+or UI settings are never used to reconstruct an old run.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from app.core import model_catalog
+from app.core.portable_notebook import (
+    Environment,
+    PortableNotebookError,
+    build_portable_notebook,
+)
+from app.services.report_training_state import load_report_training_state
+
+
+def _model_record(identifier: str, task_type: str, params: dict | None) -> dict[str, Any]:
+    try:
+        spec = model_catalog.get_estimator_spec(identifier, task_type=task_type)
+    except (ValueError, KeyError) as exc:
+        raise PortableNotebookError(
+            f"Recorded model {identifier!r} is not in the {task_type} "
+            "estimator catalog; no fallback model is substituted."
+        ) from exc
+    merged = dict(spec.notebook_parameters)
+    merged.update(model_catalog.effective_estimator_parameters(spec, params or {}))
+    # Catalog factories resolve this placeholder from server settings; the
+    # recorded split seed is the portable equivalent.
+    merged = {k: (42 if v == "__RANDOM_STATE__" else v) for k, v in merged.items()}
+    return {
+        "name": spec.display_name,
+        "id": spec.id,
+        "module": spec.sklearn_module,
+        "class": spec.estimator_class,
+        "params": merged,
+    }
+
+
+def _fs_provenance(
+    summary: Any, execution: Any, shadow: Any = None
+) -> dict[str, Any]:
+    summary = summary if isinstance(summary, dict) else {}
+    execution = execution if isinstance(execution, dict) else {}
+    policy = execution.get("policy") if isinstance(execution.get("policy"), dict) else {}
+    benchmark = (
+        execution.get("benchmark_provenance")
+        if isinstance(execution.get("benchmark_provenance"), dict)
+        else {}
+    )
+    provenance: dict[str, Any] = {
+        "enabled": bool(summary.get("enabled")),
+        "method": summary.get("method"),
+        "selected_feature_names": summary.get("selected_feature_names"),
+        "excluded_feature_names": summary.get("excluded_feature_names"),
+        "selection_order": summary.get("selection_order"),
+        "ranking": summary.get("ranking") or summary.get("feature_ranking"),
+        "original_feature_mapping": summary.get("original_feature_mapping"),
+        "source": execution.get("source"),
+        "decision_reason": policy.get("decision_reason") or execution.get("decision_reason"),
+        "policy_version": policy.get("policy_version"),
+        "policy_rule_id": policy.get("policy_rule_id"),
+        "benchmark_id": benchmark.get("benchmark_id"),
+        "benchmark_fingerprint": benchmark.get("benchmark_fingerprint"),
+        "attempts": execution.get("attempts"),
+        "outcome": execution.get("outcome"),
+    }
+    if execution.get("outcome") not in (None, "applied", "opted_out"):
+        provenance["fallback"] = {
+            "outcome": execution.get("outcome"),
+            "attempts": execution.get("attempts"),
+        }
+    if isinstance(shadow, dict) and shadow:
+        provenance["shadow"] = {
+            "status": shadow.get("status"),
+            "policy_version": shadow.get("policy_version"),
+            "decision_reason": shadow.get("decision_reason"),
+            "config": shadow.get("config"),
+        }
+    return {k: v for k, v in provenance.items() if v is not None}
+
+
+def _supervised_recorded(session, run) -> dict[str, Any] | None:
+    state = load_report_training_state(str(session.id), str(run.id))
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    execution_config = (
+        config.get("execution_configuration")
+        if isinstance(config.get("execution_configuration"), dict)
+        else {}
+    )
+    if state is None and not execution_config:
+        return None
+    state = state or {}
+    task_type = state.get("task_type") or execution_config.get("task_type")
+    if task_type not in {"classification", "regression"}:
+        return None
+    evaluation = state.get("evaluation") if isinstance(state.get("evaluation"), dict) else {}
+    effective = (
+        execution_config.get("effective_training")
+        if isinstance(execution_config.get("effective_training"), dict)
+        else {}
+    )
+    split = {
+        "test_size": evaluation.get("test_size", effective.get("test_size")),
+        "random_state": evaluation.get("random_state", effective.get("random_state")),
+        "method": evaluation.get("split_method") or "holdout",
+        "test_rows": evaluation.get("test_rows"),
+    }
+    model_name = state.get("best_model")
+    if not model_name:
+        candidates = effective.get("model_candidates") or []
+        model_name = candidates[0] if len(candidates) == 1 else None
+    if not model_name:
+        raise PortableNotebookError(
+            "The recorded best model was not saved with this run; no "
+            "fallback model is substituted.",
+            code="missing_reproducibility_metadata",
+        )
+    fs_config = state.get("feature_selection_config") or execution_config.get(
+        "feature_selection"
+    )
+    execution = state.get("feature_selection_execution")
+    if execution is None:
+        for key in (
+            "feature_selection_auto_policy",
+            "feature_selection_recommendation_execution",
+        ):
+            record = config.get(key)
+            if isinstance(record, dict) and isinstance(record.get("execution"), dict):
+                execution = record["execution"]
+                break
+    preprocessing = state.get("preprocessing_config")
+    if preprocessing is None:
+        preprocessing = execution_config.get("preprocessing")
+    if preprocessing is None:
+        raise PortableNotebookError(
+            "The recorded preprocessing configuration was not saved with "
+            "this run, so full reproduction is unavailable for it.",
+            code="missing_reproducibility_metadata",
+        )
+    return {
+        "task_type": task_type,
+        "target_column": state.get("target_column") or execution_config.get("target_column"),
+        "feature_columns": execution_config.get("feature_columns"),
+        "preprocessing_config": preprocessing,
+        "feature_selection_config": fs_config,
+        "feature_selection": _fs_provenance(
+            state.get("feature_selection"), execution, state.get("feature_selection_shadow")
+        ),
+        "model": _model_record(str(model_name), task_type, state.get("tuning_params")),
+        "split": split,
+        "seed": split.get("random_state"),
+        "training_controls": state.get("training_controls") or {},
+        "evaluation": {
+            "metric": state.get("metric"),
+            "best_score": state.get("best_score"),
+            "final_test_metrics": state.get("final_test_metrics"),
+        },
+    }
+
+
+def _targetless_recorded(session, run) -> dict[str, Any] | None:
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    execution_config = (
+        config.get("execution_configuration")
+        if isinstance(config.get("execution_configuration"), dict)
+        else {}
+    )
+    result = config.get("targetless_result") if isinstance(config.get("targetless_result"), dict) else {}
+    provenance = (
+        config.get("composition_provenance")
+        if isinstance(config.get("composition_provenance"), dict)
+        else None
+    )
+    if execution_config.get("operation_kind") == "targetless_composition" or provenance:
+        stages_config = execution_config.get("stages") or []
+        stages: list[dict[str, Any]] = []
+        if len(stages_config) == 2:
+            task_by_stage = {
+                "dimensionality_reduction": "dimensionality_reduction",
+                "clustering": "clustering",
+            }
+            for stage in stages_config:
+                stages.append(
+                    {
+                        "stage": stage.get("stage"),
+                        "model": _model_record(
+                            str(stage.get("estimator_id") or ""),
+                            task_by_stage.get(stage.get("stage"), "clustering"),
+                            stage.get("estimator_parameters"),
+                        ),
+                    }
+                )
+        elif provenance and isinstance(provenance.get("stages"), list):
+            task_by_stage = {
+                "dimensionality_reduction": "dimensionality_reduction",
+                "clustering": "clustering",
+            }
+            for stage in provenance["stages"]:
+                stages.append(
+                    {
+                        "stage": stage.get("stage"),
+                        "model": _model_record(
+                            str(stage.get("estimator_id") or ""),
+                            task_by_stage.get(stage.get("stage"), "clustering"),
+                            stage.get("approved_parameters"),
+                        ),
+                    }
+                )
+        feature_columns = execution_config.get("feature_columns")
+        if not feature_columns:
+            raise PortableNotebookError(
+                "The recorded composite feature columns were not saved with "
+                "this run, so full reproduction is unavailable for it.",
+                code="missing_reproducibility_metadata",
+            )
+        tracking = (provenance or {}).get("feature_selection") or {}
+        return {
+            "task_type": "dr_clustering_composite",
+            "feature_columns": list(feature_columns),
+            "preprocessing_config": execution_config.get("preprocessing") or {},
+            "feature_selection_config": execution_config.get("feature_selection"),
+            "feature_selection": _fs_provenance(
+                {
+                    "enabled": tracking.get("status") == "applied",
+                    "selected_feature_names": [
+                        item.get("name")
+                        for item in tracking.get("selected") or []
+                        if isinstance(item, dict) and item.get("name")
+                    ]
+                    or None,
+                    "fallback": tracking.get("fallback"),
+                },
+                {"outcome": tracking.get("status")},
+            ),
+            "stages": stages,
+            "excluded_session_target_column": execution_config.get(
+                "excluded_session_target_column"
+            ),
+            "seed": 42,
+        }
+    if execution_config.get("operation_kind") != "targetless":
+        return None
+    task_type = execution_config.get("task_type")
+    if task_type not in {"clustering", "anomaly_detection", "dimensionality_reduction"}:
+        raise PortableNotebookError(
+            f"Unsupported recorded targetless task type: {task_type!r}."
+        )
+    tracking = {}
+    metadata = result.get("execution_metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("feature_selection"), dict):
+        tracking = metadata["feature_selection"]
+    return {
+        "task_type": task_type,
+        "feature_columns": execution_config.get("feature_columns"),
+        "preprocessing_config": execution_config.get("preprocessing") or {},
+        "feature_selection_config": execution_config.get("feature_selection"),
+        "feature_selection": _fs_provenance(
+            {
+                "enabled": tracking.get("status") == "applied",
+                "selected_feature_names": [
+                    item.get("name")
+                    for item in tracking.get("selected") or []
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                or None,
+                "fallback": tracking.get("fallback"),
+            },
+            {"outcome": tracking.get("status")},
+        ),
+        "model": _model_record(
+            str(execution_config.get("estimator_id") or ""),
+            task_type,
+            execution_config.get("estimator_parameters"),
+        ),
+        "evaluation_target_column": execution_config.get("evaluation_target_column"),
+        "evaluation_anomaly_label_value": execution_config.get(
+            "evaluation_anomaly_label_value"
+        ),
+        "excluded_session_target_column": execution_config.get(
+            "excluded_session_target_column"
+        ),
+        "seed": 42,
+    }
+
+
+def recorded_configuration(session, run) -> dict[str, Any]:
+    """Return the recorded configuration or raise an explicit export error."""
+    recorded = _targetless_recorded(session, run) or _supervised_recorded(session, run)
+    if recorded is None:
+        raise PortableNotebookError(
+            "Full reproduction is unavailable for this run: its recorded "
+            "configuration was not saved. No settings were invented from "
+            "the current session or UI.",
+            code="missing_reproducibility_metadata",
+        )
+    return recorded
+
+
+def export_notebook(session, run, environment: Environment) -> tuple[dict[str, Any], str]:
+    """Return (notebook dict, download filename) for an owned run."""
+    metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
+    dataset_filename = (
+        metadata.get("original_filename")
+        or metadata.get("filename")
+        or Path(str(session.source_path or "data.csv")).name
+        or "data.csv"
+    )
+    notebook = build_portable_notebook(
+        environment=environment,
+        run_id=str(run.id),
+        dataset_filename=str(dataset_filename),
+        recorded=recorded_configuration(session, run),
+    )
+    suffix = {"download": "notebook", "colab": "colab", "kaggle": "kaggle"}[environment]
+    filename = f"melyron-{suffix}-{str(run.id)[:8]}.ipynb"
+    return notebook, filename
