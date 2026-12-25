@@ -24,9 +24,9 @@ import {
 import type { DownloadableArtifactType, NotebookEnvironment } from "@/features/results/results-api";
 import {
   NOTEBOOK_PROVIDERS,
-  notebookExportLabel,
   notebookExportNotice,
 } from "@/features/results/notebook-export-state";
+import { NotebookHandoffPanel } from "@/features/results/notebook-handoff-panel";
 import {
   evaluationMetricBars,
   latestArtifactsForRun,
@@ -1253,23 +1253,19 @@ export function ResultsPage({
                 </div>
                 <p className="results-unavailable-copy">
                   A self-contained notebook generated from this run&apos;s saved configuration.
-                  Your dataset is never uploaded automatically; you provide it in the provider yourself.
+                  Download it on its own, or open it directly in Colab or Kaggle after a
+                  one-time account connection. Your dataset is never uploaded automatically;
+                  you provide it in the provider yourself.
                 </p>
-                <div className="results-overview-actions">
-                  {(["download", "colab", "kaggle"] as const).map((environment) => (
-                    <Button
-                      key={environment}
-                      type="button"
-                      variant="outline"
-                      loading={downloadingArtifact === `notebook-export:${environment}`}
-                      disabled={Boolean(downloadingArtifact)}
-                      leadingIcon={<Download size={14} aria-hidden="true" />}
-                      onClick={() => { void handleNotebookExport(environment); }}
-                    >
-                      {notebookExportLabel(environment)}
-                    </Button>
-                  ))}
-                </div>
+                <NotebookHandoffPanel
+                  accessToken={accessToken ?? ""}
+                  sessionId={visibleData.session.id}
+                  runId={selectedRunId}
+                  downloadingArtifact={downloadingArtifact}
+                  onUnauthorized={logout}
+                  onDownloadNotebook={() => { void handleNotebookExport("download"); }}
+                  onManualUpload={(provider) => { void handleNotebookExport(provider); }}
+                />
                 {downloadError && <Alert tone="error" title="Export failed">{downloadError}</Alert>}
                 {downloadNotice && <Alert tone="success" title="Notebook export">{downloadNotice}</Alert>}
               </Card>

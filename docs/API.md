@@ -183,6 +183,20 @@ All routes below require access to the owned session. File responses use safe do
 | `GET /api/artifacts/{session_id}/dataset` | Session ID. | Original uploaded data file when that session has one; `404` for other source types or unavailable data. |
 | `GET /api/artifacts/{session_id}/cleaned-dataset` | Optional `run_id`. | Latest cleaned, unscaled CSV; `404` when unavailable. |
 
+## Direct notebook handoff (Colab/Kaggle)
+
+Optional one-time account linking lets **Open in Colab/Kaggle** transfer the generated portable notebook directly into the user's own provider account; Download stays on the artifacts export endpoint above, and no dataset is ever transferred. Colab uses Google Drive OAuth with the narrow `drive.file` scope only (upload to the user's Drive, then `colab.research.google.com/drive/{fileId}`); Kaggle uses the user's own API token to push a private kernel. Provider tokens are stored Fernet-encrypted server-side and never returned. When the server lacks the Google client or encryption key (`GOOGLE_DRIVE_CLIENT_ID/SECRET`, falling back to `GOOGLE_CLIENT_ID/SECRET`, and `NOTEBOOK_HANDOFF_ENCRYPTION_KEY`, falling back to `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`), the feature reports `configured: false` and stays disabled. All routes require access except the Google callback, which is protected by a one-time, expiring, user-bound OAuth state with PKCE. Re-opening the same run updates/reuses the same Drive file or Kaggle kernel (`reused: true`) instead of creating duplicates.
+
+| Method and path | Main request | Response and important errors |
+| --- | --- | --- |
+| `GET /api/notebook-handoff/status` | None. | `{google_drive: {configured, connected, account_hint}, kaggle: {configured, connected, username}}`; hints are display labels only, never credentials. |
+| `POST /api/notebook-handoff/google/connect` | None. | `{authorization_url}` for the Google consent screen (`drive.file`, offline access, PKCE S256). `503` with code `not_configured` when Google/encryption settings are missing. |
+| `GET /api/notebook-handoff/google/callback` | Google `code`/`state` (or `error`) query. | `302` redirect to `FRONTEND_URL` with `?notebook_handoff=google_connected` or `google_error`; replayed/expired state is rejected. |
+| `DELETE /api/notebook-handoff/google` | None. | `204`; deletes the stored connection and best-effort revokes the token at Google. Idempotent. |
+| `POST /api/notebook-handoff/kaggle` | JSON `{username, token}`. | Kaggle status object as in `status.kaggle`; the token is verified against the Kaggle API, stored encrypted, and never echoed. `422` code `invalid_kaggle_token` for a rejected token, `503` code `not_configured` without an encryption key. |
+| `DELETE /api/notebook-handoff/kaggle` | None. | `204`; deletes the stored token. Idempotent. |
+| `POST /api/notebook-handoff/sessions/{session_id}/runs/{run_id}/open/{provider}` | `provider` = `colab` or `kaggle`. | `{url, provider, reused}` with the provider notebook URL. Structured `detail {code, message}` errors: `404` for another user's session/run, `409` `run_not_completed`, `409` `not_connected`, `503` `not_configured`, `409` `provider_auth_expired` (revoked/expired provider credential), `502` `provider_unavailable`, `422` `missing_reproducibility_metadata` when the run lacks recorded configuration. |
+
 ## Model Registry and prediction
 
 All routes below require access. Registry and prediction routes verify the model version belongs to the current user; archived versions are excluded from active prediction.

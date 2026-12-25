@@ -140,6 +140,30 @@
 .page :global(.results-error-row) { align-items: stretch; }
 .page :global(.results-loading-card) { gap: 12px; padding: 20px; border-radius: var(--radius-card); }
 
+/* Direct Colab/Kaggle notebook handoff (Carbon & Citrus) */
+.page :global(.notebook-handoff) { display: grid; gap: 12px; min-width: 0; }
+.page :global(.notebook-handoff-actions) { justify-content: flex-start; flex-wrap: wrap; gap: 9px; }
+.page :global(.notebook-handoff-actions .button) { min-height: 38px; padding-inline: 14px; font-size: 12px; }
+.page :global(.notebook-handoff-status) { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+.page :global(.notebook-handoff-status-row) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.page :global(.notebook-handoff-connections) { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.page :global(.notebook-handoff-connections li) { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--surface-muted) 56%, var(--surface)); color: var(--text-secondary); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.page :global(.notebook-handoff-connected) { color: var(--status-success); font-weight: 600; }
+.page :global(.notebook-handoff-connect) { display: grid; gap: 11px; padding: 15px 16px; border: 1px solid color-mix(in srgb, var(--brand-orange) 34%, var(--border)); border-inline-start: 3px solid var(--brand-orange); border-radius: var(--radius-control); background: linear-gradient(112deg, color-mix(in srgb, var(--brand-soft) 52%, var(--surface)), var(--surface) 64%); }
+.page :global(.notebook-handoff-connect h3) { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text-primary); font-family: var(--font-family-display); font-size: 15px; letter-spacing: -0.02em; outline: none; }
+.page :global(.notebook-handoff-connect h3 svg) { color: var(--accent-text); flex: 0 0 auto; }
+.page :global(.notebook-handoff-connect p) { margin: 0; max-width: 82ch; color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
+.page :global(.notebook-handoff-steps) { display: grid; gap: 6px; margin: 0; padding-inline-start: 20px; color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
+.page :global(.notebook-handoff-settings-link) { justify-self: start; min-height: 36px; padding-inline: 13px; font-size: 12px; }
+.page :global(.notebook-handoff-form) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; align-items: start; }
+.page :global(.notebook-handoff-warning) { grid-column: 1 / -1; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-failed) 34%, var(--border)); border-inline-start: 3px solid var(--status-failed); border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--status-failed) 5%, var(--surface)); }
+.page :global(.notebook-handoff-connect-actions) { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.page :global(.notebook-handoff-form .notebook-handoff-connect-actions) { grid-column: 1 / -1; }
+.page :global(.notebook-handoff-connect-actions .button) { min-height: 38px; padding-inline: 14px; font-size: 12px; }
+.page :global(.notebook-handoff-manual) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; color: var(--text-secondary); font-size: 12px; }
+.page :global(.notebook-handoff-manual .button) { min-height: 32px; padding-inline: 9px; font-size: 12px; color: var(--accent-text); }
+.page :global(.notebook-handoff-dataset) { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+
 @media (max-width: 900px) {
   .page :global(.results-selector-card) { grid-template-columns: minmax(0, 1fr); }
   .page :global(.results-session-select) { max-width: 620px; }
@@ -158,6 +182,9 @@
   .page :global(.clustering-size-row) { grid-template-columns: minmax(0, 1fr) auto; }
   .page :global(.clustering-size-track) { grid-column: 1 / -1; grid-row: 2; }
   .page :global(.results-error-row) { flex-direction: column; }
+  .page :global(.notebook-handoff-actions .button) { flex: 1 1 150px; justify-content: center; }
+  .page :global(.notebook-handoff-connect) { padding: 13px 14px; }
+  .page :global(.notebook-handoff-connections li) { align-items: flex-start; }
 }
 
 @media (prefers-reduced-motion: reduce) {

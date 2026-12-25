@@ -1228,3 +1228,133 @@ class UserAgentProviderAssignment(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class NotebookProviderConnection(Base):
+    """One user's linked notebook provider account (Google Drive or Kaggle).
+
+    The provider secret (Google refresh token or Kaggle API token) is only
+    ever stored Fernet-encrypted; ``account_hint`` is a display-safe label
+    (Google account email/name or Kaggle username), never a credential.
+    """
+
+    __tablename__ = "notebook_provider_connections"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "provider",
+            name="uq_notebook_provider_connections_user_provider",
+        ),
+        CheckConstraint(
+            "provider IN ('google_drive', 'kaggle')",
+            name="ck_notebook_provider_connections_provider",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    secret_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_key_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_hint: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    scopes: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    def __repr__(self) -> str:
+        return f"<NotebookProviderConnection provider={self.provider!r}>"
+
+
+class NotebookHandoffRecord(Base):
+    """External notebook created for one run, for idempotent re-opening.
+
+    Re-opening the same run updates/reuses this external file or kernel
+    instead of creating duplicates in the user's provider account.
+    """
+
+    __tablename__ = "notebook_handoff_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "run_id",
+            "provider",
+            name="uq_notebook_handoff_records_user_run_provider",
+        ),
+        CheckConstraint(
+            "provider IN ('colab', 'kaggle')",
+            name="ck_notebook_handoff_records_provider",
+        ),
+        Index("ix_notebook_handoff_records_run_id", "run_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    run_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("analysis_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    external_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    def __repr__(self) -> str:
+        return f"<NotebookHandoffRecord provider={self.provider!r}>"
+
+
+class NotebookOAuthState(Base):
+    """One-time, expiring Google Drive OAuth state bound to one user.
+
+    Only the SHA-256 hash of the state value is stored; the PKCE code
+    verifier is Fernet-encrypted at rest like provider secrets.
+    """
+
+    __tablename__ = "notebook_oauth_states"
+    __table_args__ = (
+        Index("ix_notebook_oauth_states_expires_at", "expires_at"),
+        Index("ix_notebook_oauth_states_user_id", "user_id"),
+    )
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    code_verifier_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    code_verifier_key_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Validated relative frontend path to return to after the callback.
+    return_to: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )

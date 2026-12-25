@@ -177,6 +177,19 @@ class Settings(BaseSettings):
     GOOGLE_CLIENT_SECRET: str = ""
     GOOGLE_REDIRECT_URI: str = "http://localhost:8100/api/auth/google/callback"
 
+    # ---------- Notebook handoff (Colab via Drive / Kaggle) ----------
+    # Optional direct notebook transfer. When unset, the Google Drive client
+    # falls back to GOOGLE_CLIENT_ID/SECRET above; when neither pair (or no
+    # encryption key) is configured the feature disables itself safely and
+    # reports configured=false instead of failing at startup.
+    GOOGLE_DRIVE_CLIENT_ID: str = ""
+    GOOGLE_DRIVE_CLIENT_SECRET: str = ""
+    # Empty means APP_BASE_URL + /api/notebook-handoff/google/callback.
+    GOOGLE_DRIVE_REDIRECT_URI: str = ""
+    # Fernet key encrypting stored provider tokens at rest. Falls back to
+    # PROVIDER_CREDENTIAL_ENCRYPTION_KEY when unset.
+    NOTEBOOK_HANDOFF_ENCRYPTION_KEY: str | None = None
+
     # ---------- Email (Resend) ----------
     RESEND_API_KEY: str = ""
     EMAIL_FROM: str = "onboarding@resend.dev"
