@@ -3,10 +3,14 @@ from typing import Any, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 class PredictRequest(BaseModel):
-    records: list[dict[str, Any]]
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[dict[str, Any]] = Field(min_length=1, max_length=1_000)
 
 
 class PredictSingleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     record: dict[str, Any]
 
 
