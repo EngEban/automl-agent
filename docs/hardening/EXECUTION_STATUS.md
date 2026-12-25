@@ -1,0 +1,59 @@
+# Melyron Production Hardening — Execution Status
+
+Target: controlled private Beta for a small trusted group. Feature development is frozen except fixes preventing data loss, security violations, or broken existing functionality.
+
+## Verified starting point
+
+- `origin/main`: `69b80af82ea0de40363f0fe65d8f3b42597287f5`
+- P2.2 base: `origin/feature/p2-2-recommendation-lifecycle` at `e7889f01b70a888e41c4f53f6876d6e26d44f977` (one commit above main; migration, lifecycle tests, and docs present).
+- No open PRs were present at startup verification.
+- Root `AGENTS.md` exists. `frontend/AGENTS.md` is absent from both main and the P2.2 branch; nothing was invented or deleted for it.
+- Work is performed in an isolated clone; no active Codex workspace is modified.
+
+## Phase 0 baseline (2026-12-24, base e7889f0)
+
+Environment: Python 3.12.3 (project Docker also uses 3.12; mission text mentioned 3.11 where specified), Node v24.22.1, npm 10.9.4. Docker CLI is unavailable in the execution VM, so Docker/E2E runtime could not be executed locally; Dockerfiles/Compose are inspected statically and CI must build them.
+
+| Check | Command | Result |
+|---|---|---|
+| Backend install | `pip install -r backend/requirements-dev.txt` in isolated venv | Passed, 2m16s |
+| Ruff | `python -m ruff check app tests` | Passed, 0.3s |
+| Backend collection, clean dev deps | `python -m pytest -q -p no:cacheprovider --collect-only` | Failed: `pytest_asyncio` missing; 1516 collected, 1 collection error, 34.9s |
+| Backend full suite | Same pytest after installing `pytest-asyncio==1.5.0` in audit venv only | 1513 passed, 2 failed, 7 skipped, 88 warnings, 207.53s |
+| Frontend install | `npm ci --ignore-scripts` | Passed, 366 packages, 25.5s |
+| Frontend tests | `node --test` | 257/257 passed, 16.1s |
+| Frontend lint | `npm run lint` | Passed, 36.0s |
+| Frontend typecheck | `npm run typecheck` | Passed, 16.7s |
+| Frontend build | `NEXT_PUBLIC_API_BASE_URL=https://api.example.com npm run build` | Passed, 16 routes, 45.6s |
+
+Known baseline failures:
+1. `test_provider_failure_errors_and_logs_do_not_echo_credentials` — provider 401 classification.
+2. `test_standard_route_rejects_nonstandard_report_mode_on_approved_config` — error detail does not name `report_mode`.
+3. Clean backend dev install cannot collect tests because `pytest-asyncio` is undeclared.
+
+## Audit reconciliation
+
+The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 itself adds secure recommendation approval lifecycle, migration, tests, and docs. Findings are revalidated task-by-task before implementation; obsolete findings will be closed with evidence rather than patched blindly.
+
+## Task ledger
+
+| Phase | Task | Finding | Status | Commit | PR | Tests / evidence | Remaining risk |
+|---|---|---|---|---|---|---|---|
+| 0 | Baseline and tracking | Startup gate | Complete | pending | pending | Table above | Docker runtime unavailable locally |
+| 1 | Critical security hardening | Audit P0 | In progress |  |  |  |  |
+| 2 | Testing, CI, reproducible builds | Audit P0/P1 | Pending |  |  |  |  |
+| 3 | Auth/accounts/session reliability | Audit P1 | Pending |  |  |  |  |
+| 4 | Resource limits and abuse protection | Audit P1 | Pending |  |  |  |  |
+| 5 | Production operations and DR | Audit P1/P3 | Pending |  |  |  |  |
+| 6 | API contracts and data reliability | Audit P2 | Pending |  |  |  |  |
+| 7 | ML and Agent reliability | Audit P2 | Pending |  |  |  |  |
+| 8 | Frontend performance and UX | Audit P2/P3 | Pending |  |  |  |  |
+| 9 | Maintainability/dependencies/docs | Audit P3 | Pending |  |  |  |  |
+| 10 | Controlled Beta readiness | Launch gate | Pending |  |  |  |  |
+
+## Rules applied
+
+- No direct push to `main`, no force push, no reset/clean/stash, no automatic merge.
+- One logical task at a time; focused tests, relevant regression tests, full diff review, then commit.
+- No production/user database, secrets, public deployment, public registration, or spending.
+- High-risk changes require design, compatibility/rollback analysis, and disposable-data tests first.
