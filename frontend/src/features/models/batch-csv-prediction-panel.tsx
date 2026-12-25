@@ -169,7 +169,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
           setListState({ key: listKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           onUnauthorized();
           return;
         }
@@ -195,7 +195,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
           setDetailState({ key: detailKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           onUnauthorized();
           return;
         }
@@ -399,7 +399,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
       if (isApiCancelled(error)) {
         setPhase("cancelled");
       } else {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+        if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
         setRequestError(batchFailureMessage(error));
         setPhase("idle");
       }

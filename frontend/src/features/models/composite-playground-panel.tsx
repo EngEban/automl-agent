@@ -40,7 +40,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       if (!controller.signal.aborted) setItems({ key: listKey, artifacts: compositeModelCandidates(artifacts) });
     }).catch((reason: unknown) => {
       if (controller.signal.aborted || isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setItems({ key: listKey, artifacts: [], error: reason instanceof ApiError ? reason.message : "Composite models could not be listed." });
     });
     return () => controller.abort();
@@ -53,7 +53,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       .then((next) => { if (!controller.signal.aborted) setLoaded({ key: modelKey, model: next }); })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setLoaded({ key: modelKey, error: reason instanceof ApiError ? reason.message : "Composite model could not be loaded." });
       });
     return () => controller.abort();
@@ -84,7 +84,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       setResult(next); setRows([{}]);
     } catch (reason) {
       if (controller.signal.aborted || isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setError(reason instanceof Error ? reason.message : "Composite prediction failed.");
     } finally { predictionController.current = null; if (!controller.signal.aborted) setSubmitting(false); }
   }

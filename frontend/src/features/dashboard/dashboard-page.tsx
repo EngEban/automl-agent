@@ -67,7 +67,7 @@ function DashboardPageContent() {
       .catch((error: unknown) => {
         if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;
         if (dashboardRequest.current === request) dashboardRequest.current = null;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }

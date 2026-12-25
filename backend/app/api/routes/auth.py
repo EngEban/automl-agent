@@ -15,7 +15,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
 from app.db.crud import get_user_by_email, create_user
 from app.db.models import RefreshSession, User
-from app.schemas.user import UserCreate, UserLogin, UserRead, Token
+from app.schemas.user import EmailRequest, PasswordResetRequest, UserCreate, UserLogin, UserRead, Token
 from app.services import auth_service, notification_service
 from app.config.settings import is_remote_deployment, settings
 
@@ -193,6 +193,57 @@ def verify_email(token: str, db: DB):
         db.commit()
         
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?verified=true")
+
+def _password_fingerprint(user: User) -> str:
+    return hashlib.sha256((user.hashed_password or "").encode("utf-8")).hexdigest()[:32]
+
+
+@router.post("/resend-verification", response_model=dict)
+def resend_verification(payload: EmailRequest, db: DB):
+    user = get_user_by_email(db, payload.email)
+    if user is not None and not user.is_active and user.deactivated_at is None:
+        token = auth_service.create_access_token({"sub": str(user.id), "type": "verify"})
+        notification_service.send_verification_email(user.email, token)
+    return {"message": "If an unverified account exists, a verification email has been sent."}
+
+
+@router.post("/password-reset/request", response_model=dict)
+def request_password_reset(payload: EmailRequest, db: DB):
+    user = get_user_by_email(db, payload.email)
+    if user is not None and user.is_active and user.deactivated_at is None and user.hashed_password:
+        token = auth_service.create_access_token({
+            "sub": str(user.id),
+            "type": "password_reset",
+            "pwf": _password_fingerprint(user),
+        })
+        notification_service.send_password_reset_email(user.email, token)
+    return {"message": "If an account exists, a password reset email has been sent."}
+
+
+@router.post("/password-reset/complete", response_model=dict)
+def complete_password_reset(payload: PasswordResetRequest, db: DB):
+    claims = auth_service.decode_token(payload.token)
+    if not claims or claims.get("type") != "password_reset":
+        raise HTTPException(400, "Invalid or expired password reset token")
+    user = db.get(User, claims.get("sub"))
+    if (
+        user is None
+        or not user.is_active
+        or user.deactivated_at is not None
+        or claims.get("pwf") != _password_fingerprint(user)
+    ):
+        raise HTTPException(400, "Invalid or expired password reset token")
+    if len(payload.password.encode("utf-8")) > 72:
+        raise HTTPException(422, "Password must be at most 72 bytes.")
+    user.hashed_password = auth_service.get_password_hash(payload.password)
+    for session in db.execute(
+        select(RefreshSession).where(RefreshSession.user_id == str(user.id))
+    ).scalars():
+        if session.revoked_at is None:
+            session.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"message": "Password updated. Sign in with your new password."}
+
 
 @router.post("/login", response_model=Token)
 def login(payload: UserLogin, response: Response, db: DB):

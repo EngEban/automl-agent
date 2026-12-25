@@ -76,7 +76,7 @@ export function DimensionalityReductionPlaygroundPanel({
       }))
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setArtifactList({ sessionId: listKey, items: [], error: reason instanceof ApiError ? reason.message : "Dimensionality reduction artifacts could not be loaded." });
       });
     return () => controller.abort();
@@ -89,7 +89,7 @@ export function DimensionalityReductionPlaygroundPanel({
       .then((data) => setManifestState({ key: manifestKey, data }))
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setManifestState({ key: manifestKey, error: reason instanceof ApiError ? reason.message : "The model manifest could not be verified." });
       });
     return () => controller.abort();
@@ -111,7 +111,7 @@ export function DimensionalityReductionPlaygroundPanel({
       setRecordsText("");
     } catch (reason) {
       if (isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setInputError(reason instanceof ApiError ? reason.message : "The dimensionality reduction operation failed.");
     } finally {
       setSubmitting(false);

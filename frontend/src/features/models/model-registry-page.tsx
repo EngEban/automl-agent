@@ -215,7 +215,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
           setResult({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           void logout();
           return;
         }
@@ -245,7 +245,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
           setTargetlessArtifactState({ key: targetlessArtifactKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           setTargetlessArtifactState({ key: targetlessArtifactKey, state: "cancelled" });
           logout();
         } else setTargetlessArtifactState({
@@ -306,7 +306,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
       );
       setReloadGeneration((value) => value + 1);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         void logout();
         return;
       }

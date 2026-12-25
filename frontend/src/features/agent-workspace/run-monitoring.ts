@@ -110,7 +110,7 @@ export async function openRunEventStream(
     credentials: "include",
   });
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
       const refreshed = await refreshApiSession();
       if (refreshed.status === "authenticated") {
         const retry = await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
@@ -126,7 +126,7 @@ export async function openRunEventStream(
         });
         if (!retry.ok) {
           throw new RunEventStreamError(
-            retry.status === 401 || retry.status === 403
+            retry.status === 401
               ? "Authentication is required to read run events."
               : retry.status === 404
                 ? "Run events are unavailable."
@@ -147,7 +147,7 @@ export async function openRunEventStream(
       }
     }
     throw new RunEventStreamError(
-      response.status === 401 || response.status === 403
+      response.status === 401
         ? "Authentication is required to read run events."
         : response.status === 404
           ? "Run events are unavailable."

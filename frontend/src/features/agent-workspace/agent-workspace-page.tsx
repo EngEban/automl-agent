@@ -272,7 +272,7 @@ function AgentWorkspacePageContent() {
         if (controller.signal.aborted || isApiCancelled(error)) return;
         setPipelineAssignment(null);
         setPipelineAssignmentState("error");
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
       });
     return () => controller.abort();
   }, [accessToken, logout]);
@@ -294,7 +294,7 @@ function AgentWorkspacePageContent() {
         }
         return;
       }
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       if (selectedSessionRef.current === sessionId) {
         setMessagesState("error");
         setMessagesError(safeErrorMessage(error, "messages"));
@@ -396,7 +396,7 @@ function AgentWorkspacePageContent() {
           setMessagesError("");
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         setMessagesState("error");
         setMessagesError(safeErrorMessage(error, "messages"));
       }
@@ -409,7 +409,7 @@ function AgentWorkspacePageContent() {
         setSessionLoading(false);
         return;
       }
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setSessionError(safeErrorMessage(error, "sessions"));
       setMessagesState("error");
       setMessagesError("");
@@ -476,7 +476,7 @@ function AgentWorkspacePageContent() {
                 setRequestError("");
                 return;
               }
-              if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+              if (error instanceof ApiError && (error.status === 401)) {
                 logout();
                 return;
               }
@@ -520,7 +520,7 @@ function AgentWorkspacePageContent() {
           setSessionsError("");
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
@@ -621,7 +621,7 @@ function AgentWorkspacePageContent() {
     } catch (error) {
       if (controller.signal.aborted) return;
       if (isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         logout();
         return;
       }
@@ -672,7 +672,7 @@ function AgentWorkspacePageContent() {
       })
       .catch((error: unknown) => {
         if (!active || selectedSessionRef.current !== activeSessionId) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         const failure = messageHistoryFailure(
           error,
           isApiCancelled,
@@ -768,7 +768,7 @@ function AgentWorkspacePageContent() {
         setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
         void refreshMessages(session.id);
       } else {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         setRequestError(safeErrorMessage(error, "chat"));
       }
     } finally {
@@ -860,7 +860,7 @@ function AgentWorkspacePageContent() {
         runMonitor.startRun(existingRunId, session.id);
         setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
       } else {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         setRequestError(safeErrorMessage(error, "standard"));
       }
     } finally {
@@ -899,7 +899,7 @@ function AgentWorkspacePageContent() {
         runMonitor.startRun(existingRunId, session.id);
         setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
       } else {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         setRequestError(safeErrorMessage(error, "standard"));
       }
     } finally {
@@ -932,7 +932,7 @@ function AgentWorkspacePageContent() {
         setPlanningError("");
         return;
       }
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setPlanningError(safeErrorMessage(error, "planning"));
     } finally {
       sendLock.current = false;
@@ -979,7 +979,7 @@ function AgentWorkspacePageContent() {
         runMonitor.startRun(existingRunId, session.id);
         setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
       } else {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+        if (error instanceof ApiError && (error.status === 401)) logout();
         setRequestError(safeErrorMessage(error, "standard"));
       }
     } finally {

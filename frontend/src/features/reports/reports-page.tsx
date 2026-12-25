@@ -59,7 +59,7 @@ interface SessionInspection {
 }
 
 function isAuthorizationError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+  return error instanceof ApiError && (error.status === 401);
 }
 
 function safeLoadError(error: unknown, directSession: boolean): string {

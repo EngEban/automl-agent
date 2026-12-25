@@ -1,10 +1,15 @@
 from __future__ import annotations
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 class UserBase(BaseModel):
     email: EmailStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value):
+        return value.strip().casefold() if isinstance(value, str) else value
 
 class UserCreate(UserBase):
     password: str = Field(..., min_length=8)
@@ -28,3 +33,11 @@ class Token(BaseModel):
 class GoogleAuthRequest(BaseModel):
     code: str
     redirect_uri: str = "postmessage"
+
+class EmailRequest(UserBase):
+    pass
+
+
+class PasswordResetRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=4096)
+    password: str = Field(min_length=8, max_length=72)

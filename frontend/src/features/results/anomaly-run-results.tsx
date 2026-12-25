@@ -80,7 +80,7 @@ export function AnomalyRunResults({
       .then((next) => { setPageState({ key: queryKey, page: next }); setErrorState({ key: queryKey, message: "" }); })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) { onUnauthorized?.(); return; }
+        if (reason instanceof ApiError && (reason.status === 401)) { onUnauthorized?.(); return; }
         setErrorState({ key: queryKey, message: reason instanceof ApiError ? reason.message : "Fitted anomaly rows could not be loaded." });
       })
       .finally(() => { if (!controller.signal.aborted) setSettledQueryKey(queryKey); });
@@ -98,7 +98,7 @@ export function AnomalyRunResults({
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (reason) {
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized?.();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized?.();
       else setErrorState({ key: queryKey, message: reason instanceof ApiError ? reason.message : "The anomaly results CSV could not be downloaded." });
     } finally {
       setDownloading(false);

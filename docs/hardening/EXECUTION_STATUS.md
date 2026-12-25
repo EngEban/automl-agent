@@ -48,7 +48,7 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 | 1.6 | API visibility/headers | Public docs/tools, missing headers | Complete | bd8700f | Phase 1 PR pending | API visibility 5 passed; frontend typecheck passed | CSP allows Next inline scripts |
 | 1.7 | Celery limits | Unbounded long tasks | Complete | 7669521 | Phase 1 PR pending | time-limit test 1 passed | Hard kill relies on lease/sweeper recovery (Phase 4) |
 | 2 | Testing, CI, reproducible builds | Audit P0/P1 | Complete locally; push blocked by expired GitHub approval | 4447611 + CI/Docker commit | Pending approval | Baseline failures fixed (2 passed); YAML validated; Docker runtime unavailable locally, CI builds images | CI not yet run on GitHub |
-| 3 | Auth/accounts/session reliability | Audit P1 | Pending |  |  |  |  |
+| 3 | Auth/accounts/session reliability | Audit P1 | Complete locally | Phase 3 commit | Pending GitHub approval | Backend auth/security 76 passed before allowlist fix; frontend 257/257, typecheck passed | Rate limiting for recovery endpoints is Phase 4; reset UI link handling needs E2E |
 | 4 | Resource limits and abuse protection | Audit P1 | Pending |  |  |  |  |
 | 5 | Production operations and DR | Audit P1/P3 | Pending |  |  |  |  |
 | 6 | API contracts and data reliability | Audit P2 | Pending |  |  |  |  |

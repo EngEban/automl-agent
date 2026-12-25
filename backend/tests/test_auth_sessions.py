@@ -750,6 +750,9 @@ def test_all_protected_mutation_routes_share_cookie_auth_dependency() -> None:
         "/api/auth/login",
         "/api/auth/google",
         "/api/auth/google/callback",
+        "/api/auth/resend-verification",
+        "/api/auth/password-reset/request",
+        "/api/auth/password-reset/complete",
     }
 
     def dependency_calls(dependant):
