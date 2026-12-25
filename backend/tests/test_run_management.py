@@ -660,8 +660,49 @@ def test_plan_model_and_provider_database_constraints(run_store):
 
 
 def test_concurrent_event_emits_allocate_distinct_sequences(run_store):
-    if run_store.engine.dialect.name != "postgresql":
+    database_url = os.environ.get("RUN_TEST_DATABASE_URL")
+    if not database_url:
         pytest.skip("Concurrent row-lock sequence test requires PostgreSQL")
+    # Dedicated disposable PostgreSQL database provisioned by conftest when
+    # TEST_DATABASE_URL is set (CI); the shared run_store fixture stays on
+    # SQLite for the rest of this module.
+    engine = create_engine(database_url, pool_pre_ping=True)
+    if engine.dialect.name != "postgresql":
+        engine.dispose()
+        pytest.skip("Concurrent row-lock sequence test requires PostgreSQL")
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as db:
+        user = User(
+            email=f"run-sequence-{uuid.uuid4()}@example.test",
+            hashed_password="test-only",
+        )
+        db.add(user)
+        db.flush()
+        session = UserSession(
+            user_id=user.id,
+            name="sequence dataset",
+            source_type="upload",
+            source_path="sequence-test-only.csv",
+        )
+        db.add(session)
+        db.commit()
+        pg_store = SimpleNamespace(
+            engine=engine,
+            factory=factory,
+            user_id=user.id,
+            other_user_id=user.id,
+            session_id=session.id,
+            other_session_id=session.id,
+        )
+    try:
+        _concurrent_event_emits(pg_store)
+    finally:
+        engine.dispose()
+
+
+def _concurrent_event_emits(run_store):
     run_id = _new_run(run_store)
     barrier = threading.Barrier(2)
     sequences = []
