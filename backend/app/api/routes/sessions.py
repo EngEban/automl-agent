@@ -14,6 +14,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
 import pandas as pd
 
+from app.core.artifact_signing import verify_artifact
 from app.api.deps import DB, CurrentUser
 from app.config.settings import settings
 from app.core.connectors.kaggle import (
@@ -525,6 +526,7 @@ def analyze_session_features(
         )
 
     try:
+        verify_artifact(resolved_path, kind="dataset_cache")
         frame = pd.read_pickle(resolved_path)
         from app.core.feature_explorer import explore_features
 

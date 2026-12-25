@@ -36,4 +36,9 @@ celery_app.conf.update(
     # Keep the application's logging configuration instead of letting Celery
     # replace root handlers during worker startup.
     worker_hijack_root_logger=False,
+    task_soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
+    task_time_limit=max(
+        settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+        settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
+    ),
 )

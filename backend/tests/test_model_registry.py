@@ -12,6 +12,8 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pandas as pd
+from pathlib import Path
+
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine, event
@@ -92,11 +94,11 @@ def _patch_training(monkeypatch, tmp_path, *, run):
     monkeypatch.setattr(executor, "_save_state", lambda *_: None)
     monkeypatch.setattr(executor, "next_model_version", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(executor, "update_session", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        executor.joblib,
-        "dump",
-        lambda artifact, path: db.saved_artifacts.append((artifact, path)),
-    )
+    def fake_dump(artifact, path):
+        db.saved_artifacts.append((artifact, path))
+        Path(path).write_bytes(b"test-artifact")
+
+    monkeypatch.setattr(executor.joblib, "dump", fake_dump)
     return db, session
 
 

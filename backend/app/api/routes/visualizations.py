@@ -11,6 +11,7 @@ import pandas as pd
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
 
+from app.core.artifact_signing import verify_artifact
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.db import crud
@@ -66,6 +67,7 @@ def _load_owned_frame(session_id: str) -> pd.DataFrame:
     if not raw_path.is_file():
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.")
     try:
+        verify_artifact(raw_path, kind="dataset_cache")
         frame = pd.read_pickle(raw_path)
     except Exception as exc:
         logger.warning("Visualization dataset could not be read (error_type=%s)", type(exc).__name__)

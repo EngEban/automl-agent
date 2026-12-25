@@ -13,6 +13,7 @@ from sklearn.base import is_classifier, is_regressor
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_signing import verify_artifact
 from app.core.artifact_manifest import (
     ArtifactManifestError,
     dependency_version_mismatches,
@@ -516,6 +517,7 @@ def run_inference(
         logger.warning("Could not resolve artifact for model version %s", model_version_id)
         raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
     try:
+        verify_artifact(artifact_path, kind="supervised_model")
         artifact = joblib.load(artifact_path)
     except Exception as exc:
         logger.exception("Failed to load artifact for model version %s", model_version_id)
@@ -868,7 +870,9 @@ def explain_prediction(
     _validate_single_record(model_version, [record])
 
     try:
-        artifact = joblib.load(_validated_artifact_path(model_version.artifact_uri))
+        artifact_path = _validated_artifact_path(model_version.artifact_uri)
+        verify_artifact(artifact_path, kind="supervised_model")
+        artifact = joblib.load(artifact_path)
     except Exception as exc:
         logger.warning(
             "Local explanation could not load model artifact (error_type=%s)",

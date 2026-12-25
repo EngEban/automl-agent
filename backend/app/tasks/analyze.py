@@ -9,6 +9,7 @@ import joblib
 from celery.exceptions import Retry
 from sqlalchemy import select
 
+from app.core.artifact_signing import sign_artifact
 from app.config.settings import settings
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
 from app.core.model_selector import is_categorical_target_schema
@@ -330,7 +331,7 @@ def _record_legacy_artifact(
         )
 
 
-@celery_app.task(bind=True, name="analyze_dataset")
+@celery_app.task(bind=True, name="analyze_dataset", soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS, time_limit=max(settings.CELERY_TASK_TIME_LIMIT_SECONDS, settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10))
 def analyze_dataset(
     self,
     source_type: str,
@@ -545,6 +546,7 @@ def analyze_dataset(
                 temporary_model_path,
             )
             temporary_model_path.replace(model_path)
+            sign_artifact(model_path, kind="supervised_model")
         finally:
             if temporary_model_path.exists():
                 temporary_model_path.unlink()

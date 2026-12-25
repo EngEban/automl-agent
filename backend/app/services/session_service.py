@@ -24,6 +24,7 @@ import numpy as np
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
+from app.core.artifact_signing import sign_artifact
 from app.config.settings import settings
 from app.core.data_loader import (
     SUPPORTED_EXTENSIONS,
@@ -1749,6 +1750,7 @@ def _finish_create(
     # Save the raw dataset
     try:
         df.to_pickle(sdir / "raw.pkl")
+        sign_artifact(sdir / "raw.pkl", kind="dataset_cache")
     except Exception:
         shutil.rmtree(sdir, ignore_errors=True)
         raise
@@ -1798,6 +1800,7 @@ def persist_legacy_analysis_dataset(
 
     session_dir = _session_dir(session_id)
     df.to_pickle(session_dir / "raw.pkl")
+    sign_artifact(session_dir / "raw.pkl", kind="dataset_cache")
     metadata = describe(df)
     prior_metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
     original_filename = prior_metadata.get("original_filename")

@@ -168,7 +168,7 @@ def test_tool_registry_matches_dispatch_and_has_closed_schemas():
     ("name", "arguments", "message"),
     [
         ("run_preprocessing", {}, "Missing required"),
-        ("inspect_dataset", {"include_sample_rows": "yes"}, "must be boolean"),
+        ("inspect_dataset", {"include_sample_rows": True}, "Unsupported argument"),
         ("inspect_dataset", {"surprise": True}, "Unsupported argument"),
         ("train_models", {"task_type": "clustering"}, "must be one of"),
     ],
@@ -1187,3 +1187,55 @@ def test_advanced_feature_selection_recommendation_is_explicit_and_read_only():
     assert advanced.requires_expensive_execution is False
     assert "recommend_feature_selection" not in simple.allowed_tools
     assert arabic.intent == "recommend_feature_selection"
+
+
+@pytest.mark.parametrize(
+    "message,forbidden",
+    [
+        ("Do not train a model, just explain.", "train_models"),
+        ("لا تدرب نموذج الآن.", "train_models"),
+        ("Never run clustering on this dataset.", "run_clustering"),
+        ("لا تعمل تجميع للبيانات.", "run_clustering"),
+        ("Do not detect anomalies.", "run_anomaly_detection"),
+        ("لا تكشف الشذوذ الآن.", "run_anomaly_detection"),
+        ("Do not run the full pipeline.", "rerun_pipeline"),
+        ('What does "train a model" mean?', "train_models"),
+        ("اشرح معنى «درب نموذج» بدون تنفيذ.", "train_models"),
+    ],
+)
+def test_explicit_denial_and_quoted_commands_do_not_authorize_tools(message, forbidden):
+    plan = prepare_request_plan(
+        session_id="session-1", user_message=message, current_target="churn"
+    )
+    assert forbidden not in plan.allowed_tools
+    assert plan.requires_expensive_execution is False
+
+
+def test_denial_of_one_action_still_allows_another_explicit_action():
+    plan = prepare_request_plan(
+        session_id="session-1",
+        user_message="Do not train a model; cluster these customers into groups.",
+        current_target="churn",
+    )
+    assert plan.intent == "run_clustering"
+    assert "train_models" not in plan.allowed_tools
+    assert "run_clustering" in plan.allowed_tools
+
+
+def test_model_cannot_authorize_raw_sample_row_disclosure():
+    from app.agents.pipeline_agent.memory import format_tool_result
+    from app.agents.pipeline_agent.tools import get_tool_schemas
+
+    inspect_schema = next(
+        item for item in get_tool_schemas({"inspect_dataset"})
+        if item["function"]["name"] == "inspect_dataset"
+    )
+    assert inspect_schema["function"]["parameters"]["properties"] == {}
+    with pytest.raises(ToolValidationError, match="Unsupported argument"):
+        validate_tool_arguments("inspect_dataset", {"include_sample_rows": True})
+    formatted = format_tool_result(
+        "inspect_dataset",
+        {"shape": 2, "sample_rows": [{"secret": "raw-value"}]},
+    )
+    assert "raw-value" not in formatted
+    assert "sample_rows" not in formatted

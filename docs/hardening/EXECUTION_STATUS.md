@@ -39,8 +39,14 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 
 | Phase | Task | Finding | Status | Commit | PR | Tests / evidence | Remaining risk |
 |---|---|---|---|---|---|---|---|
-| 0 | Baseline and tracking | Startup gate | Complete | pending | pending | Table above | Docker runtime unavailable locally |
-| 1 | Critical security hardening | Audit P0 | In progress |  |  |  |  |
+| 0 | Baseline and tracking | Startup gate | Complete | 87c9026 local / 93982d6 remote | #1 stacked on P2.2 | Table above | Docker runtime unavailable locally |
+| 1.1 | Secret configuration | Placeholder SECRET_KEY / exact production check | Complete | ba7488b | Phase 1 PR pending | security+auth sessions 77 passed | Operators must set distinct remote secrets |
+| 1.2 | Agent negation | Denial ignored | Complete | 321151c | Phase 1 PR pending | agent regression 70 passed | Broader language coverage remains |
+| 1.3 | Raw sample privacy | Model could request raw rows | Complete | 04e26a3 | Phase 1 PR pending | focused 8 passed | Legacy history stripped on replay |
+| 1.4 | Artifact trust | Unsigned pickle/joblib loads | Complete | c11db29 | Phase 1 PR pending | signing/security/UCI 63 passed; registry/playground/targetless regression 218 passed, 1 skipped | Unsigned legacy rejected remotely; local retrain/re-export required |
+| 1.5 | Local provider SSRF | Loopback providers in hosted deployments | Complete | 63c955f | Phase 1 PR pending | endpoint tests 20 passed | Explicit flag only for isolated single-tenant |
+| 1.6 | API visibility/headers | Public docs/tools, missing headers | Complete | bd8700f | Phase 1 PR pending | API visibility 5 passed; frontend typecheck passed | CSP allows Next inline scripts |
+| 1.7 | Celery limits | Unbounded long tasks | Complete | 7669521 | Phase 1 PR pending | time-limit test 1 passed | Hard kill relies on lease/sweeper recovery (Phase 4) |
 | 2 | Testing, CI, reproducible builds | Audit P0/P1 | Pending |  |  |  |  |
 | 3 | Auth/accounts/session reliability | Audit P1 | Pending |  |  |  |  |
 | 4 | Resource limits and abuse protection | Audit P1 | Pending |  |  |  |  |

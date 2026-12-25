@@ -7,7 +7,7 @@ import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
-from app.config.settings import settings
+from app.config.settings import is_remote_deployment, settings
 from app.services.provider_errors import ProviderManagementError
 from app.services.provider_registry import get_provider
 
@@ -70,6 +70,11 @@ def openai_chat_completions_url(endpoint: PinnedEndpoint) -> str:
     return origin + completion_path
 
 
+def _local_endpoints_allowed() -> bool:
+    """Loopback providers are a local-dev feature, not a hosted default."""
+    return settings.ALLOW_LOCAL_PROVIDER_ENDPOINTS or not is_remote_deployment(settings)
+
+
 def _parsed_endpoint(provider_id: str, endpoint_url: str):
     definition = get_provider(provider_id)
     if definition is None:
@@ -110,6 +115,14 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
 
     host = hostname.rstrip(".").casefold()
     is_ollama = provider_id == "ollama"
+    if host == "localhost" and not _local_endpoints_allowed():
+        raise ProviderManagementError(
+            "local_endpoint_disabled",
+            "Local provider endpoints are disabled in hosted deployments. "
+            "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
+            "single-tenant deployment.",
+            422,
+        )
     if host in _BLOCKED_METADATA_NAMES or host.endswith((".internal", ".localhost", ".local")):
         if definition.endpoint_mode == "custom_openai_compatible" or is_ollama:
             raise ProviderManagementError(
@@ -136,6 +149,12 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         if str(address) in _BLOCKED_METADATA_IPS:
             raise ProviderManagementError(
                 "unsafe_endpoint", "Cloud metadata destinations are not allowed.", 422,
+            )
+        if address.is_loopback and not _local_endpoints_allowed():
+            raise ProviderManagementError(
+                "local_endpoint_disabled",
+                "Local provider endpoints are disabled in hosted deployments.",
+                422,
             )
         if is_ollama:
             if not address.is_loopback and not address.is_global:
@@ -208,9 +227,9 @@ def _destination_is_allowed(
     if str(normalized) in _BLOCKED_METADATA_IPS:
         return False
     if provider_id == "ollama":
-        return normalized.is_loopback or normalized.is_global
+        return (normalized.is_loopback and _local_endpoints_allowed()) or normalized.is_global
     if local_mode:
-        return normalized.is_loopback
+        return normalized.is_loopback and _local_endpoints_allowed()
     return normalized.is_global
 
 

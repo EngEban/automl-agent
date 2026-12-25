@@ -161,6 +161,49 @@ _COMPARE_RESULTS = re.compile(
     re.IGNORECASE,
 )
 
+# --- Explicit denial / quotation guard -------------------------------------
+# Costly tools are authorized by trusted backend intent detection, never by
+# hoping the LLM obeys a prompt. A denial that governs an action removes that
+# action before precedence is applied. Quoted commands are discussion, not
+# authorization, unless an unquoted command also appears.
+_NEGATION = (
+    r"(?:do\s+not|don't|dont|never|avoid|stop|refrain\s+from|"
+    r"لا\s+تقم\s+ب|لا|ما\s+بدي|مش\s+عايز|مش|مو|بدون|ممنوع)"
+)
+_ACTION_STEMS = {
+    "train": r"(?:train|fit|build|training|درب|درّب|تدريب|ابن|ابنِ|بناء)",
+    "full_run": r"(?:run|start|execute|perform|analyze|analyse|شغل|شغّل|نفذ|نفّذ|حلل|حلّل|تحليل)",
+    "clustering": r"(?:cluster|clustering|group|عنقد|عنقدة|تجميع|جمّع|جمع)",
+    "anomaly": r"(?:detect|find|identify|flag|score|anomaly|anomalies|outliers?|اكتشف|اكتشاف|كشف|الشذوذ)",
+    "dr": r"(?:dimensionality\s+reduction|dimension\s+reduction|reduce\s+(?:the\s+)?dimensions|تقليل\s+الأبعاد|خفض\s+الأبعاد)",
+    "kaggle": r"(?:download|load|import|kaggle|نزل|نزّل|حمل|حمّل|استورد|كاجل)",
+    "report": r"(?:report|pdf|notebook|تقرير|ريبورت)",
+    "profile": r"(?:profile|eda|explore|inspect|استكشف|استكشاف)",
+    "plan": r"(?:plan|planning|خطة|خطط)",
+    "feature_selection": r"(?:feature\s+selection|اختيار\s+(?:الميزات|الخصائص))",
+}
+_QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'|«[^»]*»|“[^”]*”")
+
+
+def _without_quoted(text: str) -> str:
+    return _QUOTED.sub(" ", text)
+
+
+def _denied_categories(text: str) -> frozenset[str]:
+    denied: set[str] = set()
+    for category, stem in _ACTION_STEMS.items():
+        # Negation governing the action: "do not train", "لا تدرب نموذج",
+        # "never run clustering". The bounded window avoids treating
+        # "analyze without a target" as a denial of analysis.
+        pattern = re.compile(
+            _NEGATION + r"(?:\s+[^\s;.,،؛!?؟]+){0,2}?\s*(?:" + stem + r")",
+            re.IGNORECASE,
+        )
+        if pattern.search(text):
+            denied.add(category)
+    return frozenset(denied)
+
+
 BASE_TOOLS = frozenset({"get_session_status", "inspect_dataset", "get_operations_log"})
 TRAIN_TOOLS = frozenset({"train_models"})
 FULL_PIPELINE_TOOLS = frozenset({"rerun_pipeline"})
@@ -213,18 +256,20 @@ def prepare_request_plan(
 ) -> RequestPlan:
     """Restrict model tool access using the user's actual request and trusted options."""
     text = user_message.strip()
+    intent_text = _without_quoted(text)
+    denied = _denied_categories(intent_text)
     options = analysis_options or {}
-    asks_for_explanation = bool(_EXPLANATION.search(text))
-    explicit_target_change = bool(_TARGET_CHANGE.search(text))
-    explicit_profile = bool(_PROFILE.search(text))
-    explicit_report = bool(_REPORT.search(text))
-    explicit_kaggle = bool(_KAGGLE.search(text))
-    explicit_plan = bool(_PLAN.search(text))
-    explicit_clustering = not asks_for_explanation and bool(_CLUSTERING_REQUEST.search(text))
-    explicit_anomaly = not asks_for_explanation and bool(_ANOMALY_REQUEST.search(text))
+    asks_for_explanation = bool(_EXPLANATION.search(intent_text))
+    explicit_target_change = bool(_TARGET_CHANGE.search(intent_text))
+    explicit_profile = bool(_PROFILE.search(intent_text))
+    explicit_report = bool(_REPORT.search(intent_text))
+    explicit_kaggle = bool(_KAGGLE.search(intent_text))
+    explicit_plan = bool(_PLAN.search(intent_text))
+    explicit_clustering = not asks_for_explanation and bool(_CLUSTERING_REQUEST.search(intent_text))
+    explicit_anomaly = not asks_for_explanation and bool(_ANOMALY_REQUEST.search(intent_text))
     explicit_dr = not asks_for_explanation and any(
-        not re.match(r"\s+(?:results?|outputs?|coordinates|components)\b", text[term.end():], re.IGNORECASE)
-        for term in _DR_TERMS.finditer(text)
+        not re.match(r"\s+(?:results?|outputs?|coordinates|components)\b", intent_text[term.end():], re.IGNORECASE)
+        for term in _DR_TERMS.finditer(intent_text)
     )
     explicit_target = None
     for pattern in _TARGET_VALUE_PATTERNS:
@@ -237,21 +282,49 @@ def prepare_request_plan(
             explicit_target = re.split(separator, explicit_target, maxsplit=1, flags=re.IGNORECASE)[0].strip()
     explicit_target = options.get("target_column") or explicit_target
 
-    run_requested = not asks_for_explanation and bool(_FULL_RUN.search(text))
-    train_requested = not asks_for_explanation and bool(_TRAIN.search(text))
+    run_requested = not asks_for_explanation and bool(_FULL_RUN.search(intent_text))
+    train_requested = not asks_for_explanation and bool(_TRAIN.search(intent_text))
     explicit_feature_selection_recommendation = (
         mode == "advanced"
         and not asks_for_explanation
-        and bool(_FEATURE_SELECTION_RECOMMENDATION.search(text))
+        and bool(_FEATURE_SELECTION_RECOMMENDATION.search(intent_text))
     )
-    cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", text, re.IGNORECASE)
-    dr_term = _DR_TERMS.search(text)
+    cluster_term = re.search(r"\b(?:clustering|cluster(?:ing)?|k[- ]?means|dbscan|agglomerative)\b|(?:العنقدة|التجميع)", intent_text, re.IGNORECASE)
+    dr_term = _DR_TERMS.search(intent_text)
     explicit_composition = bool(
         not asks_for_explanation and dr_term and cluster_term and dr_term.end() <= cluster_term.start()
         and re.search(r"\b(?:then|followed by|afterwards|and then|before)\b|(?:ثم|بعدها|ومن ثم)",
-                      text[dr_term.end():cluster_term.start()], re.IGNORECASE)
-        and (_explicit_dr_execution(text) or explicit_plan)
+                      intent_text[dr_term.end():cluster_term.start()], re.IGNORECASE)
+        and (_explicit_dr_execution(intent_text) or explicit_plan)
     )
+    # Explicit denial wins over every costly/expensive intent, including a
+    # previously approved execution the user now tells us not to run.
+    if "train" in denied:
+        train_requested = False
+    if "full_run" in denied:
+        run_requested = False
+    if "clustering" in denied:
+        explicit_clustering = False
+        explicit_composition = False
+        approved_composition = None
+    if "anomaly" in denied:
+        explicit_anomaly = False
+    if "dr" in denied:
+        explicit_dr = False
+        explicit_composition = False
+        approved_dimensionality_reduction = None
+        approved_composition = None
+    if "kaggle" in denied:
+        explicit_kaggle = False
+    if "report" in denied:
+        explicit_report = False
+    if "profile" in denied:
+        explicit_profile = False
+    if "plan" in denied:
+        explicit_plan = False
+    if "feature_selection" in denied:
+        explicit_feature_selection_recommendation = False
+
     if explicit_feature_selection_recommendation:
         intent = "recommend_feature_selection"
         allowed = set(BASE_TOOLS | {"recommend_feature_selection"})
@@ -277,7 +350,7 @@ def prepare_request_plan(
         allowed = set(BASE_TOOLS | {"propose_dimensionality_reduction_plan"})
         order = ("inspect_dataset", "propose_dimensionality_reduction_plan")
         expensive = False
-    elif explicit_dr and _explicit_dr_execution(text):
+    elif explicit_dr and _explicit_dr_execution(intent_text):
         intent = "run_dimensionality_reduction"
         allowed = set(BASE_TOOLS | {"run_dimensionality_reduction"})
         order = ("inspect_dataset", "run_dimensionality_reduction")
@@ -336,12 +409,12 @@ def prepare_request_plan(
         allowed = set(BASE_TOOLS | {"generate_report"})
         order = ("get_session_status", "generate_report")
         expensive = True
-    elif _COMPARE_RESULTS.search(text) and not asks_for_explanation:
+    elif _COMPARE_RESULTS.search(intent_text) and not asks_for_explanation:
         intent = "compare_existing_results"
         allowed = set(BASE_TOOLS)
         order = ("get_session_status",)
         expensive = False
-    elif _PREDICTION.search(text) and not asks_for_explanation:
+    elif _PREDICTION.search(intent_text) and not asks_for_explanation:
         intent = "request_prediction"
         allowed = set(BASE_TOOLS)
         order = ("get_session_status",)
@@ -356,7 +429,7 @@ def prepare_request_plan(
     requested_task = (
         "targetless_composition" if intent in {"run_composition", "plan_composition"}
         else "dimensionality_reduction" if intent in {"run_dimensionality_reduction", "plan_dimensionality_reduction"}
-        else "clustering" if intent == "run_clustering" else options.get("task_type") or _explicit_task_type(text)
+        else "clustering" if intent == "run_clustering" else options.get("task_type") or _explicit_task_type(intent_text)
     )
     target = requested_target or current_target
     missing: list[str] = []

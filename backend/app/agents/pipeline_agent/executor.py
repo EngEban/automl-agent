@@ -31,6 +31,7 @@ from app.core.model_selector import (
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.agents.pipeline_agent.tools import ToolValidationError, validate_tool_arguments
 from app.services import core_execution_service
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.services.core_execution_service import (
     CoreExecutionContext,
     ModelRegistryPersistenceError,
@@ -126,9 +127,15 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
         raise ValueError(f"Session '{session_id}' not found.")
     cache = _session_dir(session_id) / "raw.pkl"
     if cache.exists():
-        return pd.read_pickle(cache)
+        try:
+            verify_artifact(cache, kind="dataset_cache")
+            return pd.read_pickle(cache)
+        except Exception:
+            logger.warning("Discarding unverified dataset cache and rebuilding it")
+            cache.unlink(missing_ok=True)
     df = load_from_url(session.source_path) if session.source_type == "url" else load_from_path(session.source_path)
     df.to_pickle(cache)
+    sign_artifact(cache, kind="dataset_cache")
     return df
 
 
@@ -261,9 +268,8 @@ def _tool_inspect_dataset(session_id: str, args: dict, db: DBSession) -> dict:
         ] + result["warnings"]
         result["warning_count"] = len(result["warnings"])
 
-    # Handle explicit opt-in for sample rows (privacy)
-    if args.get("include_sample_rows"):
-        result["sample_rows"] = df.head(5).to_dict(orient="records")
+    # Raw rows are deliberately never returned to an LLM provider. Users can
+    # inspect examples in the authenticated dataset UI instead.
 
     return result
 
@@ -1153,7 +1159,9 @@ def _tool_load_from_kaggle(session_id: str, args: dict, db: DBSession) -> dict:
     
     # Re-cache raw dataset for this session
     df = load_from_path(file_path)
-    df.to_pickle(_session_dir(session_id) / "raw.pkl")
+    raw_cache = _session_dir(session_id) / "raw.pkl"
+    df.to_pickle(raw_cache)
+    sign_artifact(raw_cache, kind="dataset_cache")
     dataset_metadata = dict(session.dataset_meta) if isinstance(session.dataset_meta, dict) else {}
     dataset_metadata.update(describe(df))
     dataset_metadata["original_filename"] = file_path.name

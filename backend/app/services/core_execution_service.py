@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.core.artifact_manifest import build_training_manifest
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.data_loader import load_from_path, load_from_url
@@ -294,13 +295,19 @@ def load_dataset(db: DBSession, session_id: str) -> pd.DataFrame:
         raise ValueError(f"Session '{session_id}' not found.")
     cache = _session_dir(session_id) / "raw.pkl"
     if cache.exists():
-        return pd.read_pickle(cache)
+        try:
+            verify_artifact(cache, kind="dataset_cache")
+            return pd.read_pickle(cache)
+        except Exception:
+            logger.warning("Discarding unverified dataset cache and rebuilding it")
+            cache.unlink(missing_ok=True)
     frame = (
         load_from_url(session.source_path)
         if session.source_type == "url"
         else load_from_path(session.source_path)
     )
     frame.to_pickle(cache)
+    sign_artifact(cache, kind="dataset_cache")
     return frame
 
 
@@ -940,6 +947,11 @@ def _execute_training(
     if model_manifest is not None:
         artifact_bundle["model_manifest"] = model_manifest
     joblib.dump(artifact_bundle, model_artifact_path)
+    sign_artifact(
+        model_artifact_path,
+        kind="supervised_model",
+        metadata={"task_type": task_type},
+    )
     (session_dir / "training_results.json").write_text(
         json.dumps(
             {

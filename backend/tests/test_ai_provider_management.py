@@ -1265,3 +1265,18 @@ def test_ollama_root_and_v1_completion_urls(base_url, expected_path):
         pinned_ip="93.184.216.34",
     )
     assert openai_chat_completions_url(endpoint).endswith(expected_path)
+
+
+def test_hosted_deployment_disables_loopback_provider_by_default(monkeypatch):
+    from app.config.settings import settings
+    from app.services.provider_endpoint_security import validate_endpoint_syntax
+    from app.services.provider_errors import ProviderManagementError
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "ALLOW_LOCAL_PROVIDER_ENDPOINTS", False)
+    with pytest.raises(ProviderManagementError, match="disabled"):
+        validate_endpoint_syntax("ollama", "http://127.0.0.1:11434/v1")
+    monkeypatch.setattr(settings, "ALLOW_LOCAL_PROVIDER_ENDPOINTS", True)
+    assert validate_endpoint_syntax(
+        "ollama", "http://127.0.0.1:11434/v1"
+    ) == "http://127.0.0.1:11434/v1"
