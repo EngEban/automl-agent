@@ -1,0 +1,15 @@
+title = "Melyron gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# False positive: the generic-api-key rule matches the HTTP header name in
+# FastAPI's Header(alias="Idempotency-Key") declarations. This is a public
+# header name, not a credential. Allow only lines containing that exact
+# literal; every other rule and location still applies. (No paths criterion:
+# gitleaks treats allowlist criteria as alternatives, so a paths entry would
+# allowlist whole files.)
+[allowlist]
+description = "Idempotency-Key HTTP header name in FastAPI Header alias"
+regexTarget = "line"
+regexes = ['''alias="Idempotency-Key"''']
