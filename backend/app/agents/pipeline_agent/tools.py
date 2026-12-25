@@ -220,6 +220,18 @@ def _TRAINING_CONTROLS_SCHEMA() -> dict[str, object]:
             "type": "integer", "minimum": 1, "maximum": 10,
             "description": "Optional Optuna trial count within the safe server limit.",
         },
+        "split_strategy": {
+            "type": "string", "enum": ["random", "group", "time"],
+            "description": "Optional leakage-safe holdout/CV strategy. Set group/time only on an explicit user signal naming the entity/time column; never choose it automatically. Requires explicit task_type.",
+        },
+        "group_column": {
+            "type": "string",
+            "description": "Entity column for split_strategy=group; no group appears in both training and holdout.",
+        },
+        "time_column": {
+            "type": "string",
+            "description": "Sortable time column for split_strategy=time; holdout is strictly in the future.",
+        },
     }
 
 TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (

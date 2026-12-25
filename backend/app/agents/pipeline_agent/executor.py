@@ -1341,6 +1341,7 @@ def _tool_propose_plan(
         for key in (
             "model_selection", "cv_folds", "cv_scoring",
             "tuning_enabled", "tuning_trials",
+            "split_strategy", "group_column", "time_column",
         )
         if args.get(key) is not None
     }
@@ -1472,6 +1473,7 @@ def _tool_rerun_pipeline(
     for key in (
         "model_selection", "cv_folds", "cv_scoring",
         "tuning_enabled", "tuning_trials",
+            "split_strategy", "group_column", "time_column",
     ):
         if key in args:
             training_controls[key] = args[key]

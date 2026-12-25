@@ -155,6 +155,8 @@ class _ResolvedContext:
     dataset_fingerprint: DatasetFingerprintRead
     benchmark_fingerprint: str
     estimated_transformed_width: int
+    split_strategy: str = "random"
+    split_groups: Any = None
 
 
 def _rfe_estimated_cycles(width: int, top_k: int, step: float | None) -> int:
@@ -238,6 +240,7 @@ def _resolve_context(
             "features or raise FS_BENCHMARK_MAX_FEATURE_COLUMNS.",
             status_code=422,
         )
+    _split_groups = None
     # Reproduce the trainer's outer split and keep only training rows.
     # The holdout is counted and declared, never handed to the engine.
     if configuration.task_type_source == "inferred":
@@ -257,6 +260,40 @@ def _resolve_context(
                 "The resolved task type changed during benchmark validation.",
                 status_code=422,
             )
+    elif (configuration.split_strategy or "random") != "random":
+        from dataclasses import replace as _dc_replace
+
+        from app.core import preprocessing as _prep
+        from app.core.split_strategy import holdout_indices as _holdout
+
+        _split_column = configuration.group_column or configuration.time_column
+        _train_idx, _test_idx, _meta = _holdout(
+            prepared.X, prepared.y,
+            strategy=configuration.split_strategy,
+            split_column=_split_column,
+            task_type=configuration.task_type,
+            test_size=float(settings.TEST_SIZE),
+            random_state=int(settings.RANDOM_STATE),
+        )
+        _split_values = prepared.X[_split_column]
+        _X = prepared.X.drop(columns=[_split_column])
+        _preprocessor, _ops = _prep.build_preprocessor(
+            _X, prepared.preprocessing_config
+        )
+        prepared = _dc_replace(
+            prepared, X=_X, preprocessor=_preprocessor,
+            preprocessing_operations=_ops,
+        )
+        X_train, X_holdout = _X.iloc[_train_idx], _X.iloc[_test_idx]
+        y_train = prepared.y.iloc[_train_idx]
+        _split_groups = (
+            _split_values.iloc[_train_idx].reset_index(drop=True)
+            if configuration.split_strategy == "group" else None
+        )
+        if configuration.split_strategy == "time":
+            _order = _split_values.iloc[_train_idx].argsort(kind="stable")
+            X_train = X_train.iloc[_order].reset_index(drop=True)
+            y_train = y_train.iloc[_order].reset_index(drop=True)
     else:
         X_train, X_holdout, y_train, _y_holdout = trainer_mod._split_data(
             prepared.X, prepared.y, configuration.task_type
@@ -448,6 +485,9 @@ def _resolve_context(
         "random_state": int(settings.RANDOM_STATE),
         "test_size": float(settings.TEST_SIZE),
         "holdout_policy": "reserved_not_used_for_selection",
+        "split_strategy": configuration.split_strategy or "random",
+        "group_column": configuration.group_column,
+        "time_column": configuration.time_column,
         "training_row_count": int(len(X_train)),
         "holdout_row_count": int(len(X_holdout)),
         "feature_column_count": feature_columns,
@@ -485,6 +525,8 @@ def _resolve_context(
         dataset_fingerprint=dataset_fingerprint,
         benchmark_fingerprint=benchmark_fingerprint,
         estimated_transformed_width=estimated_width,
+        split_strategy=configuration.split_strategy or "random",
+        split_groups=_split_groups,
     )
 
 
@@ -698,6 +740,61 @@ def _needs_dispatch(record: FeatureSelectionBenchmark) -> bool:
     return False
 
 
+
+def prune_benchmarks(
+    db: DBSession,
+    *,
+    owner_id: str | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Delete terminal, unadopted benchmarks beyond retention bounds.
+
+    A benchmark is eligible only when it is terminal, no candidate was
+    adopted into a recommendation, and it is either older than
+    ``FS_BENCHMARK_RETENTION_DAYS`` or beyond the newest
+    ``FS_BENCHMARK_RETENTION_MAX_PER_USER`` terminal rows for its owner.
+    Active rows are never touched. Returns the number deleted; the
+    caller owns the transaction (this flushes but does not commit).
+    """
+    moment = now or _now()
+    cutoff = moment - timedelta(days=int(settings.FS_BENCHMARK_RETENTION_DAYS))
+    adopted = (
+        select(FeatureSelectionBenchmarkCandidate.benchmark_id)
+        .where(FeatureSelectionBenchmarkCandidate.recommendation_id.is_not(None))
+        .distinct()
+    )
+    base = (
+        select(FeatureSelectionBenchmark)
+        .where(
+            FeatureSelectionBenchmark.status.in_(TERMINAL_STATUSES),
+            FeatureSelectionBenchmark.id.not_in(adopted),
+        )
+        .order_by(
+            FeatureSelectionBenchmark.user_id,
+            FeatureSelectionBenchmark.created_at.desc(),
+            FeatureSelectionBenchmark.id.desc(),
+        )
+    )
+    if owner_id is not None:
+        base = base.where(FeatureSelectionBenchmark.user_id == owner_id)
+    rows = list(db.scalars(base))
+    keep_per_user = int(settings.FS_BENCHMARK_RETENTION_MAX_PER_USER)
+    seen: dict[str, int] = {}
+    doomed: list[FeatureSelectionBenchmark] = []
+    for row in rows:
+        rank = seen.get(str(row.user_id), 0)
+        seen[str(row.user_id)] = rank + 1
+        created = _aware(row.created_at)
+        if rank >= keep_per_user or (created is not None and created < cutoff):
+            doomed.append(row)
+    batch = int(settings.FS_BENCHMARK_RETENTION_BATCH)
+    for row in doomed[:batch]:
+        db.delete(row)
+    if doomed:
+        db.flush()
+    return min(len(doomed), batch)
+
+
 def create_benchmark(
     db: DBSession,
     *,
@@ -714,6 +811,13 @@ def create_benchmark(
     queued or lease-stale benchmark re-dispatches it, which is also the
     manual recovery path if the first dispatch failed.
     """
+    # Opportunistic retention: never blocks creation on cleanup failure.
+    try:
+        if prune_benchmarks(db, owner_id=owner_id):
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning("Benchmark retention prune failed; continuing creation.")
     normalized_key = idempotency_key.strip() if idempotency_key is not None else None
     if normalized_key is not None and not normalized_key:
         raise BenchmarkError(
@@ -1717,6 +1821,8 @@ def execute_benchmark(
             on_candidate_start=on_candidate_start,
             on_fold_outcome=on_fold_outcome,
             on_candidate_outcome=on_candidate_outcome,
+            split_strategy=context.split_strategy,
+            groups=context.split_groups,
         )
 
         # Rank across stored (skipped) and fresh outcomes together.

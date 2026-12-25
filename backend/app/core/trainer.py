@@ -60,6 +60,12 @@ from app.core.feature_selection import (
     sfs_cost_estimate,
     selector_config_dict,
 )
+from app.core.split_strategy import (
+    cv_splitter as _strategy_cv_splitter,
+    holdout_indices as _strategy_holdout_indices,
+    normalize_split_options,
+    validate_split_column,
+)
 from app.services.feature_selection_resolution import (
     POLICY_VERSION,
     SHADOW_POLICY_SOURCE,
@@ -1064,13 +1070,16 @@ def _cross_validation_metrics(
     cv_scoring=None,
     sfs_cache=None,
     auto_policy_feature_selection=False,
+    groups=None,
 ):
     if splitter is None:
         raise ValueError("No defensible training-only cross-validation split is available.")
 
     fold_metrics = []
     fold_selection = []
-    for fold_index, (train_indices, validation_indices) in enumerate(splitter.split(X, y), start=1):
+    for fold_index, (train_indices, validation_indices) in enumerate(
+        splitter.split(X, y, groups=groups), start=1
+    ):
         _raise_if_cancelled(cancel_check)
         fold_pipeline = _pipeline(
             preprocessor,
@@ -1139,14 +1148,15 @@ def _tune_with_optuna(
     preprocessor, model, X_train, y_train, task_type, primary_metric,
     projected_rows=None, cancel_check=None, feature_selection_config=None,
     requested_folds=None, n_trials=10, sfs_cache=None,
-    auto_policy_feature_selection=False,
+    auto_policy_feature_selection=False, splitter=None, groups=None,
 ):
     """Tune selected models according to their catalog-supported parameters."""
     spec = get_estimator_spec_for_instance(model)
     if spec is None or not spec.tuning_parameters:
         return _clone_or_copy(model), {}
 
-    splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds)
+    if splitter is None:
+        splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds)
     if splitter is None:
         raise ValueError(
             "Optuna tuning requires a defensible cross-validation split inside "
@@ -1154,7 +1164,7 @@ def _tune_with_optuna(
         )
     min_fold_train_rows = min(
         len(train_indices)
-        for train_indices, _ in splitter.split(X_train, y_train)
+        for train_indices, _ in splitter.split(X_train, y_train, groups=groups)
     )
 
     def objective(trial):
@@ -1183,6 +1193,8 @@ def _tune_with_optuna(
             cv_options["cancel_check"] = cancel_check
         if auto_policy_feature_selection:
             cv_options["auto_policy_feature_selection"] = True
+        if groups is not None:
+            cv_options["groups"] = groups
         metrics = _cross_validation_metrics(
             preprocessor,
             trial_model,
@@ -1271,6 +1283,10 @@ def train_and_evaluate(
     tuning_trials: int | None = None,
     feature_selection_shadow_request: dict[str, Any] | None = None,
     auto_policy_feature_selection: bool = False,
+    split_strategy: str | None = None,
+    group_column: str | None = None,
+    time_column: str | None = None,
+    split_values: Any = None,
 ) -> dict[str, Any]:
     _raise_if_cancelled(cancel_check)
     feature_selection_config = selector_config_dict(feature_selection_config)
@@ -1302,10 +1318,58 @@ def train_and_evaluate(
     }
     if task_type is None:
         task_type = "auto"
+    strategy, split_column = normalize_split_options(
+        split_strategy, group_column, time_column
+    )
+    split_metadata: dict[str, Any] | None = None
+    split_series = None
+    if strategy != "random":
+        if task_type == "auto":
+            raise ValueError(
+                "split_strategy 'group'/'time' requires an explicit task_type "
+                "so the task-inference probe cannot leak across the split."
+            )
+        if split_values is None:
+            raise ValueError(
+                f"split_strategy '{strategy}' requires split_values for "
+                f"column '{split_column}'."
+            )
+        if (
+            feature_selection_config is not None
+            and feature_selection_config.get("method") == "sfs"
+        ):
+            raise ValueError(
+                "SFS inner cross-validation does not support group/time "
+                "splitting; choose another selector or split_strategy 'random' "
+                "instead of leaking across the split."
+            )
+        split_series = pd.Series(list(split_values), name=split_column)
+        if len(split_series) != len(X):
+            raise ValueError("split_values must align with the training rows.")
+        validate_split_column(
+            pd.DataFrame({split_column: split_series}),
+            strategy=strategy,
+            split_column=split_column,
+            target_column=target_name,
+        )
     split_method = (
         "training_inference_probe_holdout" if task_type == "auto" else "holdout"
     )
-    if task_type == "auto":
+    if strategy != "random":
+        infer_task_type(y, explicit_task_type=task_type)
+        train_idx, test_idx, split_metadata = _strategy_holdout_indices(
+            pd.DataFrame({split_column: split_series}),
+            y,
+            strategy=strategy,
+            split_column=split_column,
+            task_type=task_type,
+            test_size=float(settings.TEST_SIZE),
+            random_state=int(settings.RANDOM_STATE),
+        )
+        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+        split_method = split_metadata["method"]
+    elif task_type == "auto":
         X_train, X_test, y_train, y_test, task_type = (
             _split_data_after_training_inference(
                 X,
@@ -1413,7 +1477,34 @@ def train_and_evaluate(
     effective_trials = int(tuning_trials or 10)
     if not 1 <= effective_trials <= 10:
         raise ValueError("tuning_trials must be between 1 and 10.")
-    splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds)
+    cv_groups = None
+    if strategy == "group":
+        cv_groups = split_series.iloc[train_idx].reset_index(drop=True)
+        splitter = _strategy_cv_splitter(
+            strategy=strategy,
+            n_train=len(X_train),
+            n_groups=int(cv_groups.nunique()),
+            requested_folds=cv_folds,
+        )
+    elif strategy == "time":
+        # TimeSeriesSplit assumes chronological row order.
+        time_order = np.argsort(
+            pd.to_datetime(split_series.iloc[train_idx], errors="coerce", utc=True)
+            .astype("int64").to_numpy()
+            if not pd.api.types.is_numeric_dtype(split_series)
+            else split_series.iloc[train_idx].to_numpy(dtype=float),
+            kind="stable",
+        )
+        X_train = X_train.iloc[time_order].reset_index(drop=True)
+        y_train = y_train.iloc[time_order].reset_index(drop=True)
+        splitter = _strategy_cv_splitter(
+            strategy=strategy,
+            n_train=len(X_train),
+            n_groups=None,
+            requested_folds=cv_folds,
+        )
+    else:
+        splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds)
     if splitter is None:
         raise ValueError(
             "The independent holdout was created, but the remaining training "
@@ -1487,6 +1578,8 @@ def train_and_evaluate(
                     })
                 if auto_policy_feature_selection:
                     cv_options["auto_policy_feature_selection"] = True
+            if cv_groups is not None:
+                cv_options["groups"] = cv_groups
             cv_result = _cross_validation_metrics(
                 preprocessor,
                 model,
@@ -1561,6 +1654,8 @@ def train_and_evaluate(
             n_trials=effective_trials,
             sfs_cache=sfs_cache if feature_selection_config is not None and feature_selection_config.get("method") == "sfs" else None,
             auto_policy_feature_selection=auto_policy_feature_selection,
+            splitter=splitter if strategy != "random" else None,
+            groups=cv_groups,
         )
         if tuning_params:
             try:
@@ -1580,6 +1675,8 @@ def train_and_evaluate(
                         })
                     if auto_policy_feature_selection:
                         cv_options["auto_policy_feature_selection"] = True
+                if cv_groups is not None:
+                    cv_options["groups"] = cv_groups
                 tuned_cv_result = _cross_validation_metrics(
                     preprocessor,
                     selected_model,
@@ -1801,7 +1898,9 @@ def train_and_evaluate(
     evaluation = {
         "available": True,
         "method": (
-            "stratified_holdout" if task_type == "classification" else "random_holdout"
+            split_metadata["method"]
+            if split_metadata is not None
+            else "stratified_holdout" if task_type == "classification" else "random_holdout"
         ),
         "split_method": split_method,
         "test_size": float(settings.TEST_SIZE),
@@ -1810,6 +1909,10 @@ def train_and_evaluate(
         "random_state": int(settings.RANDOM_STATE),
         "metrics": final_test_metrics,
     }
+    if split_metadata is not None:
+        evaluation.update(
+            {k: v for k, v in split_metadata.items() if k != "method"}
+        )
     if task_type == "classification":
         per_class = _per_class_evaluation(y_test, holdout_predictions)
         if per_class is not None:
@@ -1828,6 +1931,9 @@ def train_and_evaluate(
             "cv_scoring": primary_metric,
             "tuning_enabled": bool(should_tune),
             "tuning_trials": effective_trials if should_tune else None,
+            "split_strategy": strategy,
+            "group_column": group_column if strategy == "group" else None,
+            "time_column": time_column if strategy == "time" else None,
         },
         "preprocessing_config": preprocessing_config,
         "target_encoder": target_encoder,

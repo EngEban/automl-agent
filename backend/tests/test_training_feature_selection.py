@@ -202,6 +202,9 @@ def test_cv_controls_and_metric_direction_are_applied_without_changing_holdout_b
         "cv_scoring": "F1_Macro",
         "tuning_enabled": False,
         "tuning_trials": None,
+        "split_strategy": "random",
+        "group_column": None,
+        "time_column": None,
     }
     assert result["evaluation"]["method"] == "stratified_holdout"
     assert result["evaluation"]["test_rows"] < len(X)

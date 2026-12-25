@@ -120,12 +120,30 @@ def validate_execution_configuration(
             ],
         )
 
+    from app.core.split_strategy import normalize_split_options, validate_split_column
+
+    strategy, split_column = normalize_split_options(
+        source_options.split_strategy,
+        source_options.group_column,
+        source_options.time_column,
+    )
+    if strategy != "random":
+        validate_split_column(
+            frame, strategy=strategy, split_column=split_column,
+            target_column=str(target),
+        )
     # Match the trainer's target cleaning before resolving its training split.
     X, y, _ = preprocessing.prepare_xy_for_training(frame, target)
     if X.shape[1] == 0:
         raise ValueError("Training requires at least one feature column besides the target.")
+    if strategy != "random" and X.shape[1] < 2:
+        raise ValueError(
+            "Training requires at least one feature column besides the "
+            "target and the split column."
+        )
     split_features = pd.DataFrame(index=pd.RangeIndex(len(X)))
-    del X
+    if strategy == "random":
+        del X
 
     target_is_categorical = model_selector.is_categorical_target_schema(frame[target])
     if source_options.task_type is None:
@@ -136,6 +154,31 @@ def validate_execution_configuration(
             target_name=target,
         )
         task_type_source = "inferred"
+    elif strategy != "random":
+        from app.core.split_strategy import cv_splitter as _strategy_cv
+        from app.core.split_strategy import holdout_indices as _strategy_holdout
+
+        model_selector.infer_task_type(y, explicit_task_type=source_options.task_type)
+        train_idx, _test_idx, _meta = _strategy_holdout(
+            X, y, strategy=strategy, split_column=split_column,
+            task_type=source_options.task_type,
+            test_size=float(settings.TEST_SIZE),
+            random_state=int(settings.RANDOM_STATE),
+        )
+        X_train, y_train = split_features.iloc[train_idx], y.iloc[train_idx]
+        task_type = source_options.task_type
+        task_type_source = "explicit"
+        _strategy_splitter = _strategy_cv(
+            strategy=strategy, n_train=len(X_train),
+            n_groups=int(X[split_column].iloc[train_idx].nunique())
+            if strategy == "group" else None,
+            requested_folds=source_options.cv_folds,
+        )
+        if _strategy_splitter is None:
+            raise ValueError(
+                "The split training partition is too small for "
+                "cross-validation. Add more data or adjust TEST_SIZE."
+            )
     else:
         model_selector.infer_task_type(y, explicit_task_type=source_options.task_type)
         X_train, _, y_train, _ = trainer._split_data(
@@ -157,10 +200,13 @@ def validate_execution_configuration(
     if not 1 <= effective_trials <= 10:
         raise ValueError("tuning_trials must be between 1 and 10.")
 
-    splitter = trainer._cv_configuration(
-        y_train,
-        task_type,
-        requested_folds=source_options.cv_folds,
+    splitter = (
+        _strategy_splitter if strategy != "random"
+        else trainer._cv_configuration(
+            y_train,
+            task_type,
+            requested_folds=source_options.cv_folds,
+        )
     )
     if splitter is None:
         raise ValueError(

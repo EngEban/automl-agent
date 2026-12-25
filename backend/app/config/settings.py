@@ -134,6 +134,12 @@ class Settings(BaseSettings):
     FS_BENCHMARK_RFE_MAX_TOTAL_CYCLES: int = Field(default=250, gt=0, le=5_000)
     FS_BENCHMARK_MAX_ACTIVE_PER_USER: int = Field(default=1, gt=0, le=100)
     FS_BENCHMARK_MAX_PER_USER_PER_DAY: int = Field(default=20, gt=0, le=10_000)
+    # Retention: terminal, unadopted benchmarks beyond these bounds are
+    # pruned opportunistically at creation; active/adopted rows are never
+    # deleted by retention.
+    FS_BENCHMARK_RETENTION_MAX_PER_USER: int = Field(default=50, gt=0, le=100_000)
+    FS_BENCHMARK_RETENTION_DAYS: int = Field(default=90, gt=0, le=3_650)
+    FS_BENCHMARK_RETENTION_BATCH: int = Field(default=100, gt=0, le=10_000)
     # ---------- Agent LLM Defaults ----------
 
     # These are fallback defaults. Each user can override temperature/max_tokens

@@ -157,3 +157,14 @@ performance, persistence, or adoption.
   Advanced training run reserves it under exactly that context, so the P2
   freshness check stays aligned with the stored recommendation. The
   baseline cannot be adopted.
+
+
+## Retention
+
+Terminal benchmarks that were never adopted are pruned opportunistically
+when a new benchmark is created: rows older than
+`FS_BENCHMARK_RETENTION_DAYS` (default 90) or beyond the newest
+`FS_BENCHMARK_RETENTION_MAX_PER_USER` (default 50) terminal rows per user
+are deleted in batches of `FS_BENCHMARK_RETENTION_BATCH` (default 100).
+Active benchmarks and benchmarks with an adopted candidate are never
+deleted by retention.
