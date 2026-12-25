@@ -53,7 +53,7 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 | 5 | Production operations and DR | Audit P1/P3 | Partially complete locally | Phase 5 commit | Pending GitHub approval | Readiness/liveness/request-id, MultiFernet rotation, non-root backend, runbooks; tests 2 passed | Backup/restore and staging deployment not executed (no Docker/production authorization); metrics/alerts remain |
 | 6 | API contracts and data reliability | Audit P2 | Partially complete locally | Phase 6 commit | Pending GitHub approval | Chat idempotency fingerprint 409 on mismatch; prediction records bounded 1..1000, extra forbidden; tests 4 passed | Pagination/DB constraint audit and strict per-record prediction issues remain |
 | 7 | ML and Agent reliability | Audit P2 | Partially complete locally | Phase 7 commit | Pending GitHub approval | Optuna seeded; Balanced_Accuracy added; refit ADR; Ruff passed, focused selection had 34 deselected | Group/time splits, ROC/PR-AUC/calibration, nested-CV decision remain |
-| 8 | Frontend performance and UX | Audit P2/P3 | Pending |  |  |  |  |
+| 8 | Frontend performance and UX | Audit P2/P3 | Partially complete locally | Phase 8 commit | Pending GitHub approval | Skip link, visible focus, reduced-motion; typecheck+lint passed; earlier frontend 257/257 | Bundle/Web Vitals measurement, query cache, virtualization, full E2E journeys remain |
 | 9 | Maintainability/dependencies/docs | Audit P3 | Pending |  |  |  |  |
 | 10 | Controlled Beta readiness | Launch gate | Pending |  |  |  |  |
 
