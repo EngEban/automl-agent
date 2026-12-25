@@ -50,7 +50,7 @@ The prior audit at `69b80af` remains applicable to the P2.2 base except P2.2 its
 | 2 | Testing, CI, reproducible builds | Audit P0/P1 | Complete locally; push blocked by expired GitHub approval | 4447611 + CI/Docker commit | Pending approval | Baseline failures fixed (2 passed); YAML validated; Docker runtime unavailable locally, CI builds images | CI not yet run on GitHub |
 | 3 | Auth/accounts/session reliability | Audit P1 | Complete locally | Phase 3 commit | Pending GitHub approval | Backend auth/security 76 passed before allowlist fix; frontend 257/257, typecheck passed | Rate limiting for recovery endpoints is Phase 4; reset UI link handling needs E2E |
 | 4 | Resource limits and abuse protection | Audit P1 | Partially complete locally | Phase 4 commit | Pending GitHub approval | Rate-limit tests 4 passed; dataset column/cell caps added | Per-user storage/concurrent-run atomic quotas and stale-run sweeper remain; existing per-session active-run and lease fencing retained |
-| 5 | Production operations and DR | Audit P1/P3 | Pending |  |  |  |  |
+| 5 | Production operations and DR | Audit P1/P3 | Partially complete locally | Phase 5 commit | Pending GitHub approval | Readiness/liveness/request-id, MultiFernet rotation, non-root backend, runbooks; tests 2 passed | Backup/restore and staging deployment not executed (no Docker/production authorization); metrics/alerts remain |
 | 6 | API contracts and data reliability | Audit P2 | Pending |  |  |  |  |
 | 7 | ML and Agent reliability | Audit P2 | Pending |  |  |  |  |
 | 8 | Frontend performance and UX | Audit P2/P3 | Pending |  |  |  |  |
