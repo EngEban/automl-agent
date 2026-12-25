@@ -727,11 +727,17 @@ export function ResultsPage({
     let active = true;
     let requestInFlight = false;
     const refreshRun = async () => {
-      if (requestInFlight) return;
+      if (requestInFlight || document.hidden) return;
       requestInFlight = true;
       try {
         const latest = await getAgentRun(accessToken, monitoredRunId, controller.signal);
         if (!active) return;
+        if (isTerminalRunStatus(latest.status)) {
+          // Models/artifacts were fetched before completion; reload once
+          // so the finished run's outputs appear without a manual retry.
+          setReloadGeneration((current) => current + 1);
+          return;
+        }
         setResultData((current) => {
           if (!current || current.key !== monitoredResultKey || !current.run) return current;
           if (!shouldAcceptRunSnapshot(current.run, latest, current.run.event_sequence)) return current;

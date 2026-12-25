@@ -233,7 +233,13 @@ export async function apiRequest<TResponse, TBody = never>(
       .find((part) => part.startsWith("automl_csrf="));
     if (csrfCookie) {
       const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
-      if (csrfToken) headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+      if (csrfToken) {
+        try {
+          headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+        } catch {
+          headers.set("X-CSRF-Token", csrfToken);
+        }
+      }
     }
   }
 

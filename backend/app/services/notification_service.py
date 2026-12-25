@@ -108,3 +108,29 @@ def send_password_reset_email(email: str, token: str) -> bool:
     except Exception as exc:
         logger.error("Password reset email failed (error_type=%s)", type(exc).__name__)
         return False
+
+
+def send_email_change_email(email: str, token: str) -> bool:
+    """Send a confirmation link to the *new* address for an email change."""
+    if not settings.RESEND_API_KEY:
+        logger.warning("Resend API key missing. Email not sent.")
+        return False
+    link = f"{settings.APP_BASE_URL}/api/auth/verify-email-change?token={token}"
+    html_content = f"""
+    <h2>Confirm your new email address</h2>
+    <p>Click the link below to confirm this address for your {settings.APP_NAME} account.
+    Your current email stays active until you confirm.</p>
+    <a href="{link}" style="padding: 10px 20px; background: #3498db; color: white; text-decoration: none; border-radius: 5px; display: inline-block;">Confirm Email Change</a>
+    <p>If you didn't request this, you can safely ignore this email.</p>
+    """
+    try:
+        _send_resend_email({
+            "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM}>",
+            "to": email,
+            "subject": "Confirm your new email address",
+            "html": html_content,
+        })
+        return True
+    except Exception as exc:
+        logger.error("Resend request failed (error_type=%s)", type(exc).__name__)
+        return False

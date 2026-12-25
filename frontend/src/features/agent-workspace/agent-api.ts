@@ -84,6 +84,10 @@ export function requestStandardExecutionPlan(
     method: "POST",
     token,
     body: request,
+    // Planning waits on the LLM provider (backend timeout 300s); the
+    // default 15s client timeout would abandon every slow plan while
+    // the server keeps working and billing.
+    timeoutMs: 330_000,
   });
 }
 

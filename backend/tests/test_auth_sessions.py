@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -98,7 +98,7 @@ def test_refresh_restores_page_session(auth_client) -> None:
     login(auth_client)
     csrf = client.cookies.get("automl_csrf")
 
-    client.cookies.set("automl_access", "expired-or-invalid")
+    client.cookies.set("automl_access", "expired-or-invalid", domain="testserver.local")
     restored = client.get("/api/auth/session")
     assert restored.status_code == 401
 
@@ -129,14 +129,14 @@ def test_expired_access_cookie_can_use_valid_refresh(auth_client) -> None:
     csrf = client.cookies.get("automl_csrf")
     expired_access = jwt.encode(
         {
-            "sub": _user.id,
+            "sub": str(_user.id),
             "type": "access",
             "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
         },
         settings.SECRET_KEY,
         algorithm=settings.ALGORITHM,
     )
-    client.cookies.set("automl_access", expired_access)
+    client.cookies.set("automl_access", expired_access, domain="testserver.local")
 
     restored = client.get("/api/auth/session")
     assert restored.status_code == 401
@@ -151,8 +151,8 @@ def test_expired_access_cookie_can_use_valid_refresh(auth_client) -> None:
 
 def test_invalid_refresh_token_is_rejected(auth_client) -> None:
     client, _db, _user = auth_client
-    client.cookies.set("automl_refresh", "not-a-jwt")
-    client.cookies.set("automl_csrf", "csrf-value")
+    client.cookies.set("automl_refresh", "not-a-jwt", domain="testserver.local")
+    client.cookies.set("automl_csrf", "csrf-value", domain="testserver.local")
 
     response = client.post(
         "/api/auth/refresh",
@@ -315,7 +315,7 @@ def test_refresh_rotates_and_old_refresh_is_reuse_protected(auth_client) -> None
     new_refresh = client.cookies.get("automl_refresh")
     assert new_refresh != old_refresh
 
-    client.cookies.set("automl_refresh", old_refresh)
+    client.cookies.set("automl_refresh", old_refresh, domain="testserver.local")
     reused = client.post(
         "/api/auth/refresh",
         headers=refresh_headers(
@@ -339,8 +339,8 @@ def test_same_refresh_request_is_idempotent(auth_client) -> None:
     assert first.status_code == 200
     first_access = first.json()["access_token"]
 
-    client.cookies.set("automl_refresh", old_refresh)
-    client.cookies.set("automl_csrf", old_csrf)
+    client.cookies.set("automl_refresh", old_refresh, domain="testserver.local")
+    client.cookies.set("automl_csrf", old_csrf, domain="testserver.local")
     repeated = client.post(
         "/api/auth/refresh",
         headers=refresh_headers(old_csrf),
@@ -361,8 +361,8 @@ def test_retry_with_different_idempotency_key_revokes_session(auth_client) -> No
     )
     assert first.status_code == 200
 
-    client.cookies.set("automl_refresh", old_refresh)
-    client.cookies.set("automl_csrf", old_csrf)
+    client.cookies.set("automl_refresh", old_refresh, domain="testserver.local")
+    client.cookies.set("automl_csrf", old_csrf, domain="testserver.local")
     reused = client.post(
         "/api/auth/refresh",
         headers=refresh_headers(
@@ -384,8 +384,8 @@ def test_refresh_from_another_browser_session(auth_client) -> None:
     csrf = client.cookies.get("automl_csrf")
 
     other = TestClient(app)
-    other.cookies.set("automl_refresh", refresh)
-    other.cookies.set("automl_csrf", csrf)
+    other.cookies.set("automl_refresh", refresh, domain="testserver.local")
+    other.cookies.set("automl_csrf", csrf, domain="testserver.local")
     response = other.post(
         "/api/auth/refresh",
         headers=refresh_headers(csrf),
@@ -407,7 +407,7 @@ def test_logout_revokes_access_cookie_session(auth_client) -> None:
     )
     assert logout_response.status_code == 200
 
-    client.cookies.set("automl_access", access)
+    client.cookies.set("automl_access", access, domain="testserver.local")
     response = client.get("/api/auth/me")
     assert response.status_code == 401
 
@@ -417,7 +417,7 @@ def test_invalid_refresh_jwt_type_is_rejected(auth_client) -> None:
     login(auth_client)
     csrf = client.cookies.get("automl_csrf")
     access = client.cookies.get("automl_access")
-    client.cookies.set("automl_refresh", access)
+    client.cookies.set("automl_refresh", access, domain="testserver.local")
 
     response = client.post(
         "/api/auth/refresh",
@@ -526,7 +526,7 @@ def test_refresh_token_used_as_bearer_and_access_cookie_is_rejected(auth_client)
     )
     assert bearer.status_code == 401
 
-    client.cookies.set("automl_access", refresh)
+    client.cookies.set("automl_access", refresh, domain="testserver.local")
     cookie = client.get("/api/auth/me")
     assert cookie.status_code == 401
 
@@ -538,7 +538,7 @@ def test_legacy_access_token_without_session_id_is_rejected(auth_client) -> None
         "type": "access",
     })
 
-    client.cookies.set("automl_access", legacy_access)
+    client.cookies.set("automl_access", legacy_access, domain="testserver.local")
     response = client.get("/api/auth/me")
 
     assert response.status_code == 401
@@ -674,12 +674,12 @@ def test_cookie_authenticated_mutation_requires_matching_token_and_trusted_origi
         path,
         headers={"X-CSRF-Token": csrf, "Origin": "http://attacker.example"},
     )
-    client.cookies.delete("automl_csrf")
+    client.cookies.delete("automl_csrf", domain="testserver.local")
     header_without_cookie = client.post(
         path,
         headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
     )
-    client.cookies.set("automl_csrf", csrf)
+    client.cookies.set("automl_csrf", csrf, domain="testserver.local")
     accepted_by_csrf = client.post(
         path,
         headers={"X-CSRF-Token": csrf, "Origin": "http://localhost:3000"},
@@ -727,8 +727,8 @@ def test_bearer_authenticated_mutation_does_not_require_csrf(auth_client) -> Non
     login_response = login(auth_client)
     assert login_response.status_code == 200
     access_token = login_response.json()["access_token"]
-    client.cookies.delete("automl_access")
-    client.cookies.delete("automl_csrf")
+    client.cookies.delete("automl_access", domain="testserver.local")
+    client.cookies.delete("automl_csrf", domain="testserver.local")
 
     response = client.post(
         "/api/sessions/00000000-0000-0000-0000-000000000001/archive",
@@ -760,11 +760,20 @@ def test_all_protected_mutation_routes_share_cookie_auth_dependency() -> None:
             yield child.call
             yield from dependency_calls(child)
 
+    # FastAPI >= 0.140 wraps included routers lazily; expand them into
+    # their effective route contexts (same path/methods/dependant surface).
+    effective_routes = []
+    for route in app.routes:
+        contexts = getattr(route, "effective_route_contexts", None)
+        if callable(contexts):
+            effective_routes.extend(contexts())
+        elif isinstance(route, APIRoute):
+            effective_routes.append(route)
+
     mutations = [
         route
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        and route.path.startswith("/api/")
+        for route in effective_routes
+        if route.path.startswith("/api/")
         and route.methods.intersection(MUTATING_METHODS)
     ]
     assert mutations

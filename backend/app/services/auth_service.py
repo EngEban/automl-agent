@@ -15,7 +15,8 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from jose import JWTError, jwt
+import jwt
+from jwt.algorithms import RSAAlgorithm
 from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -23,6 +24,10 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.db.models import GoogleOAuthState, User
+
+# Verified against when an account does not exist (or has no password) so
+# login timing does not reveal whether an email is registered.
+DUMMY_PASSWORD_HASH = "$2b$12$exj3uqkQqgcw7/nH9v8eROceH7vJLL2VhhzNprAoXypH6Nm5eS7GS"
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:
@@ -41,6 +46,9 @@ def get_password_hash(password: str) -> str:
 
 def create_access_token(data: dict) -> str:
     to_encode = data.copy()
+    if "sub" in to_encode:
+        # PyJWT requires the subject claim to be a string.
+        to_encode["sub"] = str(to_encode["sub"])
     to_encode.setdefault("type", "access")
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
@@ -49,6 +57,8 @@ def create_access_token(data: dict) -> str:
 
 def create_refresh_token(data: dict) -> str:
     to_encode = data.copy()
+    if "sub" in to_encode:
+        to_encode["sub"] = str(to_encode["sub"])
     to_encode.update({"type": "refresh"})
     to_encode.setdefault("jti", secrets.token_urlsafe(32))
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
@@ -94,7 +104,7 @@ def decrypt_refresh_response(ciphertext: str) -> dict | None:
 def decode_token(token: str) -> Optional[dict]:
     try:
         return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    except JWTError:
+    except jwt.PyJWTError:
         return None
 
 class GoogleAuthServiceError(Exception):
@@ -270,11 +280,13 @@ def read_google_oauth_state(cookie: str | None, returned_state: str | None) -> d
         return None
     try:
         body, signature = cookie.split(".", 1)
-        provided = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
         expected = hmac.new(
             settings.SECRET_KEY.encode("utf-8"), body.encode("ascii"), hashlib.sha256
         ).digest()
-        if not hmac.compare_digest(provided, expected):
+        # Compare the canonical encoding, not just decoded bytes: the final
+        # base64url character carries unused bits, so byte comparison would
+        # accept tampered encodings that decode to the same signature.
+        if not hmac.compare_digest(signature, _urlsafe(expected)):
             return None
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
     except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
@@ -336,7 +348,7 @@ def verify_google_id_token(id_token: str, jwks: dict, expected_nonce: str) -> di
             raise ValueError
         claims = jwt.decode(
             id_token,
-            key,
+            RSAAlgorithm.from_jwk(json.dumps(key)),
             algorithms=["RS256"],
             audience=settings.GOOGLE_CLIENT_ID.strip(),
             options={"verify_iss": False},

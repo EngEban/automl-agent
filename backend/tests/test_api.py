@@ -12,8 +12,17 @@ from fastapi.routing import APIRoute
 from app.main import app
 
 
-def _api_routes() -> list[APIRoute]:
-    return [route for route in app.routes if isinstance(route, APIRoute)]
+def _api_routes() -> list:
+    # FastAPI >= 0.140 wraps included routers lazily; expand them into
+    # their effective route contexts (same path/methods surface).
+    routes = []
+    for route in app.routes:
+        contexts = getattr(route, "effective_route_contexts", None)
+        if callable(contexts):
+            routes.extend(contexts())
+        elif isinstance(route, APIRoute):
+            routes.append(route)
+    return routes
 
 
 def test_main_application_imports_successfully() -> None:

@@ -88,7 +88,8 @@ def list_sessions(
     stmt = (
         select(Session)
         .where(Session.user_id == user_id)
-        .order_by(Session.created_at.desc())
+        # id tiebreaker keeps pagination stable when timestamps collide.
+        .order_by(Session.created_at.desc(), Session.id.desc())
         .limit(limit)
         .offset(offset)
     )

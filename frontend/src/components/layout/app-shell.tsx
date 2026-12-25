@@ -300,12 +300,12 @@ export function AppShell({
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>
-      <a className="skip-link" href="#main-content">Skip to content</a>
+      <a className="skip-link" href="#workspace-content">Skip to content</a>
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation" tabIndex={mobileOpen ? 0 : -1} />
       <WorkspaceSidebar sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} statusLabel={statusLabel} />
-        <main id="main-content" className="app-page-content" tabIndex={-1}>
+        <main id="workspace-content" className="app-page-content" tabIndex={-1}>
           {!hidePageHeader && <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />}
           <div className="app-content-inner">{children}</div>
         </main>

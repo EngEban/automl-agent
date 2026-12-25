@@ -14,6 +14,15 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     password: str = Field(..., min_length=8)
 
+    @field_validator("password")
+    @classmethod
+    def bcrypt_length(cls, value: str) -> str:
+        # bcrypt silently ignores input past 72 bytes; reject instead of
+        # storing a password whose suffix has no effect.
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
+
 class UserLogin(UserBase):
     password: str
 
@@ -41,3 +50,23 @@ class EmailRequest(UserBase):
 class PasswordResetRequest(BaseModel):
     token: str = Field(min_length=10, max_length=4096)
     password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def bcrypt_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
+
+
+class PushSubscriptionKeys(BaseModel):
+    p256dh: str = Field(min_length=1, max_length=512)
+    auth: str = Field(min_length=1, max_length=512)
+
+
+class PushSubscription(BaseModel):
+    """Bounded Web Push subscription; stored verbatim on the user row."""
+
+    endpoint: str = Field(min_length=1, max_length=2048)
+    expirationTime: Optional[int] = None
+    keys: PushSubscriptionKeys

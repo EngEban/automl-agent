@@ -12,20 +12,24 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
   const { status, user, isAuthenticated, verifySession } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
+  // Key verification by user identity only: a token refresh must not
+  // remount the workspace (losing form state and refetching everything).
   const verificationKey = useMemo(() => ({
     userId: user?.id,
     status,
     isAuthenticated,
-    verifySession,
-  }), [user?.id, status, isAuthenticated, verifySession]);
+  }), [user?.id, status, isAuthenticated]);
   const [verificationResult, setVerificationResult] = useState<{
     key: typeof verificationKey;
     status: "checking" | "verified" | "failed";
   } | null>(null);
   const verificationLock = useRef(false);
-  const verification = verificationResult?.key === verificationKey
-    ? verificationResult.status
-    : "checking";
+  const verification = verificationResult?.key.userId === user?.id
+    && verificationResult?.status === "verified"
+    ? "verified"
+    : verificationResult?.key === verificationKey
+      ? verificationResult.status
+      : "checking";
 
   const redirectToLogin = useCallback(() => {
     const search = typeof window === "undefined" ? "" : window.location.search;
@@ -41,6 +45,7 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (status !== "authenticated") return;
+    if (verification === "verified") return;
     let active = true;
     verifySession()
       .then((valid) => {
@@ -52,7 +57,7 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
         if (active) setVerificationResult({ key: verificationKey, status: "failed" });
       });
     return () => { active = false; };
-  }, [status, redirectToLogin, verifySession, verificationKey]);
+  }, [status, redirectToLogin, verifySession, verificationKey, verification]);
 
   const retryVerification = useCallback(async () => {
     if (verificationLock.current) return;
@@ -68,6 +73,15 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
       verificationLock.current = false;
     }
   }, [verifySession, redirectToLogin, verificationKey]);
+
+  if (status === "unavailable") {
+    return (
+      <main className="protected-loading" aria-live="polite">
+        <p>We couldn’t reach the server to check your session. Check your connection and try again.</p>
+        <Button variant="outline" onClick={() => void verifySession()}>Try again</Button>
+      </main>
+    );
+  }
 
   if (status !== "authenticated" || !isAuthenticated || verification === "checking") {
     return (

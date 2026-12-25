@@ -42,7 +42,9 @@ export function Modal({
       previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       dialog.showModal();
       requestAnimationFrame(() => {
-        const initialFocus = dialog.querySelector<HTMLElement>("[autofocus], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex='-1'])");
+        // Prefer the first form field over the header close button.
+        const initialFocus = dialog.querySelector<HTMLElement>("[autofocus], input:not([disabled]), select:not([disabled]), textarea:not([disabled])")
+          ?? dialog.querySelector<HTMLElement>("button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])");
         initialFocus?.focus({ preventScroll: true });
       });
     }

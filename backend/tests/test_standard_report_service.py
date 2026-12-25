@@ -126,7 +126,7 @@ def _run_python(code: str) -> subprocess.CompletedProcess[str]:
 def test_backend_import_registers_api_routes():
     result = _run_python(
         "import app.main; "
-        "paths = {route.path for route in app.main.app.routes}; "
+        "paths = set(app.main.app.openapi()['paths']); "
         "assert any(path.startswith('/api/analysis') for path in paths); "
         "assert any(path.startswith('/api/runs') for path in paths); "
         "assert any(path.startswith('/api/artifacts') for path in paths); "

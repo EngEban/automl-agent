@@ -73,27 +73,53 @@ def _check_password(user: User, password: str) -> None:
 
 
 def update_profile(db: DBSession, user_id: str, email: str, current_password: str) -> User:
+    """Stage an email change; it applies only after the new address
+    confirms via the verification link sent to it. Until then the
+    current email stays the login and password-recovery address, so a
+    typo cannot hand account recovery to a stranger."""
     user = _locked_user(db, user_id)
     _check_password(user, current_password)
     normalized = email.strip().lower()
     if user.google_id and normalized != user.email.strip().lower():
         raise AccountServiceError(409, "Email changes are unavailable for accounts linked to Google.")
+    if normalized == user.email.strip().lower():
+        user.pending_email = None
+        db.commit()
+        db.refresh(user)
+        return user
     existing = db.scalar(
         select(User.id).where(func.lower(User.email) == normalized, User.id != user.id).limit(1)
     )
     if existing is not None:
         raise AccountServiceError(409, "That email address is already in use.")
-    old_email = user.email
-    old_hash = user.hashed_password
-    result = db.execute(
-        update(User)
-        .where(User.id == user.id, User.email == old_email, User.hashed_password == old_hash)
-        .values(email=normalized)
+    user.pending_email = normalized
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> User:
+    """Apply a staged email change after new-address confirmation."""
+    user = _locked_user(db, user_id)
+    normalized = pending_email.strip().lower()
+    if not user.pending_email or user.pending_email.strip().lower() != normalized:
+        raise AccountServiceError(400, "Invalid or expired email change confirmation.")
+    existing = db.scalar(
+        select(User.id).where(func.lower(User.email) == normalized, User.id != user.id).limit(1)
     )
-    if result.rowcount != 1:
-        db.rollback()
-        raise AccountServiceError(409, "Account details changed in another request. Reload and try again.")
+    if existing is not None:
+        user.pending_email = None
+        db.commit()
+        raise AccountServiceError(409, "That email address is already in use.")
     user.email = normalized
+    user.pending_email = None
+    # Email is the recovery identity; force re-login everywhere.
+    now = datetime.now(timezone.utc)
+    for session in db.execute(
+        select(RefreshSession).where(RefreshSession.user_id == user.id)
+    ).scalars():
+        if session.revoked_at is None:
+            session.revoked_at = now
     try:
         db.commit()
     except IntegrityError:
@@ -101,7 +127,6 @@ def update_profile(db: DBSession, user_id: str, email: str, current_password: st
         raise AccountServiceError(409, "That email address is already in use.") from None
     db.refresh(user)
     return user
-
 
 def change_password(
     db: DBSession,
@@ -321,7 +346,8 @@ def deactivate_account(db: DBSession, user_id: str, password: str, confirmation:
     if confirmation != "DEACTIVATE":
         raise AccountServiceError(422, 'Type "DEACTIVATE" to confirm this action.')
     user = _locked_user(db, user_id)
-    _check_password(user, password)
+    if user.hashed_password:
+        _check_password(user, password)
     active_run = db.scalar(
         select(AnalysisRun.id)
         .where(

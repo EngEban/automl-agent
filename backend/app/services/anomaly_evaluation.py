@@ -224,6 +224,16 @@ def evaluate_external_anomaly_labels(
             "status": "skipped",
             "warning": "External evaluation was skipped because the selected label has no non-missing values.",
         }
+    if not any(truth):
+        # A typo'd or wrong-typed anomaly value would otherwise produce a
+        # misleading all-normal confusion matrix with recall 0.
+        return {
+            "status": "skipped",
+            "warning": (
+                "External evaluation was skipped because the specified "
+                "anomaly label value does not occur in the evaluation column."
+            ),
+        }
 
     y_true = np.asarray(truth, dtype=np.int8)
     y_pred = (predicted[valid_positions] == -1).astype(np.int8)

@@ -17,15 +17,24 @@ _AUTH_PATHS = (
 )
 _EXPENSIVE_MARKERS = (
     "/api/sessions/upload",
-    "/api/sessions/import",
+    # URL/UCI/Kaggle imports fetch remote data and stage previews.
+    "/api/sessions/url-preview",
+    "/api/sessions/uci-preview",
+    "/api/sessions/uci-import",
+    "/api/sessions/kaggle",
+    "/feature-analysis",
+    "/api/analysis/analyze/",
     "/api/chat",
     "/api/runs/standard",
     "/api/runs/targetless",
     "/api/predict",
-    "/ai-providers/test",
+    # Provider connection tests make outbound calls with user credentials.
+    "/test-connection",
     # Recommendation creation/approval recompute fingerprints and proposals.
     "/api/feature-selection/",
 )
+# Exact paths whose POST creates a session from a remote URL.
+_EXPENSIVE_EXACT_PATHS = frozenset({"/api/sessions"})
 
 
 def limit_for_path(path: str, method: str) -> int | None:
@@ -33,7 +42,9 @@ def limit_for_path(path: str, method: str) -> int | None:
         return None
     if path.startswith(_AUTH_PATHS):
         return settings.RATE_LIMIT_AUTH_PER_MINUTE
-    if any(marker in path for marker in _EXPENSIVE_MARKERS):
+    if path in _EXPENSIVE_EXACT_PATHS or any(
+        marker in path for marker in _EXPENSIVE_MARKERS
+    ):
         return settings.RATE_LIMIT_EXPENSIVE_PER_MINUTE
     return None
 
