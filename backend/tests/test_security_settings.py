@@ -28,7 +28,11 @@ def isolated_settings(tmp_path, **overrides) -> Settings:
         "ENVIRONMENT": "development",
         "SECRET_KEY": VALID_SECRET,
         "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": VALID_ENCRYPTION_KEY,
+        "ARTIFACT_SIGNING_KEY": "k" * 48,
         "DATABASE_URL": VALID_DATABASE_URL,
+        "APP_BASE_URL": "https://api.example.org",
+        "FRONTEND_URL": "https://app.example.org",
+        "CORS_ORIGINS": ["https://app.example.org"],
         "UPLOAD_DIR": tmp_path / "uploads",
         "REPORT_DIR": tmp_path / "reports",
         "FIGURE_DIR": tmp_path / "figures",
@@ -42,6 +46,9 @@ def test_development_environment_is_allowed(tmp_path) -> None:
     config = isolated_settings(
         tmp_path,
         ENVIRONMENT="development",
+        APP_BASE_URL="http://localhost:8100",
+        FRONTEND_URL="http://localhost:3000",
+        CORS_ORIGINS=["http://localhost:3000"],
         SECRET_KEY="CHANGE_ME",
         PROVIDER_CREDENTIAL_ENCRYPTION_KEY=None,
         DATABASE_URL="postgresql+psycopg2://postgres:postgres@localhost/automl",
@@ -98,6 +105,9 @@ def test_development_allows_missing_key_but_rejects_a_configured_invalid_key(tmp
     missing = isolated_settings(
         tmp_path,
         ENVIRONMENT="development",
+        APP_BASE_URL="http://localhost:8100",
+        FRONTEND_URL="http://localhost:3000",
+        CORS_ORIGINS=["http://localhost:3000"],
         PROVIDER_CREDENTIAL_ENCRYPTION_KEY=None,
     )
     validate_security_settings(missing)
@@ -106,6 +116,9 @@ def test_development_allows_missing_key_but_rejects_a_configured_invalid_key(tmp
     configured = isolated_settings(
         tmp_path,
         ENVIRONMENT="development",
+        APP_BASE_URL="http://localhost:8100",
+        FRONTEND_URL="http://localhost:3000",
+        CORS_ORIGINS=["http://localhost:3000"],
         PROVIDER_CREDENTIAL_ENCRYPTION_KEY=invalid_key,
     )
     with pytest.raises(RuntimeError, match="valid Fernet key") as error:
@@ -148,7 +161,7 @@ def test_valid_startup_key_encrypts_and_decrypts_provider_credentials(tmp_path, 
 
 
 def test_development_application_startup_creates_storage_directories(tmp_path, monkeypatch) -> None:
-    config = isolated_settings(tmp_path, ENVIRONMENT="development")
+    config = isolated_settings(tmp_path, ENVIRONMENT="development", APP_BASE_URL="http://localhost:8100", FRONTEND_URL="http://localhost:3000", CORS_ORIGINS=["http://localhost:3000"])
     monkeypatch.setattr(main_module, "settings", config)
 
     with TestClient(main_module.app):
@@ -188,3 +201,66 @@ def test_security_validation_runs_exactly_once_during_application_startup(tmp_pa
 
     validator.assert_called_once_with(config)
     ensure_dirs.assert_called_once_with()
+
+
+@pytest.mark.parametrize("environment", ["production", "prod", "staging", "beta", ""])
+def test_remote_like_environments_reject_example_secret(tmp_path, environment) -> None:
+    config = isolated_settings(
+        tmp_path,
+        ENVIRONMENT=environment,
+        SECRET_KEY="CHANGE_ME_IN_PRODUCTION_USE_A_STRONG_32_CHAR_SECRET",
+    )
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        validate_security_settings(config)
+
+
+def test_remote_public_url_rejects_placeholder_even_in_development(tmp_path) -> None:
+    config = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="development",
+        APP_BASE_URL="https://api.example.org",
+        FRONTEND_URL="https://app.example.org",
+        CORS_ORIGINS=["https://app.example.org"],
+        SECRET_KEY="CHANGE_ME_IN_PRODUCTION_USE_A_STRONG_32_CHAR_SECRET",
+    )
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        validate_security_settings(config)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"ALGORITHM": "none"}, "ALGORITHM"),
+        ({"ALGORITHM": "RS256"}, "ALGORITHM"),
+        ({"CORS_ORIGINS": ["*"]}, "CORS_ORIGINS"),
+        ({"CORS_ORIGINS": ["http://app.example.org"]}, "CORS_ORIGINS"),
+        ({"AUTH_COOKIE_SECURE": False}, "AUTH_COOKIE_SECURE"),
+        ({"AUTH_COOKIE_SAMESITE": "sometimes"}, "AUTH_COOKIE_SAMESITE"),
+        ({"REFRESH_RESPONSE_ENCRYPTION_KEY": "short"}, "REFRESH_RESPONSE_ENCRYPTION_KEY"),
+    ],
+)
+def test_remote_deployment_rejects_insecure_settings(tmp_path, overrides, match) -> None:
+    values = {
+        "ENVIRONMENT": "staging",
+        "APP_BASE_URL": "https://api.example.org",
+        "FRONTEND_URL": "https://app.example.org",
+        "CORS_ORIGINS": ["https://app.example.org"],
+    }
+    values.update(overrides)
+    config = isolated_settings(tmp_path, **values)
+    with pytest.raises(RuntimeError, match=match):
+        validate_security_settings(config)
+
+
+def test_remote_deployment_accepts_hardened_settings(tmp_path) -> None:
+    config = isolated_settings(
+        tmp_path,
+        ENVIRONMENT="staging",
+        APP_BASE_URL="https://api.example.org",
+        FRONTEND_URL="https://app.example.org",
+        CORS_ORIGINS=["https://app.example.org"],
+        AUTH_COOKIE_SECURE=True,
+        AUTH_COOKIE_SAMESITE="lax",
+        REFRESH_RESPONSE_ENCRYPTION_KEY="r" * 48,
+    )
+    validate_security_settings(config)

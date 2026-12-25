@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.config.settings import settings
 from app.core.uci_import import (
     UCIDatasetUnsupported,
@@ -153,7 +154,9 @@ def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
             if current_size + temporary.tell() > max_bytes:
                 raise UCIImportTooLarge
         os.chmod(temporary_path, 0o600)
-        os.replace(temporary_path, directory / f"{preview_id}.pkl")
+        final_path = directory / f"{preview_id}.pkl"
+        os.replace(temporary_path, final_path)
+        sign_artifact(final_path, kind="uci_preview")
     except Exception:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -175,6 +178,10 @@ def _consume_preview(
     path = directory / f"{preview_id}.pkl"
     if path.is_symlink() or not path.is_file():
         raise UCIPreviewNotFound
+    try:
+        verify_artifact(path, kind="uci_preview")
+    except Exception as exc:
+        raise UCIPreviewNotFound from exc
     claimed_path = directory / f".{preview_id}.{uuid.uuid4().hex}.consuming"
     try:
         os.replace(path, claimed_path)
@@ -198,6 +205,7 @@ def _consume_preview(
         os.replace(claimed_path, path)
         raise
     claimed_path.unlink(missing_ok=True)
+    (directory / f"{preview_id}.pkl.sig.json").unlink(missing_ok=True)
     return result
 
 

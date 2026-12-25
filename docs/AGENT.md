@@ -23,7 +23,7 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | Tool | Boundary |
 | --- | --- |
 | `get_session_status` | Read saved pipeline state, target/task information, model metrics, and artifact types. |
-| `inspect_dataset` | Read profile, shape, types, missingness, cardinality, quality warnings, and target suggestions. Up to five sample rows are returned only when explicitly requested. |
+| `inspect_dataset` | Read profile, shape, types, missingness, cardinality, quality warnings, and target suggestions. Raw sample rows are never returned to the model or stored in Agent history; inspect examples in the authenticated dataset UI. |
 | `run_eda` | Compute descriptive exploratory analysis and save its summary/figures; does not train models. |
 | `run_preprocessing` | Validate and save a preprocessing blueprint for an existing target; learned preprocessing values are fit in training folds during training. |
 | `set_target_column` | Set an existing dataset column as the selected prediction target. |

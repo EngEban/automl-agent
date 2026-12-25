@@ -6,6 +6,7 @@ import uuid
 
 from celery.exceptions import Retry
 
+from app.config.settings import settings
 from app.agents.pipeline_agent.agent import run_agent
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
 from app.db.crud import create_message, get_run, get_session, update_run
@@ -36,7 +37,7 @@ def _session_status_for_run(run_status: str) -> str:
     return "failed"
 
 
-@celery_app.task(name="run_agent_task")
+@celery_app.task(name="run_agent_task", soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS, time_limit=max(settings.CELERY_TASK_TIME_LIMIT_SECONDS, settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10))
 def run_agent_task(
     run_id: str,
     session_id: str,

@@ -89,7 +89,7 @@ def report_agent_status(db: DB, current_user: CurrentUser) -> ReportAgentAvailab
 
 
 @router.get("/agent/tools")
-def agent_tools() -> list[dict]:
+def agent_tools(current_user: CurrentUser) -> list[dict]:
     """Tool schemas are loaded lazily to avoid import-time coupling."""
     try:
         from app.agents.pipeline_agent.tools import get_tool_schemas

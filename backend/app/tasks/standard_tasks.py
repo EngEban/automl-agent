@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from celery.exceptions import SoftTimeLimitExceeded
 from app.config.settings import settings
 from app.core.data_loader import describe
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
@@ -299,7 +300,7 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
     }
 
 
-@celery_app.task(name="run_standard_automl_task")
+@celery_app.task(name="run_standard_automl_task", soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS, time_limit=max(settings.CELERY_TASK_TIME_LIMIT_SECONDS, settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10))
 def run_standard_automl_task(run_id: str) -> dict[str, Any]:
     """Execute one Standard run without Pipeline Agent or provider resolution."""
     db = SessionLocal()
@@ -421,6 +422,8 @@ def run_standard_automl_task(run_id: str) -> dict[str, Any]:
                 status="cancelled", trained=trained,
             )
             return {"status": status, "run_id": run_id}
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as exc:
             logger.warning(
                 "Standard AutoML report generation failed (run_id=%s error_type=%s)",

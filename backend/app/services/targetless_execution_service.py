@@ -19,6 +19,7 @@ from scipy import sparse
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_signing import sign_artifact
 from app.core import model_catalog
 from app.core.artifact_manifest import (
     build_dimensionality_reduction_manifest,
@@ -485,6 +486,7 @@ def _persist_dimensionality_reduction_artifacts(
             os.replace(temporary_path, final_path)
             published_paths.append(final_path)
 
+        sign_artifact(model_path, kind="targetless_artifact")
         model_sha256 = _sha256_file(model_path)
         result_sha256 = _sha256_file(result_path)
         mapping_file_sha256 = _sha256_file(mapping_path)
@@ -1112,6 +1114,7 @@ def execute_targetless_configuration(
         "targetless_metadata": targetless_metadata,
     }
     joblib.dump(artifact_bundle, artifact_path)
+    sign_artifact(artifact_path, kind="targetless_artifact")
     checkpoint("artifact registration")
     artifact_sha256 = _sha256_file(artifact_path)
     checkpoint("artifact registration")
@@ -1175,6 +1178,7 @@ def execute_targetless_configuration(
             "source_row_id_kind": prepared.source_row_id_kind,
         }
     joblib.dump(result_bundle, result_path)
+    sign_artifact(result_path, kind="targetless_artifact")
     checkpoint("artifact registration")
     result_sha256 = _sha256_file(result_path)
     checkpoint("artifact registration")

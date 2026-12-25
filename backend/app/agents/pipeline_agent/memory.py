@@ -81,6 +81,14 @@ def _message_to_llm(msg: Message) -> list[dict[str, Any]]:
         if not tool_call_id:
             logger.warning("Skipping tool message without tool_call_id")
             return []
+        try:
+            parsed_content = json.loads(content)
+        except (TypeError, ValueError):
+            parsed_content = None
+        if isinstance(parsed_content, (dict, list)):
+            content = json.dumps(
+                _strip_raw_rows(parsed_content), ensure_ascii=False, default=str
+            )
         return [{
             "role": "tool",
             "tool_call_id": str(tool_call_id),
@@ -131,10 +139,23 @@ def load_history(db: DBSession, session_id: str) -> list[dict[str, Any]]:
     return history
 
 
+def _strip_raw_rows(value: Any) -> Any:
+    """Remove legacy raw-row payloads before persistence or provider replay."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_raw_rows(item)
+            for key, item in value.items()
+            if key not in {"sample_rows", "include_sample_rows"}
+        }
+    if isinstance(value, list):
+        return [_strip_raw_rows(item) for item in value]
+    return value
+
+
 def format_tool_result(tool_name: str, result: Any) -> str:
     """Serialise a tool result for persistence and the next LLM turn."""
     try:
-        payload = json.dumps(result, ensure_ascii=False, default=str)
+        payload = json.dumps(_strip_raw_rows(result), ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         payload = str(result)
     return (

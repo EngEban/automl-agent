@@ -11,6 +11,7 @@ import numpy as np
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer
 
+from app.core.artifact_signing import sign_artifact
 from app.core.artifact_manifest import build_model_manifest
 from app.db.models import Artifact
 from app.services.targetless_execution_service import _artifact_directory, _sha256_file
@@ -177,7 +178,9 @@ def persist_clustering_stage(
     result_digest = _sha256_file(pending_result)
     checkpoint("clustering artifact publication")
     os.replace(pending_model, model_path)
+    sign_artifact(model_path, kind="targetless_artifact")
     os.replace(pending_result, result_path)
+    sign_artifact(result_path, kind="targetless_artifact")
     result = Artifact(
         session_id=session_id,
         artifact_type="targetless_result",

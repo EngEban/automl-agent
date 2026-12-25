@@ -17,7 +17,7 @@ from app.db.crud import get_user_by_email, create_user
 from app.db.models import RefreshSession, User
 from app.schemas.user import UserCreate, UserLogin, UserRead, Token
 from app.services import auth_service, notification_service
-from app.config.settings import settings
+from app.config.settings import is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -32,7 +32,7 @@ GOOGLE_ERROR_CODES = {
 
 
 def _cookie_options() -> dict:
-    production = settings.ENVIRONMENT.strip().lower() == "production"
+    production = is_remote_deployment(settings)
     secure = (
         settings.AUTH_COOKIE_SECURE
         if settings.AUTH_COOKIE_SECURE is not None
@@ -210,7 +210,7 @@ def login(payload: UserLogin, response: Response, db: DB):
     return {"access_token": access_token, "token_type": "bearer", "user": user}
 
 def _google_state_cookie_options() -> tuple[bool, str]:
-    production = settings.ENVIRONMENT.strip().lower() == "production"
+    production = is_remote_deployment(settings)
     try:
         redirect = urlsplit(settings.GOOGLE_REDIRECT_URI.strip())
         secure = production or redirect.scheme.lower() == "https" or redirect.hostname == "localhost"

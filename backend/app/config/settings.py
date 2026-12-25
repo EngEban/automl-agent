@@ -4,6 +4,8 @@ Values are read from environment variables (or a .env file).
 """
 from pathlib import Path
 import os
+import re
+from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,7 +61,9 @@ class Settings(BaseSettings):
     # Timeouts (Adjusted for large datasets)
     AGENT_LLM_TIMEOUT_SECONDS: int = 300       
     AGENT_TOOL_TIMEOUT_SECONDS: int = 7200     
-    REPORT_LLM_TIMEOUT_SECONDS: int = 300      
+    REPORT_LLM_TIMEOUT_SECONDS: int = 300
+    CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: int = Field(default=7_210, gt=0, le=86_400)
+    CELERY_TASK_TIME_LIMIT_SECONDS: int = Field(default=7_220, gt=0, le=86_400)
 
     # ---------- Report Agent Config ----------
     # Note: LLM providers and API keys are managed entirely via the UI and DB.
@@ -117,6 +121,11 @@ class Settings(BaseSettings):
     AUTH_COOKIE_SAMESITE: str | None = None
     AUTH_COOKIE_DOMAIN: str | None = None
     REFRESH_RESPONSE_ENCRYPTION_KEY: str | None = None
+    ARTIFACT_SIGNING_KEY: str | None = None
+    REQUIRE_SIGNED_ARTIFACTS: bool = False
+    ALLOW_LOCAL_PROVIDER_ENDPOINTS: bool = False
+    ENABLE_API_DOCS: bool = False
+    MAX_ARTIFACT_SIZE_MB: int = Field(default=2048, gt=0, le=16384)
 
     # ---------- Google OAuth ----------
     GOOGLE_CLIENT_ID: str = ""
@@ -168,30 +177,127 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-def validate_security_settings(config: Settings) -> None:
-    is_production = config.ENVIRONMENT.strip().lower() == "production"
-    if is_production:
-        secret_key = config.SECRET_KEY.strip()
-        if secret_key == "CHANGE_ME" or len(secret_key) < 32:
-            raise RuntimeError("SECRET_KEY must be at least 32 characters and must not be 'CHANGE_ME' when ENVIRONMENT=production.")
+_LOCAL_ENVIRONMENTS = {"development", "dev", "local", "test", "testing", "e2e"}
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_PLACEHOLDER_SECRET = re.compile(
+    r"(change[_-]?me|your[_-].*here|placeholder|example|replace[_-]?me|"
+    r"strong[_-]?32[_-]?char|secret[_-]?here|todo|xxx+)",
+    re.IGNORECASE,
+)
+_ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
 
-    enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
-    if not enc_key:
-        if not is_production:
-            return
-        raise RuntimeError(
-            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY is required in production."
-        )
 
+def _is_local_url(value: str) -> bool:
     try:
-        Fernet(enc_key.encode("ascii"))
+        host = urlsplit(value).hostname
+    except ValueError:
+        return False
+    return host is None or host.lower() in _LOCAL_HOSTS
+
+
+def is_remote_deployment(config: Settings) -> bool:
+    """True unless this is explicitly local/test with only local origins.
+
+    Security validation must not depend on one exact ENVIRONMENT string:
+    staging/prod/unknown names, or any non-local public URL/CORS origin,
+    are treated as remotely accessible.
+    """
+    if config.ENVIRONMENT.strip().lower() not in _LOCAL_ENVIRONMENTS:
+        return True
+    urls = [config.APP_BASE_URL, config.FRONTEND_URL, *config.CORS_ORIGINS]
+    return any(url and not _is_local_url(url) for url in urls)
+
+
+def _validate_fernet_key(value: str, name: str) -> None:
+    try:
+        Fernet(value.encode("ascii"))
     except (TypeError, ValueError, UnicodeEncodeError):
         raise RuntimeError(
-            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY must be a valid Fernet key "
+            f"{name} must be a valid Fernet key "
             "(URL-safe Base64 encoding of 32 bytes)."
         ) from None
 
-    if is_production and "postgres:postgres@" in config.DATABASE_URL:
+
+def validate_security_settings(config: Settings) -> None:
+    remote = is_remote_deployment(config)
+    algorithm = config.ALGORITHM.strip().upper()
+    if algorithm not in _ALLOWED_JWT_ALGORITHMS:
+        raise RuntimeError("ALGORITHM must be one of HS256, HS384, or HS512.")
+
+    if remote:
+        secret_key = config.SECRET_KEY.strip()
+        if len(secret_key) < 32 or _PLACEHOLDER_SECRET.search(secret_key):
+            raise RuntimeError(
+                "SECRET_KEY must be a unique random value of at least 32 "
+                "characters for any remotely accessible deployment."
+            )
+        if "postgres:postgres@" in config.DATABASE_URL:
+            raise RuntimeError(
+                "Default DB password detected. Set a real password for any "
+                "remotely accessible deployment."
+            )
+        for origin in config.CORS_ORIGINS:
+            parsed = urlsplit(origin)
+            if origin == "*" or parsed.scheme != "https" or not parsed.hostname:
+                raise RuntimeError(
+                    "CORS_ORIGINS must contain exact HTTPS origins for any "
+                    "remotely accessible deployment."
+                )
+        if config.AUTH_COOKIE_SECURE is False:
+            raise RuntimeError(
+                "AUTH_COOKIE_SECURE must not be false for any remotely "
+                "accessible deployment."
+            )
+        same_site = (config.AUTH_COOKIE_SAMESITE or "").strip().lower()
+        if same_site and same_site not in {"lax", "strict", "none"}:
+            raise RuntimeError("AUTH_COOKIE_SAMESITE must be lax, strict, or none.")
+
+    enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
+    if not enc_key:
+        if remote:
+            raise RuntimeError(
+                "PROVIDER_CREDENTIAL_ENCRYPTION_KEY is required for any "
+                "remotely accessible deployment."
+            )
+    else:
+        if _PLACEHOLDER_SECRET.search(enc_key):
+            raise RuntimeError(
+                "PROVIDER_CREDENTIAL_ENCRYPTION_KEY must be a valid Fernet key "
+                "(URL-safe Base64 encoding of 32 bytes)."
+            )
+        _validate_fernet_key(enc_key, "PROVIDER_CREDENTIAL_ENCRYPTION_KEY")
+
+    artifact_key = (config.ARTIFACT_SIGNING_KEY or "").strip()
+    if remote:
+        if len(artifact_key) < 32 or _PLACEHOLDER_SECRET.search(artifact_key):
+            raise RuntimeError(
+                "ARTIFACT_SIGNING_KEY must be a unique random value of at "
+                "least 32 characters for any remotely accessible deployment."
+            )
+        if artifact_key in {
+            config.SECRET_KEY.strip(),
+            enc_key,
+            (config.REFRESH_RESPONSE_ENCRYPTION_KEY or "").strip(),
+        }:
+            raise RuntimeError(
+                "ARTIFACT_SIGNING_KEY must differ from JWT and encryption keys."
+            )
+    elif artifact_key and (
+        len(artifact_key) < 32 or _PLACEHOLDER_SECRET.search(artifact_key)
+    ):
         raise RuntimeError(
-            "Default DB password detected. Set a real password in production."
+            "ARTIFACT_SIGNING_KEY must be at least 32 characters when configured."
         )
+
+    refresh_key = (config.REFRESH_RESPONSE_ENCRYPTION_KEY or "").strip()
+    if refresh_key:
+        if len(refresh_key) < 32 or _PLACEHOLDER_SECRET.search(refresh_key):
+            raise RuntimeError(
+                "REFRESH_RESPONSE_ENCRYPTION_KEY must be a unique random "
+                "value of at least 32 characters when configured."
+            )
+        if refresh_key in {config.SECRET_KEY.strip(), enc_key}:
+            raise RuntimeError(
+                "REFRESH_RESPONSE_ENCRYPTION_KEY must differ from SECRET_KEY "
+                "and PROVIDER_CREDENTIAL_ENCRYPTION_KEY."
+            )

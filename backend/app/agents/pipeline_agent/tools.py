@@ -218,20 +218,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "description": (
                 "Profile the selected session's dataset: shape, columns, data "
                 "types, missing values, cardinality, identifiers, dates, "
-                "quality warnings, and centralized target suggestions. Sample "
-                "values are excluded unless explicitly requested."
+                "quality warnings, and centralized target suggestions. Raw "
+                "sample values are never returned to the model."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "include_sample_rows": {
-                        "type": "boolean",
-                        "description": "Return at most five sample rows. Use only when the user asks to inspect example values.",
-                    },
-                },
-                "required": [],
-                "additionalProperties": False,
-            },
+            "parameters": copy.deepcopy(_NO_ARGS),
         },
     },
     {

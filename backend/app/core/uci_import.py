@@ -18,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.config.settings import settings
 
 UCI_HOST = "archive.ics.uci.edu"
@@ -288,6 +289,7 @@ def fetch_uci_dataset(reference: UCIReference) -> UCIImportResult:
         if not output_path.is_file() or output_path.stat().st_size > max_bytes:
             raise UCIImportTooLarge
         try:
+            verify_artifact(output_path, kind="uci_worker_result")
             with output_path.open("rb") as source:
                 result = pickle.load(source)
         except (OSError, EOFError, pickle.PickleError) as exc:
@@ -390,6 +392,7 @@ def _uci_fetch_worker(
         )
         with Path(output_path).open("wb") as output:
             pickle.dump(result, output, protocol=pickle.HIGHEST_PROTOCOL)
+        sign_artifact(Path(output_path), kind="uci_worker_result")
         if Path(output_path).stat().st_size > max_bytes:
             Path(output_path).unlink(missing_ok=True)
             connection.send({"status": "too_large"})
