@@ -63,3 +63,6 @@ class NotebookOpenResponse(BaseModel):
     url: str
     provider: str
     reused: bool
+    copied_due_to_user_edits: bool = False
+    internet_enabled: bool | None = None
+    internet_note: str | None = None

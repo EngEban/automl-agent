@@ -247,6 +247,9 @@ def resolve_feature_selection(
     dense_estimate_mb = dense_estimate_bytes / (1024 * 1024)
     dense_safe = dense_estimate_mb <= dense_limit_mb
     extra_trees = _extra_trees_budget_estimate(rows, transformed_width, cv_folds, settings)
+    # CR18: top_k is bounded by training rows as well as width, so a
+    # 40-row/200-feature dataset is not told to keep 50 features.
+    top_k_row_cap = max(10, min(50, rows // 2))
 
     inputs: dict[str, Any] = {
         "training_rows": rows,
@@ -270,6 +273,7 @@ def resolve_feature_selection(
         "scored_method_width_within_limit": transformed_width <= MAX_SCORED_FEATURES,
         "cv_folds_for_resource_estimate": cv_folds,
         "extra_trees_budget": extra_trees,
+        "top_k_row_cap": top_k_row_cap,
     }
     inputs.update({
         key: value
@@ -294,7 +298,7 @@ def resolve_feature_selection(
         and bool(extra_trees["within_budget"])
     ):
         return _resolved(
-            _validated_config({"method": "extra_trees", "top_k": 50, "n_estimators": 50}),
+            _validated_config({"method": "extra_trees", "top_k": top_k_row_cap, "n_estimators": 50}),
             inputs,
             rule_id="R2",
             fallback=("extra_trees", "univariate_test", "variance_filter", "baseline"),
@@ -315,10 +319,10 @@ def resolve_feature_selection(
 
     if transformed_width > 150:
         if dense_safe:
-            config = _validated_config({"method": "mutual_information", "top_k": 50})
+            config = _validated_config({"method": "mutual_information", "top_k": top_k_row_cap})
             reason = "Mutual Information is the R3 proposal and its estimated dense matrix fits the configured limit."
         else:
-            config = _validated_config({"method": "univariate_test", "top_k": 50})
+            config = _validated_config({"method": "univariate_test", "top_k": top_k_row_cap})
             reason = "Mutual Information exceeds the dense-conversion budget; R3 proposes Univariate Test."
         return _resolved(
             config,
@@ -328,7 +332,7 @@ def resolve_feature_selection(
             reason=reason,
         )
 
-    top_k = max(10, min(50, math.ceil(transformed_width / 2)))
+    top_k = max(1, min(top_k_row_cap, math.ceil(transformed_width / 2)))
     return _resolved(
         _validated_config({"method": "univariate_test", "top_k": top_k}),
         inputs,
@@ -513,7 +517,7 @@ def build_original_feature_map(fitted_preprocessor: Any) -> dict[str, Any]:
             return _mapping_unavailable("transformed_output_contains_an_unmapped_column")
 
         transformed_by_source: dict[str, list[str]] = {str(name): [] for name in original_names}
-        for transformed_name, source in zip(transformed_names, transformed_sources):
+        for transformed_name, source in zip(transformed_names, transformed_sources, strict=False):
             transformed_by_source[str(source)].append(transformed_name)
 
         dropped: list[dict[str, str]] = []
@@ -536,7 +540,7 @@ def build_original_feature_map(fitted_preprocessor: Any) -> dict[str, Any]:
         ]
         transformed_to_original = [
             {"transformed_feature": transformed_name, "original_feature": str(source)}
-            for transformed_name, source in zip(transformed_names, transformed_sources)
+            for transformed_name, source in zip(transformed_names, transformed_sources, strict=False)
         ]
         return {
             "available": True,
@@ -551,6 +555,9 @@ def build_original_feature_map(fitted_preprocessor: Any) -> dict[str, Any]:
 
 
 def _expanded_feature_sources(preprocessor: Any) -> dict[str, Any]:
+    recorded = getattr(preprocessor, "expanded_feature_sources_", None)
+    if isinstance(recorded, dict) and recorded:
+        return dict(recorded)
     sources: dict[str, Any] = {}
     for column in preprocessor.kept_columns_:
         if column in preprocessor.date_columns_:
@@ -630,7 +637,11 @@ def _extra_trees_budget_estimate(
     try:
         spec = get_estimator_spec("classification.extra_trees", task_type="classification")
         resource_units = float(spec.resource_units)
-        default_estimators = int(dict(spec.default_parameters).get("n_estimators", 100))
+        # Supervised catalog entries carry defaults in notebook_parameters,
+        # not default_parameters (CR18); consult both before falling back.
+        catalog_defaults = dict(spec.notebook_parameters)
+        catalog_defaults.update(dict(spec.default_parameters))
+        default_estimators = int(catalog_defaults.get("n_estimators", 100))
         max_training_rows = spec.max_training_rows
     except (KeyError, TypeError, ValueError, AttributeError):
         resource_units = 3.0

@@ -318,6 +318,21 @@ def get_image_model_record(
         model_version.parameters_json, experiment.config_json
     )
     evaluation = parse_image_evaluation(model_version.metrics_json)
+    # Present-but-invalid contracts are corruption, not absence
+    # (CR3-19): consistency checks must not be skipped silently.
+    def _has_image_payload(payload) -> bool:
+        return isinstance(payload, dict) and isinstance(
+            payload.get("image"), dict)
+
+    if config is None and (
+        _has_image_payload(model_version.parameters_json)
+        or _has_image_payload(experiment.config_json)
+    ):
+        raise ImageModelError(
+            "The registered image model config is invalid.")
+    if evaluation is None and _has_image_payload(model_version.metrics_json):
+        raise ImageModelError(
+            "The registered image model evaluation is invalid.")
     validate_image_record_consistency(metadata, config, evaluation)
     return ImageModelRecord(
         model_version=model_version,
@@ -354,6 +369,11 @@ def load_image_model(
     record = get_image_model_record(
         db, owner_id, model_version_id, require_active=require_active
     )
+    compatibility, _recorded = image_dependency_compatibility(record.metadata)
+    if compatibility == "incompatible":
+        raise ImageModelError(
+            "The image model was trained with incompatible "
+            "torch/torchvision versions for this environment.")
     checkpoint_path = resolve_image_checkpoint_path(
         record.model_version, str(record.run.id), record.metadata
     )
@@ -361,12 +381,9 @@ def load_image_model(
         model, _info = build_model(
             record.metadata.architecture, len(record.metadata.class_names)
         )
-        load_checkpoint(
-            model,
-            checkpoint_path,
-            expected_sha256=record.metadata.checkpoint.sha256,
-            device=device,
-        )
+        # SHA already verified by resolve_image_checkpoint_path above;
+        # do not hash the checkpoint twice.
+        load_checkpoint(model, checkpoint_path, device=device)
     except ImageTrainingError as exc:
         raise ImageModelError(
             "The image model checkpoint could not be loaded safely."

@@ -18,11 +18,17 @@ from typing import Any
 from PIL import Image
 
 from app.db.models import Session as SessionModel
+from app.config.settings import settings
 from app.services.image_dataset_service import (
     IMAGES_DIRNAME,
     SESSIONS_DIR,
     image_summary,
     load_manifest,
+)
+from app.services.image_preprocessing import (
+    average_hash,
+    check_image_dimensions,
+    convert_to_rgb,
 )
 
 MAX_PROFILE_IMAGES = 500
@@ -30,11 +36,7 @@ _THUMB = 32
 
 
 def _perceptual_hash(image: Image.Image) -> str:
-    gray = image.convert("L").resize((8, 8))
-    pixels = list(gray.tobytes())
-    avg = sum(pixels) / len(pixels)
-    bits = "".join("1" if p >= avg else "0" for p in pixels)
-    return f"{int(bits, 2):016x}"
+    return average_hash(image)
 
 
 def _hamming(a: str, b: str) -> int:
@@ -44,7 +46,13 @@ def _hamming(a: str, b: str) -> int:
 def _image_features(path: Path) -> dict[str, Any] | None:
     try:
         with Image.open(path) as image:
-            rgb = image.convert("RGB")
+            # Pixel cap (a swapped file must not decode unbounded) and
+            # the training view: EXIF transpose + alpha on white.
+            check_image_dimensions(
+                image, max_pixels=settings.IMAGE_MAX_PIXELS,
+                max_dimension=settings.IMAGE_MAX_DIMENSION,
+                display=path.name)
+            rgb = convert_to_rgb(image)
             width, height = rgb.size
             thumb = rgb.resize((_THUMB, _THUMB))
             raw = thumb.tobytes()
@@ -52,7 +60,7 @@ def _image_features(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     count = len(pixels)
-    channels = list(zip(*pixels))
+    channels = list(zip(*pixels, strict=False))
     means = [sum(c) / count for c in channels]
     stds = [pstdev(c) if count > 1 else 0.0 for c in channels]
     brightness = sum(means) / 3
@@ -142,12 +150,17 @@ def _representation(vectors: list[list[float]], labels: list[str]) -> dict[str, 
                 "cluster_sizes": sizes,
                 "silhouette": silhouette,
             }
+        # contamination is a prior, not a measurement: the flagged
+        # share is ~5% by construction and is labelled as such.
         forest = IsolationForest(contamination=0.05, random_state=42)
         flags = forest.fit_predict(matrix)
         result["anomaly"] = {
             "algorithm": "isolation_forest",
             "anomaly_count": int((flags == -1).sum()),
             "anomaly_rate": round(float((flags == -1).mean()), 4),
+            "contamination_prior": 0.05,
+            "note": "Flagged share follows the contamination prior; "
+                    "treat as candidates for review, not defects.",
         }
     except Exception:  # representation is advisory; profile must not fail
         result["representation_error"] = "unavailable"
@@ -160,10 +173,29 @@ def image_profile(session: SessionModel) -> dict[str, Any]:
     manifest = load_manifest(session)
     images_dir = SESSIONS_DIR / str(session.id) / IMAGES_DIRNAME
     entries = [e for e in manifest["images"] if isinstance(e, dict)]
-    # Deterministic evenly-spaced sample when the dataset is large.
+    # Stratified deterministic sample (CR3-26): every class is
+    # represented, proportionally with a per-class floor, so a small
+    # contiguous minority class can never be skipped entirely.
     if len(entries) > MAX_PROFILE_IMAGES:
-        step = len(entries) / MAX_PROFILE_IMAGES
-        entries = [entries[int(i * step)] for i in range(MAX_PROFILE_IMAGES)]
+        by_class: dict[str, list[dict]] = {}
+        for entry in entries:
+            by_class.setdefault(str(entry.get("class_name") or ""), []).append(entry)
+        sampled_entries: list[dict] = []
+        for class_name in sorted(by_class):
+            group = sorted(by_class[class_name],
+                           key=lambda e: str(e.get("relative_path") or ""))
+            quota = max(1, round(MAX_PROFILE_IMAGES * len(group) / len(entries)))
+            quota = min(quota, len(group))
+            step = len(group) / quota
+            sampled_entries.extend(group[int(i * step)] for i in range(quota))
+        entries = sampled_entries[:MAX_PROFILE_IMAGES] if len(
+            sampled_entries) > MAX_PROFILE_IMAGES else sampled_entries
+        # Trimming above could drop a class only if quotas overshoot
+        # by more than the floor allocations; re-add any missing class.
+        present = {str(e.get("class_name") or "") for e in entries}
+        for class_name in sorted(by_class):
+            if class_name not in present and by_class[class_name]:
+                entries.append(by_class[class_name][0])
 
     per_class: dict[str, list[dict[str, Any]]] = {}
     vectors: list[list[float]] = []
@@ -173,6 +205,11 @@ def image_profile(session: SessionModel) -> dict[str, Any]:
     for entry in entries:
         rel = str(entry.get("relative_path") or "")
         path = images_dir / rel
+        try:
+            path.resolve().relative_to(images_dir.resolve())
+        except (OSError, RuntimeError, ValueError):
+            unreadable += 1
+            continue
         if path.is_symlink() or not path.is_file():
             unreadable += 1
             continue
@@ -256,6 +293,7 @@ def image_profile(session: SessionModel) -> dict[str, Any]:
         "sampled_images": sampled,
         "unreadable_images": unreadable,
         "quality_score": round(max(0.0, min(100.0, score)), 1),
+        "quality_score_kind": "heuristic_indicator_not_a_verdict",
         "issues": issues,
         "imbalance_ratio": meta.imbalance_ratio,
         "duplicate_group_count": meta.duplicate_group_count,

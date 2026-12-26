@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
+from app.config.settings import settings
 from app.core.source_url import sanitize_source_path, scrub_sensitive
 from app.db.models import DatasetVersion, Session as SessionModel
 
@@ -95,6 +96,12 @@ def ensure_current_version(
     snapshot of the actual current dataset becomes current, so runs
     pinned afterwards never claim the stale version's identity.
     """
+    # Serialize version numbering on the session row first (CR2-15):
+    # previously the lock in create_version came after ensure, so a
+    # concurrent ensure could collide on (session, version_number).
+    db.execute(
+        select(SessionModel.id).where(SessionModel.id == session.id).with_for_update()
+    ).scalar_one_or_none()
     current = None
     if session.current_dataset_version_id:
         current = db.get(DatasetVersion, session.current_dataset_version_id)
@@ -149,10 +156,24 @@ def create_version(
     commit: bool = True,
 ) -> DatasetVersion:
     current = ensure_current_version(db, session)
-    # Serialize number assignment on the session row where supported.
-    db.execute(
-        select(SessionModel.id).where(SessionModel.id == session.id).with_for_update()
-    ).scalar_one()
+    # Unchanged dataset: a snapshot would only duplicate metadata.
+    if current.fingerprint == dataset_fingerprint(session):
+        if commit:
+            db.commit()
+            db.refresh(current)
+        return current
+    count = int(
+        db.scalar(
+            select(func.count(DatasetVersion.id)).where(
+                DatasetVersion.session_id == session.id
+            )
+        )
+        or 0
+    )
+    if count >= settings.DATASET_VERSION_MAX_PER_SESSION:
+        raise DatasetVersionError(
+            "Dataset version limit reached for this session."
+        )
     next_number = int(
         db.scalar(
             select(func.max(DatasetVersion.version_number)).where(
@@ -184,7 +205,12 @@ def create_version(
 
 
 def list_versions(
-    db: DBSession, *, session_id: str, user_id: str
+    db: DBSession,
+    *,
+    session_id: str,
+    user_id: str,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[DatasetVersion]:
     return list(
         db.scalars(
@@ -194,6 +220,8 @@ def list_versions(
                 DatasetVersion.user_id == user_id,
             )
             .order_by(DatasetVersion.version_number.asc())
+            .limit(max(1, min(limit, 500)))
+            .offset(max(0, offset))
         )
     )
 
@@ -210,7 +238,9 @@ def get_owned_version(
     ).first()
 
 
-def version_payload(version: DatasetVersion) -> dict[str, Any]:
+def version_payload(
+    version: DatasetVersion, *, include_metadata: bool = True
+) -> dict[str, Any]:
     return {
         "id": str(version.id),
         "session_id": str(version.session_id),
@@ -221,6 +251,7 @@ def version_payload(version: DatasetVersion) -> dict[str, Any]:
         "modality": version.modality,
         "source_type": version.source_type,
         "fingerprint": version.fingerprint,
-        "metadata": version.metadata_json or {},
+        # List payloads omit the full metadata copy by default.
+        "metadata": (version.metadata_json or {}) if include_metadata else {},
         "created_at": version.created_at.isoformat() if version.created_at else None,
     }

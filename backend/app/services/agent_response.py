@@ -28,19 +28,38 @@ _INTERNAL_FIELD = re.compile(
 )
 _WINDOWS_PATH = re.compile(r"(?i)\b[A-Z]:\\[^\r\n<>\"']*?(?=[\"']|[.!?;]\s|$)")
 _UNIX_PATH = re.compile(
-    r"(?<![:\w])/(?:[^/\r\n<>\"']+/)*[^/\r\n<>\"']+?(?=[\"']|[.!?;]\s|$)"
+    r"(?<![:\w])/(?:[A-Za-z_.][^/\r\n<>\"']*/)+[^/\r\n<>\"']+?(?=[\"']|[.!?;]\s|$)"
+    r"|(?<![\w:])/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}\b"
 )
 _URL = re.compile(r"\bhttps?://[^\s<>\"]+", re.IGNORECASE)
 _INTERNAL_TOOL = re.compile(
     r"\b(?:propose_plan|inspect_dataset|get_session_status|run_eda|run_preprocessing|"
     r"train_models|run_clustering|run_anomaly_detection|generate_report|rerun_pipeline|load_from_kaggle|set_target_column|"
-    r"get_operations_log|apply_preprocessing|create_visualization|predict)\b",
+    r"get_operations_log|apply_preprocessing|create_visualization|predict|"
+    r"inspect_image_dataset|recommend_image_config|propose_image_training_plan|"
+    r"start_image_training|get_image_training_status|explain_image_results|"
+    r"list_image_models|image_prediction_help|generate_image_notebook|"
+    r"profile_image_dataset|compare_image_runs|recommend_image_automl|"
+    r"analyze_image_errors|image_resume_guidance|image_export_readiness)\b",
     re.IGNORECASE,
 )
+# Provider links the user legitimately needs (Colab/Kaggle notebooks)
+# survive sanitization; every other URL is hidden (CR3-28).
+_ALLOWED_URL_HOSTS = {
+    "colab.research.google.com", "www.kaggle.com", "kaggle.com",
+    "drive.google.com",
+}
 
 _TOOL_ACHIEVEMENTS = {
     "run_eda": "Exploratory analysis completed.",
     "run_preprocessing": "Data preprocessing completed.",
+    "start_image_training": "Image training was queued from the approved plan.",
+    "propose_image_training_plan": "An image training plan is ready for approval.",
+    "inspect_image_dataset": "Image dataset inspection completed.",
+    "explain_image_results": "Image results were explained from recorded metrics.",
+    "generate_image_notebook": "A portable image notebook was generated locally.",
+    "profile_image_dataset": "Image dataset profile completed.",
+    "analyze_image_errors": "Image error analysis completed.",
 }
 _PROVIDER_FAILURES = {
     "provider_authentication_failed": "The selected AI provider could not authenticate the request. Check its saved setup and try again.",
@@ -74,12 +93,28 @@ def sanitize_agent_text(text: str | None) -> str:
     value = _SECRET_VALUE.sub("[hidden]", value)
     value = _PROVIDER_TOKEN.sub("[hidden]", value)
     value = _WINDOWS_PATH.sub("[hidden location]", value)
+    # Protect allowed provider URLs from path scrubbing, hide others.
+    protected: list[str] = []
+
+    def _url_replacement(match: re.Match) -> str:
+        url = match.group(0).rstrip(".,);]")
+        try:
+            host = (urlsplit(url).hostname or "").casefold()
+        except ValueError:
+            host = ""
+        if host in _ALLOWED_URL_HOSTS:
+            protected.append(url)
+            return f"\x00{len(protected) - 1}\x00"
+        return "a configured service"
+
+    value = _URL.sub(_url_replacement, value)
     value = _UNIX_PATH.sub("[hidden location]", value)
-    value = _URL.sub("a configured service", value)
+    for index, url in enumerate(protected):
+        value = value.replace(f"\x00{index}\x00", url)
     value = _INTERNAL_TOOL.sub("analysis step", value)
     value = re.sub(r"\b(?:tool|function)\s+call\b", "analysis step", value, flags=re.IGNORECASE)
     value = re.sub(r"\s+", " ", value).strip()
-    return value[:497].rstrip() + "…" if len(value) > 500 else value
+    return value[:1997].rstrip() + "…" if len(value) > 2000 else value
 
 
 def _confirmed(item: dict[str, Any]) -> bool:
@@ -356,6 +391,20 @@ def build_agent_user_response(
                 achievements.append(
                     f"Feature Selection recommendation {recommendation_id} is pending approval."
                 )
+    for item in tool_results:
+        if not _confirmed(item):
+            continue
+        if item.get("name") == "start_image_training" and item["result"].get(
+            "status") == "queued":
+            training_run_id = item["result"].get("training_run_id")
+            if training_run_id and session_id:
+                results.append(AgentResultLink(
+                    label="View image training run",
+                    href=(
+                        f"/workspace/results?session_id={quote(session_id, safe='')}&"
+                        f"run_id={quote(str(training_run_id), safe='')}"
+                    ),
+                ))
     if report_ready:
         results.append(AgentResultLink(
             label="View report",

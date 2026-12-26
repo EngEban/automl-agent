@@ -337,7 +337,12 @@ def _resolve_context(
     candidates: list[BenchmarkCandidateSpec] = [
         BenchmarkCandidateSpec(position=0, method="baseline", configuration=None)
     ]
-    warnings: list[str] = []
+    warnings: list[str] = [
+        # CR17: ranking is conditional on the single evaluation model.
+        f"Selectors are ranked with {model_name} only; the best selector "
+        "for this model may not be best for a different model family. "
+        "Adoption pins training to this evaluation model."
+    ]
     estimates: list[dict[str, Any]] = []
     seen_fingerprints: set[str] = set()
     for offset, candidate_config in enumerate(request.candidates, start=1):
@@ -478,6 +483,9 @@ def _resolve_context(
         "task_type": task_type,
         "task_type_source": configuration.task_type_source,
         "model_name": model_name,
+        "evaluation_model_name": model_name,
+        "ranking_conditional_on_model": True,
+        "selected_feature_count_unit": "transformed_features",
         "model_selection_source": model_selection_source,
         "preprocessing": prepared.preprocessing_config,
         "cv_folds": cv_folds,
@@ -1340,6 +1348,8 @@ def adopt_candidate(
             "mean_pairwise_jaccard"
         ),
         "runtime_seconds": candidate.runtime_seconds,
+        "evaluation_model_name": record.model_name,
+        "ranking_conditional_on_model": True,
     }
     try:
         recommendation = create_persisted_recommendation(
@@ -1848,7 +1858,7 @@ def execute_benchmark(
         ]
         rank_candidates(outcomes, primary_metric=context.cv_scoring)
         touch_lease(current_step="ranking")
-        for candidate, outcome in zip(stored, outcomes):
+        for candidate, outcome in zip(stored, outcomes, strict=False):
             db.execute(
                 update(FeatureSelectionBenchmarkCandidate)
                 .where(FeatureSelectionBenchmarkCandidate.id == candidate.id)

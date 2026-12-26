@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.db.models import GoogleOAuthState, User
+from app.utils.emails import normalize_email
 
 # Verified against when an account does not exist (or has no password) so
 # login timing does not reveal whether an email is registered.
@@ -44,26 +45,59 @@ def get_password_hash(password: str) -> str:
         bcrypt.gensalt(rounds=12),
     ).decode("utf-8")
 
-def create_access_token(data: dict) -> str:
+_EMAIL_TOKEN_TYPES = {"verify", "password_reset", "email_change"}
+
+
+def _key_for_type(token_type: str) -> str:
+    """Per-purpose signing key (L-03), SECRET_KEY fallback locally."""
+    if token_type == "refresh":
+        return (settings.JWT_REFRESH_KEY or "").strip() or settings.SECRET_KEY
+    if token_type in _EMAIL_TOKEN_TYPES:
+        return (settings.JWT_EMAIL_KEY or "").strip() or settings.SECRET_KEY
+    return (settings.JWT_ACCESS_KEY or "").strip() or settings.SECRET_KEY
+
+
+def _stamp_claims(to_encode: dict, lifetime_minutes: int) -> dict:
+    now = datetime.now(timezone.utc)
+    to_encode.setdefault("jti", secrets.token_urlsafe(32))
+    to_encode.update(
+        {
+            "iss": settings.JWT_ISSUER,
+            "aud": settings.JWT_AUDIENCE,
+            "iat": now,
+            "exp": now + timedelta(minutes=lifetime_minutes),
+        }
+    )
+    return to_encode
+
+
+def create_access_token(data: dict, *, expires_minutes: int | None = None) -> str:
     to_encode = data.copy()
     if "sub" in to_encode:
-        # PyJWT requires the subject claim to be a string.
         to_encode["sub"] = str(to_encode["sub"])
     to_encode.setdefault("type", "access")
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-    return encoded_jwt
+    lifetime = (
+        settings.ACCESS_TOKEN_EXPIRE_MINUTES
+        if expires_minutes is None
+        else expires_minutes
+    )
+    _stamp_claims(to_encode, lifetime)
+    return jwt.encode(
+        to_encode, _key_for_type(str(to_encode["type"])),
+        algorithm=settings.ALGORITHM,
+    )
+
 
 def create_refresh_token(data: dict) -> str:
     to_encode = data.copy()
     if "sub" in to_encode:
         to_encode["sub"] = str(to_encode["sub"])
     to_encode.update({"type": "refresh"})
-    to_encode.setdefault("jti", secrets.token_urlsafe(32))
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    _stamp_claims(to_encode, settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    return jwt.encode(
+        to_encode, _key_for_type("refresh"), algorithm=settings.ALGORITHM
+    )
+
 
 def refresh_jti_hash(jti: str) -> str:
     return hashlib.sha256(jti.encode("utf-8")).hexdigest()
@@ -102,10 +136,66 @@ def decrypt_refresh_response(ciphertext: str) -> dict | None:
         return None
 
 def decode_token(token: str) -> Optional[dict]:
+    """Verify signature, iss/aud and expiry with the per-purpose keys.
+
+    Tokens minted before L-03 (no iss/aud, SECRET_KEY-signed) are
+    rejected: users simply sign in again; email links are re-sent.
+    """
+    keys = []
+    for candidate in (
+        _key_for_type("access"),
+        _key_for_type("refresh"),
+        _key_for_type("verify"),
+    ):
+        if candidate not in keys:
+            keys.append(candidate)
+    for key in keys:
+        try:
+            return jwt.decode(
+                token,
+                key,
+                algorithms=[settings.ALGORITHM],
+                issuer=settings.JWT_ISSUER,
+                audience=settings.JWT_AUDIENCE,
+                options={"require": ["exp", "iat", "iss", "aud", "jti"]},
+            )
+        except jwt.PyJWTError:
+            continue
+    return None
+
+
+def consume_one_time_token(db, payload: dict | None, purpose: str) -> bool:
+    """Record an email-token jti as used; False if already consumed (M-01)."""
+    if not payload or payload.get("type") != purpose:
+        return False
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti:
+        return False
+    from app.db.models import OneTimeToken
+
+    jti_hash = hashlib.sha256(jti.encode("utf-8")).hexdigest()
+    exp = payload.get("exp")
+    expires_at = (
+        datetime.fromtimestamp(exp, tz=timezone.utc)
+        if isinstance(exp, (int, float))
+        else datetime.now(timezone.utc) + timedelta(days=1)
+    )
+    db.add(
+        OneTimeToken(
+            jti_hash=jti_hash,
+            purpose=purpose,
+            expires_at=expires_at,
+            consumed_at=datetime.now(timezone.utc),
+        )
+    )
     try:
-        return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    except jwt.PyJWTError:
-        return None
+        # Flush only: the caller commits with its own transaction so
+        # row locks (e.g. password reset) are not released early.
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return False
+    return True
 
 class GoogleAuthServiceError(Exception):
     """Safe classification for Google OAuth network and upstream failures."""
@@ -125,6 +215,10 @@ class GoogleAccountConflict(ValueError):
     """A Google identity cannot safely be linked to the requested account."""
 
 
+class RegistrationClosed(ValueError):
+    """New-account creation is gated (PUX-08); existing users unaffected."""
+
+
 class GoogleAccountInactive(ValueError):
     """An inactive or deactivated account cannot authenticate with Google."""
 
@@ -136,7 +230,7 @@ def _google_frontend_login_url() -> str:
     try:
         parsed = urlsplit(settings.FRONTEND_URL.strip())
         host = parsed.hostname
-        parsed.port
+        _ = parsed.port  # raises ValueError on an invalid port
     except (AttributeError, TypeError, ValueError):
         raise GoogleAuthServiceError(
             503, "Google sign-in configuration is invalid.", code="not_configured"
@@ -171,7 +265,7 @@ def google_oauth_configuration() -> tuple[str, str, str]:
     try:
         parsed = urlsplit(redirect_uri)
         host = parsed.hostname
-        parsed.port
+        _ = parsed.port  # raises ValueError on an invalid port
     except (TypeError, ValueError):
         raise GoogleAuthServiceError(
             503, "Google sign-in configuration is invalid.", code="not_configured"
@@ -384,7 +478,7 @@ def verify_google_id_token(id_token: str, jwks: dict, expected_nonce: str) -> di
             raise ValueError
         return {
             "id": subject,
-            "email": claims["email"].strip().lower(),
+            "email": normalize_email(claims["email"]),
             "email_verified": True,
         }
     except Exception:
@@ -458,7 +552,7 @@ def get_or_create_google_user(db: DBSession, google_data: dict) -> User:
         raise ValueError("Google account did not provide a valid subject identifier.")
 
     try:
-        normalized_email = str(TypeAdapter(EmailStr).validate_python(email)).lower()
+        normalized_email = normalize_email(str(TypeAdapter(EmailStr).validate_python(email)))
     except ValidationError:
         raise ValueError("Google account did not provide a valid email.") from None
     normalized_subject = google_id.strip()
@@ -482,6 +576,10 @@ def get_or_create_google_user(db: DBSession, google_data: dict) -> User:
             "An account already uses this email. Sign in with that account; automatic linking is disabled."
         )
 
+    if settings.REGISTRATION_MODE.strip().lower() != "open":
+        raise RegistrationClosed(
+            "Registration is invite-only or closed during the private Beta."
+        )
     user = User(
         email=normalized_email,
         google_id=normalized_subject,

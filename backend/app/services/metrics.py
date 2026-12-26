@@ -85,4 +85,58 @@ def render_prometheus() -> str:
         lines.append(
             f'http_request_duration_seconds_count{{route="{_escape(route)}"}} {count}'
         )
+    lines += _operational_gauges()
     return "\n".join(lines) + "\n"
+
+
+def _operational_gauges() -> list[str]:
+    """Disk / DB-pool / queue / email gauges (M-06), best-effort.
+
+    No labels carry user data. Each probe is isolated so a broken
+    dependency renders as -1 instead of breaking /metrics.
+    """
+    lines = [
+        "# HELP melyron_storage_free_bytes Free bytes on the storage volume.",
+        "# TYPE melyron_storage_free_bytes gauge",
+    ]
+    try:
+        import shutil
+
+        from app.config.settings import settings
+
+        usage = shutil.disk_usage(settings.STORAGE_DIR)
+        lines.append(f"melyron_storage_free_bytes {usage.free}")
+        lines.append(f"melyron_storage_total_bytes {usage.total}")
+    except Exception:
+        lines.append("melyron_storage_free_bytes -1")
+    try:
+        from app.db.session import engine
+
+        pool = engine.pool
+        lines.append(f"melyron_db_pool_checked_out {pool.checkedout()}")
+        lines.append(f"melyron_db_pool_size {pool.size()}")
+    except Exception:
+        lines.append("melyron_db_pool_checked_out -1")
+    try:
+        import redis as redis_lib
+
+        from app.config.settings import settings as _settings
+
+        client = redis_lib.Redis.from_url(
+            _settings.CELERY_BROKER_URL, socket_timeout=1.0,
+            socket_connect_timeout=1.0,
+        )
+        lines.append(f"melyron_celery_queue_depth {int(client.llen('celery'))}")
+    except Exception:
+        lines.append("melyron_celery_queue_depth -1")
+    try:
+        from app.services.notification_service import email_delivery_status
+
+        status = email_delivery_status()
+        for key in ("sent", "failed", "not_configured"):
+            lines.append(
+                f'melyron_email_delivery_total{{outcome="{key}"}} {status[key]}'
+            )
+    except Exception:
+        pass
+    return lines

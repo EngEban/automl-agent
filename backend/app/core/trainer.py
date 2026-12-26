@@ -74,7 +74,26 @@ from app.services.feature_selection_resolution import (
 )
 
 logger = logging.getLogger(__name__)
-plt.rcParams.update(report_chart_style())
+# CR35: never mutate global matplotlib state at import; chart functions
+# run inside a local rc_context (see _styled_chart below).
+
+
+def _safe_candidate_error(exc: BaseException) -> str:
+    """Category-only candidate failure text; never raw str(exc) (CR30).
+
+    sklearn messages can embed dataset values, so results/reports carry a
+    stable category instead. Dense-limit failures keep their actionable
+    token so existing guidance still triggers.
+    """
+    text = str(exc).lower()
+    if "dense" in text and ("limit" in text or "matrix" in text or "input" in text):
+        return (
+            "DenseConversionLimitError: dense input exceeds the configured "
+            "limit (MAX_DENSE_CONVERSION_MB); details withheld."
+        )
+    if isinstance(exc, MemoryError):
+        return "MemoryError: candidate exceeded available memory; details withheld."
+    return f"{type(exc).__name__}: candidate failed during cross-validation; details withheld."
 
 
 class TrainingCancelled(RuntimeError):
@@ -99,10 +118,24 @@ MAX_FEATURE_SELECTION_METADATA_FEATURES = 300
 
 def _to_b64(fig: plt.Figure) -> str:
     buf = BytesIO()
-    fig.savefig(buf, format="png", bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(buf, format="png", bbox_inches="tight")
+    finally:
+        plt.close(fig)
     buf.seek(0)
     return base64.b64encode(buf.read()).decode("ascii")
+
+
+def _styled_chart(function):
+    """Run a chart builder inside a local rc_context (CR35)."""
+    from functools import wraps
+
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        with matplotlib.rc_context(report_chart_style()):
+            return function(*args, **kwargs)
+
+    return wrapper
 
 
 def _clone_or_copy(value: Any) -> Any:
@@ -190,8 +223,17 @@ def _pipeline(
         if getattr(fitted_preprocessor, "scaling", "automatic") == "automatic":
             fitted_preprocessor.set_params(scale_numeric=model_requires_scaling(model))
     if hasattr(fitted_preprocessor, "requires_nonnegative_input"):
+        # CR9: chi2 needs non-negative inputs; force MinMax(clip) numeric
+        # scaling for that selector instead of failing mid-training when
+        # automatic scaling produced negatives.
+        chi2_selector = (
+            feature_selection_config is not None
+            and feature_selection_config.get("method") == "chi2"
+        )
         fitted_preprocessor.set_params(
-            requires_nonnegative_input=model_requires_nonnegative_input(model)
+            requires_nonnegative_input=(
+                model_requires_nonnegative_input(model) or chi2_selector
+            )
         )
     model_input = (
         "passthrough"
@@ -472,6 +514,45 @@ def _calculate_metrics(y_true, predictions, task_type, probabilities=None, class
     return {"R2": r2_value if np.isfinite(r2_value) else 0.0, "RMSE": rmse, "MAE": mae}
 
 
+def _probability_metric_notes(y_true, probabilities, classes, target_encoder=None):
+    """Explain probability-metric availability and the positive label (CR29)."""
+    notes: dict[str, Any] = {"positive_label": None, "unavailable": {}}
+    if probabilities is None or classes is None:
+        notes["unavailable"] = {
+            "ROC_AUC": "The fitted model does not expose class probabilities.",
+            "PR_AUC": "The fitted model does not expose class probabilities.",
+        }
+        return notes
+    labels = list(classes)
+    present = set(pd.Series(y_true).unique().tolist())
+    if len(labels) == 2:
+        positive = labels[1]
+        if target_encoder is not None:
+            try:
+                positive = target_encoder.inverse_transform([positive])[0]
+            except Exception:
+                pass
+        notes["positive_label"] = (
+            positive.item() if hasattr(positive, "item") else positive
+        )
+        if present != set(labels):
+            reason = (
+                "The holdout does not contain both classes, so ROC/PR AUC "
+                "are undefined for this split."
+            )
+            notes["unavailable"] = {"ROC_AUC": reason, "PR_AUC": reason}
+    elif present != set(labels):
+        notes["unavailable"] = {
+            "ROC_AUC": "The holdout is missing at least one training class.",
+            "PR_AUC": "PR_AUC is reported for binary classification only.",
+        }
+    else:
+        notes["unavailable"] = {
+            "PR_AUC": "PR_AUC is reported for binary classification only.",
+        }
+    return notes
+
+
 MAX_PER_CLASS_LABELS = 100
 
 
@@ -635,7 +716,10 @@ def _apply_training_class_weights(candidates, y_train, task_type):
         return candidates, None
     imbalance_ratio = float(counts.iloc[0] / counts.iloc[-1])
     minority_percentage = float(counts.iloc[-1] / counts.sum() * 100)
-    if imbalance_ratio < 3 and minority_percentage >= 20:
+    # CR27: compare the minority share with the uniform share 100/n_classes;
+    # a perfectly balanced 10-class target (10% minority) is not imbalanced.
+    uniform_share = 100.0 / len(counts)
+    if imbalance_ratio < 3 and minority_percentage >= 0.8 * uniform_share:
         return candidates, None
 
     balanced = []
@@ -1076,6 +1160,7 @@ def _cross_validation_metrics(
         raise ValueError("No defensible training-only cross-validation split is available.")
 
     fold_metrics = []
+    fold_sizes = []
     fold_selection = []
     for fold_index, (train_indices, validation_indices) in enumerate(
         splitter.split(X, y, groups=groups), start=1
@@ -1112,12 +1197,19 @@ def _cross_validation_metrics(
         fold_metrics.append(
             _calculate_metrics(y_fold_validation, validation_predictions, task_type)
         )
+        fold_sizes.append(len(y_fold_validation))
 
-    metric_names = fold_metrics[0].keys()
-    metrics = {
-        metric: float(np.mean([fold[metric] for fold in fold_metrics]))
-        for metric in metric_names
-    }
+    # CR8: weight folds by validation size (group/time folds differ a lot);
+    # RMSE pools as sqrt(size-weighted mean of squared fold RMSEs).
+    weights = np.asarray(fold_sizes, dtype=float)
+    weights = weights / weights.sum()
+    metrics = {}
+    for metric in fold_metrics[0]:
+        values = np.asarray([fold[metric] for fold in fold_metrics], dtype=float)
+        if metric == "RMSE":
+            metrics[metric] = float(np.sqrt(np.sum(weights * values ** 2)))
+        else:
+            metrics[metric] = float(np.sum(weights * values))
     return (metrics, fold_selection) if return_feature_selection else metrics
 
 
@@ -1125,6 +1217,7 @@ def _fit_full_pipeline(
     preprocessor, model, X, y, projected_rows=None,
     feature_selection_config=None, task_type=None,
     cv_folds=None, cv_scoring=None, sfs_cache=None, cancel_check=None,
+    auto_policy_feature_selection=False,
 ):
     pipe = _pipeline(
         preprocessor,
@@ -1136,6 +1229,7 @@ def _fit_full_pipeline(
         cv_scoring=cv_scoring,
         sfs_cache=sfs_cache,
         cancel_check=cancel_check,
+        auto_policy_feature_selection=auto_policy_feature_selection,
     )
     pipe.fit(X, y)
     return pipe
@@ -1208,8 +1302,40 @@ def _tune_with_optuna(
 
     try:
         study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings.RANDOM_STATE))
-        study.optimize(objective, n_trials=int(n_trials), timeout=60) # Max 10 trials or 60 seconds
-        
+        # CR7: the untuned defaults compete as trial 0, so tuning can never
+        # silently deliver a worse model than the CV-selected default.
+        try:
+            current_params = model.get_params(deep=False)
+            default_trial = {
+                name: current_params[name]
+                for name in spec.tuning_parameters
+                if name in current_params
+                and isinstance(current_params[name], (int, float, str))
+                and not isinstance(current_params[name], bool)
+            }
+            if len(default_trial) == len(spec.tuning_parameters):
+                study.enqueue_trial(default_trial)
+        except Exception:
+            logger.warning("Could not enqueue default tuning trial", exc_info=False)
+        # Timeout scales with training size instead of a fixed 60s that a
+        # single large trial could ignore entirely.
+        timeout = int(min(600, max(60, 60 + len(X_train) // 500)))
+        study.optimize(objective, n_trials=int(n_trials) + 1, timeout=timeout)
+        trials = list(getattr(study, "trials", []) or [])
+        completed = [
+            trial for trial in trials
+            if getattr(trial, "value", None) is not None
+            and np.isfinite(trial.value)
+        ]
+        if trials and not completed:
+            return _clone_or_copy(model), {}
+        default_value = (
+            completed[0].value
+            if trials and getattr(trials[0], "value", None) is not None
+            else None
+        )
+        if default_value is not None and study.best_value <= default_value:
+            return _clone_or_copy(model), {}
         best_params = dict(study.best_params)
         tuned_model = _clone_or_copy(model)
         tuned_model.set_params(**best_params)
@@ -1219,7 +1345,7 @@ def _tune_with_optuna(
     except FeatureSelectionError:
         raise
     except Exception as e:
-        logger.warning("Optuna tuning failed; keeping CV-selected defaults: %s", e)
+        logger.warning("Optuna tuning failed; keeping CV-selected defaults (error_type=%s)", type(e).__name__)
         return _clone_or_copy(model), {}
 
 
@@ -1227,9 +1353,17 @@ def _tune_with_optuna(
 # PHASE 2.3: ADVANCED CHARTS
 # ==========================================
 def _plot_confusion_matrix(y_true, y_pred) -> str:
-    cm = confusion_matrix(y_true, y_pred)
+    # CR34: label axes with the actual class labels.
+    labels = sorted(
+        set(pd.Series(y_true).unique().tolist())
+        | set(pd.Series(y_pred).unique().tolist()),
+        key=lambda value: str(value),
+    )
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
     fig, ax = plt.subplots(figsize=(6, 5))
-    disp = ConfusionMatrixDisplay(confusion_matrix=cm)
+    disp = ConfusionMatrixDisplay(
+        confusion_matrix=cm, display_labels=[str(label) for label in labels]
+    )
     confusion_palette = LinearSegmentedColormap.from_list(
         "melyron_confusion",
         ["#F8F6EF", CHART_PALETTE[0]],
@@ -1239,10 +1373,22 @@ def _plot_confusion_matrix(y_true, y_pred) -> str:
     return _to_b64(fig)
 
 
+MAX_CHART_POINTS = 2_000
+
+
 def _plot_regression_eval(y_true, y_pred) -> tuple[str, str]:
+    # CR34: deterministic bounded sample for scatter charts.
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    if len(y_true) > MAX_CHART_POINTS:
+        rng = np.random.default_rng(int(settings.RANDOM_STATE))
+        sample_idx = np.sort(rng.choice(len(y_true), MAX_CHART_POINTS, replace=False))
+        plot_true, plot_pred = y_true[sample_idx], y_pred[sample_idx]
+    else:
+        plot_true, plot_pred = y_true, y_pred
     # 1. Predicted vs Actual
     fig1, ax1 = plt.subplots(figsize=(6, 5))
-    ax1.scatter(y_true, y_pred, alpha=0.5, color=CHART_PALETTE[0])
+    ax1.scatter(plot_true, plot_pred, alpha=0.5, color=CHART_PALETTE[0])
     ax1.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], "--", lw=2, color=CHART_PALETTE[4])
     ax1.set_xlabel("Actual")
     ax1.set_ylabel("Predicted")
@@ -1250,9 +1396,9 @@ def _plot_regression_eval(y_true, y_pred) -> tuple[str, str]:
     chart1 = _to_b64(fig1)
 
     # 2. Residuals
-    residuals = y_true - y_pred
+    residuals = plot_true - plot_pred
     fig2, ax2 = plt.subplots(figsize=(6, 4))
-    ax2.scatter(y_pred, residuals, alpha=0.5, color=CHART_PALETTE[1])
+    ax2.scatter(plot_pred, residuals, alpha=0.5, color=CHART_PALETTE[1])
     ax2.axhline(0, color=BRAND["muted"], linestyle="--")
     ax2.set_xlabel("Predicted")
     ax2.set_ylabel("Residuals")
@@ -1485,7 +1631,13 @@ def train_and_evaluate(
             n_train=len(X_train),
             n_groups=int(cv_groups.nunique()),
             requested_folds=cv_folds,
+            task_type=task_type,
+            random_state=int(settings.RANDOM_STATE),
         )
+        if task_type == "classification":
+            from app.core.split_strategy import validate_group_cv_folds
+
+            validate_group_cv_folds(y_train, cv_groups, splitter)
     elif strategy == "time":
         # TimeSeriesSplit assumes chronological row order.
         time_order = np.argsort(
@@ -1517,6 +1669,7 @@ def train_and_evaluate(
         "n_samples": len(X_train),
         "n_classes": n_classes,
         "n_cv_folds": int(splitter.n_splits),
+        "n_features": int(X_train.shape[1]),
     }
     if model_selection is not None:
         candidate_kwargs["requested_models"] = model_selection
@@ -1610,7 +1763,7 @@ def train_and_evaluate(
         except FeatureSelectionError:
             raise
         except Exception as exc:
-            failures.append({"model": name, "error": str(exc)})
+            failures.append({"model": name, "error": _safe_candidate_error(exc)})
 
     if selected_model is None:
         memory_errors = [
@@ -1699,14 +1852,22 @@ def train_and_evaluate(
                 tuning_params = {}
             else:
                 if feature_selection_config is not None:
-                    tuned_cv_metrics, best_fold_selection = tuned_cv_result
+                    tuned_cv_metrics, tuned_fold_selection = tuned_cv_result
                 else:
-                    tuned_cv_metrics = tuned_cv_result
-                best_score = float(tuned_cv_metrics[primary_metric])
-                for result in results:
-                    if result["model"] == best_name:
-                        result.update(tuned_cv_metrics)
-                        break
+                    tuned_cv_metrics, tuned_fold_selection = tuned_cv_result, best_fold_selection
+                # CR7: keep the tuned model only if it actually beats the
+                # untuned CV score it replaced.
+                if _selection_score(tuned_cv_metrics, primary_metric) <= best_comparison_score:
+                    selected_model = selected_model_before_tuning
+                    tuning_params = {}
+                else:
+                    best_fold_selection = tuned_fold_selection
+                    best_score = float(tuned_cv_metrics[primary_metric])
+                    best_comparison_score = _selection_score(tuned_cv_metrics, primary_metric)
+                    for result in results:
+                        if result["model"] == best_name:
+                            result.update(tuned_cv_metrics)
+                            break
 
     # Evaluate exactly one training-fitted pipeline on the untouched holdout.
     _raise_if_cancelled(cancel_check)
@@ -1829,7 +1990,7 @@ def train_and_evaluate(
         )
         feature_importances = {
             str(name): float(value)
-            for name, value in zip(X_test.columns, importance_result.importances_mean)
+            for name, value in zip(X_test.columns, importance_result.importances_mean, strict=False)
         }
         feature_importances = dict(
             sorted(feature_importances.items(), key=lambda item: item[1], reverse=True)[:15]
@@ -1841,17 +2002,44 @@ def train_and_evaluate(
     metric_names = [k for k in results[0] if k != "model"]
     comparison_chart = _comparison_chart(results, primary_metric)
 
-    # Only after all independent evaluation work is complete, refit a fresh
-    # production pipeline on every available row.
+    # CR10: one documented production policy for every run. Only after all
+    # independent evaluation work is complete, refit a fresh production
+    # pipeline (preprocessing + selector + model) on every available row.
+    # The holdout metrics estimate the *procedure*; the delivered model is
+    # refit on all rows, with or without feature selection. If the refit
+    # unexpectedly fails, the evaluated training-only pipeline is delivered
+    # and the fallback is recorded.
     _raise_if_cancelled(cancel_check)
-    if feature_selection_config is None:
+    production_fit: dict[str, Any] = {
+        "policy": "refit_on_all_rows_after_evaluation",
+        "fit_rows": int(len(X)),
+        "evaluation_estimates_procedure": True,
+        "fallback_to_evaluation_pipeline": False,
+    }
+    try:
         production_pipeline = _fit_full_pipeline(
-            preprocessor, selected_model, X, y, projected_rows=len(X)
+            preprocessor, selected_model, X, y, projected_rows=len(X),
+            feature_selection_config=feature_selection_config,
+            task_type=task_type,
+            cv_folds=int(splitter.n_splits),
+            cv_scoring=primary_metric,
+            sfs_cache=sfs_cache if sfs_run_cost is not None else None,
+            cancel_check=cancel_check,
+            auto_policy_feature_selection=auto_policy_feature_selection,
         )
-    else:
-        # Preserve the independently evaluated training-only selector and model.
-        # Refitting on all rows would leak holdout information into the artifact.
+    except TrainingCancelled:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Production refit on all rows failed; delivering the evaluated "
+            "training-only pipeline (error_type=%s)", type(exc).__name__,
+        )
         production_pipeline = evaluation_pipeline
+        production_fit.update({
+            "fit_rows": int(len(X_train)),
+            "fallback_to_evaluation_pipeline": True,
+            "fallback_error_type": type(exc).__name__,
+        })
     fitted_selector = production_pipeline.named_steps.get("feature_selection")
     if fitted_selector is not None and fitted_selector.method == "sfs":
         fitted_preprocessing = list(
@@ -1860,7 +2048,11 @@ def train_and_evaluate(
         fitted_preprocessing.append({
             "type": "sfs_internal_scaling",
             "method": "MaxAbsScaler",
-            "fit_partition": "final_training_partition_excluding_holdout",
+            "fit_partition": (
+                "training_partition_excluding_holdout"
+                if production_fit["fallback_to_evaluation_pipeline"]
+                else "all_rows_after_evaluation"
+            ),
             "sparse_output_preserved": True,
         })
     else:
@@ -1913,6 +2105,12 @@ def train_and_evaluate(
         evaluation.update(
             {k: v for k, v in split_metadata.items() if k != "method"}
         )
+    evaluation["production_fit"] = production_fit
+    if task_type == "classification":
+        evaluation["probability_metrics"] = _probability_metric_notes(
+            y_test, holdout_probabilities, holdout_classes,
+            target_encoder=target_encoder,
+        )
     if task_type == "classification":
         per_class = _per_class_evaluation(y_test, holdout_predictions)
         if per_class is not None:
@@ -1954,6 +2152,7 @@ def train_and_evaluate(
         "feature_importances": feature_importances,
         "extra_charts": extra_charts,
         "tuning_params": tuning_params,
+        "production_fit": production_fit,
         "failures": failures,
         "memory_summary": memory_summary,
     }
@@ -2002,3 +2201,10 @@ def _comparison_chart(results: list[dict[str, Any]], metric: str) -> str:
     for index, value in enumerate(values):
         ax.text(value, index, f" {value:.3f}", va="center")
     return _to_b64(fig)
+
+
+# CR35: apply the local chart style without touching global rcParams.
+_plot_confusion_matrix = _styled_chart(_plot_confusion_matrix)
+_plot_regression_eval = _styled_chart(_plot_regression_eval)
+_importance_chart = _styled_chart(_importance_chart)
+_comparison_chart = _styled_chart(_comparison_chart)

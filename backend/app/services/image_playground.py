@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 import time
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -48,9 +48,15 @@ from app.schemas.prediction_history import (
 from app.services import prediction_history as history_service
 from app.services.image_model_registry import (
     ImageModelError,
+    get_image_model_record,
     image_checkpoint_available,
     load_image_model,
     parse_image_evaluation,
+    resolve_image_checkpoint_path,
+)
+from app.services.image_preprocessing import (
+    check_image_dimensions,
+    convert_to_rgb,
 )
 from app.services.image_contracts import parse_model_metadata, ImageContractError
 
@@ -129,63 +135,41 @@ def decode_uploaded_image(upload: UploadedImage) -> Image.Image:
         raise ValueError(
             f"{display!r} content does not match its extension."
         )
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = settings.IMAGE_MAX_PIXELS
+    # No process-global MAX_IMAGE_PIXELS / warnings mutation (CR3-13):
+    # the header size is checked explicitly before pixel allocation,
+    # and the decoded image goes through the exact training
+    # ``convert_to_rgb`` (EXIF transpose + alpha composited on white),
+    # so playground predictions match training preprocessing (CR3-05).
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            try:
-                with Image.open(io.BytesIO(upload.data)) as image:
-                    detected = _PIL_FORMATS.get(image.format or "")
-                    if detected != expected:
-                        raise ValueError(
-                            f"{display!r} content does not match its "
-                            f"extension (detected {image.format or 'unknown'})."
-                        )
-                    width, height = image.size
-                    if width < 1 or height < 1:
-                        raise ValueError(f"{display!r} has no pixels.")
-                    if (
-                        width > settings.IMAGE_MAX_DIMENSION
-                        or height > settings.IMAGE_MAX_DIMENSION
-                    ):
-                        raise ValueError(
-                            f"{display!r} is {width}x{height}; the limit is "
-                            f"{settings.IMAGE_MAX_DIMENSION}px per side."
-                        )
-                    if width * height > settings.IMAGE_MAX_PIXELS:
-                        raise ValueError(
-                            f"{display!r} has {width * height} pixels; the "
-                            f"limit is {settings.IMAGE_MAX_PIXELS}."
-                        )
-                    if getattr(image, "n_frames", 1) > 1:
-                        raise ValueError(
-                            f"{display!r} is animated/multi-frame; only "
-                            "still images are supported."
-                        )
-                    image.load()  # full decode: catches truncated data
-                    return image.convert("RGB").copy()
-            except ValueError:
-                raise
-            except (
-                Image.DecompressionBombError,
-                Image.DecompressionBombWarning,
-            ) as exc:
+        with Image.open(io.BytesIO(upload.data)) as image:
+            detected = _PIL_FORMATS.get(image.format or "")
+            if detected != expected:
                 raise ValueError(
-                    f"{display!r} exceeds the pixel limit of "
-                    f"{settings.IMAGE_MAX_PIXELS} pixels."
-                ) from exc
-            except (
-                UnidentifiedImageError,
-                OSError,
-                SyntaxError,
-            ) as exc:
+                    f"{display!r} content does not match its "
+                    f"extension (detected {image.format or 'unknown'})."
+                )
+            check_image_dimensions(
+                image, max_pixels=settings.IMAGE_MAX_PIXELS,
+                max_dimension=settings.IMAGE_MAX_DIMENSION,
+                display=display)
+            if getattr(image, "n_frames", 1) > 1:
                 raise ValueError(
-                    f"{display!r} is corrupted or not a valid "
-                    f"{expected} image."
-                ) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
+                    f"{display!r} is animated/multi-frame; only "
+                    "still images are supported."
+                )
+            image.load()  # full decode: catches truncated data
+            return convert_to_rgb(image).copy()
+    except ValueError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"{display!r} exceeds the pixel limit of "
+            f"{settings.IMAGE_MAX_PIXELS} pixels."
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(
+            f"{display!r} is corrupted or not a valid {expected} image."
+        ) from exc
 
 
 def list_image_model_options(
@@ -334,6 +318,34 @@ def _record_history(
         )
         return None
 
+# One-entry in-process model cache (CR3-05): the checkpoint SHA-256 is
+# re-verified on every request (resolve_image_checkpoint_path hashes
+# the file), and ownership/lifecycle are re-checked via the record, so
+# a swapped checkpoint or archived/other-owned version can never be
+# served from cache.  Inference holds the lock because the cached
+# module object is shared across request threads.
+_MODEL_CACHE: dict[tuple[str, str], object] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _load_model_cached(db: DBSession, owner_id: str, model_version_id: str):
+    record = get_image_model_record(
+        db, owner_id, model_version_id, require_active=True)
+    resolve_image_checkpoint_path(
+        record.model_version, str(record.run.id), record.metadata)
+    key = (model_version_id, record.metadata.checkpoint.sha256)
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(key)
+    if cached is not None:
+        cached.record = record  # fresh ownership/lifecycle snapshot
+        return cached
+    loaded = load_image_model(db, owner_id, model_version_id,
+                              require_active=True)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
+        _MODEL_CACHE[key] = loaded
+    return loaded
+
 
 def predict_images(
     db: DBSession,
@@ -371,79 +383,68 @@ def predict_images(
         )
 
     started = time.monotonic()
-    loaded = load_image_model(
-        db, str(owner_id), str(model_version_id), require_active=True
-    )
+    loaded = _load_model_cached(db, str(owner_id), str(model_version_id))
     record = loaded.record
     class_names = record.class_names
 
-    # Decode everything first so per-image errors are known before any
-    # inference; successes keep their original indexes.
+    # Stream in inference-sized chunks: decode -> predict -> release,
+    # so a maximal batch never holds every decoded image at once
+    # (32 x 25MP RGB was ~2.4GB; CR3-05).  Per-image errors stay inline.
     items: list[ImagePredictionItem | None] = [None] * len(uploads)
-    decoded: list[tuple[int, Image.Image]] = []
-    for index, upload in enumerate(uploads):
-        try:
-            decoded.append((index, decode_uploaded_image(upload)))
-        except ValueError as exc:
-            items[index] = ImagePredictionItem(
-                index=index,
-                filename=_display_filename(upload.filename),
-                status="error",
-                error=str(exc),
-            )
+    try:
+        import torch
 
-    if decoded:
-        try:
-            import torch
+        from app.services.image_preprocessing import build_inference_transform
 
-            from app.services.image_preprocessing import build_inference_transform
-
-            transform = build_inference_transform(
-                record.metadata.preprocessing
-            )
-            batch_size = max(1, settings.IMAGE_PREDICT_BATCH_SIZE)
-            probabilities_by_index: dict[int, list[float]] = {}
-            with torch.no_grad():
-                for start in range(0, len(decoded), batch_size):
-                    chunk = decoded[start : start + batch_size]
-                    tensors = torch.stack(
-                        [transform(image) for _index, image in chunk]
-                    ).to(loaded.device)
-                    logits = loaded.model(tensors)
-                    probabilities = torch.softmax(logits, dim=1).cpu()
-                    for (index, _image), row in zip(
-                        chunk, probabilities, strict=True
-                    ):
-                        probabilities_by_index[index] = [
-                            float(value) for value in row
-                        ]
-        except ImageModelError:
-            raise
-        except Exception as exc:
-            logger.exception(
-                "Image inference failed (model_version_id=%s)",
-                model_version_id,
-            )
-            raise ImagePlaygroundError(
-                "Image prediction failed due to an internal error.", 500
-            ) from exc
-        for index, _image in decoded:
-            probabilities = probabilities_by_index[index]
-            best = max(range(len(probabilities)), key=probabilities.__getitem__)
-            items[index] = ImagePredictionItem(
-                index=index,
-                filename=_display_filename(uploads[index].filename),
-                status="success",
-                predicted_class=class_names[best],
-                confidence=probabilities[best],
-                probabilities=[
-                    ImageClassProbability(
-                        class_name=class_names[position],
-                        probability=probabilities[position],
+        transform = build_inference_transform(record.metadata.preprocessing)
+        batch_size = max(1, settings.IMAGE_PREDICT_BATCH_SIZE)
+        with _MODEL_CACHE_LOCK, torch.no_grad():
+            for start in range(0, len(uploads), batch_size):
+                chunk_indexes: list[int] = []
+                tensors = []
+                for index in range(start, min(start + batch_size, len(uploads))):
+                    upload = uploads[index]
+                    try:
+                        image = decode_uploaded_image(upload)
+                    except ValueError as exc:
+                        items[index] = ImagePredictionItem(
+                            index=index,
+                            filename=_display_filename(upload.filename),
+                            status="error", error=str(exc))
+                        continue
+                    try:
+                        tensors.append(transform(image))
+                    finally:
+                        image.close()
+                    chunk_indexes.append(index)
+                if not chunk_indexes:
+                    continue
+                logits = loaded.model(torch.stack(tensors).to(loaded.device))
+                probabilities = torch.softmax(logits, dim=1).cpu()
+                del tensors, logits
+                for index, row in zip(chunk_indexes, probabilities, strict=True):
+                    probs = [float(value) for value in row]
+                    best = max(range(len(probs)), key=probs.__getitem__)
+                    items[index] = ImagePredictionItem(
+                        index=index,
+                        filename=_display_filename(uploads[index].filename),
+                        status="success",
+                        predicted_class=class_names[best],
+                        confidence=probs[best],
+                        probabilities=[
+                            ImageClassProbability(
+                                class_name=class_names[position],
+                                probability=probs[position])
+                            for position in range(len(class_names))
+                        ],
                     )
-                    for position in range(len(class_names))
-                ],
-            )
+    except ImageModelError:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Image inference failed (model_version_id=%s)", model_version_id)
+        raise ImagePlaygroundError(
+            "Image prediction failed due to an internal error.", 500) from exc
 
     complete = [item for item in items if item is not None]
     duration_ms = int((time.monotonic() - started) * 1000)

@@ -21,6 +21,7 @@ class PreprocessingConfig(BaseModel):
     categorical_unknown_handling: Literal["infrequent_if_exist", "ignore"] | None = None
     rare_threshold: float | None = Field(default=None, gt=0, le=1)
     max_categories: int | None = Field(default=None, ge=2, le=500)
+    keep_identifier_columns: bool | None = None
 
     @model_validator(mode="after")
     def validate_fill_values(self):

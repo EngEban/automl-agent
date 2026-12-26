@@ -474,8 +474,10 @@ def validate_targetless_execution_configuration(
             f"Estimator '{source_options.estimator_id}' requires a target and "
             "cannot be used for targetless execution."
         )
-    parameters = dict(estimator.default_parameters)
-    parameters.update(source_options.estimator_parameters)
+    # CR31: resolve the seed placeholder from current settings.
+    parameters = model_catalog.effective_estimator_parameters(
+        estimator, source_options.estimator_parameters
+    )
     supported_methods = model_catalog.supported_methods_for(estimator, parameters)
     if not {"fit", "fit_predict"}.intersection(supported_methods):
         raise ValueError(
@@ -564,8 +566,8 @@ def validate_targetless_execution_configuration(
                 "Estimator parameter 'n_clusters' cannot exceed the number of rows."
             )
         if estimator.id == "clustering.agglomerative":
-            linkage = parameters.get("linkage", dict(estimator.default_parameters).get("linkage"))
-            metric = parameters.get("metric", dict(estimator.default_parameters).get("metric"))
+            linkage = parameters.get("linkage", model_catalog.effective_estimator_parameters(estimator).get("linkage"))
+            metric = parameters.get("metric", model_catalog.effective_estimator_parameters(estimator).get("metric"))
             distance_threshold = parameters.get("distance_threshold")
             if linkage == "ward" and metric != "euclidean":
                 raise ValueError("Ward linkage requires the euclidean metric.")
@@ -574,7 +576,7 @@ def validate_targetless_execution_configuration(
                     raise ValueError(
                         "Agglomerative distance_threshold requires explicitly set n_clusters to null."
                     )
-            elif parameters.get("n_clusters", dict(estimator.default_parameters).get("n_clusters")) is None:
+            elif parameters.get("n_clusters", model_catalog.effective_estimator_parameters(estimator).get("n_clusters")) is None:
                 raise ValueError(
                     "Agglomerative n_clusters may be null only when distance_threshold is set."
                 )

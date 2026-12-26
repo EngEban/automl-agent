@@ -23,7 +23,13 @@ NONTERMINAL_RUN_STATUSES = frozenset({
 ACTIVE_RUN_STATUSES = NONTERMINAL_RUN_STATUSES
 
 _ALLOWED_TRANSITIONS = {
-    "queued": {"running", "cancelling", "cancelled", "failed"},
+    # queued -> awaiting_* is the dispatch-failure rollback: a run that
+    # was approved/answered but never reached the broker returns to its
+    # waiting state so the user can retry instead of losing the run.
+    "queued": {
+        "running", "awaiting_input", "awaiting_approval",
+        "cancelling", "cancelled", "failed",
+    },
     "running": {
         "queued", "awaiting_input", "awaiting_approval", "cancelling", "succeeded",
         "partially_completed", "failed", "cancelled",

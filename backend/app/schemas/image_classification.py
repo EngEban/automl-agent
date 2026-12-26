@@ -128,8 +128,14 @@ class ImagePreprocessingConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_normalize(self) -> "ImagePreprocessingConfig":
-        if any(value <= 0 for value in self.normalize_std):
-            raise ValueError("normalize_std values must be positive.")
+        import math
+
+        if any(not math.isfinite(v) or not -10.0 <= v <= 10.0
+               for v in self.normalize_mean):
+            raise ValueError("normalize_mean values must be finite in [-10, 10].")
+        if any(not math.isfinite(v) or not 0.0 < v <= 10.0
+               for v in self.normalize_std):
+            raise ValueError("normalize_std values must be finite in (0, 10].")
         return self
 
 
@@ -157,6 +163,10 @@ class ImageSplitConfig(BaseModel):
         total = self.train_ratio + self.val_ratio + self.test_ratio
         if abs(total - 1.0) > 1e-6:
             raise ValueError("Split ratios must sum to 1.0.")
+        if self.val_ratio == 0 and self.test_ratio == 0 and self.strategy != "source_split":
+            raise ValueError(
+                "At least one of val_ratio/test_ratio must be positive; "
+                "a run with no held-out split cannot be evaluated.")
         return self
 
 
@@ -203,7 +213,7 @@ class ImageTrainingConfig(BaseModel):
     splits: ImageSplitConfig = Field(default_factory=ImageSplitConfig)
     # Snapshot of the ordered class names and dataset identity at queue
     # time; training must refuse to run if the dataset changed under it.
-    class_names: list[str] = Field(default_factory=list)
+    class_names: list[str] = Field(default_factory=list, max_length=200)
     dataset_fingerprint: Optional[str] = Field(
         default=None, pattern=r"^[a-f0-9]{64}$"
     )
@@ -223,6 +233,8 @@ class ImageTrainingConfig(BaseModel):
             raise ValueError("freeze_backbone_epochs cannot exceed epochs.")
         if self.class_names and len(set(self.class_names)) != len(self.class_names):
             raise ValueError("class_names must be unique.")
+        if any(not name or len(name) > 100 for name in self.class_names):
+            raise ValueError("class_names entries must be 1-100 characters.")
         return self
 
 
@@ -290,6 +302,12 @@ class ImageEvaluationSummary(BaseModel):
     pr_auc: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     # Curve points are recorded for binary problems; multiclass keeps
     # the macro AUCs above (per-class curves would bloat the payload).
+    # Honest-metric annotations (CR3-25): actual k for top_3_accuracy
+    # (2 in binary), classes excluded from macro AUC/balanced accuracy
+    # because undefined, and ECE bin counts.
+    top_k: Optional[int] = Field(default=None, ge=1, le=3)
+    undefined_metric_classes: list[str] = Field(default_factory=list)
+    calibration_bin_counts: list[int] = Field(default_factory=list)
     roc_curve: list[ImageCurvePoint] = Field(default_factory=list)
     pr_curve: list[ImageCurvePoint] = Field(default_factory=list)
     per_class: dict[str, ImagePerClassMetrics] = Field(default_factory=dict)

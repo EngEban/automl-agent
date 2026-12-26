@@ -13,6 +13,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    BigInteger,
     Integer,
     Index,
     PrimaryKeyConstraint,
@@ -23,7 +24,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
 
 from app.db.base import Base
@@ -31,6 +32,13 @@ from app.db.base import Base
 
 def _uuid() -> str:
     return str(uuid.uuid4())
+
+
+# JSONB on PostgreSQL (indexable, CR2-24), plain JSON elsewhere.
+JsonType = JSON().with_variant(JSONB(), "postgresql")
+JsonTypeNoneAsNull = JSON(none_as_null=True).with_variant(
+    JSONB(none_as_null=True), "postgresql"
+)
 
 
 class User(Base):
@@ -47,7 +55,17 @@ class User(Base):
     deactivated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    push_subscription: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    push_subscription: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
+    # Cumulative stored-bytes counter (H-04), reconciled against the
+    # filesystem walk by maintenance; checked before runs start.
+    storage_bytes_used: Mapped[int] = mapped_column(
+        BigInteger, default=0, server_default="0", nullable=False
+    )
+    # Full account deletion is scheduled, then executed after the
+    # retention window by maintenance (M-09).
+    deletion_scheduled_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -132,11 +150,18 @@ class Session(Base):
             "OR (upload_idempotency_key IS NOT NULL AND upload_request_hash IS NOT NULL)",
             name="ck_sessions_upload_idempotency_pair",
         ),
-        Index("uq_sessions_upload_idempotency_key", "upload_idempotency_key", unique=True),
+        Index(
+            "uq_sessions_user_upload_idempotency",
+            "user_id",
+            "upload_idempotency_key",
+            unique=True,
+        ),
         CheckConstraint(
             "modality IN ('tabular', 'image')", name="ck_sessions_modality"
         ),
         Index("ix_sessions_user_modality", "user_id", "modality"),
+        # Candidate-scoped deletion cross-reference lookup (P-03).
+        Index("ix_sessions_source_path", "source_path"),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -158,7 +183,7 @@ class Session(Base):
     target_column: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     task_type: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
-    dataset_meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    dataset_meta: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     upload_idempotency_key: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     upload_request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -249,7 +274,7 @@ class DatasetVersion(Base):
     source_type: Mapped[str] = mapped_column(String(50), nullable=False)
     source_path: Mapped[str] = mapped_column(Text, nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    metadata_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -285,7 +310,7 @@ class DatasetImportJob(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
     progress_percent: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    request_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    request_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     secret_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     secret_key_version: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     staged_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -416,17 +441,17 @@ class FeatureSelectionRecommendation(Base):
         String(100), default="melyron.feature_selection.recommendation.v2", nullable=False
     )
     request_mode: Mapped[str] = mapped_column(String(20), nullable=False)
-    request_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_json: Mapped[dict] = mapped_column(JsonType, nullable=False)
     request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     context_digest: Mapped[str] = mapped_column(String(64), nullable=False)
-    proposed_configuration_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    proposed_configuration_json: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
     policy_version: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     policy_rule_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     applicability_status: Mapped[str] = mapped_column(String(20), nullable=False)
     applicability_reason: Mapped[str] = mapped_column(Text, nullable=False)
     decision_reason: Mapped[str] = mapped_column(Text, nullable=False)
-    decision_inputs_json: Mapped[dict] = mapped_column(JSON, nullable=False)
-    planned_fallback_chain_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    decision_inputs_json: Mapped[dict] = mapped_column(JsonType, nullable=False)
+    planned_fallback_chain_json: Mapped[list] = mapped_column(JsonType, nullable=False)
     estimated_transformed_width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     dataset_fingerprint_algorithm: Mapped[str] = mapped_column(String(100), nullable=False)
     dataset_fingerprint_status: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -578,9 +603,9 @@ class FeatureSelectionBenchmark(Base):
         String(100), default="melyron.feature_selection.benchmark.v1", nullable=False
     )
     # The exact client request and the server-resolved comparison contract.
-    request_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_json: Mapped[dict] = mapped_column(JsonType, nullable=False)
     request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
-    config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    config_json: Mapped[dict] = mapped_column(JsonType, nullable=False)
     config_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     # SHA-256 over dataset fingerprint + config fingerprint + schema version.
     benchmark_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -750,13 +775,13 @@ class FeatureSelectionBenchmarkCandidate(Base):
     # none_as_null: the baseline check constraint tests SQL NULL, and a
     # JSON 'null' literal would not satisfy it.
     configuration_json: Mapped[Optional[dict]] = mapped_column(
-        JSON(none_as_null=True), nullable=True
+        JsonTypeNoneAsNull, nullable=True
     )
     configuration_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
     # {"metric": {"mean": ..., "std": ..., "fold_values": [...]}} per metric.
     metrics_json: Mapped[Optional[dict]] = mapped_column(
-        JSON(none_as_null=True), nullable=True
+        JsonTypeNoneAsNull, nullable=True
     )
     primary_metric_mean: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     primary_metric_std: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -775,7 +800,7 @@ class FeatureSelectionBenchmarkCandidate(Base):
     )
     # Mean pairwise Jaccard + per-feature selection frequency across folds.
     stability_json: Mapped[Optional[dict]] = mapped_column(
-        JSON(none_as_null=True), nullable=True
+        JsonTypeNoneAsNull, nullable=True
     )
     runtime_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     error_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
@@ -864,7 +889,7 @@ class FeatureSelectionBenchmarkFoldResult(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     train_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
     validation_row_count: Mapped[int] = mapped_column(Integer, nullable=False)
-    metrics_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    metrics_json: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
     # Bounded list of selected feature names for this fold (transformed
     # names, or original source columns for SFS); the full count is kept
     # in selected_feature_count even when the list is truncated.
@@ -895,8 +920,8 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    tool_calls: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    tool_results: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    tool_calls: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
+    tool_results: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -912,7 +937,7 @@ class Operation(Base):
         UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     op_type: Mapped[str] = mapped_column(String(50), nullable=False)
-    details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    details: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="applied", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -923,6 +948,13 @@ class Operation(Base):
 
 class Artifact(Base):
     __tablename__ = "artifacts"
+    __table_args__ = (
+        Index(
+            "ix_artifacts_session_type_created",
+            "session_id", "artifact_type", "created_at",
+        ),
+        Index("ix_artifacts_file_path", "file_path"),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     session_id: Mapped[str] = mapped_column(
@@ -930,7 +962,7 @@ class Artifact(Base):
     )
     artifact_type: Mapped[str] = mapped_column(String(50), nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
-    meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    meta: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -956,6 +988,7 @@ class AnalysisRun(Base):
             name="fk_analysis_runs_session_owner",
             ondelete="CASCADE",
         ),
+        Index("ix_analysis_runs_requested_by_status", "requested_by", "status"),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -970,7 +1003,7 @@ class AnalysisRun(Base):
     current_step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     progress_percent: Mapped[int] = mapped_column(default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    user_response_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    user_response_json: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
 
     task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     dataset_version_id: Mapped[Optional[str]] = mapped_column(
@@ -980,7 +1013,7 @@ class AnalysisRun(Base):
         index=True,
     )
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    config_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
 
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1030,7 +1063,7 @@ class RunEvent(Base):
     step: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     progress_percent: Mapped[int] = mapped_column(default=0, nullable=False)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    payload: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -1046,6 +1079,10 @@ class Experiment(Base):
     __table_args__ = (
         Index("ix_experiments_run_id", "run_id"),
         Index("ix_experiments_session_id", "session_id"),
+        Index(
+            "ix_experiments_session_family",
+            "session_id", "task_type", "target_column",
+        ),
         # A model experiment cannot claim a session different from its run's session.
         ForeignKeyConstraint(
             ["run_id", "session_id"],
@@ -1067,7 +1104,12 @@ class Experiment(Base):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # Explicit model-family identity (CR2-24); config_json keeps the
+    # full recorded configuration. Backfilled by migration and set at
+    # creation from config_json.
+    task_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    target_column: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    config_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -1102,6 +1144,7 @@ class ModelVersion(Base):
             "modality IN ('tabular', 'image')", name="ck_model_versions_modality"
         ),
         Index("ix_model_versions_modality", "modality"),
+        Index("ix_model_versions_artifact_uri", "artifact_uri"),
     )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -1115,9 +1158,9 @@ class ModelVersion(Base):
     )
     model_name: Mapped[str] = mapped_column(String(100), nullable=False)
     artifact_uri: Mapped[str] = mapped_column(Text, nullable=False)
-    schema_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    metrics_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    parameters_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    schema_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
+    metrics_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
+    parameters_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     lifecycle_status: Mapped[str] = mapped_column(
         String(20), default="candidate", nullable=False
     )
@@ -1162,7 +1205,7 @@ class PredictionHistoryOperation(Base):
     operation_type: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    summary_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    summary_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -1215,7 +1258,7 @@ class PredictionHistoryModelResult(Base):
     model_version: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    result_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    result_json: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
     error_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 
     operation: Mapped["PredictionHistoryOperation"] = relationship(
@@ -1245,7 +1288,7 @@ class AnalysisPlan(Base):
         UUID(as_uuid=False), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False
     )
     version: Mapped[int] = mapped_column(default=1, nullable=False)
-    plan_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    plan_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     confidence: Mapped[float] = mapped_column(default=1.0, nullable=False)
     approval_status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     approved_by: Mapped[Optional[str]] = mapped_column(
@@ -1309,7 +1352,7 @@ class AIProviderProfile(Base):
     provider_id: Mapped[str] = mapped_column(String(50), nullable=False)
     model_identifier: Mapped[str] = mapped_column(String(255), nullable=False)
     endpoint_url: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
-    configuration_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    configuration_json: Mapped[dict] = mapped_column(JsonType, default=dict, nullable=False)
     credential_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     credential_key_version: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     capability_status_json: Mapped[dict] = mapped_column(
@@ -1493,6 +1536,89 @@ class NotebookOAuthState(Base):
     consumed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class OneTimeToken(Base):
+    """Consumed email-token jtis; a link works exactly once (M-01)."""
+
+    __tablename__ = "one_time_tokens"
+    __table_args__ = (Index("ix_one_time_tokens_expires_at", "expires_at"),)
+
+    jti_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class EmailOutbox(Base):
+    """Transactional email outbox (M-01).
+
+    The request handler only inserts a row (payload encrypted at
+    rest); a Celery task / maintenance pass delivers with retries,
+    so a slow mail provider never blocks a request thread and a
+    failed send is retried instead of silently swallowed.
+    """
+
+    __tablename__ = "email_outbox"
+    __table_args__ = (
+        Index("ix_email_outbox_status_next", "status", "next_attempt_at"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), primary_key=True, default=_uuid
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    recipient: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    sent_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class AuditLog(Base):
+    """Security audit trail (M-06): auth, deletion, credential events.
+
+    Stores ids and event names only — never emails, tokens or secrets.
+    """
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_created_at", "created_at"),
+        Index("ix_audit_logs_actor", "actor_user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), primary_key=True, default=_uuid
+    )
+    actor_user_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), nullable=True
+    )
+    event: Mapped[str] = mapped_column(String(64), nullable=False)
+    target: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    detail_json: Mapped[Optional[dict]] = mapped_column(JsonType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

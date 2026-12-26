@@ -22,16 +22,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
@@ -133,52 +134,96 @@ def _unavailable() -> NotebookHandoffError:
 # Encryption at rest (provider_credentials pattern, dedicated key w/ fallback)
 # ---------------------------------------------------------------------------
 
+def _encryption_keys() -> list[str]:
+    """Active key first; comma-separated older keys decrypt-only.
+
+    Rotation: prepend the new key; old ciphertexts keep decrypting
+    and are re-encrypted on next write (CR3-24).
+    """
+    keys: list[str] = []
+    dedicated = settings.NOTEBOOK_HANDOFF_ENCRYPTION_KEY
+    if isinstance(dedicated, str) and dedicated.strip():
+        keys.extend(k.strip() for k in dedicated.split(",") if k.strip())
+        previous = settings.NOTEBOOK_HANDOFF_PREVIOUS_KEYS
+        if isinstance(previous, str):
+            keys.extend(k.strip() for k in previous.split(",") if k.strip())
+        # Legacy ciphertexts encrypted under the provider key (pre-M-04
+        # fallback) stay decryptable during migration, but new writes
+        # always use keys[0], the dedicated handoff key.
+        provider = settings.PROVIDER_CREDENTIAL_ENCRYPTION_KEY
+        if isinstance(provider, str) and provider.strip() not in keys:
+            keys.append(provider.strip())
+        return keys
+    # Local-only legacy fallback; remote startup refuses this state
+    # (validate_security_settings requires a dedicated key, M-04).
+    provider = settings.PROVIDER_CREDENTIAL_ENCRYPTION_KEY
+    if isinstance(provider, str) and provider.strip():
+        keys.append(provider.strip())
+    return keys
+
+
 def _encryption_key() -> str | None:
-    for candidate in (
-        settings.NOTEBOOK_HANDOFF_ENCRYPTION_KEY,
-        settings.PROVIDER_CREDENTIAL_ENCRYPTION_KEY,
-    ):
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    return None
+    keys = _encryption_keys()
+    return keys[0] if keys else None
+
+
+def _fernet_for(key: str, context: str | None = None) -> Fernet | None:
+    try:
+        if context:
+            # Per-user/provider derived key (AAD equivalent): a
+            # ciphertext transplanted to another user/provider row
+            # will not decrypt (CR3-24).
+            import base64 as _b64
+
+            derived = hmac.new(
+                key.encode("utf-8"), f"notebook-handoff:{context}".encode(),
+                hashlib.sha256).digest()
+            return Fernet(_b64.urlsafe_b64encode(derived))
+        return Fernet(key.encode("ascii"))
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return None
 
 
 def _fernet() -> Fernet | None:
     key = _encryption_key()
-    if key is None:
-        return None
-    try:
-        return Fernet(key.encode("ascii"))
-    except (ValueError, TypeError, UnicodeEncodeError):
-        return None
+    return _fernet_for(key) if key else None
 
 
 def encryption_configured() -> bool:
     return _fernet() is not None
 
 
-def _encrypt_secret(secret: str) -> tuple[str, str] | None:
-    fernet = _fernet()
+def _encrypt_secret(secret: str, context: str | None = None) -> tuple[str, str] | None:
+    key = _encryption_key()
+    if key is None:
+        return None
+    fernet = _fernet_for(key, context)
     if fernet is None:
         return None
     token = fernet.encrypt(secret.encode("utf-8")).decode("ascii")
     return f"enc:{_ACTIVE_KEY_VERSION}:{token}", _ACTIVE_KEY_VERSION
 
 
-def _decrypt_secret(ciphertext: str, key_version: str) -> str | None:
-    fernet = _fernet()
+def _decrypt_secret(ciphertext: str, key_version: str,
+                    context: str | None = None) -> str | None:
     prefix = f"enc:{_ACTIVE_KEY_VERSION}:"
     if (
-        fernet is None
-        or key_version != _ACTIVE_KEY_VERSION
+        key_version != _ACTIVE_KEY_VERSION
         or not isinstance(ciphertext, str)
         or not ciphertext.startswith(prefix)
     ):
         return None
-    try:
-        return fernet.decrypt(ciphertext[len(prefix):].encode("ascii")).decode("utf-8")
-    except (InvalidToken, UnicodeDecodeError, UnicodeEncodeError, ValueError):
-        return None
+    token = ciphertext[len(prefix):].encode("ascii")
+    for key in _encryption_keys():
+        for ctx in (context, None):
+            fernet = _fernet_for(key, ctx)
+            if fernet is None:
+                continue
+            try:
+                return fernet.decrypt(token).decode("utf-8")
+            except (InvalidToken, UnicodeDecodeError, UnicodeEncodeError, ValueError):
+                continue
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +251,14 @@ def google_redirect_uri() -> str:
 
 
 def google_configured() -> bool:
+    redirect = google_redirect_uri()
+    parts = urlsplit(redirect)
+    https_ok = parts.scheme == "https" or (
+        parts.scheme == "http"
+        and (parts.hostname or "") in {"localhost", "127.0.0.1"})
     return bool(
-        _google_client_id() and _google_client_secret() and encryption_configured()
+        _google_client_id() and _google_client_secret()
+        and encryption_configured() and https_ok
     )
 
 
@@ -264,11 +315,18 @@ def _upsert_connection(
     account_hint: str | None,
     scopes: str | None,
 ) -> NotebookProviderConnection | None:
-    encrypted = _encrypt_secret(secret)
+    encrypted = _encrypt_secret(secret, context=f"{user_id}:{provider}")
     if encrypted is None:
         return None
     ciphertext, key_version = encrypted
     row = _connection(db, user_id, provider)
+    if row is not None and account_hint and row.account_hint not in (None, account_hint):
+        # Different provider account: old external ids/slugs belong to
+        # the previous account and must not be reused (CR3-24).
+        handoff_provider = "colab" if provider == GOOGLE_PROVIDER else "kaggle"
+        db.execute(delete(NotebookHandoffRecord).where(
+            NotebookHandoffRecord.user_id == user_id,
+            NotebookHandoffRecord.provider == handoff_provider))
     if row is None:
         row = NotebookProviderConnection(user_id=user_id, provider=provider)
         db.add(row)
@@ -281,12 +339,21 @@ def _upsert_connection(
     return row
 
 
+def _masked_hint(hint: str | None) -> str | None:
+    if not hint:
+        return None
+    if "@" in hint:
+        local, _, domain = hint.partition("@")
+        return f"{local[:1]}***@{domain}"
+    return hint
+
+
 def _google_status(db: DBSession, user_id: str) -> dict[str, Any]:
     row = _connection(db, user_id, GOOGLE_PROVIDER)
     return {
         "configured": google_configured(),
         "connected": row is not None,
-        "account_hint": row.account_hint if row else None,
+        "account_hint": _masked_hint(row.account_hint) if row else None,
     }
 
 
@@ -314,6 +381,32 @@ def _state_hash(state: str) -> str:
     return hashlib.sha256(state.encode("utf-8")).hexdigest()
 
 
+def oauth_browser_binding(state: str) -> str | None:
+    """HMAC proving this browser started the connect flow (CR3-02).
+
+    Set as an HttpOnly cookie on the connect response and required at
+    callback, so an authorization link started by one account cannot
+    be completed in another person's browser (account-linking CSRF).
+    """
+    key = _encryption_key()
+    if key is None:
+        return None
+    return hmac.new(
+        key.encode("utf-8"),
+        f"notebook-oauth-binding:{state}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _binding_matches(state: str, browser_binding: str | None) -> bool:
+    expected = oauth_browser_binding(state)
+    return bool(
+        expected
+        and browser_binding
+        and hmac.compare_digest(expected, browser_binding)
+    )
+
+
 def _validated_return_to(return_to: str | None) -> str | None:
     """Accept only a relative frontend path; reject open-redirect shapes."""
     if not return_to:
@@ -331,8 +424,12 @@ def _validated_return_to(return_to: str | None) -> str | None:
 
 def start_google_connect(
     db: DBSession, user_id: str, return_to: str | None = None
-) -> str:
-    """Create a one-time OAuth state and return the authorization URL."""
+) -> tuple[str, str]:
+    """Create a one-time OAuth state.
+
+    Returns ``(authorization_url, browser_binding)``; the route sets
+    the binding as an HttpOnly cookie the callback must present.
+    """
     if not google_configured():
         raise _not_configured("google")
     now = datetime.now(timezone.utc)
@@ -377,24 +474,38 @@ def start_google_connect(
             "code_challenge_method": "S256",
         }
     )
-    return f"{GOOGLE_AUTHORIZATION_URL}?{query}"
+    binding = oauth_browser_binding(state)
+    if binding is None:  # pragma: no cover - guarded by google_configured
+        raise _not_configured("google")
+    return f"{GOOGLE_AUTHORIZATION_URL}?{query}", binding
 
 
 def _consume_state(db: DBSession, state: str) -> NotebookOAuthState | None:
-    """Atomically consume a state exactly once; None when invalid/expired."""
-    row = db.get(NotebookOAuthState, _state_hash(state))
-    if row is None or row.consumed_at is not None:
-        return None
+    """Atomically consume a state exactly once; None when invalid/expired.
+
+    A single compare-and-swap UPDATE (unconsumed + unexpired) decides
+    the winner, so concurrent callbacks cannot both consume (CR3-02).
+    Consume happens before any provider call so replays fail even on
+    later errors.
+    """
     now = datetime.now(timezone.utc)
-    expires_at = row.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    # Consume before any provider call so replays fail even on later errors.
-    row.consumed_at = now
+    result = db.execute(
+        update(NotebookOAuthState)
+        .where(
+            NotebookOAuthState.state_hash == _state_hash(state),
+            NotebookOAuthState.consumed_at.is_(None),
+            NotebookOAuthState.expires_at > now,
+        )
+        .values(consumed_at=now)
+    )
     db.commit()
-    if expires_at <= now:
+    if result.rowcount != 1:
         return None
-    return row
+    return db.scalars(
+        select(NotebookOAuthState)
+        .where(NotebookOAuthState.state_hash == _state_hash(state))
+        .execution_options(populate_existing=True)
+    ).first()
 
 
 def _google_account_hint(
@@ -428,6 +539,7 @@ def complete_google_callback(
     code: str,
     state: str,
     client: httpx.Client | None = None,
+    browser_binding: str | None = None,
 ) -> tuple[bool, str | None]:
     """Exchange the authorization code and store the refresh token.
 
@@ -437,6 +549,10 @@ def complete_google_callback(
     frontend with a generic error flag.
     """
     if not google_configured():
+        return False, None
+    # The browser completing consent must be the one that started the
+    # connect flow; a mismatch does not consume the state.
+    if not _binding_matches(state, browser_binding):
         return False, None
     row = _consume_state(db, state)
     if row is None:
@@ -475,11 +591,10 @@ def complete_google_callback(
         return False, return_to
     payload = _json_body(response)
     granted_scope = payload.get("scope")
-    if isinstance(granted_scope, str) and granted_scope.strip():
-        if DRIVE_FILE_SCOPE not in granted_scope.split():
-            return False, return_to
-    else:
-        granted_scope = DRIVE_FILE_SCOPE
+    if not isinstance(granted_scope, str) or set(granted_scope.split()) != {DRIVE_FILE_SCOPE}:
+        # Exact drive.file only; extra scopes or a missing scope
+        # field are not assumed safe (CR3-24).
+        return False, return_to
     access_token = payload.get("access_token")
     refresh_token = payload.get("refresh_token")
     existing = _connection(db, str(row.user_id), GOOGLE_PROVIDER)
@@ -490,8 +605,8 @@ def complete_google_callback(
         if existing is None:
             return False, return_to
         refresh_token = _decrypt_secret(
-            existing.secret_ciphertext, existing.secret_key_version
-        )
+            existing.secret_ciphertext, existing.secret_key_version,
+            context=f"{row.user_id}:{GOOGLE_PROVIDER}")
         if refresh_token is None:
             return False, return_to
     account_hint = None
@@ -512,27 +627,33 @@ def complete_google_callback(
 
 def disconnect_google(
     db: DBSession, user_id: str, client: httpx.Client | None = None
-) -> None:
+) -> dict[str, Any]:
     row = _connection(db, user_id, GOOGLE_PROVIDER)
     if row is None:
-        return
-    refresh_token = _decrypt_secret(row.secret_ciphertext, row.secret_key_version)
+        return {"disconnected": True, "revoked": True}
+    refresh_token = _decrypt_secret(
+        row.secret_ciphertext, row.secret_key_version,
+        context=f"{user_id}:{GOOGLE_PROVIDER}")
+    revoked = False
     if refresh_token:
         try:
-            _request(
-                client,
-                "POST",
-                GOOGLE_REVOKE_URL,
-                data={"token": refresh_token},
-            )
+            response = _request(
+                client, "POST", GOOGLE_REVOKE_URL,
+                data={"token": refresh_token})
+            revoked = response.status_code in (200, 400)
         except httpx.HTTPError as exc:
-            # Local deletion must succeed even when Google is unreachable.
             logger.warning(
                 "Google Drive token revoke failed (error_type=%s)",
-                type(exc).__name__,
-            )
+                type(exc).__name__)
     db.delete(row)
+    db.execute(delete(NotebookHandoffRecord).where(
+        NotebookHandoffRecord.user_id == user_id,
+        NotebookHandoffRecord.provider == "colab"))
     db.commit()
+    return {"disconnected": True, "revoked": revoked,
+            "note": None if revoked else
+            "Local connection removed, but Google revocation could "
+            "not be confirmed; revoke access in your Google account."}
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +706,10 @@ def disconnect_kaggle(db: DBSession, user_id: str) -> None:
     row = _connection(db, user_id, KAGGLE_PROVIDER)
     if row is not None:
         db.delete(row)
-        db.commit()
+    db.execute(delete(NotebookHandoffRecord).where(
+        NotebookHandoffRecord.user_id == user_id,
+        NotebookHandoffRecord.provider == "kaggle"))
+    db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +765,8 @@ def _google_access_token(
     client: httpx.Client | None,
 ) -> str:
     refresh_token = _decrypt_secret(
-        connection.secret_ciphertext, connection.secret_key_version
-    )
+        connection.secret_ciphertext, connection.secret_key_version,
+        context=f"{connection.user_id}:{GOOGLE_PROVIDER}")
     if refresh_token is None:
         raise _auth_expired("google")
     try:
@@ -673,7 +797,8 @@ def _google_access_token(
         raise _unavailable()
     rotated = payload.get("refresh_token")
     if isinstance(rotated, str) and rotated and rotated != refresh_token:
-        encrypted = _encrypt_secret(rotated)
+        encrypted = _encrypt_secret(
+            rotated, context=f"{connection.user_id}:{GOOGLE_PROVIDER}")
         if encrypted is not None:
             connection.secret_ciphertext, connection.secret_key_version = encrypted
             db.commit()
@@ -738,23 +863,57 @@ def _open_colab(
     connection = _connection(db, user_id, GOOGLE_PROVIDER)
     if connection is None:
         raise _not_connected("google")
+    # Serialize concurrent opens for this user/provider.
+    db.execute(select(NotebookProviderConnection.id).where(
+        NotebookProviderConnection.id == connection.id).with_for_update()
+    ).scalar_one_or_none()
     notebook, filename = _generate_notebook(session, run, "colab")
     access_token = _google_access_token(db, connection, client)
     existing = _handoff_record(db, user_id, str(run.id), "colab")
     reused = False
+    copied_due_to_edits = False
     file_id: str | None = None
     if existing is not None:
-        response = _drive_upload(
-            client, access_token, filename, notebook, existing.external_id
-        )
-        if response.status_code == 200:
-            file_id = existing.external_id
-            reused = True
-        elif response.status_code == 401:
-            raise _auth_expired("google")
-        elif response.status_code != 404:
-            raise _unavailable()
-        # 404: the user deleted the Drive file; fall through and recreate.
+        # Never PATCH over user edits (CR3-24): if the Drive file was
+        # modified after our last upload, create a fresh copy and
+        # leave the edited notebook untouched.
+        edited = False
+        try:
+            meta_response = _request(
+                client, "GET",
+                f"https://www.googleapis.com/drive/v3/files/{quote(existing.external_id, safe='')}",
+                params={"fields": "modifiedTime"},
+                headers={"Authorization": f"Bearer {access_token}"})
+        except httpx.HTTPError:
+            meta_response = None
+        if meta_response is not None and meta_response.status_code == 200:
+            modified = _json_body(meta_response).get("modifiedTime")
+            record_updated = getattr(existing, "updated_at", None)
+            if isinstance(modified, str) and record_updated is not None:
+                try:
+                    modified_at = datetime.fromisoformat(
+                        modified.replace("Z", "+00:00"))
+                    if record_updated.tzinfo is None:
+                        record_updated = record_updated.replace(
+                            tzinfo=timezone.utc)
+                    edited = modified_at > record_updated + timedelta(seconds=5)
+                except ValueError:
+                    edited = True
+        elif meta_response is not None and meta_response.status_code == 404:
+            existing = None
+        if existing is not None and edited:
+            copied_due_to_edits = True
+            existing = None
+        elif existing is not None:
+            response = _drive_upload(
+                client, access_token, filename, notebook, existing.external_id)
+            if response.status_code == 200:
+                file_id = existing.external_id
+                reused = True
+            elif response.status_code == 401:
+                raise _auth_expired("google")
+            elif response.status_code != 404:
+                raise _unavailable()
     if file_id is None:
         response = _drive_upload(client, access_token, filename, notebook, None)
         if response.status_code == 401:
@@ -765,9 +924,10 @@ def _open_colab(
         if not isinstance(created_id, str) or not created_id:
             raise _unavailable()
         file_id = created_id
-    url = f"https://colab.research.google.com/drive/{file_id}"
+    url = f"https://colab.research.google.com/drive/{quote(file_id, safe='')}"
     _save_handoff_record(db, user_id, str(run.id), "colab", file_id, url)
-    return {"url": url, "provider": "colab", "reused": reused}
+    return {"url": url, "provider": "colab", "reused": reused,
+            "copied_due_to_user_edits": copied_due_to_edits}
 
 
 def _open_kaggle(
@@ -783,11 +943,13 @@ def _open_kaggle(
     if connection is None:
         raise _not_connected("kaggle")
     username = (connection.account_hint or "").strip()
-    token = _decrypt_secret(connection.secret_ciphertext, connection.secret_key_version)
+    token = _decrypt_secret(
+        connection.secret_ciphertext, connection.secret_key_version,
+        context=f"{user_id}:{KAGGLE_PROVIDER}")
     if not username or token is None:
         raise _auth_expired("kaggle")
     notebook, _filename = _generate_notebook(session, run, "kaggle")
-    run_short = str(run.id)[:8]
+    run_short = hashlib.sha256(str(run.id).encode()).hexdigest()[:16]
     slug = f"{username}/melyron-{run_short}"
     payload = {
         "slug": slug,
@@ -797,7 +959,9 @@ def _open_kaggle(
         "kernelType": "notebook",
         "isPrivate": True,
         "enableGpu": False,
-        "enableInternet": False,
+        # The notebook's setup/pretrained cells need internet; it is
+        # enabled and declared, with no dataset sources attached.
+        "enableInternet": True,
         "datasetDataSources": [],
         "competitionDataSources": [],
         "kernelDataSources": [],
@@ -823,21 +987,24 @@ def _open_kaggle(
     body = _json_body(response)
     if body.get("error"):
         raise _unavailable()
-    url = body.get("url")
-    if not isinstance(url, str) or not url.startswith("https://"):
-        ref = body.get("ref")
-        if isinstance(ref, str) and ref.strip():
-            ref = ref.strip().strip("/")
-            url = (
-                ref
-                if ref.startswith("https://")
-                else f"https://www.kaggle.com/code/{ref}"
-            )
-        else:
-            url = f"https://www.kaggle.com/code/{slug}"
+    def _kaggle_url(candidate: Any) -> str | None:
+        if not isinstance(candidate, str) or not candidate.strip():
+            return None
+        value = candidate.strip()
+        if value.startswith("https://"):
+            host = (urlsplit(value).hostname or "").casefold()
+            return value if host in {"www.kaggle.com", "kaggle.com"} else None
+        return f"https://www.kaggle.com/code/{value.strip('/')}"
+
+    url = _kaggle_url(body.get("url")) or _kaggle_url(body.get("ref")) \
+        or f"https://www.kaggle.com/code/{slug}"
     reused = _handoff_record(db, user_id, str(run.id), "kaggle") is not None
     _save_handoff_record(db, user_id, str(run.id), "kaggle", slug, url)
-    return {"url": url, "provider": "kaggle", "reused": reused}
+    return {"url": url, "provider": "kaggle", "reused": reused,
+            "internet_enabled": True,
+            "internet_note": "Internet is enabled so notebook setup/"
+                             "pretrained downloads can run; no dataset "
+                             "sources are attached."}
 
 
 def open_notebook(
