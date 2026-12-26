@@ -36,6 +36,9 @@ _TRAINING_FIELDS = (
     "tuning_params",
     "task_type",
     "target_column",
+    # Exact feature columns training consumed; the portable notebook
+    # refuses to guess them, so they must survive in the snapshot.
+    "feature_columns",
     "report_figures",
     # Run-scoped EDA/profile/operations captured at training time so report
     # regeneration never mixes in a later run's session state.

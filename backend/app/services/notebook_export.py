@@ -155,7 +155,8 @@ def _supervised_recorded(session, run) -> dict[str, Any] | None:
     return {
         "task_type": task_type,
         "target_column": state.get("target_column") or execution_config.get("target_column"),
-        "feature_columns": execution_config.get("feature_columns"),
+        "feature_columns": execution_config.get("feature_columns")
+        or state.get("feature_columns"),
         "preprocessing_config": preprocessing,
         "feature_selection_config": fs_config,
         "feature_selection": _fs_provenance(

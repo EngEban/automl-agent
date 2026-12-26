@@ -1937,9 +1937,31 @@ def export_portable_notebook(
     try:
         notebook, filename = export_notebook(session, run, environment)
     except PortableNotebookError as exc:
+        # Canonical safe messages per code: the dynamic exception text
+        # is replaced by the generic handler otherwise, leaving the
+        # user with an unactionable validation_error.
+        safe_messages = {
+            "missing_reproducibility_metadata": (
+                "This run is missing the recorded configuration needed to "
+                "reproduce it in a notebook."
+            ),
+            "unsupported_split_strategy": (
+                "This run's split strategy cannot be reproduced in a "
+                "portable notebook."
+            ),
+            "unsupported_run_configuration": (
+                "This run's recorded configuration cannot be reproduced "
+                "in a portable notebook."
+            ),
+        }
         raise HTTPException(
             status_code=422,
-            detail={"code": exc.code, "message": str(exc)},
+            detail={
+                "code": exc.code,
+                "message": safe_messages.get(
+                    exc.code, safe_messages["unsupported_run_configuration"]
+                ),
+            },
         ) from None
     return Response(
         content=json.dumps(notebook, ensure_ascii=False, indent=2) + "\n",

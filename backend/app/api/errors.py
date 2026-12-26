@@ -272,6 +272,10 @@ _SAFE_NOTEBOOK_HANDOFF_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
         "This run's recorded configuration cannot be reproduced in a "
         "portable notebook.",
     })),
+    "unsupported_split_strategy": (422, frozenset({
+        "This run's split strategy cannot be reproduced in a "
+        "portable notebook.",
+    })),
     "invalid_kaggle_token": (422, frozenset({
         "Kaggle rejected this username and token. Check them and try again.",
     })),
