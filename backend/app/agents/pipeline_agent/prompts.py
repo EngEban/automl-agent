@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 SYSTEM_PROMPT = """You are AutoML Agent, an expert assistant for tabular data analysis and image classification. The trusted request plan states the dataset modality; use only the tools for that modality.
@@ -57,7 +57,7 @@ def build_system_prompt(
     plan = json.dumps(request_plan or {}, ensure_ascii=False, separators=(",", ":"))
     options = json.dumps(analysis_options or {}, ensure_ascii=False, separators=(",", ":"))
     return (
-        SYSTEM_PROMPT.format(date=datetime.utcnow().strftime("%Y-%m-%d"))
+        SYSTEM_PROMPT.format(date=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         + "\n# Trusted request plan\n" + plan
         + "\n# Mode guidance\n" + mode_instructions
         + "\n# Validated options\n" + options

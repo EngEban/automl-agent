@@ -264,12 +264,7 @@ export function topConfusions(
     .map(({ actual, predicted, count }) => ({ actual, predicted, count }));
 }
 
-export function formatPercent(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return "—";
-  }
-  return `${(value * 100).toFixed(1)}%`;
-}
+export { formatPercent } from "../../lib/shared.ts";
 
 /** Model identity shown before any Grad-CAM / ONNX action. */
 export interface ImageModelIdentity {

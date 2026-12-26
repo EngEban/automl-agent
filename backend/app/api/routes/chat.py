@@ -1,7 +1,8 @@
 from __future__ import annotations
 import logging
 import uuid
-from fastapi import APIRouter, Header, HTTPException, status
+from typing import Annotated
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
@@ -55,7 +56,7 @@ def _chat_request_matches(existing, session_id: str, payload: ChatRequest) -> bo
     )
 
 @router.post("/{session_id}", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
-async def send_message(
+def send_message(
     session_id: str,
     payload: ChatRequest,
     db: DB,
@@ -122,6 +123,15 @@ async def send_message(
             },
         )
 
+    from app.services.session_service import (
+        DatasetQuotaExceeded,
+        assert_storage_headroom,
+    )
+
+    try:
+        assert_storage_headroom(db, str(current_user.id))
+    except DatasetQuotaExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
     if crud.count_active_runs_for_user(db, str(current_user.id)) >= settings.MAX_ACTIVE_RUNS_PER_USER:
         raise HTTPException(
             status_code=429,
@@ -169,7 +179,7 @@ async def send_message(
                     raise HTTPException(
                         status_code=409,
                         detail="This idempotency key was already used for a different run request.",
-                    )
+                    ) from None
                 return TaskAcceptedResponse(
                     run_id=existing.id,
                     status=existing.status,
@@ -222,9 +232,22 @@ async def send_message(
     )
 
 @router.get("/{session_id}/messages", response_model=list[MessageRead])
-def list_messages(session_id: str, db: DB, current_user: CurrentUser, limit: int = 200):
+def list_messages(
+    session_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    before: Annotated[str | None, Query(max_length=36)] = None,
+):
+    """Newest ``limit`` messages, chronological; ``before`` pages older."""
     session = crud.get_session(db, session_id)
     if session is None or session.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
-    rows = crud.list_messages(db, session_id, limit=limit)
+    before_id = None
+    if before is not None:
+        try:
+            before_id = str(uuid.UUID(before.strip()))
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(400, "Invalid message cursor") from None
+    rows = crud.list_messages(db, session_id, limit=limit, before_id=before_id)
     return to_public_chat_messages(rows)

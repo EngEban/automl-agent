@@ -14,7 +14,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, TimeSeriesSplit
+from sklearn.model_selection import (
+    GroupKFold,
+    GroupShuffleSplit,
+    StratifiedGroupKFold,
+    TimeSeriesSplit,
+)
 
 STRATEGIES = ("random", "group", "time")
 MIN_GROUPS = 5
@@ -120,12 +125,24 @@ def holdout_indices(
     values = frame[split_column].reset_index(drop=True)
     test_count = max(2, math.ceil(len(frame) * test_size))
     if strategy == "group":
-        splitter = GroupShuffleSplit(
-            n_splits=1, test_size=float(test_size), random_state=random_state
-        )
-        train_idx, test_idx = next(
-            splitter.split(np.zeros(len(frame)), y, groups=values)
-        )
+        # CR21: GroupShuffleSplit's realized fraction can deviate far from
+        # test_size; search a bounded deterministic seed window for the
+        # closest fraction and record the deviation.
+        best = None
+        for offset in range(20):
+            splitter = GroupShuffleSplit(
+                n_splits=1, test_size=float(test_size),
+                random_state=int(random_state) + offset,
+            )
+            candidate_train, candidate_test = next(
+                splitter.split(np.zeros(len(frame)), y, groups=values)
+            )
+            deviation = abs(len(candidate_test) / max(1, len(frame)) - float(test_size))
+            if best is None or deviation < best[0]:
+                best = (deviation, candidate_train, candidate_test)
+            if deviation <= 0.01:
+                break
+        _, train_idx, test_idx = best
         # GroupShuffleSplit test_size counts rows approximately by group;
         # verify the partition is usable rather than silently skewed.
         if len(test_idx) < 2 or len(train_idx) < 4:
@@ -140,12 +157,35 @@ def holdout_indices(
             "group_count": int(values.nunique()),
             "train_group_count": int(values.iloc[train_idx].nunique()),
             "holdout_group_count": int(values.iloc[test_idx].nunique()),
+            "holdout_fraction": float(len(test_idx) / max(1, len(frame))),
+            "holdout_fraction_warning": (
+                "Group holdout fraction deviates from the requested test "
+                "size because whole groups are held out."
+                if abs(len(test_idx) / max(1, len(frame)) - float(test_size)) > 0.1
+                else None
+            ),
         }
     else:
         keys = _time_sort_keys(values, split_column)
         order = np.lexsort((np.arange(len(frame)), keys))
-        test_idx = np.sort(order[-test_count:])
-        train_idx = np.sort(order[:-test_count])
+        # CR21: cut at a unique-timestamp boundary closest to test_count,
+        # never inside rows sharing one timestamp.
+        sorted_keys = keys[order]
+        boundaries = [
+            position for position in range(1, len(frame))
+            if sorted_keys[position] > sorted_keys[position - 1]
+        ]
+        if not boundaries:
+            raise ValueError(
+                "Time holdout cannot split rows that all share one timestamp; "
+                "add rows at other times or choose a different evaluation design."
+            )
+        cut = min(
+            boundaries,
+            key=lambda position: (abs((len(frame) - position) - test_count), position),
+        )
+        test_idx = np.sort(order[cut:])
+        train_idx = np.sort(order[:cut])
         if len(train_idx) < 4:
             raise ValueError(
                 "Time holdout leaves too few training rows; add more data "
@@ -191,12 +231,33 @@ def _json_scalar(value: Any) -> Any:
     return value if isinstance(value, (str, int, float, bool)) else str(value)
 
 
+def validate_group_cv_folds(y, groups, splitter) -> None:
+    """Reject group CV folds whose training side loses a class (CR21)."""
+    labels = pd.Series(y).reset_index(drop=True)
+    all_classes = set(labels.unique())
+    if len(all_classes) < 2:
+        return
+    for fold, (train_idx, _validation_idx) in enumerate(
+        splitter.split(np.zeros(len(labels)), labels, groups=groups), start=1
+    ):
+        fold_classes = set(labels.iloc[train_idx].unique())
+        if fold_classes != all_classes:
+            raise ValueError(
+                f"Group cross-validation fold {fold} leaves a class out of "
+                "its training partition (the class is confined to held-out "
+                "groups); add examples of that class across groups or use "
+                "fewer folds."
+            )
+
+
 def cv_splitter(
     *,
     strategy: str,
     n_train: int,
     n_groups: int | None,
     requested_folds: int | None,
+    task_type: str | None = None,
+    random_state: int = 42,
 ):
     """CV splitter following the holdout strategy (group/time only)."""
     if requested_folds is not None and not 2 <= int(requested_folds) <= 5:
@@ -211,6 +272,11 @@ def cv_splitter(
             )
         if folds < 2:
             return None
+        # CR21: stratify by class within group constraints when classifying.
+        if task_type == "classification":
+            return StratifiedGroupKFold(
+                n_splits=folds, shuffle=True, random_state=int(random_state)
+            )
         return GroupKFold(n_splits=folds)
     # TimeSeriesSplit needs enough rows for expanding windows.
     folds = int(requested_folds) if requested_folds else min(5, max(2, n_train // 4))

@@ -234,7 +234,7 @@ def to_public_run_event(event: Any) -> RunEventRead:
     payload = {
         key: value
         for key in ("success", "operation_still_running")
-        if type((value := raw_payload.get(key))) is bool
+        if type(value := raw_payload.get(key)) is bool
     }
     if raw_type in _IMAGE_EVENT_MESSAGES:
         payload.update(_public_image_event_payload(raw_type, raw_payload))

@@ -4,14 +4,15 @@ from __future__ import annotations
 import logging
 import os
 import re
+from typing import Annotated
 import uuid
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from celery.result import AsyncResult
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
@@ -26,6 +27,7 @@ from app.schemas import AnalyzeURLRequest, TaskResponse, TaskStatus
 from app.schemas.reports import ReportMode
 from app.services.run_service import emit_event, reconcile_run_task_state
 from app.services.account_service import AccountServiceError, lock_active_user
+from app.services.session_service import user_storage_usage_bytes
 from app.utils.filenames import dataset_artifact_filename
 from app.tasks.analyze import analyze_dataset
 from app.utils.artifact_paths import resolve_artifact_path
@@ -64,6 +66,61 @@ def _owned_task(task_id: str, db: DB, current_user: CurrentUser) -> AnalysisRun:
     return run
 
 
+def _existing_idempotent_run(db: DB, user_id: str, key: str | None):
+    if not key:
+        return None
+    return db.scalar(
+        select(AnalysisRun).where(
+            AnalysisRun.requested_by == user_id,
+            AnalysisRun.idempotency_key == key,
+        )
+    )
+
+
+def _validated_idempotency_key(key: str | None) -> str | None:
+    if key is None:
+        return None
+    value = key.strip()
+    if not value or len(value) > 255:
+        raise HTTPException(
+            status_code=422, detail="Idempotency-Key must be 1-255 characters."
+        )
+    return value
+
+
+def _enforce_legacy_quotas(db: DB, user_id: str, *, incoming_bytes: int = 0) -> None:
+    """Same per-user caps as the modern paths (CR2-01).
+
+    Called under the user-row lock at creation (authoritative) and as
+    a pre-check before an upload is written to disk.
+    """
+    if crud.count_active_runs_for_user(db, user_id) >= settings.MAX_ACTIVE_RUNS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many active analysis runs. Wait for one to finish or cancel it.",
+        )
+    owned = int(db.scalar(
+        select(func.count(SessionModel.id)).where(SessionModel.user_id == user_id)
+    ) or 0)
+    if owned >= settings.MAX_DATASETS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Dataset quota reached. Delete an existing dataset before importing another.",
+        )
+    existing_bytes = user_storage_usage_bytes(db, user_id)
+    if existing_bytes + max(0, incoming_bytes) > settings.MAX_STORAGE_BYTES_PER_USER or (
+        incoming_bytes == 0 and existing_bytes >= settings.MAX_STORAGE_BYTES_PER_USER
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Storage quota reached "
+                f"({existing_bytes} of {settings.MAX_STORAGE_BYTES_PER_USER} bytes used). "
+                "Delete an existing dataset before importing another."
+            ),
+        )
+
+
 def _create_task_owner(
     db: DB,
     *,
@@ -74,12 +131,23 @@ def _create_task_owner(
     name: str,
     original_filename: str | None = None,
     report_mode: ReportMode = "standard",
-) -> AnalysisRun:
-    """Create the DB ownership chain before dispatching a legacy task."""
+    incoming_bytes: int = 0,
+    idempotency_key: str | None = None,
+) -> tuple[AnalysisRun, bool]:
+    """Create the DB ownership chain before dispatching a legacy task.
+
+    Returns ``(run, created)``; a replayed Idempotency-Key returns the
+    original run with ``created=False`` and must not be re-queued.
+    """
     try:
         lock_active_user(db, user_id)
     except AccountServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    existing = _existing_idempotent_run(db, user_id, idempotency_key)
+    if existing is not None:
+        db.rollback()
+        return existing, False
+    _enforce_legacy_quotas(db, user_id, incoming_bytes=incoming_bytes)
     session = SessionModel(
         user_id=user_id,
         name=name[:255],
@@ -101,6 +169,7 @@ def _create_task_owner(
         requested_by=user_id,
         task_id=task_id,
         status="queued",
+        idempotency_key=idempotency_key,
         config_json={"legacy_analysis": True, "report_mode": report_mode},
     )
     db.add(run)
@@ -122,7 +191,7 @@ def _create_task_owner(
         message="Analysis run queued.",
         payload={"legacy_analysis": True},
     )
-    return run
+    return run, True
 
 
 def _remove_task_owner(db: DB, run: AnalysisRun) -> None:
@@ -169,17 +238,28 @@ def _queue_task(
 
 
 @router.post("/analyze/upload", response_model=TaskResponse)
-async def analyze_upload(
+def analyze_upload(
     db: DB,
     current_user: CurrentUser,
     file: UploadFile = File(...),
     target_column: str | None = Form(None),
     report_mode: ReportMode = Form("standard"),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskResponse:
     """Stream a supported dataset into storage and queue its analysis."""
     partial_path: Path | None = None
     destination: Path | None = None
     try:
+        idempotency_key = _validated_idempotency_key(idempotency_key)
+        existing = _existing_idempotent_run(
+            db, str(current_user.id), idempotency_key
+        )
+        if existing is not None:
+            return TaskResponse(task_id=str(existing.task_id))
+        # Quota pre-check before any bytes hit disk; the authoritative
+        # check repeats under the user lock in _create_task_owner.
+        _enforce_legacy_quotas(db, str(current_user.id))
+        db.rollback()
         original_filename, extension = _safe_upload_name(file.filename)
         task_id = str(uuid.uuid4())
         upload_root = settings.UPLOAD_DIR.resolve()
@@ -196,7 +276,7 @@ async def analyze_upload(
             raise HTTPException(status_code=400, detail="Invalid upload destination") from exc
 
         with partial_path.open("xb") as output:
-            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
                     raise HTTPException(
@@ -211,7 +291,7 @@ async def analyze_upload(
             raise HTTPException(status_code=400, detail="The uploaded dataset is empty")
         _validate_upload_content(bytes(prefix), extension)
         os.replace(partial_path, destination)
-        run = _create_task_owner(
+        run, created = _create_task_owner(
             db,
             user_id=str(current_user.id),
             task_id=task_id,
@@ -220,7 +300,12 @@ async def analyze_upload(
             name=original_filename,
             original_filename=original_filename,
             report_mode=report_mode,
+            incoming_bytes=total_bytes,
+            idempotency_key=idempotency_key,
         )
+        if not created:
+            _remove_uploaded_file(destination)
+            return TaskResponse(task_id=str(run.task_id))
         return _queue_task(
             db=db,
             run=run,
@@ -239,21 +324,23 @@ async def analyze_upload(
         logger.warning("Legacy upload failed (error_type=%s)", type(exc).__name__)
         raise HTTPException(status_code=400, detail="The uploaded dataset could not be accepted") from exc
     finally:
-        await file.close()
+        file.file.close()
 
 
 @router.post("/analyze/url", response_model=TaskResponse)
-async def analyze_url(
+def analyze_url(
     req: AnalyzeURLRequest,
     db: DB,
     current_user: CurrentUser,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskResponse:
     """Queue URL loading with an owner record tied to a session."""
     task_id = str(uuid.uuid4())
     url_name = PurePosixPath(unquote(urlsplit(req.url).path).replace("\\", "/")).name
     url_name = _INVALID_FILENAME_CHARS.sub("_", url_name)[:255] or "URL dataset"
+    idempotency_key = _validated_idempotency_key(idempotency_key)
     try:
-        run = _create_task_owner(
+        run, created = _create_task_owner(
             db,
             user_id=str(current_user.id),
             task_id=task_id,
@@ -262,7 +349,13 @@ async def analyze_url(
             name=url_name,
             original_filename=url_name,
             report_mode=req.report_mode,
+            idempotency_key=idempotency_key,
         )
+        if not created:
+            return TaskResponse(task_id=str(run.task_id))
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
         logger.warning("Legacy URL analysis record could not be created (error_type=%s)", type(exc).__name__)
@@ -276,7 +369,7 @@ async def analyze_url(
 
 
 @router.get("/status/{task_id}", response_model=TaskStatus)
-async def get_status(task_id: str, db: DB, current_user: CurrentUser) -> TaskStatus:
+def get_status(task_id: str, db: DB, current_user: CurrentUser) -> TaskStatus:
     run = _owned_task(task_id, db, current_user)
     try:
         result = AsyncResult(run.task_id, app=celery_app)
@@ -324,22 +417,18 @@ def _latest_task_artifact(
     permitted_root: Path,
     label: str,
 ) -> Path:
-    artifacts = [
-        item
-        for item in crud.list_artifacts(db, run.session_id)
-        if item.artifact_type == artifact_type
-    ]
-    if not artifacts:
+    artifact = crud.latest_artifact(db, run.session_id, artifact_type)
+    if artifact is None:
         raise HTTPException(status_code=404, detail=f"{label} not found")
     return resolve_artifact_path(
-        artifacts[-1].file_path,
+        artifact.file_path,
         artifact_label=label,
         permitted_root=permitted_root,
     )
 
 
 @router.get("/download/report/{task_id}")
-async def download_report(
+def download_report(
     task_id: str,
     db: DB,
     current_user: CurrentUser,
@@ -358,7 +447,7 @@ async def download_report(
 
 
 @router.get("/download/model/{task_id}")
-async def download_model(
+def download_model(
     task_id: str,
     db: DB,
     current_user: CurrentUser,

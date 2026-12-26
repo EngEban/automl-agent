@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session as DBSession, selectinload
 
 from app.db.models import (
@@ -13,6 +13,7 @@ from app.db.models import (
     PredictionHistoryOperation,
     Session as DatasetSession,
 )
+from app.config.settings import settings
 from app.schemas.prediction_history import PredictionHistoryCreate
 
 HistoryType = Literal["single", "comparison", "batch"]
@@ -44,16 +45,49 @@ def create_prediction_history(
         _owned_model_snapshot(db, item.model_version_id, owner_id)
         for item in payload.models
     ]
+    # Bounded retention (CR2-16): rotate the oldest operations beyond
+    # the per-user cap instead of growing without limit.
+    total = int(
+        db.scalar(
+            select(func.count(PredictionHistoryOperation.id)).where(
+                PredictionHistoryOperation.user_id == str(owner_id)
+            )
+        )
+        or 0
+    )
+    excess = total - settings.PREDICTION_HISTORY_MAX_PER_USER + 1
+    if excess > 0:
+        oldest = db.scalars(
+            select(PredictionHistoryOperation.id)
+            .where(PredictionHistoryOperation.user_id == str(owner_id))
+            .order_by(
+                PredictionHistoryOperation.created_at.asc(),
+                PredictionHistoryOperation.id.asc(),
+            )
+            .limit(excess)
+        ).all()
+        if oldest:
+            db.execute(
+                delete(PredictionHistoryOperation).where(
+                    PredictionHistoryOperation.id.in_(oldest)
+                )
+            )
+            db.flush()
     operation = PredictionHistoryOperation(
         user_id=str(owner_id),
         operation_type=payload.operation_type,
         status=payload.status,
         duration_ms=payload.duration_ms,
-        summary_json=(
-            payload.batch_summary.model_dump()
-            if payload.batch_summary is not None
-            else {}
-        ),
+        # Results are client-reported, not server-verified; mark the
+        # provenance so the record is never mistaken for an audit log.
+        summary_json={
+            **(
+                payload.batch_summary.model_dump()
+                if payload.batch_summary is not None
+                else {}
+            ),
+            "_source": "client_reported",
+        },
         models=[
             PredictionHistoryModelResult(
                 position=position,

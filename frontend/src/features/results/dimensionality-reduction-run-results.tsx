@@ -99,7 +99,7 @@ export function DimensionalityReductionRunResults({
       anchor.href = url;
       anchor.download = file.filename || "dimensionality_reduction_results.csv";
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (reason) {
       if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setPageError(reason instanceof ApiError ? reason.message : "The projection CSV could not be downloaded.");

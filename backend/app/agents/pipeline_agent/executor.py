@@ -7,6 +7,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
+import shutil
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -100,10 +104,33 @@ def _require_training_run(
 
 
 # ---------- path helpers ----------
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def _session_dir(session_id: str) -> Path:
-    path = SESSIONS_DIR / session_id
+    # Validate + contain: a hostile/internal session_id must never
+    # write outside the sessions root (CR3-23).
+    if not _SESSION_ID_RE.match(str(session_id)):
+        raise ValueError("Invalid session identifier.")
+    path = (SESSIONS_DIR / str(session_id)).resolve()
+    if SESSIONS_DIR.resolve() not in path.parents:
+        raise ValueError("Invalid session identifier.")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _state_path(session_id: str) -> Path:
@@ -112,13 +139,20 @@ def _state_path(session_id: str) -> Path:
 
 def _load_state(session_id: str) -> dict[str, Any]:
     path = _state_path(session_id)
-    if not path.exists():
+    if not path.exists() or path.stat().st_size > 1024 * 1024:
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("Ignoring corrupted pipeline state for session")
+        return {}
+    return state if isinstance(state, dict) else {}
 
 
 def _save_state(session_id: str, state: dict[str, Any]) -> None:
-    _state_path(session_id).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_bytes(
+        _state_path(session_id),
+        json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
@@ -133,8 +167,21 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
         except Exception:
             logger.warning("Discarding unverified dataset cache and rebuilding it")
             cache.unlink(missing_ok=True)
-    df = load_from_url(session.source_path) if session.source_type == "url" else load_from_path(session.source_path)
-    df.to_pickle(cache)
+    try:
+        df = load_from_url(session.source_path) if session.source_type == "url" else load_from_path(session.source_path)
+    except Exception as exc:
+        if session.source_type == "url":
+            raise ValueError(
+                "The dataset source URL could not be reloaded (signed "
+                "URLs are not retained); re-import the dataset."
+            ) from exc
+        raise
+    tmp_cache = cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
+    try:
+        df.to_pickle(tmp_cache)
+        os.replace(tmp_cache, cache)
+    finally:
+        tmp_cache.unlink(missing_ok=True)
     sign_artifact(cache, kind="dataset_cache")
     return df
 
@@ -338,10 +385,18 @@ def _tool_run_preprocessing(
     preprocessing_config = prepared.preprocessing_config
     preprocessor = prepared.preprocessor
     prep_ops = prepared.preprocessing_operations
-    y.to_frame(name="__target__").to_pickle(session_dir / "target.pkl")
-    # Keep only the schema blueprint here. The model trainer creates fresh
-    # copies and fits them inside each CV fold and the final training split.
-    joblib.dump(preprocessor, session_dir / "preprocessor.pkl")
+    # Run-scoped artifacts when a run context exists, so concurrent
+    # runs cannot mix target/preprocessor state (CR3-23).
+    artifact_dir = cleaned_path.parent if run_id else session_dir
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    y.to_frame(name="__target__").to_pickle(artifact_dir / "target.pkl")
+    tmp_prep = artifact_dir / f".preprocessor-{uuid.uuid4().hex}.pkl"
+    try:
+        joblib.dump(preprocessor, tmp_prep)
+        if tmp_prep.exists():
+            os.replace(tmp_prep, artifact_dir / "preprocessor.pkl")
+    finally:
+        tmp_prep.unlink(missing_ok=True)
 
     state = _load_state(session_id)
     state["target_column"] = target
@@ -1395,45 +1450,69 @@ def _tool_propose_plan(
 
 
 def _tool_load_from_kaggle(session_id: str, args: dict, db: DBSession) -> dict:
-    """Download a dataset from Kaggle into the current session (Phase 5)."""
+    """Download a Kaggle dataset as a new dataset version of the session.
+
+    The download lands in a fresh directory (never reusing stale
+    files), partial failures clean up and leave the previous dataset
+    untouched, and target/task state resets for the new data
+    (CR3-23).  The previous version remains in dataset version
+    history.
+    """
     kaggle_ref = args.get("kaggle_ref")
     if not kaggle_ref:
         raise ValueError("kaggle_ref is required.")
-    
+
     from app.core.connectors.kaggle import KaggleConnector
-    
+
     session = get_session(db, session_id)
     if not session:
         raise ValueError(f"Session '{session_id}' not found.")
-    
-    # Download into session folder
-    dest_dir = _session_dir(session_id) / "kaggle_download"
     connector = KaggleConnector()
     if not connector.validate_reference(kaggle_ref):
         raise ValueError("Invalid Kaggle reference. Use 'owner/dataset-name'.")
-    
-    provenance = connector.download_to_staging(kaggle_ref, dest_dir)
-    file_path = Path(provenance["file_path"])
-    
-    # Re-cache raw dataset for this session
-    df = load_from_path(file_path)
+
+    dest_dir = _session_dir(session_id) / f"kaggle_download-{uuid.uuid4().hex[:12]}"
+    try:
+        provenance = connector.download_to_staging(kaggle_ref, dest_dir)
+        file_path = Path(provenance["file_path"])
+        if file_path.stat().st_size > settings.MAX_STORAGE_BYTES_PER_USER:
+            raise ValueError("The Kaggle dataset exceeds the storage quota.")
+        df = load_from_path(file_path)
+    except BaseException:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
     raw_cache = _session_dir(session_id) / "raw.pkl"
-    df.to_pickle(raw_cache)
+    tmp_cache = raw_cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
+    try:
+        df.to_pickle(tmp_cache)
+        os.replace(tmp_cache, raw_cache)
+    finally:
+        tmp_cache.unlink(missing_ok=True)
     sign_artifact(raw_cache, kind="dataset_cache")
     dataset_metadata = dict(session.dataset_meta) if isinstance(session.dataset_meta, dict) else {}
     dataset_metadata.update(describe(df))
     dataset_metadata["original_filename"] = file_path.name
-    
-    # Update session to reflect new source
+    dataset_metadata["kaggle_ref"] = kaggle_ref
+    base_name = re.sub(r"\s*\(Kaggle:.*\)\s*$", "", session.name or "")
     update_session(
-        db, session_id, 
+        db, session_id,
         source_type="kaggle",
         source_path=str(file_path),
-        name=f"{session.name} (Kaggle: {kaggle_ref})",
+        name=f"{base_name} (Kaggle: {kaggle_ref})",
         dataset_meta=dataset_metadata,
+        target_column=None,
+        task_type=None,
+        status="created",
     )
-    
-    # Save provenance
+    try:
+        from app.services.dataset_version_service import ensure_current_version
+
+        refreshed = get_session(db, session_id)
+        if refreshed is not None:
+            ensure_current_version(db, refreshed)
+    except Exception:
+        logger.warning("Dataset version snapshot after Kaggle load failed",
+                       exc_info=True)
     try:
         create_dataset_source(
             db,
@@ -1444,12 +1523,12 @@ def _tool_load_from_kaggle(session_id: str, args: dict, db: DBSession) -> dict:
         )
     except Exception as exc:
         logger.warning(f"Failed to save dataset source: {exc}")
-    
     return {
         "status": "success",
         "message": f"Dataset '{kaggle_ref}' downloaded and cached ({len(df)} rows).",
         "shape": [int(df.shape[0]), int(df.shape[1])],
         "loading_metadata": df.attrs.get("loading_metadata", {}),
+        "target_reset": True,
     }
 
 

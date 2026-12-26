@@ -577,7 +577,6 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Playground" }]}
       activeItem="Playground"
       homeHref="/workspace"
-      statusLabel="Private workspace"
     >
       <div className={`model-playground-page ${styles.page}`}>
         <ModalitySwitch

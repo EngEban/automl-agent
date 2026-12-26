@@ -113,14 +113,41 @@ export function NeuralBackground() {
       draw();
       frame = requestAnimationFrame(tick);
     }
+    // CR4-15: animation pauses when the window loses focus or the
+    // user has been idle for a minute; activity resumes it.
+    let focused = true;
+    let idleTimer = 0;
+    function scheduleIdlePause() {
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        focused = false;
+        updateMotion();
+      }, 60_000);
+    }
     function updateMotion() {
       cancelAnimationFrame(frame);
       last = 0;
       pointerX = pointerY = -1000;
-      if (!motion.matches && !document.hidden) frame = requestAnimationFrame(tick);
-      else draw();
+      if (!motion.matches && !document.hidden && focused) {
+        frame = requestAnimationFrame(tick);
+      } else draw();
+    }
+    function onFocus() {
+      focused = true;
+      scheduleIdlePause();
+      updateMotion();
+    }
+    function onBlur() {
+      focused = false;
+      window.clearTimeout(idleTimer);
+      updateMotion();
+    }
+    function onActivity() {
+      if (!focused) onFocus();
+      else scheduleIdlePause();
     }
     function move(event: PointerEvent) {
+      onActivity();
       if (motion.matches) return;
       pointerX = event.clientX;
       pointerY = event.clientY;
@@ -134,6 +161,10 @@ export function NeuralBackground() {
     window.addEventListener("pointermove", move, { passive: true });
     document.documentElement.addEventListener("pointerleave", leave);
     document.addEventListener("visibilitychange", updateMotion);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("keydown", onActivity, { passive: true });
+    scheduleIdlePause();
     motion.addEventListener("change", updateMotion);
     scheme.addEventListener("change", draw);
     return () => {
@@ -143,6 +174,10 @@ export function NeuralBackground() {
       window.removeEventListener("pointermove", move);
       document.documentElement.removeEventListener("pointerleave", leave);
       document.removeEventListener("visibilitychange", updateMotion);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onActivity);
+      window.clearTimeout(idleTimer);
       motion.removeEventListener("change", updateMotion);
       scheme.removeEventListener("change", draw);
     };

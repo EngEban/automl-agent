@@ -54,7 +54,7 @@
 .page :global(.results-overview-card) { gap: 18px; padding: clamp(18px, 2.2vw, 26px); border-color: color-mix(in srgb, var(--brand-orange) 38%, var(--border)); border-inline-start: 3px solid var(--brand-orange); }
 .page :global(.results-run-heading), .page :global(.results-overview-heading), .page :global(.results-section-heading) { align-items: flex-start; gap: 14px; }
 .page :global(.results-run-heading h2), .page :global(.results-overview-heading h2), .page :global(.results-section-heading h2) { font-family: var(--font-family-display); font-size: clamp(16px, 1.5vw, 19px); letter-spacing: -0.03em; line-height: 1.25; }
-.page :global(.results-run-heading .section-overline), .page :global(.results-overview-heading .section-overline), .page :global(.results-section-heading .section-overline) { font-size: 10px; }
+.page :global(.results-run-heading .section-overline), .page :global(.results-overview-heading .section-overline), .page :global(.results-section-heading .section-overline) { font-size: 12px; }
 .page :global(.results-section-caption) { max-width: 44ch; font-size: 11px; line-height: 1.5; }
 .page :global(.results-run-meta), .page :global(.results-overview-grid) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 10px; }
 .page :global(.results-run-meta > div), .page :global(.results-overview-grid > div) { gap: 6px; min-height: 70px; padding: 12px 14px; border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--surface-muted) 78%, var(--surface)); }
@@ -81,7 +81,7 @@
 .page :global(.results-metric-card > small) { font-size: 11px; line-height: 1.45; }
 .page :global(.results-metric-chart) { min-height: 190px; gap: 12px; padding: 16px 14px 0; border-radius: var(--radius-control); background: color-mix(in srgb, var(--surface-muted) 42%, var(--surface)); }
 .page :global(.results-metric-chart-item) { grid-template-rows: minmax(110px, 1fr) auto; }
-.page :global(.results-metric-chart-label span) { font-size: 10px; }
+.page :global(.results-metric-chart-label span) { font-size: 12px; }
 .page :global(.results-metric-chart-label strong) { font-size: 11px; }
 
 .page :global(.results-table-scroll) { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); }
@@ -118,7 +118,7 @@
 .page :global(.results-section-card section[id^="composite-"] p) { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .page :global(.run-provenance-settings) { gap: 8px 14px; }
 .page :global(.run-provenance-settings > div) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-control-small); background: var(--surface); }
-.page :global(.run-provenance-settings dt) { font-size: 10px; }
+.page :global(.run-provenance-settings dt) { font-size: 12px; }
 .page :global(.run-provenance-settings dd) { font-size: 12px; }
 .page :global(.run-provenance-links) { gap: 9px; }
 .page :global(.visualization-card) { display: grid; gap: 15px; padding: clamp(17px, 2vw, 23px); border-color: color-mix(in srgb, var(--chart-2) 24%, var(--border)); border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-soft); backdrop-filter: blur(8px) saturate(1.15); -webkit-backdrop-filter: blur(8px) saturate(1.15); }

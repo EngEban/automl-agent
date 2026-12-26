@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
 import type { FormEvent } from "react";
 import { BookOpen, FileUp, Link2, Database } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
@@ -117,7 +118,7 @@ export function DatasetImportDialog({
       datasetURLPreviewKey(url, { delimiter, hasHeader, archiveMember }),
     );
     const activeURLPreviewId = preview?.preview_id ?? undefined;
-    if (!normalizedName || normalizedName.length > 255) {
+    if (!normalizedName || normalizedName.length > DATASET_NAME_MAX_LENGTH) {
       setError("Enter a dataset name with 1 to 255 characters.");
       gate.current.release();
       return;
@@ -361,9 +362,10 @@ export function DatasetImportDialog({
       {source === "choose" ? (
         <div className="dataset-import-file-panel">
           <span className="section-overline">LOCAL FILE</span>
-          <h3>Select a tabular dataset</h3>
-          <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX to create a dataset session. This step does not start a run.</p>
-          <p className="dataset-import-idempotency">Uploads use an idempotency key so a retry can safely reuse the same operation.</p>
+          <h3>Import a tabular dataset</h3>
+          <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX (up to 200 MB) to create a dataset session. This step does not start a run.</p>
+          <p className="dataset-import-idempotency">Retries are safe: if an upload is interrupted, retrying reuses the same operation instead of duplicating your dataset.</p>
+          <p>Training images instead? <a href="/workspace/datasets?add=image">Add an image dataset</a> — class folders or labels.csv inside a ZIP.</p>
           <Button type="button" leadingIcon={<FileUp size={15} aria-hidden="true" />} onClick={openFileUpload}>
             Continue to file upload
           </Button>
@@ -373,7 +375,7 @@ export function DatasetImportDialog({
           <TextInput
             label="Dataset name"
             value={name}
-            maxLength={255}
+            maxLength={DATASET_NAME_MAX_LENGTH}
             required
             disabled={submitting}
             onChange={(event) => setName(event.currentTarget.value)}
@@ -628,7 +630,7 @@ export function DatasetImportDialog({
             <TextInput
               label="Target column (optional)"
               value={targetColumn}
-              maxLength={255}
+              maxLength={DATASET_NAME_MAX_LENGTH}
               disabled={submitting}
               onChange={(event) => setTargetColumn(event.currentTarget.value)}
               placeholder="e.g. churned"

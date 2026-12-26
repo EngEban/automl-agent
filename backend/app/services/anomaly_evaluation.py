@@ -253,8 +253,13 @@ def evaluate_external_anomaly_labels(
         metrics["average_precision"] = float(average_precision_score(y_true, y_score))
     else:
         warnings.append("ROC-AUC and Average Precision require both normal and anomaly labels.")
+    warnings.append(
+        "External labels were compared with scores on the same fitted rows "
+        "(in-sample); this is not an independent/holdout evaluation."
+    )
     return {
         "status": "completed",
+        "display_label": "External labels, in-sample scores (not independent)",
         "evaluation_scope": evaluation_scope,
         "data_scope": "in_sample_fitted_rows",
         "anomaly_label_value": anomaly_label_value,

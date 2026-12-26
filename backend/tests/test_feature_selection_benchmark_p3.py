@@ -270,7 +270,7 @@ def test_engine_selector_and_preprocessor_fit_only_on_fold_training_rows(monkeyp
     assert len(preprocessor_fit_indices) == 3
     assert len(selector_fit_rows) == 3
     for (train_idx, validation_idx), fit_indices, selector_rows in zip(
-        folds, preprocessor_fit_indices, selector_fit_rows
+        folds, preprocessor_fit_indices, selector_fit_rows, strict=False
     ):
         assert fit_indices == set(int(i) for i in train_idx)
         assert fit_indices.isdisjoint(set(int(i) for i in validation_idx))
@@ -313,8 +313,9 @@ def test_engine_candidate_failure_is_isolated():
     frame = _frame()
     X = frame.drop(columns=["target"])
     y = frame["target"]
-    # Standard scaling makes transformed values negative, which chi2
-    # rejects; the baseline must still complete.
+    # An impossible SFS top_k fails in isolation; the baseline and the
+    # other candidate must still complete. (Chi2 no longer fails here:
+    # CR9 forces non-negative scaling for that selector.)
     preprocessor, _ = build_preprocessor(X, {"scaling": "standard"})
     from sklearn.linear_model import LogisticRegression
 
@@ -330,7 +331,7 @@ def test_engine_candidate_failure_is_isolated():
         candidates=[
             BenchmarkCandidateSpec(0, "baseline", None),
             BenchmarkCandidateSpec(
-                1, "chi2", {"method": "chi2", "top_k": 3, "min_features": 1}
+                1, "sfs", {"method": "sfs", "top_k": 999, "min_features": 1}
             ),
             BenchmarkCandidateSpec(
                 2, "univariate_test",

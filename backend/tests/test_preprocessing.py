@@ -26,8 +26,12 @@ def test_prepare_xy_with_encoder_returns_mapping_and_legacy_api_matches() -> Non
         }
     )
 
-    X, y, operations, encoder = prepare_xy_with_target_encoder(frame, "target")
-    old_X, old_y, old_operations = prepare_xy(frame, "target")
+    # CR36 legacy helpers must warn (T-06 makes the warning an error
+    # unless a test explicitly expects it).
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        X, y, operations, encoder = prepare_xy_with_target_encoder(frame, "target")
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        old_X, old_y, old_operations = prepare_xy(frame, "target")
 
     assert isinstance(encoder, LabelEncoder)
     assert list(encoder.classes_) == ["High", "Low", "Medium"]
@@ -40,7 +44,8 @@ def test_prepare_xy_with_encoder_returns_mapping_and_legacy_api_matches() -> Non
 def test_prepare_xy_with_encoder_keeps_regression_target_unencoded() -> None:
     frame = pd.DataFrame({"feature": [1, 2, 3], "target": [2.5, 4.0, 7.5]})
 
-    X, y, operations, encoder = prepare_xy_with_target_encoder(frame, "target")
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        X, y, operations, encoder = prepare_xy_with_target_encoder(frame, "target")
 
     assert X.columns.tolist() == ["feature"]
     assert y.tolist() == [2.5, 4.0, 7.5]

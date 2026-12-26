@@ -246,7 +246,7 @@ def list_feature_selection_benchmarks(
     session_id: str | None = Query(default=None, max_length=128),
     status: BenchmarkStatus | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=100_000),
 ) -> FeatureSelectionBenchmarkListResponse:
     """List the caller's benchmarks, newest first, without fold rows."""
     if session_id is not None:

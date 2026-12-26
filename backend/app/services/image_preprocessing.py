@@ -52,6 +52,9 @@ class ManifestImage:
     sha256: str
     source_split: str | None = None
     original_path: str | None = None
+    # Optional perceptual (average) hash recorded at ingestion; used to
+    # keep near-duplicates in one split (CR3-14).  Older manifests omit it.
+    phash: str | None = None
 
 
 @dataclass
@@ -66,7 +69,7 @@ class SplitResult:
     def assignment_fingerprint(self) -> str:
         """Stable hash of the full assignment, for run provenance."""
         lines = sorted(
-            f"{split}\0{item.relative_path}\0{item.sha256}"
+            f"{split}\0{item.class_name}\0{item.relative_path}\0{item.sha256}"
             for split, items in self.splits.items()
             for item in items
         )
@@ -89,33 +92,63 @@ class SplitResult:
                 else "disabled"
             ),
             "class_names": list(self.class_names),
+            "missing_classes": {
+                split: [name for name in self.class_names
+                        if self.counts[split][name] == 0]
+                for split in SPLIT_NAMES
+            },
             "counts": {split: dict(self.counts[split]) for split in SPLIT_NAMES},
             "assignment_fingerprint": self.assignment_fingerprint,
         }
 
 
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_PHASH_RE = re.compile(r"^[a-f0-9]{16}$")
+
+
 def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
-    """Parse manifest dicts (Phase 2) into typed items, validating shape."""
+    """Parse manifest dicts (Phase 2) into typed items, validating shape.
+
+    Strict on purpose (CR3-14): duplicate relative paths, non-hex
+    hashes, backslash/absolute/traversal paths, and unknown
+    ``source_split`` values are rejected instead of silently loading
+    the same file twice or splitting on garbage provenance.
+    """
+    entries = manifest.get("images", [])
+    if not isinstance(entries, list):
+        raise ValueError("Image manifest is invalid.")
     items: list[ManifestImage] = []
-    for entry in manifest.get("images", []):
+    seen_paths: set[str] = set()
+    for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("Image manifest entry is invalid.")
-        relative_path = str(entry.get("relative_path") or "")
-        class_name = str(entry.get("class_name") or "")
-        sha256 = str(entry.get("sha256") or "")
+        relative_path = entry.get("relative_path")
+        class_name = entry.get("class_name")
+        sha256 = entry.get("sha256")
+        source_split = entry.get("source_split")
+        original_path = entry.get("original_path")
+        phash = entry.get("phash")
         if (
-            not relative_path
-            or relative_path.startswith("/")
+            not isinstance(relative_path, str) or not relative_path
+            or relative_path.startswith("/") or "\\" in relative_path
             or ".." in Path(relative_path).parts
-            or not class_name
-            or len(sha256) != 64
+            or not isinstance(class_name, str) or not class_name
+            or not isinstance(sha256, str) or not _SHA256_RE.match(sha256)
+            or (source_split is not None and source_split not in SPLIT_NAMES)
+            or (original_path is not None and not isinstance(original_path, str))
+            or (phash is not None
+                and not (isinstance(phash, str) and _PHASH_RE.match(phash)))
         ):
             raise ValueError(f"Image manifest entry is invalid: {relative_path!r}")
+        if relative_path in seen_paths:
+            raise ValueError(
+                f"Image manifest lists {relative_path!r} more than once.")
+        seen_paths.add(relative_path)
         items.append(
             ManifestImage(
-                relative_path=relative_path, class_name=class_name, sha256=sha256,
-                source_split=entry.get("source_split"),
-                original_path=entry.get("original_path"),
+                relative_path=relative_path, class_name=class_name,
+                sha256=sha256, source_split=source_split,
+                original_path=original_path, phash=phash,
             )
         )
     if not items:
@@ -165,6 +198,37 @@ def _finish_split(splits, classes, config):
     }
     if not splits["train"]:
         raise ValueError("Split strategy produced an empty training split.")
+    ratios = {"train": config.train_ratio, "val": config.val_ratio,
+              "test": config.test_ratio}
+    positive = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    if config.strategy != "source_split":
+        # A positive-ratio split that ends up empty (huge groups, one
+        # duplicate component, ...) would silently produce no
+        # validation/test evaluation; fail loudly instead (CR3-14).
+        empty = [name for name in positive if not splits[name]]
+        if empty:
+            raise ValueError(
+                "Split strategy produced empty split(s) "
+                f"{empty}; use smaller groups, different ratios, or "
+                "the stratified strategy."
+            )
+        # Every class with enough images must appear in every positive
+        # split when the strategy can honour it.  Group/time may make
+        # this impossible; that is an explicit error, not a silently
+        # biased evaluation.
+        totals = {name: sum(counts[split][name] for split in SPLIT_NAMES)
+                  for name in classes}
+        missing = [
+            f"{name} missing from {split}"
+            for split in positive for name in classes
+            if counts[split][name] == 0 and totals[name] >= len(positive)
+        ]
+        if missing and config.strategy in {"group", "time"}:
+            raise ValueError(
+                "Split strategy cannot represent every class in every "
+                "split (" + "; ".join(missing[:6]) + "); adjust groups/"
+                "ratios or use the stratified strategy."
+            )
     return SplitResult(splits=splits, class_names=classes, config=config, counts=counts)
 
 
@@ -270,13 +334,15 @@ def _split_group(items, classes, config, ratios):
         )
     ]
     for group in ordered:
-        def deficit(split):
+        def deficit(split, group=group):
+            # Mean (not sum) so a large group does not outvote small
+            # ones purely by size (CR3-14).
             score = 0.0
             for item in group:
                 target = targets[item.class_name][split]
                 if target > 0:
                     score += remaining[item.class_name][split] / target
-            return score
+            return score / max(1, len(group))
         candidates = [n for n in SPLIT_NAMES if ratios[n] > 0]
         chosen = max(candidates, key=lambda sp: (deficit(sp), -SPLIT_NAMES.index(sp)))
         splits[chosen].extend(group)
@@ -431,13 +497,37 @@ def split_images(
     )
 
     # Group duplicates by content hash (or singletons when disabled).
-    groups: dict[str, list[ManifestImage]] = {}
-    for item in items:
-        key = item.sha256 if config.group_duplicates else item.relative_path
-        groups.setdefault(key, []).append(item)
+    # When ingestion recorded perceptual hashes, near-duplicates
+    # (aHash Hamming distance <= 4) join the same component so they
+    # cannot leak across splits either (CR3-14).  Pairwise comparison
+    # is bounded: exact-phash buckets plus a capped scan.
+    if config.group_duplicates and any(item.phash for item in items):
+        links: list[tuple[int, str]] = [
+            (index, f"sha:{item.sha256}") for index, item in enumerate(items)
+        ]
+        hashed = [(index, item.phash) for index, item in enumerate(items)
+                  if item.phash]
+        if len(hashed) <= 4000:
+            for a in range(len(hashed)):
+                for b in range(a + 1, len(hashed)):
+                    if bin(int(hashed[a][1], 16) ^ int(hashed[b][1], 16)).count("1") <= 4:
+                        links.append((hashed[a][0], f"near:{hashed[b][0]}"))
+                        links.append((hashed[b][0], f"near:{hashed[b][0]}"))
+        else:  # large datasets: identical phash still groups together
+            links.extend((index, f"phash:{phash}") for index, phash in hashed)
+        components = _union_find_components(list(range(len(items))), links)
+        groups = {
+            f"component:{root}": [items[index] for index in indices]
+            for root, indices in components.items()
+        }
+    else:
+        groups = {}
+        for item in items:
+            key = item.sha256 if config.group_duplicates else item.relative_path
+            groups.setdefault(key, []).append(item)
 
     def seeded_order(key: str) -> str:
-        return hashlib.sha256(f"{config.seed}\0{key}".encode("utf-8")).hexdigest()
+        return hashlib.sha256(f"{config.seed}\0{key}".encode()).hexdigest()
 
     def group_key(group: list[ManifestImage]) -> str:
         first = group[0]
@@ -455,7 +545,7 @@ def split_images(
     for group in ordered_groups:
         group_classes = [item.class_name for item in group]
 
-        def deficit(split: str) -> float:
+        def deficit(split: str, group_classes=group_classes) -> float:
             if global_remaining is not None:
                 target = _class_targets(len(items), ratios)[split]
                 return global_remaining[split] / target if target else -1.0
@@ -480,18 +570,58 @@ def split_images(
         for item in group:
             remaining[item.class_name][chosen] -= 1
 
-    for split in SPLIT_NAMES:
-        splits[split].sort(key=lambda item: item.relative_path)
-    counts = {
-        split: {
-            name: sum(1 for item in splits[split] if item.class_name == name)
-            for name in classes
-        }
-        for split in SPLIT_NAMES
-    }
-    return SplitResult(
-        splits=splits, class_names=classes, config=config, counts=counts
-    )
+    # Repair pass (CR3-14): a positive-ratio split must not end up
+    # empty (tiny classes round to all-train), and a class with enough
+    # images should appear in every positive split.  Move singleton
+    # items (never splitting a duplicate component) from splits that
+    # can spare them; _finish_split raises if that is impossible.
+    hash_counts: dict[str, int] = {}
+    for item in items:
+        hash_counts[item.sha256] = hash_counts.get(item.sha256, 0) + 1
+
+    def _movable(split: str, class_name: str | None):
+        for item in splits[split]:
+            if class_name is not None and item.class_name != class_name:
+                continue
+            if config.group_duplicates and hash_counts[item.sha256] > 1:
+                continue
+            donor_class_count = sum(
+                1 for other in splits[split]
+                if other.class_name == item.class_name)
+            if donor_class_count > 1 or len(splits[split]) > len(classes):
+                return item
+        return None
+
+    positive = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    for split in positive:
+        if splits[split]:
+            continue
+        for donor in sorted(positive, key=lambda n: -len(splits[n])):
+            if donor == split:
+                continue
+            item = _movable(donor, None)
+            if item is not None:
+                splits[donor].remove(item)
+                splits[split].append(item)
+                break
+    if config.stratify:
+        totals = {name: sum(1 for i in items if i.class_name == name)
+                  for name in classes}
+        for split in positive:
+            for class_name in classes:
+                if totals[class_name] < len(positive):
+                    continue
+                if any(i.class_name == class_name for i in splits[split]):
+                    continue
+                for donor in sorted(positive, key=lambda n: -len(splits[n])):
+                    if donor == split:
+                        continue
+                    item = _movable(donor, class_name)
+                    if item is not None:
+                        splits[donor].remove(item)
+                        splits[split].append(item)
+                        break
+    return _finish_split(splits, classes, config)
 
 
 def convert_to_rgb(image: Image.Image) -> Image.Image:
@@ -508,6 +638,66 @@ def convert_to_rgb(image: Image.Image) -> Image.Image:
         background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(background, rgba).convert("RGB")
     return oriented.convert("RGB")
+
+
+def check_image_dimensions(image: Image.Image, *, max_pixels: int,
+                           max_dimension: int, display: str = "image") -> None:
+    """Explicit pixel/dimension ceiling from the parsed header.
+
+    Deliberately does NOT mutate the process-global
+    ``Image.MAX_IMAGE_PIXELS`` or the warnings registry (CR3-13):
+    concurrent decodes with different ceilings must not affect each
+    other.  The header size is known before any pixel allocation, so
+    rejecting here is a complete decompression-bomb guard for the
+    configured ceiling; Pillow's own (larger) global still raises
+    ``DecompressionBombError`` for absurd headers at open time.
+    """
+    width, height = image.size
+    if width < 1 or height < 1:
+        raise ValueError(f"{display!r} has no pixels.")
+    if width > max_dimension or height > max_dimension:
+        raise ValueError(
+            f"{display!r} is {width}x{height}; the limit is "
+            f"{max_dimension}px per side."
+        )
+    if width * height > max_pixels:
+        raise ValueError(
+            f"{display!r} has {width * height} pixels; the limit is "
+            f"{max_pixels}."
+        )
+
+
+def average_hash(image: Image.Image) -> str:
+    """64-bit average hash (16 hex chars) of the training-view image."""
+    gray = convert_to_rgb(image).convert("L").resize((8, 8))
+    pixels = list(gray.tobytes())
+    avg = sum(pixels) / len(pixels)
+    bits = "".join("1" if p >= avg else "0" for p in pixels)
+    return f"{int(bits, 2):016x}"
+
+
+def eval_geometry_image(image: Image.Image,
+                        config: ImagePreprocessingConfig) -> Image.Image:
+    """PIL image in exactly the geometry the eval transform sees.
+
+    ``convert_to_rgb`` (EXIF + alpha-on-white) -> Resize(smaller edge
+    to ``round(size*1.14)``) -> CenterCrop(size).  Grad-CAM overlays
+    and previews built on this align pixel-for-pixel with the model
+    input (CR3-06).
+    """
+    rgb = convert_to_rgb(image)
+    resize_size = int(round(config.image_size * 1.14))
+    width, height = rgb.size
+    scale = resize_size / min(width, height)
+    resized = rgb.resize(
+        (max(resize_size, round(width * scale)),
+         max(resize_size, round(height * scale))),
+        Image.BILINEAR,
+    )
+    left = (resized.width - config.image_size) // 2
+    top = (resized.height - config.image_size) // 2
+    return resized.crop(
+        (left, top, left + config.image_size, top + config.image_size))
 
 
 def _interpolation_mode(name: str):
@@ -625,6 +815,8 @@ class ImageClassificationDataset:
         self.class_names = list(class_names)
         self.class_to_index = {name: i for i, name in enumerate(self.class_names)}
         self.transform = transform
+        self._root = Path(images_root).resolve()
+        self._paths: dict[str, Path] = {}
         for item in self.items:
             if item.class_name not in self.class_to_index:
                 raise ValueError(f"Unknown class {item.class_name!r} in dataset.")
@@ -634,11 +826,26 @@ class ImageClassificationDataset:
 
     def __getitem__(self, index: int):
         item = self.items[index]
-        path = (self.images_root / item.relative_path).resolve()
-        root = self.images_root.resolve()
-        if root not in path.parents:
-            raise ValueError(f"Image path escapes the dataset: {item.relative_path!r}")
+        path = self._paths.get(item.relative_path)
+        if path is None:
+            # Resolve+contain once per item, not once per epoch.
+            raw = self.images_root / item.relative_path
+            if raw.is_symlink():
+                raise ValueError(
+                    f"Image path escapes the dataset: {item.relative_path!r}")
+            path = raw.resolve()
+            if self._root not in path.parents:
+                raise ValueError(
+                    f"Image path escapes the dataset: {item.relative_path!r}")
+            self._paths[item.relative_path] = path
         with Image.open(path) as image:
+            # A file swapped after ingestion must not decode unbounded.
+            from app.config.settings import settings
+
+            check_image_dimensions(
+                image, max_pixels=settings.IMAGE_MAX_PIXELS,
+                max_dimension=settings.IMAGE_MAX_DIMENSION,
+                display=item.relative_path)
             loaded = image.copy()
         if self.transform is not None:
             loaded = self.transform(loaded)

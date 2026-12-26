@@ -1,4 +1,8 @@
 import { apiRequest } from "@/lib/api/client";
+import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
+import { assertArray, assertRecord } from "@/lib/api/response-validation";
+import type { UploadProgress } from "@/lib/api/upload-transport";
+import { uploadTimeoutMs } from "@/features/dashboard/upload-operation";
 import type { SessionDeletePreview, SessionDeleteResult, SessionDetails } from "@/types/api";
 
 export interface SessionImportFields {
@@ -224,6 +228,19 @@ export function listDatasetVersions(token: string, sessionId: string, signal?: A
   );
 }
 
+/** CR4-17: full version detail incl. metadata (list omits it). */
+export function getDatasetVersion(
+  token: string,
+  sessionId: string,
+  versionId: string,
+  signal?: AbortSignal,
+) {
+  return apiRequest<DatasetVersionInfo>(
+    `/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}`,
+    { token, signal, validateResponse: (value) => assertRecord(value) },
+  );
+}
+
 export function createDatasetVersion(token: string, sessionId: string) {
   return apiRequest<DatasetVersionInfo>(
     `/sessions/${encodeURIComponent(sessionId)}/versions`,
@@ -232,7 +249,9 @@ export function createDatasetVersion(token: string, sessionId: string) {
 }
 
 export function listDatasetImportJobs(token: string, signal?: AbortSignal) {
-  return apiRequest<DatasetImportJobInfo[]>("/sessions/import-jobs", { token, signal });
+  return apiRequest<DatasetImportJobInfo[]>("/sessions/import-jobs", {
+    token, signal, validateResponse: (value) => assertArray(value),
+  });
 }
 
 export function getDatasetImportJob(token: string, jobId: string, signal?: AbortSignal) {
@@ -251,13 +270,16 @@ export function createDatasetImportJob(
   },
   signal?: AbortSignal,
 ) {
-  return apiRequest<DatasetImportJobInfo, typeof values>("/sessions/import-jobs", {
-    method: "POST",
-    token,
-    body: values,
-    signal,
-    headers: { "Idempotency-Key": crypto.randomUUID() },
-  });
+  return withIntentKey("import-job", payloadFingerprint(values), (key) =>
+    apiRequest<DatasetImportJobInfo, typeof values>("/sessions/import-jobs", {
+      method: "POST",
+      token,
+      body: values,
+      signal,
+      timeoutMs: 60_000,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function createDatasetImportUploadJob(
@@ -270,6 +292,7 @@ export function createDatasetImportUploadJob(
     target_column?: string;
   },
   signal?: AbortSignal,
+  onUploadProgress?: (progress: UploadProgress) => void,
 ) {
   const form = new FormData();
   form.append("modality", values.modality);
@@ -277,14 +300,26 @@ export function createDatasetImportUploadJob(
   form.append("file", values.file);
   if (values.notes) form.append("notes", values.notes);
   if (values.target_column) form.append("target_column", values.target_column);
-  return apiRequest<DatasetImportJobInfo>("/sessions/import-jobs/upload", {
-    method: "POST",
-    token,
-    body: form,
-    signal,
-    timeoutMs: 600_000,
-    headers: { "Idempotency-Key": crypto.randomUUID() },
+  const fingerprint = payloadFingerprint({
+    modality: values.modality,
+    name: values.name,
+    notes: values.notes ?? null,
+    target_column: values.target_column ?? null,
+    fileName: values.file.name,
+    fileSize: values.file.size,
+    fileLastModified: values.file.lastModified,
   });
+  return withIntentKey("import-upload-job", fingerprint, (key) =>
+    apiRequest<DatasetImportJobInfo>("/sessions/import-jobs/upload", {
+      method: "POST",
+      token,
+      body: form,
+      signal,
+      timeoutMs: uploadTimeoutMs(values.file.size),
+      onUploadProgress,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function cancelDatasetImportJob(token: string, jobId: string) {

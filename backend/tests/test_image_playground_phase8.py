@@ -231,6 +231,7 @@ def test_batch_partial_failure_keeps_successes(store):
             "total_rows": 6,
             "successful_rows": 2,
             "failed_rows": 4,
+            "_source": "client_reported",
         }
 
 

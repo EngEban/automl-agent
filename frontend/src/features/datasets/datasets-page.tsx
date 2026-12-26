@@ -1,11 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { DATASET_NAME_MAX_LENGTH, DATASET_NOTES_MAX_LENGTH } from "@/lib/validation";
 import Link from "next/link";
 import type { FormEvent } from "react";
 import { Archive, ArrowUpRight, Database, FileSearch, MoreHorizontal, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
+import { ErrorSupportDetails } from "@/components/ui/error-support";
 import { Button } from "@/components/ui/button";
 import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
@@ -33,6 +35,8 @@ import {
 } from "@/features/datasets/dataset-state";
 import { getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
+import { getSessionQuota } from "@/features/image/image-api";
+import { formatBytes, shortId } from "../../lib/shared.ts";
 import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
@@ -189,7 +193,7 @@ function DatasetDetails({
         <dl className="dataset-detail-list">
           {originalFileName && <div><dt>Source file</dt><dd title={originalFileName}>{originalFileName}</dd></div>}
           <div><dt>Source type</dt><dd>{session.source_type}</dd></div>
-          <div><dt>Session ID</dt><dd><code>{session.id}</code></dd></div>
+          <div><dt>Session reference</dt><dd><code title={session.id}>{shortId(session.id)}</code></dd></div>
           {session.updated_at && <div><dt>Last updated</dt><dd>{formatDate(session.updated_at)}</dd></div>}
           {session.target_column && <div><dt>Target column</dt><dd>{session.target_column}</dd></div>}
           {session.task_type && <div><dt>Task type</dt><dd>{session.task_type}</dd></div>}
@@ -236,7 +240,7 @@ function DatasetDetails({
             onSummary={setImageMeta}
           />
           {imageMeta && (
-            <ImageTrainingPanel token={token} sessionId={session.id} meta={imageMeta} />
+            <ImageTrainingPanel key={session.id} token={token} sessionId={session.id} meta={imageMeta} />
           )}
         </>
       ) : (
@@ -266,16 +270,31 @@ function DatasetsPageContent() {
   const [hasMore, setHasMore] = useState(true);
   const [nextOffset, setNextOffset] = useState(0);
   const [listError, setListError] = useState("");
+  const [listErrorRaw, setListErrorRaw] = useState<unknown>(null);
   const [errorOffset, setErrorOffset] = useState<number | null>(null);
   const [pageRequest, setPageRequest] = useState<SessionPageRequest>({ offset: 0, generation: 0 });
   const requestGeneration = useRef(0);
   const createdSessions = useRef<SessionListItem[]>([]);
   const [search, setSearch] = useState("");
+  const [serverSearch, setServerSearch] = useState("");
+  const [quota, setQuota] = useState<Awaited<ReturnType<typeof getSessionQuota>> | null>(null);
   const [sort, setSort] = useState<DatasetSortOrder>("newest");
   const [archivedView, setArchivedView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [modalityFilter, setModalityFilter] = useState<ModalityFilter>("all");
-  const [imageUploadOpen, setImageUploadOpen] = useState(false);
+  const [imageUploadOpenState, setImageUploadOpenState] = useState(false);
+  const [imageDialogDismissed, setImageDialogDismissed] = useState(false);
+  // PUX-03: /workspace/datasets?add=image lands in the image dialog.
+  const addImageParam = useSyncExternalStore(
+    () => () => undefined,
+    () => new URLSearchParams(window.location.search).get("add") === "image",
+    () => false,
+  );
+  const imageUploadOpen = imageUploadOpenState || (addImageParam && !imageDialogDismissed);
+  const setImageUploadOpen = (open: boolean) => {
+    setImageUploadOpenState(open);
+    setImageDialogDismissed(!open);
+  };
   const [imageName, setImageName] = useState("");
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imageUploadBusy, setImageUploadBusy] = useState(false);
@@ -321,7 +340,7 @@ function DatasetsPageContent() {
     if (!accessToken) return;
     const controller = new AbortController();
     const { offset } = pageRequest;
-    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal, archivedView)
+    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal, archivedView, serverSearch)
       .then((page) => {
         if (controller.signal.aborted) return;
         setSessions((current) => {
@@ -356,12 +375,13 @@ function DatasetsPageContent() {
           return;
         }
         setListError(datasetErrorMessage(error));
+        setListErrorRaw(error);
         setErrorOffset(offset);
         setInitialLoading(false);
         setLoadingMore(false);
       });
     return () => controller.abort();
-  }, [accessToken, archivedView, logout, pageRequest]);
+  }, [accessToken, archivedView, logout, pageRequest, serverSearch]);
 
   useEffect(() => {
     if (!accessToken || !selectedSessionId) return;
@@ -491,6 +511,28 @@ function DatasetsPageContent() {
     setPageRequest({ offset, generation: ++requestGeneration.current });
   }, []);
 
+  // CR4-28: search runs on the server across all sessions, not only
+  // the loaded page.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setServerSearch((current) => {
+        if (current === search.trim()) return current;
+        requestPage(0);
+        return search.trim();
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search, requestPage]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    const controller = new AbortController();
+    getSessionQuota(accessToken, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setQuota(result); })
+      .catch(() => { /* quota is informational */ });
+    return () => controller.abort();
+  }, [accessToken, uploadNotice]);
+
   function handleLoadMore() {
     if (!hasMore || initialLoading || loadingMore) return;
     requestPage(nextOffset);
@@ -521,7 +563,7 @@ function DatasetsPageContent() {
     event.preventDefault();
     if (!renameTarget || !accessToken || !actionGate.current.tryStart()) return;
     const normalizedName = renameValue.trim();
-    if (!normalizedName || normalizedName.length > 255 || /[\u0000-\u001f\u007f]/.test(normalizedName)) {
+    if (!normalizedName || normalizedName.length > DATASET_NAME_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(normalizedName)) {
       setRenameError("Enter a name with 1 to 255 printable characters.");
       actionGate.current.release();
       return;
@@ -697,11 +739,10 @@ function DatasetsPageContent() {
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Datasets" }]}
         activeItem="Datasets"
         homeHref="/workspace"
-        statusLabel="Private workspace"
         actions={(
           <>
             <Button variant="outline" onClick={() => { setUploadNotice(""); setImageUploadError(""); setImageUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-              {imageAsyncImport ? "Start background import" : "Add image dataset"}
+              Add image dataset
             </Button>
             <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
               Import dataset
@@ -711,9 +752,19 @@ function DatasetsPageContent() {
       >
         <div className="datasets-page">
           {uploadNotice && <Alert tone="success" title="Dataset library updated">{uploadNotice}</Alert>}
+          {quota && (
+            <Alert tone={quota.datasets_used >= quota.datasets_limit ? "warning" : "info"} title="Dataset quota">
+              {quota.datasets_used} of {quota.datasets_limit} datasets used
+              ({quota.tabular_datasets} tabular, {quota.image_datasets} image) ·{" "}
+              {formatBytes(quota.storage_bytes_used)} of {formatBytes(quota.storage_bytes_limit)} storage.
+              {quota.datasets_used >= quota.datasets_limit
+                ? " Delete or archive a dataset before adding another."
+                : ""}
+            </Alert>
+          )}
           {listError && (
             <div className="datasets-list-error">
-              <Alert tone="error" title="Dataset sessions unavailable">{listError}</Alert>
+              <Alert tone="error" title="Dataset sessions unavailable">{listError}<ErrorSupportDetails error={listErrorRaw} /></Alert>
               {errorOffset !== null && <Button className="datasets-inline-retry" variant="outline" onClick={handleRetry}>Retry</Button>}
             </div>
           )}
@@ -722,12 +773,12 @@ function DatasetsPageContent() {
             <div className="datasets-search-wrap">
               <Search size={15} aria-hidden="true" />
               <TextInput
-                label={`Search loaded ${archivedView ? "archived" : "active"} datasets`}
+                label={`Search ${archivedView ? "archived" : "active"} datasets`}
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
                 placeholder="Search datasets"
-                hint="Search covers loaded names, IDs, and sources. Load more to include older sessions."
+                hint="Searches all your dataset sessions on the server by name, ID, or source."
               />
             </div>
             <ModalitySwitch value={modalityFilter} onChange={setModalityFilter} />
@@ -758,7 +809,7 @@ function DatasetsPageContent() {
               </button>
             </div>
             <SelectField
-              label="Sort loaded sessions"
+              label="Sort sessions"
               value={sort}
               onChange={(event) => setSort(event.currentTarget.value as DatasetSortOrder)}
               options={[
@@ -807,8 +858,8 @@ function DatasetsPageContent() {
                       {filteredSessions.map((session) => (
                         <tr key={session.id}>
                           <th scope="row">
-                            <span className="datasets-name" title={session.name}>{session.name}</span>
-                            <code className="datasets-session-id" title={session.id}>{session.id}</code>
+                            <span className="datasets-name bidi-isolate" dir="auto" title={session.name}>{session.name}</span>
+                            <code className="datasets-session-id" title={session.id}>Session {shortId(session.id)}</code>
                           </th>
                           <td>
                             <Badge className="datasets-source-badge" tone={sessionModality(session) === "image" ? "brand" : "neutral"}>
@@ -871,7 +922,7 @@ function DatasetsPageContent() {
               <Card className="datasets-empty-card">
                 <EmptyState
                   title={`No matching ${archivedView ? "archived" : "active"} datasets`}
-                  description="Try a different name or load another server page to search older sessions."
+                  description="Search runs on the server across all your sessions. Try a different name, ID, or source."
                   action={<Button type="button" variant="outline" onClick={() => setSearch("")}>Clear search</Button>}
                 />
               </Card>
@@ -891,7 +942,7 @@ function DatasetsPageContent() {
             <div className="datasets-pagination" aria-live="polite">
               <p>
                 {hasMore
-                  ? `Search is limited to the ${sessions.length.toLocaleString()} sessions loaded so far.`
+                  ? `${sessions.length.toLocaleString()} matching sessions loaded; more are available.`
                   : `The server returned ${sessions.length.toLocaleString()} sessions across the loaded pages.`}
               </p>
               {hasMore && sessions.length > 0 && (
@@ -950,7 +1001,7 @@ function DatasetsPageContent() {
           <TextInput
             label="Dataset name"
             value={imageName}
-            maxLength={255}
+            maxLength={DATASET_NAME_MAX_LENGTH}
             required
             disabled={imageUploadBusy}
             onChange={(event) => setImageName(event.currentTarget.value)}
@@ -983,7 +1034,7 @@ function DatasetsPageContent() {
               required
               disabled={imageUploadBusy}
               onChange={(event) => { setImageFile(event.currentTarget.files?.[0] ?? null); setImagePreview(null); }}
-              hint="Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
+              hint="ZIP up to 500 MB, up to 20,000 images and 200 classes (jpg, png, webp, bmp). Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
             />
           )}
           {imageSource === "url" && (
@@ -1004,7 +1055,7 @@ function DatasetsPageContent() {
           {imageSource === "sample" && (
             <p>Creates a synthetic shapes dataset (circles, squares, triangles) so you can try the full image workflow immediately.</p>
           )}
-          <TextInput label="Notes (optional)" value={imageNotes} maxLength={5000} disabled={imageUploadBusy}
+          <TextInput label="Notes (optional)" value={imageNotes} maxLength={DATASET_NOTES_MAX_LENGTH} disabled={imageUploadBusy}
             onChange={(event) => setImageNotes(event.currentTarget.value)} />
           {imagePreview && (
             <Alert tone={imagePreview.importable ? "success" : "warning"} title="Archive preview">
@@ -1016,7 +1067,7 @@ function DatasetsPageContent() {
             </Alert>
           )}
           <CheckboxField
-            label="Run in background (asynchronous import job)"
+            label="Import in the background so I can keep working"
             checked={imageAsyncImport}
             disabled={imageUploadBusy}
             onChange={(event) => { setImageAsyncImport(event.currentTarget.checked); setImageUploadError(""); }}
@@ -1049,7 +1100,7 @@ function DatasetsPageContent() {
             )}
             <Button type="submit" loading={imageUploadBusy}
               disabled={imageUploadBusy || !imageName.trim() || (imageSource === "upload" && !imageFile) || (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim())}>
-              {imageAsyncImport ? "Start background import" : "Add image dataset"}
+              Add image dataset
             </Button>
           </div>
         </form>
@@ -1064,7 +1115,7 @@ function DatasetsPageContent() {
           <TextInput
             label="Dataset name"
             value={renameValue}
-            maxLength={255}
+            maxLength={DATASET_NAME_MAX_LENGTH}
             disabled={actionBusy}
             onChange={(event) => setRenameValue(event.currentTarget.value)}
             hint="Renaming changes the session label only; the imported data and session ID stay the same."
@@ -1108,7 +1159,7 @@ function DatasetsPageContent() {
                   <h3 id="delete-preview-runs">Runs and states</h3>
                   <ul>
                     {deletePreview.runs.map((run) => (
-                      <li key={run.id}><code>{run.id}</code> · {run.status}{run.current_step ? ` · ${run.current_step}` : ""}</li>
+                      <li key={run.id}><code title={run.id}>{shortId(run.id)}</code> · {run.status}{run.current_step ? ` · ${run.current_step}` : ""}</li>
                     ))}
                   </ul>
                 </section>
@@ -1118,7 +1169,7 @@ function DatasetsPageContent() {
                   <h3 id="delete-preview-experiments">Experiments</h3>
                   <ul>
                     {deletePreview.experiments.map((experiment) => (
-                      <li key={experiment.id}>{experiment.name} · Run <code>{experiment.run_id}</code></li>
+                      <li key={experiment.id}>{experiment.name} · Run <code title={experiment.run_id}>{shortId(experiment.run_id)}</code></li>
                     ))}
                   </ul>
                 </section>
@@ -1167,7 +1218,7 @@ function DatasetsPageContent() {
               )}
               {deletePreview.blocking_runs.length > 0 && (
                 <Alert tone="error" title="Active Runs block deletion">
-                  {deletePreview.blocking_runs.map((run) => `${run.id} (${run.status})`).join(", ")}. Use the existing safe cancellation flow, wait for a terminal state, then refresh this preview.
+                  {deletePreview.blocking_runs.map((run) => `Run ${shortId(run.id)} (${run.status})`).join(", ")}. Use the existing safe cancellation flow, wait for a terminal state, then refresh this preview.
                 </Alert>
               )}
               {deletePreview.active_session_status && deletePreview.blocking_runs.length === 0 && (

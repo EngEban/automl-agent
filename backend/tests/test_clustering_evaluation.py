@@ -70,7 +70,7 @@ def test_metric_evaluation_is_deterministically_sample_bounded(monkeypatch):
 
     assert first["metric_sample_rows"] == 10
     assert first["metrics"] == second["metrics"]
-    assert any("deterministic sample" in warning for warning in first["warnings"])
+    assert any("deterministic cluster-stratified sample" in warning for warning in first["warnings"])
 
 
 def test_metric_failure_is_recorded_and_does_not_discard_other_metrics(monkeypatch):

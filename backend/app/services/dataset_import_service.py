@@ -20,8 +20,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import re
 import shutil
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
-from app.core.source_url import safe_source_url, url_has_secret
+from app.core.source_url import safe_source_url, scrub_sensitive, url_has_secret
 from app.db.models import DatasetImportJob, Session as SessionModel, User
 from app.services.provider_credentials import (
     ProviderCredentialConfigurationError,
@@ -53,7 +53,32 @@ _ALLOWED_FIELDS = {
     "name", "notes", "target_column", "original_filename",
     "url", "kaggle_ref", "reference",
 }
-_URL_IN_TEXT = re.compile(r"https?://\S+")
+
+
+# In-process staged-upload reservations (CR2-13): capacity is reserved
+# before any bytes are staged, so concurrent uploads cannot each pass
+# the pre-check and together exceed the staged cap on disk. The DB
+# check at job creation remains authoritative across processes.
+_reservation_lock = threading.Lock()
+_staged_reservations: dict[str, int] = {}
+
+
+def reserve_staged_upload(user_id: str) -> bool:
+    with _reservation_lock:
+        current = _staged_reservations.get(user_id, 0)
+        if current >= settings.DATASET_IMPORT_MAX_STAGED_UPLOADS_PER_USER:
+            return False
+        _staged_reservations[user_id] = current + 1
+        return True
+
+
+def release_staged_upload(user_id: str) -> None:
+    with _reservation_lock:
+        current = _staged_reservations.get(user_id, 0)
+        if current <= 1:
+            _staged_reservations.pop(user_id, None)
+        else:
+            _staged_reservations[user_id] = current - 1
 
 
 class DatasetImportError(ValueError):
@@ -78,7 +103,7 @@ def _aware(value: datetime | None) -> datetime | None:
 
 def _scrub_text(text: str) -> str:
     """Strip credentials/signatures from any URL embedded in a message."""
-    return _URL_IN_TEXT.sub(lambda m: safe_source_url(m.group(0)), text)
+    return scrub_sensitive(text)
 
 
 def _sanitize_request(
@@ -112,9 +137,14 @@ def _sanitize_request(
             secret_url = url
             clean["url_has_secret_query"] = True
         clean["url"] = safe_source_url(url)
+    # Free-text fields must not smuggle a signed URL into request_json.
+    for field in ("name", "notes", "target_column", "original_filename"):
+        value = clean.get(field)
+        if isinstance(value, str):
+            clean[field] = scrub_sensitive(value)
     for field in ("kaggle_ref", "reference"):
         value = clean.get(field)
-        if isinstance(value, str) and "://" in value and url_has_secret(value):
+        if isinstance(value, str) and url_has_secret(value):
             raise DatasetImportError(
                 f"Import field '{field}' must not contain credentials or signed parameters."
             )
@@ -153,7 +183,9 @@ def _request_hash(
         "staged_size": staged[1] if staged else None,
     }
     key = (settings.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
-    mac_key = key.encode() if key else b"melyron-import-request-hash"
+    # Derived purpose-separated HMAC key, never the raw encryption key.
+    mac_key = hashlib.sha256(
+        f"{key}:melyron-import-request-hash".encode()).digest()
     return hmac.new(
         mac_key,
         json.dumps(payload, sort_keys=True, default=str).encode(),
@@ -217,7 +249,9 @@ def assert_import_capacity(
                 DatasetImportJob.staged_path.is_not(None),
             )
         ) or 0)
-        if staged >= settings.DATASET_IMPORT_MAX_STAGED_UPLOADS_PER_USER:
+        with _reservation_lock:
+            reserved = _staged_reservations.get(user_id, 0)
+        if staged + reserved >= settings.DATASET_IMPORT_MAX_STAGED_UPLOADS_PER_USER:
             raise DatasetImportError(
                 "Too many staged uploads are already in progress.", 429
             )
@@ -340,6 +374,7 @@ def create_import_job(
     request: dict,
     idempotency_key: str | None = None,
     staged_path: str | None = None,
+    staged_digest: tuple[str, int] | None = None,
     dispatch: Callable[[str], None] | None = None,
 ) -> DatasetImportJob:
     if (modality, source_kind) not in SUPPORTED:
@@ -355,7 +390,11 @@ def create_import_job(
         clean, ciphertext, key_version, secret_url = _sanitize_request(
             modality, source_kind, request
         )
-        staged = _staged_digest(staged_path) if staged_path else None
+        # Digest computed while staging avoids re-reading up to
+        # 500MB here (CR2-13); fall back for direct service callers.
+        staged = staged_digest or (
+            _staged_digest(staged_path) if staged_path else None
+        )
     except DatasetImportError:
         _cleanup_staged_path(staged_path)
         raise
@@ -450,6 +489,7 @@ def cancel_import_job(db: DBSession, job: DatasetImportJob) -> DatasetImportJob:
             if _cas(db, job_id, {"queued"}, {
                 "status": "cancelled", "message": "Import cancelled.",
                 "finished_at": _now(),
+                "secret_ciphertext": None, "secret_key_version": None,
             }):
                 _cleanup_staged(current)
                 refreshed = _refresh(db, job_id)
@@ -474,9 +514,24 @@ def retry_import_job(
         current.staged_path and Path(current.staged_path).is_file()
     ):
         raise DatasetImportError("The staged upload is no longer available; upload it again.", 409)
+    # Same gates as create: user lock, active check, rate, staged
+    # bytes in the storage quota (CR3-10).
+    user = db.scalars(
+        select(User).where(User.id == current.user_id).with_for_update()
+    ).first()
+    if user is None or not user.is_active or user.deactivated_at is not None:
+        raise DatasetImportError("This account cannot start imports.", 403)
+    if (current.request_json or {}).get("url_has_secret_query") \
+            and not current.secret_ciphertext:
+        raise DatasetImportError(
+            "The secret source URL was purged; submit the import again.", 409)
+    staged_size = (
+        Path(current.staged_path).stat().st_size
+        if current.staged_path and Path(current.staged_path).is_file() else 0)
     assert_import_capacity(
         db, str(current.user_id),
-        staged_upload=bool(current.staged_path), check_rate=False,
+        staged_upload=bool(current.staged_path), staged_bytes=staged_size,
+        check_rate=True,
     )
     if not _cas(db, str(current.id), {"failed", "cancelled"}, {
         "status": "queued", "progress_percent": 0,
@@ -510,6 +565,21 @@ def recover_stale_import_jobs(
     - ``cancelling`` past the stale threshold: finalised cancelled.
     """
     counts = {"redispatched": 0, "failed": 0, "cancelled": 0}
+    # Purge retained secrets from old terminal jobs (retry window).
+    try:
+        from datetime import timedelta as _td
+
+        cutoff = _now() - _td(days=7)
+        for old in list(db.scalars(select(DatasetImportJob).where(
+                DatasetImportJob.status.in_(TERMINAL),
+                DatasetImportJob.secret_ciphertext.is_not(None),
+                DatasetImportJob.finished_at.is_not(None),
+                DatasetImportJob.finished_at < cutoff).limit(50))):
+            old.secret_ciphertext = None
+            old.secret_key_version = None
+        db.commit()
+    except Exception:
+        db.rollback()
     stmt = (
         select(DatasetImportJob)
         .where(DatasetImportJob.status.in_(ACTIVE))
@@ -553,11 +623,14 @@ def recover_stale_import_jobs(
             }, task_token=candidate.task_id):
                 counts["failed"] += 1
         elif candidate.status == "cancelling":
-            if age <= settings.DATASET_IMPORT_STALE_QUEUED_SECONDS:
+            # A live worker may still be downloading; only finalise
+            # past the running lease, not the queued threshold.
+            if age <= settings.DATASET_IMPORT_STALE_RUNNING_SECONDS:
                 continue
             if _cas(db, job_id, {"cancelling"}, {
                 "status": "cancelled", "message": "Import cancelled.",
                 "finished_at": _now(), "session_id": None, "task_id": None,
+                "secret_ciphertext": None, "secret_key_version": None,
             }):
                 _cleanup_staged(candidate)
                 counts["cancelled"] += 1
@@ -566,9 +639,11 @@ def recover_stale_import_jobs(
 
 def _cleanup_created_session(db: DBSession, session: SessionModel) -> None:
     session_id = str(session.id)
+    # Files first: a DB row pointing at deleted files is recoverable
+    # noise; orphaned files with no row are invisible leakage.
+    shutil.rmtree(settings.STORAGE_DIR / "sessions" / session_id, ignore_errors=True)
     db.delete(session)
     db.commit()
-    shutil.rmtree(settings.STORAGE_DIR / "sessions" / session_id, ignore_errors=True)
 
 
 def _execute(db: DBSession, job: DatasetImportJob) -> SessionModel:
@@ -626,6 +701,7 @@ def _finalise_cancelled(db: DBSession, job_id: str, task_token: str) -> None:
     values = {
         "status": "cancelled", "message": "Import cancelled.",
         "session_id": None, "finished_at": _now(), "task_id": None,
+        "secret_ciphertext": None, "secret_key_version": None,
     }
     if _cas(db, job_id, {"cancelling"}, values):
         return

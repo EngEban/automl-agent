@@ -170,14 +170,15 @@ def _create_profile(context, user=None, **updates):
 
 
 def _run_immediate(coroutine):
-    """Run async code whose mocked awaits complete without an event loop."""
-    try:
-        coroutine.send(None)
-    except StopIteration as finished:
-        return finished.value
-    finally:
-        coroutine.close()
-    raise AssertionError("A mocked provider test attempted asynchronous I/O.")
+    """Run async code to completion on a real event loop.
+
+    Phase 9 moved sync DB work in test_provider_connection to
+    asyncio.to_thread (P-01), which requires a running loop; the
+    mocked provider awaits still complete without network I/O.
+    """
+    import asyncio
+
+    return asyncio.run(coroutine)
 
 
 async def _mock_litellm_completion(**kwargs):
@@ -583,7 +584,15 @@ def test_connection_test_cannot_overwrite_a_profile_changed_while_awaiting(
     profile = _create_profile(provider_context, credential=SECRET)
 
     async def change_profile_during_test(saved_profile):
-        saved_profile.model_identifier = "new-model-during-test"
+        # Simulate a concurrent writer: the route expunges its copy and
+        # releases the DB connection during the test (CR2-19).
+        from sqlalchemy import update as _update
+
+        db.execute(
+            _update(AIProviderProfile)
+            .where(AIProviderProfile.id == saved_profile.id)
+            .values(model_identifier="new-model-during-test")
+        )
         db.commit()
         return provider_validation.ProviderConnectionOutcome(
             status="connected",

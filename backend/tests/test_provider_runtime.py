@@ -89,7 +89,7 @@ def provider_store(monkeypatch):
         db.refresh(session)
     runs = [
         AnalysisRun(session_id=session.id, requested_by=user.id, status="running")
-        for session, user in zip(sessions, users)
+        for session, user in zip(sessions, users, strict=False)
     ]
     db.add_all(runs)
     db.commit()

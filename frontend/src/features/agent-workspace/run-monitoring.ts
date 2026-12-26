@@ -1,4 +1,8 @@
-import { API_BASE_URL, refreshApiSession } from "@/lib/api/client";
+import {
+  API_BASE_URL,
+  refreshApiSession,
+  resolveCurrentAccessToken,
+} from "@/lib/api/client";
 export {
   ACTIVE_RUN_STATUSES,
   CANCELLABLE_RUN_STATUSES,
@@ -25,9 +29,12 @@ export interface SseFrame {
 }
 
 export class RunEventStreamError extends Error {
-  constructor(message: string, public readonly status?: number) {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "RunEventStreamError";
+    this.status = status;
   }
 }
 
@@ -90,72 +97,95 @@ export function removeStoredRunId(ownerId: string, sessionId: string): void {
   }
 }
 
+const STREAM_OPEN_TIMEOUT_MS = 15_000;
+
+async function fetchEventStream(
+  token: string,
+  runId: string,
+  lastEventId: string | null,
+  signal: AbortSignal,
+): Promise<Response> {
+  // CR4-07: opening the stream is time-bounded; a hung connect must
+  // surface as a reconnectable error, not "connecting" forever. The
+  // timeout covers only the open (response headers), not the stream.
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal.reason);
+  if (signal.aborted) forwardAbort();
+  else signal.addEventListener("abort", forwardAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), STREAM_OPEN_TIMEOUT_MS);
+  try {
+    return await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
+      method: "GET",
+      headers: new Headers({
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${token}`,
+        ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+      }),
+      cache: "no-store",
+      signal: controller.signal,
+      credentials: "include",
+    });
+  } catch (error) {
+    if (!signal.aborted && controller.signal.aborted) {
+      throw new RunEventStreamError(
+        "The run event stream could not be opened in time.",
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", forwardAbort);
+  }
+}
+
+function streamErrorForStatus(status: number): RunEventStreamError {
+  return new RunEventStreamError(
+    status === 401
+      ? "Authentication is required to read run events."
+      : status === 404
+        ? "Run events are unavailable."
+        : "The run event stream could not be opened.",
+    status,
+  );
+}
+
 export async function openRunEventStream(
   token: string,
   runId: string,
   lastEventId: string | null,
   signal: AbortSignal,
 ): Promise<Response> {
-  const headers = new Headers({
-    Accept: "text/event-stream",
-    Authorization: `Bearer ${token}`,
-  });
-  if (lastEventId) headers.set("Last-Event-ID", lastEventId);
-
-  const response = await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
-    method: "GET",
-    headers,
-    cache: "no-store",
-    signal,
-    credentials: "include",
-  });
-  if (!response.ok) {
-    if (response.status === 401) {
-      const refreshed = await refreshApiSession();
-      if (refreshed.status === "authenticated") {
-        const retry = await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
-          method: "GET",
-          headers: new Headers({
-            Accept: "text/event-stream",
-            Authorization: `Bearer ${refreshed.access_token}`,
-            ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
-          }),
-          cache: "no-store",
-          signal,
-          credentials: "include",
-        });
-        if (!retry.ok) {
-          throw new RunEventStreamError(
-            retry.status === 401
-              ? "Authentication is required to read run events."
-              : retry.status === 404
-                ? "Run events are unavailable."
-                : "The run event stream could not be opened.",
-            retry.status,
-          );
-        }
-        if (!retry.body || !retry.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-          throw new RunEventStreamError("The server did not return a run event stream.");
-        }
-        return retry;
-      }
-      if (refreshed.status === "unavailable") {
-        throw new RunEventStreamError(
-          "Session renewal is temporarily unavailable.",
-          undefined,
-        );
-      }
+  let response = await fetchEventStream(
+    resolveCurrentAccessToken(token), runId, lastEventId, signal,
+  );
+  if (response.status === 401) {
+    await response.body?.cancel().catch(() => undefined);
+    const refreshed = await refreshApiSession();
+    if (refreshed.status === "authenticated") {
+      response = await fetchEventStream(
+        refreshed.access_token, runId, lastEventId, signal,
+      );
+    } else if (
+      refreshed.status === "blocked" || refreshed.status === "unavailable"
+    ) {
+      // CR4-07: a CSRF/Origin block (403) or transport outage during
+      // renewal is not a confirmed invalid session. Throw without a
+      // 401 status so the monitor reconnects instead of logging out.
+      throw new RunEventStreamError(
+        "Session renewal is temporarily unavailable.",
+        undefined,
+      );
+    } else {
+      throw streamErrorForStatus(401);
     }
-    throw new RunEventStreamError(
-      response.status === 401
-        ? "Authentication is required to read run events."
-        : response.status === 404
-          ? "Run events are unavailable."
-          : "The run event stream could not be opened.",
-      response.status,
-    );
+  }
+  if (!response.ok) {
+    const { status } = response;
+    await response.body?.cancel().catch(() => undefined);
+    throw streamErrorForStatus(status);
   }
   if (!response.body || !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+    await response.body?.cancel().catch(() => undefined);
     throw new RunEventStreamError("The server did not return a run event stream.");
   }
   return response;
@@ -266,3 +296,4 @@ export async function consumeRunEventStream(
     reader.releaseLock();
   }
 }
+

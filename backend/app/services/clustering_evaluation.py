@@ -19,6 +19,26 @@ def _slice_rows(matrix: Any, indices: np.ndarray) -> Any:
     return matrix[indices]
 
 
+def _stratified_sample_indices(labels, indices, cap, rng):
+    """Cluster-stratified sample of exactly ``cap`` indices (CR24)."""
+    sampled: list[np.ndarray] = []
+    labels_for_sample = labels[indices]
+    for label in np.unique(labels_for_sample):
+        members = indices[labels_for_sample == label]
+        share = max(1, int(round(cap * len(members) / len(indices))))
+        sampled.append(rng.choice(members, size=min(share, len(members)), replace=False))
+    chosen = np.unique(np.concatenate(sampled)) if sampled else np.array([], dtype=int)
+    if len(chosen) > cap:
+        chosen = rng.choice(chosen, size=cap, replace=False)
+    elif len(chosen) < cap:
+        remaining = np.setdiff1d(indices, chosen)
+        fill = rng.choice(
+            remaining, size=min(cap - len(chosen), len(remaining)), replace=False
+        )
+        chosen = np.concatenate([chosen, fill])
+    return np.sort(chosen)
+
+
 def _call_metric(name: str, function: Any, matrix: Any, labels: np.ndarray, warnings: list[str]):
     try:
         with python_warnings.catch_warnings(record=True) as captured:
@@ -45,9 +65,12 @@ def evaluate_clustering(
 ) -> dict[str, Any]:
     """Summarize labels and calculate guarded, deterministically sampled metrics.
 
-    DBSCAN's ``-1`` noise rows are counted in summaries and excluded from all
-    cluster quality metrics. At most ``MAX_METRIC_ROWS`` rows reach sklearn's
-    metric functions; sampling uses a fixed seed and preserves input order.
+    DBSCAN's ``-1`` noise rows are counted in summaries and excluded from the
+    primary cluster quality metrics; noise-inclusive metrics and a
+    comparison warning are reported alongside (CR24) so a clustering that
+    discards most rows cannot look excellent on the primary metric alone.
+    At most ``MAX_METRIC_ROWS`` rows reach sklearn's metric functions;
+    sampling is stratified by cluster with the configured seed.
     """
     normalized = np.asarray(labels).reshape(-1)
     if len(getattr(matrix, "shape", ())) != 2 or matrix.shape[0] != len(normalized):
@@ -68,7 +91,7 @@ def evaluate_clustering(
     cluster_mask = ~noise_mask
     cluster_sizes = {
         str(int(label) if float(label).is_integer() else float(label)): int(count)
-        for label, count in zip(unique, counts)
+        for label, count in zip(unique, counts, strict=False)
     }
     cluster_labels = np.unique(normalized[cluster_mask])
     noise_count = int(noise_mask.sum())
@@ -89,12 +112,16 @@ def evaluate_clustering(
         )
     else:
         if len(metric_indices) > metric_row_cap:
-            rng = np.random.default_rng(42)
-            metric_indices = np.sort(
-                rng.choice(metric_indices, size=metric_row_cap, replace=False)
+            from app.config.settings import settings
+
+            rng = np.random.default_rng(int(settings.RANDOM_STATE))
+            # CR24: stratified by cluster so rare clusters survive sampling.
+            metric_indices = _stratified_sample_indices(
+                normalized, metric_indices, metric_row_cap, rng
             )
             result["warnings"].append(
-                f"Cluster-quality metrics use a deterministic sample of {metric_row_cap} rows."
+                f"Cluster-quality metrics use a deterministic cluster-stratified "
+                f"sample of {len(metric_indices)} rows."
             )
         metric_matrix = _slice_rows(matrix, metric_indices)
         metric_labels = normalized[metric_indices]
@@ -123,6 +150,45 @@ def evaluate_clustering(
                 value = _call_metric(key, function, metric_matrix, metric_labels, result["warnings"])
                 if value is not None:
                     result["metrics"][key] = value
+
+    if is_dbscan and noise_count:
+        result["warnings"].append(
+            f"{result['noise_ratio']:.0%} of rows are DBSCAN noise and are "
+            "excluded from the primary metrics; compare algorithms using "
+            "metrics_including_noise and the noise ratio, not the primary "
+            "metrics alone."
+        )
+        # Noise-inclusive view: noise as its own cluster, same row cap.
+        all_indices = np.arange(len(normalized))
+        if len(all_indices) > metric_row_cap:
+            from app.config.settings import settings
+
+            rng = np.random.default_rng(int(settings.RANDOM_STATE))
+            all_indices = _stratified_sample_indices(
+                normalized, all_indices, metric_row_cap, rng
+            )
+        inclusive_labels = normalized[all_indices]
+        if 1 < len(np.unique(inclusive_labels)) < len(inclusive_labels):
+            from sklearn.metrics import (
+                calinski_harabasz_score,
+                davies_bouldin_score,
+                silhouette_score,
+            )
+
+            inclusive: dict[str, float] = {}
+            for key, function in (
+                ("silhouette_score", silhouette_score),
+                ("calinski_harabasz_index", calinski_harabasz_score),
+                ("davies_bouldin_index", davies_bouldin_score),
+            ):
+                value = _call_metric(
+                    f"{key}_including_noise", function,
+                    _slice_rows(matrix, all_indices), inclusive_labels,
+                    result["warnings"],
+                )
+                if value is not None:
+                    inclusive[key] = value
+            result["metrics_including_noise"] = inclusive
 
     inertia = getattr(estimator, "inertia_", None)
     if isinstance(inertia, (int, float, np.number)) and np.isfinite(inertia):

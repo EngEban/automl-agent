@@ -1,5 +1,9 @@
 /** Image classification API client over the existing authenticated client. */
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
+import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
+import { assertArray, assertRecord } from "@/lib/api/response-validation";
+import type { UploadProgress } from "@/lib/api/upload-transport";
+import { uploadTimeoutMs } from "@/features/dashboard/upload-operation";
 import type {
   AnalysisRunStatus,
   ImageDatasetMeta,
@@ -16,19 +20,30 @@ export function uploadImageDataset(
   token: string,
   values: { name: string; file: File; notes?: string },
   signal?: AbortSignal,
+  onUploadProgress?: (progress: UploadProgress) => void,
 ): Promise<SessionDetails> {
   const form = new FormData();
   form.append("name", values.name);
   form.append("file", values.file);
   if (values.notes) form.append("notes", values.notes);
-  return apiRequest<SessionDetails>("/sessions/image-upload", {
-    method: "POST",
-    token,
-    body: form,
-    signal,
-    timeoutMs: 600_000,
-    headers: { "Idempotency-Key": crypto.randomUUID() },
+  const fingerprint = payloadFingerprint({
+    name: values.name,
+    notes: values.notes ?? null,
+    fileName: values.file.name,
+    fileSize: values.file.size,
+    fileLastModified: values.file.lastModified,
   });
+  return withIntentKey("image-upload", fingerprint, (key) =>
+    apiRequest<SessionDetails>("/sessions/image-upload", {
+      method: "POST",
+      token,
+      body: form,
+      signal,
+      timeoutMs: uploadTimeoutMs(values.file.size),
+      onUploadProgress,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function getImageSummary(
@@ -62,15 +77,23 @@ export function startImageTraining(
   config: ImageTrainingConfig,
   signal?: AbortSignal,
 ): Promise<ImageRunAccepted> {
-  return apiRequest<ImageRunAccepted, { session_id: string; config: ImageTrainingConfig }>(
-    "/runs/image",
-    {
-      method: "POST",
-      token,
-      body: { session_id: sessionId, config },
-      signal,
-      headers: { "Idempotency-Key": crypto.randomUUID() },
-    },
+  return withIntentKey(
+    "image-training",
+    payloadFingerprint({ sessionId, config }),
+    (key) => apiRequest<ImageRunAccepted, { session_id: string; config: ImageTrainingConfig }>(
+      "/runs/image",
+      {
+        method: "POST",
+        token,
+        body: { session_id: sessionId, config },
+        signal,
+        // CR4-11: accepting a training run can queue under load; the
+        // 15s default turned slow acceptance into duplicate retries.
+        timeoutMs: 60_000,
+        headers: { "Idempotency-Key": key },
+        validateResponse: (value) => assertRecord(value),
+      },
+    ),
   );
 }
 
@@ -89,10 +112,13 @@ export function getRunEvents(
   token: string,
   runId: string,
   signal?: AbortSignal,
+  cursor?: string | null,
 ): Promise<RunEventHistoryPage> {
+  const query = new URLSearchParams({ limit: "200" });
+  if (cursor) query.set("cursor", cursor);
   return apiRequest<RunEventHistoryPage>(
-    `/runs/${encodeURIComponent(runId)}/events/history?limit=200`,
-    { token, signal },
+    `/runs/${encodeURIComponent(runId)}/events/history?${query.toString()}`,
+    { token, signal, validateResponse: (value) => assertRecord(value) },
   );
 }
 
@@ -135,6 +161,7 @@ export function listImagePlaygroundModels(
   return apiRequest<ImageModelOption[]>(`/predict/image/models${query}`, {
     token,
     signal,
+    validateResponse: (value) => assertArray(value),
   });
 }
 
@@ -383,3 +410,70 @@ export {
   type DatasetImportJobInfo,
   type DatasetVersionInfo,
 } from "@/features/datasets/dataset-api";
+
+export interface ImageDeploymentReadiness {
+  model_version_id: string;
+  architecture: string;
+  class_names: string[];
+  onnx_supported: boolean;
+  onnx_exported: boolean;
+  onnx_stale_or_unverified: boolean;
+  onnx_sha256: string | null;
+}
+
+/** CR4-17: ONNX deployment readiness before attempting a download. */
+export function getImageModelDeployment(
+  token: string,
+  modelVersionId: string,
+  signal?: AbortSignal,
+): Promise<ImageDeploymentReadiness> {
+  return apiRequest<ImageDeploymentReadiness>(
+    `/image-automl/models/${encodeURIComponent(modelVersionId)}/deployment`,
+    { token, signal, validateResponse: (value) => assertRecord(value) },
+  );
+}
+
+export interface ImageIntegrity {
+  checked: number;
+  missing: string[];
+  mismatched: string[];
+  ok?: boolean;
+  [key: string]: unknown;
+}
+
+export function getImageIntegrity(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<ImageIntegrity> {
+  return apiRequest<ImageIntegrity>(
+    `/sessions/${encodeURIComponent(sessionId)}/image-integrity`,
+    { token, signal, timeoutMs: 300_000, validateResponse: (value) => assertRecord(value) },
+  );
+}
+
+export interface ImageSample {
+  relative_path: string;
+  class_name: string;
+  source_split: string | null;
+  width: number | null;
+  height: number | null;
+  format: string | null;
+  size_bytes: number | null;
+}
+
+export function getImageSamples(
+  token: string,
+  sessionId: string,
+  options: { className?: string; limit?: number; offset?: number; signal?: AbortSignal } = {},
+): Promise<{ total: number; limit: number; offset: number; items: ImageSample[] }> {
+  const query = new URLSearchParams({
+    limit: String(options.limit ?? 50),
+    offset: String(options.offset ?? 0),
+  });
+  if (options.className) query.set("class_name", options.className);
+  return apiRequest(
+    `/sessions/${encodeURIComponent(sessionId)}/image-samples?${query.toString()}`,
+    { token, signal: options.signal, validateResponse: (value) => assertRecord(value) },
+  );
+}

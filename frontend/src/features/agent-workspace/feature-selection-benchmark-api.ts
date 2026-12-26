@@ -1,4 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
+import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
 import type {
   FeatureSelectionBenchmark,
   FeatureSelectionBenchmarkAdoptionResponse,
@@ -11,15 +12,17 @@ export function createFeatureSelectionBenchmark(
   token: string,
   request: FeatureSelectionBenchmarkRequest,
 ): Promise<FeatureSelectionBenchmark> {
-  return apiRequest<
-    FeatureSelectionBenchmark,
-    FeatureSelectionBenchmarkRequest
-  >("/feature-selection/benchmarks", {
-    method: "POST",
-    token,
-    body: request,
-    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
-  });
+  return withIntentKey("fs-benchmark", payloadFingerprint(request), (key) =>
+    apiRequest<FeatureSelectionBenchmark, FeatureSelectionBenchmarkRequest>(
+      "/feature-selection/benchmarks",
+      {
+        method: "POST",
+        token,
+        body: request,
+        timeoutMs: 60_000,
+        headers: { "Idempotency-Key": key },
+      },
+    ));
 }
 
 export function listFeatureSelectionBenchmarks(

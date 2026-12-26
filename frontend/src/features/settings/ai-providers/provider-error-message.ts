@@ -1,3 +1,5 @@
+import { isRecord } from "../../../lib/shared.ts";
+
 const SAFE_PROVIDER_MESSAGES: Record<string, string> = {
   connection_test_required: "Test this provider profile successfully before using it.",
   credential_required: "Configure a provider credential before using this profile.",
@@ -18,9 +20,6 @@ const SAFE_PROVIDER_MESSAGES: Record<string, string> = {
   https_required: "Remote provider endpoints must use HTTPS.",
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function providerErrorMessage(error: unknown, secret = ""): string {
   let message = "The request could not be completed. Please try again.";

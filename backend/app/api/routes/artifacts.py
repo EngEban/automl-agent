@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import json
 import re
 import csv
@@ -9,13 +10,13 @@ import io
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pandas as pd
 import numpy as np
 from scipy import sparse
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -77,6 +78,19 @@ from app.utils.filenames import dataset_artifact_filename
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# Per-(session, run, mode) report generation locks (CR2-07): a second
+# concurrent generation for the same target is rejected instead of
+# duplicating Chromium/LLM work and artifacts. In-process only; the
+# expensive rate limit bounds cross-process duplication.
+_report_locks_guard = threading.Lock()
+_report_locks: dict[tuple[str, str, str], threading.Lock] = {}
+
+
+def _acquire_report_lock(key: tuple[str, str, str]) -> threading.Lock | None:
+    with _report_locks_guard:
+        lock = _report_locks.setdefault(key, threading.Lock())
+    return lock if lock.acquire(blocking=False) else None
 
 
 @router.get("/{session_id}/composite/{run_id}", response_model=CompositeModelRead)
@@ -152,23 +166,13 @@ def _latest_artifact_path(
     run_id: str | None = None,
 ) -> Path:
     """Find and validate the newest artifact of a given type."""
-    rows = [
-        artifact
-        for artifact in crud.list_artifacts(db, session_id)
-        if artifact.artifact_type == artifact_type
-    ]
-    if run_id is not None:
-        rows = [
-            artifact
-            for artifact in rows
-            if isinstance(artifact.meta, dict) and artifact.meta.get("run_id") == run_id
-        ]
-    if not rows:
+    artifact = crud.latest_artifact(db, session_id, artifact_type, run_id=run_id)
+    if artifact is None:
         raise HTTPException(
             status_code=404,
             detail=f"{artifact_label} has not been generated for this session",
         )
-    return _stored_file_path(rows[-1].file_path, artifact_label)
+    return _stored_file_path(artifact.file_path, artifact_label)
 
 
 def _report_format_path(artifact, report_format: Literal["pdf", "html"]) -> Path | None:
@@ -201,19 +205,11 @@ def _latest_report_path(
     report_format: Literal["pdf", "html"],
     run_id: str | None = None,
 ) -> Path:
-    rows = [
-        artifact
-        for artifact in crud.list_artifacts(db, session_id)
-        if artifact.artifact_type == "report"
-        and (
-            run_id is None
-            or (isinstance(artifact.meta, dict) and artifact.meta.get("run_id") == run_id)
-        )
-    ]
-    if not rows:
+    artifact = crud.latest_artifact(db, session_id, "report", run_id=run_id)
+    if artifact is None:
         scope = "run" if run_id is not None else "session"
         raise HTTPException(status_code=404, detail=f"No report has been registered for this {scope}")
-    path = _report_format_path(rows[-1], report_format)
+    path = _report_format_path(artifact, report_format)
     if path is None:
         raise HTTPException(
             status_code=404,
@@ -312,14 +308,73 @@ def _targetless_compatibility_http_error(exc: TargetlessArtifactError) -> HTTPEx
     return HTTPException(status_code=409, detail=detail)
 
 
+class LatestReportItem(BaseModel):
+    session_id: str
+    report: ArtifactOut | None = None
+
+
+class LatestReportsResponse(BaseModel):
+    items: list[LatestReportItem]
+
+
+@router.get("/reports/latest", response_model=LatestReportsResponse)
+def latest_reports(
+    db: DB,
+    current_user: CurrentUser,
+    session_ids: Annotated[
+        list[str], Query(max_length=20, default_factory=list)
+    ],
+) -> LatestReportsResponse:
+    """CR4-15: latest report per session in one request.
+
+    Replaces the frontend's per-session artifacts fan-out (20 sessions
+    -> 20 requests). Reuses list_artifacts so ownership, targetless
+    filtering and format projection stay identical; sessions the user
+    does not own are reported as having no report.
+    """
+    items: list[LatestReportItem] = []
+    seen: set[str] = set()
+    for session_id in session_ids[:20]:
+        if session_id in seen:
+            continue
+        seen.add(session_id)
+        try:
+            rows = list_artifacts(
+                session_id, db, current_user,
+                limit=500, offset=0, artifact_type="report",
+            )
+        except HTTPException:
+            items.append(LatestReportItem(session_id=session_id, report=None))
+            continue
+        reports = [row for row in rows if row.artifact_type == "report"]
+        items.append(LatestReportItem(
+            session_id=session_id,
+            report=reports[-1] if reports else None,
+        ))
+    return LatestReportsResponse(items=items)
+
+
 @router.get("/{session_id}", response_model=list[ArtifactOut])
 def list_artifacts(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    response: Response = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    artifact_type: Annotated[str | None, Query(max_length=50)] = None,
 ) -> list[ArtifactOut]:
+    # Bounded page + type filter (CR2-11); X-Total-Count lets clients
+    # page instead of silently truncating.
     session = _owned_session(session_id, db, current_user)
-    rows = crud.list_artifacts(db, session_id)
+    rows = crud.list_artifacts(
+        db, session_id, limit=limit, offset=offset,
+        artifact_type=artifact_type,
+    )
+    if response is not None:
+        response.headers["X-Total-Count"] = str(
+            crud.count_artifacts(db, session_id, artifact_type=artifact_type)
+        )
     artifact_run_ids: dict[str, str] = {}
     for artifact in rows:
         meta = artifact.meta if isinstance(artifact.meta, dict) else {}
@@ -361,6 +416,9 @@ def list_artifacts(
         if (targetless is not None or targetless_deliverable) and candidate_run_id not in valid_run_ids:
             # A targetless artifact is visible only with a verified owned run.
             continue
+        # Availability checks are bounded by the page size now
+        # (CR2-11): previously every artifact in the session was
+        # stat'ed on every list/download.
         if artifact.artifact_type == "notebook":
             try:
                 _stored_file_path(artifact.file_path, "Notebook")
@@ -539,10 +597,7 @@ def download_artifact_by_id(
 ) -> FileResponse:
     """Download one explicitly selected artifact after owner and path checks."""
     session = _owned_session(session_id, db, current_user)
-    artifact = next(
-        (item for item in crud.list_artifacts(db, str(session.id)) if str(item.id) == artifact_id),
-        None,
-    )
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     if artifact is None:
         raise HTTPException(status_code=404, detail="Artifact not found")
 
@@ -645,12 +700,12 @@ def list_targetless_fitted_rows(
     artifact_id: str,
     db: DB,
     current_user: CurrentUser,
-    offset: int = 0,
-    limit: int = 100,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> TargetlessFittedRowsPageRead:
     """Page bounded cluster labels and source-row IDs from an owned result file."""
     session = _owned_session(session_id, db, current_user)
-    if offset < 0 or limit < 1 or limit > 200:
+    if offset < 0 or offset > 1_000_000 or limit < 1 or limit > 200:
         raise HTTPException(status_code=422, detail="Use a nonnegative offset and a page size from 1 to 200.")
     try:
         bundle = load_targetless_result_artifact(
@@ -707,19 +762,16 @@ def list_targetless_anomaly_results(
     artifact_id: str,
     db: DB,
     current_user: CurrentUser,
-    offset: int = 0,
-    limit: int = 100,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
     label: Literal["all", "inlier", "anomaly"] = "all",
     order: Literal["source_order", "most_anomalous"] = "source_order",
 ) -> AnomalyResultsPageRead:
     """Page owned, manifest-verified fitted-row anomaly results."""
     session = _owned_session(session_id, db, current_user)
-    if offset < 0 or limit < 1 or limit > 200:
+    if offset < 0 or offset > 1_000_000 or limit < 1 or limit > 200:
         raise HTTPException(status_code=422, detail="Use a nonnegative offset and a page size from 1 to 200.")
-    artifact = next(
-        (item for item in crud.list_artifacts(db, str(session.id)) if str(item.id) == artifact_id),
-        None,
-    )
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     artifact_meta = artifact.meta if artifact is not None and isinstance(artifact.meta, dict) else {}
     try:
         manifest = validate_targetless_manifest(artifact_meta)
@@ -821,10 +873,7 @@ def download_targetless_anomaly_results(
 ) -> StreamingResponse:
     """Stream owner-scoped fitted anomaly rows as CSV without browser buffering."""
     session = _owned_session(session_id, db, current_user)
-    artifact = next(
-        (item for item in crud.list_artifacts(db, str(session.id)) if str(item.id) == artifact_id),
-        None,
-    )
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     artifact_meta = artifact.meta if artifact is not None and isinstance(artifact.meta, dict) else {}
     try:
         manifest = validate_targetless_manifest(artifact_meta)
@@ -929,8 +978,7 @@ def score_targetless_anomalies(
 ) -> AnomalyScoreResponse:
     """Score unseen records through operations declared by an anomaly manifest."""
     session = _owned_session(session_id, db, current_user)
-    artifacts = crud.list_artifacts(db, str(session.id))
-    artifact = next((item for item in artifacts if str(item.id) == artifact_id), None)
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     if artifact is None or artifact.artifact_type != "targetless_model":
         raise HTTPException(status_code=404, detail="Fitted anomaly model not found")
     meta = artifact.meta if isinstance(artifact.meta, dict) else {}
@@ -1050,8 +1098,7 @@ def assign_targetless_clusters(
 ) -> TargetlessClusterAssignmentRead:
     """Assign new rows only when the owned clustering manifest declares predict."""
     session = _owned_session(session_id, db, current_user)
-    artifacts = crud.list_artifacts(db, str(session.id))
-    artifact = next((item for item in artifacts if str(item.id) == artifact_id), None)
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     if artifact is None or artifact.artifact_type != "targetless_model":
         raise HTTPException(status_code=404, detail="Fitted clustering model not found")
     meta = artifact.meta if isinstance(artifact.meta, dict) else {}
@@ -1123,8 +1170,7 @@ def _dimensionality_reduction_model_manifest(
     current_user: CurrentUser,
 ) -> tuple[Any, dict[str, Any]]:
     session = _owned_session(session_id, db, current_user)
-    artifacts = crud.list_artifacts(db, str(session.id))
-    artifact = next((item for item in artifacts if str(item.id) == artifact_id), None)
+    artifact = crud.get_artifact(db, str(session.id), artifact_id)
     if artifact is None or artifact.artifact_type != "targetless_model":
         raise HTTPException(status_code=404, detail="Dimensionality reduction model not found")
     meta = artifact.meta if isinstance(artifact.meta, dict) else {}
@@ -1323,12 +1369,12 @@ def get_dimensionality_reduction_preview(
     artifact_id: str,
     db: DB,
     current_user: CurrentUser,
-    offset: int = 0,
-    limit: int = 100,
-    component_offset: int = 0,
-    component_limit: int = 20,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    component_offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    component_limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> DimensionalityReductionResultsPageRead:
-    if offset < 0 or limit < 1 or limit > 200 or component_offset < 0 or component_limit < 1 or component_limit > 50:
+    if offset < 0 or offset > 1_000_000 or limit < 1 or limit > 200 or component_offset < 0 or component_offset > 1_000_000 or component_limit < 1 or component_limit > 50:
         raise HTTPException(status_code=422, detail="Use a row page size from 1 to 200 and a component page size from 1 to 50.")
     session = _owned_session(session_id, db, current_user)
     try:
@@ -1585,6 +1631,9 @@ def create_report(
     db: DB,
     current_user: CurrentUser,
     response: Response,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", max_length=255)
+    ] = None,
 ) -> ReportGenerationResponse:
     """Create a report from an owned session's saved pipeline results."""
     session = _owned_session(session_id, db, current_user)
@@ -1611,6 +1660,99 @@ def create_report(
             )
         if latest_run is not None and latest_run.status in {"succeeded", "partially_completed"}:
             report_run_id = str(latest_run.id)
+    # Idempotent replay: a previous generation with this key returns
+    # its artifact instead of generating a duplicate (CR2-07).
+    clean_key = idempotency_key.strip() if idempotency_key else None
+    if clean_key:
+        from app.db.models import Artifact as _Artifact
+
+        existing = db.scalars(
+            select(_Artifact).where(
+                _Artifact.session_id == session_id,
+                _Artifact.artifact_type == "report",
+                _Artifact.meta["report_idempotency_key"].as_string() == clean_key,
+            )
+        ).first()
+        if existing is not None:
+            meta = existing.meta if isinstance(existing.meta, dict) else {}
+            formats = []
+            if meta.get("pdf_available") is not False and str(
+                existing.file_path
+            ).casefold().endswith(".pdf"):
+                formats.append("pdf")
+            html_path = meta.get("html_path")
+            if isinstance(html_path, str) and html_path.casefold().endswith(".html"):
+                formats.append("html")
+            return ReportGenerationResponse(
+                report_id=session_id,
+                run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else report_run_id,
+                artifact_id=str(existing.id),
+                report_mode=payload.report_mode,
+                status="success",
+                formats=formats,
+                download_filenames={
+                    fmt: dataset_artifact_filename(session.name, "report", fmt)
+                    for fmt in formats
+                },
+                generated_at=existing.created_at,
+            )
+
+    lock = _acquire_report_lock(
+        (session_id, report_run_id or "", payload.report_mode)
+    )
+    if lock is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "report_generation_in_progress",
+                "message": "A report is already being generated for this session.",
+            },
+        )
+    try:
+        # Storage quota is checked before writing new artifacts.
+        from app.services.session_service import user_storage_usage_bytes
+
+        if user_storage_usage_bytes(db, str(current_user.id)) >= (
+            settings.MAX_STORAGE_BYTES_PER_USER
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "storage_quota_reached",
+                    "message": "Storage quota reached. Delete an existing dataset before generating another report.",
+                },
+            )
+        result = _generate_report(
+            session_id=session_id,
+            session=session,
+            report_run_id=report_run_id,
+            payload=payload,
+            db=db,
+            current_user=current_user,
+            response=response,
+        )
+        if clean_key and result.artifact_id:
+            artifact = crud.get_artifact(db, session_id, result.artifact_id)
+            if artifact is not None:
+                meta = dict(artifact.meta) if isinstance(artifact.meta, dict) else {}
+                meta["report_idempotency_key"] = clean_key
+                artifact.meta = meta
+                db.commit()
+        return result
+    finally:
+        lock.release()
+
+
+def _generate_report(
+    *,
+    session_id: str,
+    session,
+    report_run_id: str | None,
+    payload: ReportGenerationRequest,
+    db: DB,
+    current_user: CurrentUser,
+    response: Response,
+) -> ReportGenerationResponse:
     if getattr(session, "modality", "tabular") == "image":
         # Image reports come from the recorded image run facts, inside
         # the same report artifact/download structure as tabular reports.
@@ -1692,7 +1834,7 @@ def create_report(
         report_id=session_id,
         run_id=response_run_id,
         artifact_id=result.get("artifact_id"),
-        report_mode="standard",
+        report_mode=payload.report_mode,
         status=status_value,
         formats=formats,
         download_filenames=download_filenames,

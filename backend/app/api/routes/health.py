@@ -3,18 +3,22 @@ Health + configuration endpoints (useful for the frontend to bootstrap).
 """
 from __future__ import annotations
 
-from fastapi import APIRouter
+import logging
 
+from fastapi import APIRouter, HTTPException
+
+from app import __version__
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.schemas.agent import AgentConfig, ReportAgentAvailability
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.get("/")
+@router.get("/", response_model=dict)
 def health() -> dict:
-    return {"status": "healthy", "version": "0.2.0"}
+    return {"status": "healthy", "version": __version__}
 
 
 @router.get("/agent/config", response_model=AgentConfig)
@@ -38,8 +42,19 @@ def agent_config(db: DB, current_user: CurrentUser) -> AgentConfig:
             provider = profile.provider_id
             model = profile.model_identifier
             has_key = profile.credential_configured
-    except Exception:
-        pass
+    except Exception as exc:
+        # A broken lookup is not "not configured" (CR2-28).
+        db.rollback()
+        logger.error(
+            "Agent config lookup failed (error_type=%s)", type(exc).__name__
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "agent_config_unavailable",
+                "message": "Agent configuration is temporarily unavailable.",
+            },
+        ) from None
 
     return AgentConfig(
         provider=provider,
@@ -88,7 +103,7 @@ def report_agent_status(db: DB, current_user: CurrentUser) -> ReportAgentAvailab
     )
 
 
-@router.get("/agent/tools")
+@router.get("/agent/tools", response_model=list[dict])
 def agent_tools(current_user: CurrentUser) -> list[dict]:
     """Tool schemas are loaded lazily to avoid import-time coupling."""
     try:
@@ -102,5 +117,15 @@ def agent_tools(current_user: CurrentUser) -> list[dict]:
             }
             for s in schemas
         ]
-    except Exception:
-        return []
+    except Exception as exc:
+        logger.error(
+            "Agent tool schemas failed to load (error_type=%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "agent_tools_unavailable",
+                "message": "Agent tools are temporarily unavailable.",
+            },
+        ) from None

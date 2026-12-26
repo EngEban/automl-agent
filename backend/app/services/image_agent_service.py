@@ -143,6 +143,10 @@ def inspect_image_dataset(session: Any) -> dict[str, Any]:
         "cross_class_duplicate_count": meta.cross_class_duplicate_count,
         "quality_issues": issues,
         "ready_to_train": smallest.count >= 3 and len(meta.classes) >= 2,
+        "ready_to_train_note": (
+            "Minimum viability only (>=3 images in the smallest class); "
+            "reliable validation needs far more per class."
+        ),
     }
 
 
@@ -170,8 +174,10 @@ def recommend_image_config(
     elif preference == "accuracy":
         architecture, image_size, epochs = "efficientnet_b0", 256, 15
         rationale.append(
-            "EfficientNet-B0 at 256px usually gives the best accuracy of "
-            "the V1 architectures, at the highest compute cost."
+            "EfficientNet-B0 at 256px has the most capacity of the V1 "
+            "architectures, at the highest compute cost; without "
+            "pretrained weights it is not guaranteed to beat ResNet18 "
+            "on small datasets."
         )
     elif total < 500:
         architecture, image_size, epochs = "mobilenet_v3_small", 160, 15
@@ -204,13 +210,16 @@ def recommend_image_config(
             f"Imbalance is {meta.imbalance_ratio:.1f}:1, so balanced class "
             "weighting is enabled."
         )
-    training_mode = "transfer"
-    freeze = 2 if total >= 500 else 0
-    if freeze:
-        rationale.append(
-            "The backbone is frozen for the first 2 epochs (transfer "
-            "mode) so the new head stabilizes first."
-        )
+    # Pretrained is off in recommendations, so transfer/feature
+    # extraction would freeze a random backbone (CR3-20): recommend
+    # honest fine-tuning and say what pretrained would change.
+    training_mode = "fine_tuning"
+    freeze = 0
+    rationale.append(
+        "Training mode is fine-tuning from random initialization; "
+        "transfer/feature-extraction only make sense with pretrained "
+        "weights, which need your explicit choice."
+    )
     augmentation = ImageAugmentationConfig(
         horizontal_flip_p=0.5,
         rotation_degrees=20.0 if total < 500 else 15.0,
@@ -288,6 +297,7 @@ def build_plan_config(
 ) -> ImageTrainingConfig:
     """Recommended config plus validated, allowlisted overrides."""
     overrides = dict(overrides or {})
+    preference = overrides.pop("preference", "balanced")
     unknown = set(overrides) - OVERRIDABLE_FIELDS
     if unknown:
         raise ImageAgentError(
@@ -296,7 +306,6 @@ def build_plan_config(
             + ". Pretrained weights, class names, and the dataset "
             "fingerprint cannot be set by the Agent."
         )
-    preference = overrides.pop("preference", "balanced")
     recommended = recommend_image_config(session, preference)
     base = ImageTrainingConfig.model_validate(
         _expand_summary(recommended["recommended_config"])
@@ -340,11 +349,36 @@ def _expand_summary(summary: dict[str, Any]) -> dict[str, Any]:
 
 
 def latest_image_run(db: DBSession, session_id: str) -> Any | None:
-    for run in crud.list_runs_for_session(db, session_id):
-        config = run.config_json if isinstance(run.config_json, dict) else {}
-        if config.get("execution_kind") == EXECUTION_KIND:
-            return run
-    return None
+    """Newest image run via one bounded SQL query (P-06/P-11).
+
+    The execution_kind filter runs in the database (JSON extract,
+    portable across PostgreSQL/SQLite) instead of materializing
+    every run of the session in Python.
+    """
+    from sqlalchemy import func, select
+
+    from app.db.models import AnalysisRun
+
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect == "postgresql":
+        kind_filter = (
+            AnalysisRun.config_json["execution_kind"].astext == EXECUTION_KIND
+        )
+    else:
+        kind_filter = (
+            func.json_extract(AnalysisRun.config_json, "$.execution_kind")
+            == EXECUTION_KIND
+        )
+    stmt = (
+        select(AnalysisRun)
+        .where(
+            AnalysisRun.session_id == session_id,
+            kind_filter,
+        )
+        .order_by(AnalysisRun.created_at.desc(), AnalysisRun.id.desc())
+        .limit(1)
+    )
+    return db.scalars(stmt).first()
 
 
 def image_training_status(db: DBSession, session: Any) -> dict[str, Any]:
@@ -405,7 +439,13 @@ def explain_image_results(db: DBSession, session: Any) -> dict[str, Any]:
                 "automatically for a completed training run."
             ),
         }
-    version = versions[0]
+    # Prefer the production/adopted version, then newest non-archived;
+    # never silently explain an archived model (CR3-20).
+    active = [v for v in versions
+              if getattr(v, "lifecycle_status", "") != "archived"]
+    production = [v for v in active
+                  if getattr(v, "lifecycle_status", "") == "production"]
+    version = (production or active or versions)[0]
     evaluation = parse_image_evaluation(version.metrics_json)
     result: dict[str, Any] = {
         "modality": "image",
@@ -435,12 +475,19 @@ def explain_image_results(db: DBSession, session: Any) -> dict[str, Any]:
                     "actual": names[i], "predicted": names[j], "count": value,
                 })
     confusions.sort(key=lambda item: -item["count"])
-    explanation = [
+    explanation = []
+    if evaluation.evaluated_on == "test":
+        explanation.append(
+            "These are final test-split metrics: use them to report, "
+            "not to repeatedly tune decisions (that would overfit the "
+            "test set); selection used the validation split."
+        )
+    explanation.append(
         f"Accuracy {evaluation.accuracy:.1%} and macro F1 "
         f"{evaluation.macro_f1:.3f} on the {evaluation.evaluated_on} split "
         f"({evaluation.sample_count} images). Macro F1 weights every class "
         "equally, so it exposes weak minority classes that accuracy hides."
-    ]
+    )
     if ranked:
         worst_name, worst = ranked[0]
         best_name, best = ranked[-1]
@@ -537,14 +584,12 @@ def generate_image_notebook_info(db: DBSession, session: Any) -> dict[str, Any]:
             "training run's recorded configuration. Finish a training "
             "run first; no settings are invented."
         )
-    from app.services.notebook_export import export_notebook
-
-    notebook, filename = export_notebook(session, run, "download")
+    # Info only: do not generate the whole notebook to count cells.
     return {
         "modality": "image",
         "run_id": str(run.id),
-        "filename": filename,
-        "cell_count": len(notebook.get("cells", [])),
+        "filename": f"melyron-image-{str(run.id)[:8]}.ipynb",
+        "cell_count": None,
         "message": (
             "The notebook was generated locally from the recorded run "
             "configuration and can be downloaded from the run's notebook "
@@ -587,6 +632,27 @@ def start_approved_image_training(
             "the proposed plan."
         )
     plan_json = plan.plan_json if isinstance(plan.plan_json, dict) else {}
+    if plan_json.get("consumed_at") or plan_json.get("consumed_training_run_id"):
+        raise ImageAgentError(
+            "This approved image training plan was already used to "
+            "queue a training run; propose and approve a new plan to "
+            "train again."
+        )
+    from datetime import datetime, timedelta, timezone
+
+    approved_at = getattr(plan, "approved_at", None) or getattr(
+        plan, "created_at", None)
+    if approved_at is not None:
+        if approved_at.tzinfo is None:
+            approved_at = approved_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - approved_at > timedelta(hours=24):
+            raise ImageAgentError(
+                "This approved image training plan has expired "
+                "(24 hours); propose and approve a fresh plan."
+            )
+    if plan_json.get("session_id") not in (None, str(session.id)):
+        raise ImageAgentError(
+            "The approved plan belongs to a different dataset session.")
     if plan_json.get("kind") != PLAN_KIND:
         raise ImageAgentError(
             "The approved plan is not an image training plan."
@@ -617,6 +683,14 @@ def start_approved_image_training(
         )
     except ImageRunError as exc:
         raise ImageAgentError(str(exc)) from exc
+    # Consume the plan (single use) now that queueing succeeded.
+    from datetime import datetime, timezone
+
+    consumed = dict(plan_json)
+    consumed["consumed_at"] = datetime.now(timezone.utc).isoformat()
+    consumed["consumed_training_run_id"] = str(run.id)
+    plan.plan_json = consumed
+    db.commit()
     return {
         "modality": "image",
         "status": "queued",

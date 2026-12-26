@@ -191,7 +191,9 @@ def test_artifact_inside_storage_is_validated_before_loading(monkeypatch, tmp_pa
     )
 
     assert response.predictions == [1]
-    assert load.call_args.args[0] == artifact.resolve()
+    # Phase 8 (L-04): verified bytes from a single open handle are
+    # deserialized, not a reopened path.
+    assert load.call_args.args[0].read() == b"mock artifact"
 
 
 def test_artifact_outside_storage_is_rejected_before_loading(monkeypatch, tmp_path) -> None:

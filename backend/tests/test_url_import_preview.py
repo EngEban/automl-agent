@@ -184,6 +184,10 @@ def test_url_preview_cache_is_owner_and_source_bound_and_import_reuses_frame(
         return "created-session"
 
     monkeypatch.setattr(session_service, "_finish_create", finish)
+    # Quota headroom (CR2-12) needs a real DB; this test uses a stub.
+    monkeypatch.setattr(
+        session_service, "assert_storage_headroom", lambda *_a: 0
+    )
     created = session_service.create_session_from_url(
         object(),
         user_id="owner-1",

@@ -7,6 +7,7 @@ import { ChevronLeft, ChevronRight, Database, RefreshCw, Search } from "lucide-r
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { ModalitySwitch } from "@/features/image/image-panels";
 import { Badge, Card } from "@/components/ui/surfaces";
@@ -183,6 +184,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
   const [pendingLifecycleId, setPendingLifecycleId] = useState<string | null>(null);
   const [lifecycleError, setLifecycleError] = useState("");
   const [lifecycleNotice, setLifecycleNotice] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<{ model: ModelRegistryItem; action: ModelLifecycleAction } | null>(null);
   const [targetlessArtifactState, setTargetlessArtifactState] = useState<TargetlessArtifactState | null>(null);
   const requestGeneration = useRef(0);
   const query = useMemo(() => filters, [filters]);
@@ -287,17 +289,12 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
     setSelectedModels((current) => toggleRegistryComparisonSelection(current, model));
   }
 
-  async function performLifecycleAction(
+  async function executeLifecycleAction(
     model: ModelRegistryItem,
     action: ModelLifecycleAction,
   ) {
     const name = `${model.model_name ?? "Model"} version ${model.version}`;
-    const confirmation = action === "promote"
-      ? `Promote ${name}? This replaces the promoted version in this model family.`
-      : action === "archive"
-        ? `Archive ${name}? It will remain in history but will no longer be active.`
-        : `Restore ${name} to candidate status? It will not be promoted.`;
-    if (!window.confirm(confirmation) || !accessToken) return;
+    if (!accessToken) return;
 
     setPendingLifecycleId(model.id);
     setLifecycleError("");
@@ -329,6 +326,10 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
     }
   }
 
+  function performLifecycleAction(model: ModelRegistryItem, action: ModelLifecycleAction) {
+    setPendingConfirm({ model, action });
+  }
+
   return (
     <AppShell
       title="Model Registry"
@@ -337,7 +338,6 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Models" }]}
       activeItem="Models"
       homeHref="/workspace"
-      statusLabel="Private workspace"
       actions={<Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} disabled={loadState === "loading"} onClick={() => setReloadGeneration((value) => value + 1)}>Refresh models</Button>}
     >
       <div className={`model-registry-page ${styles.page}`}>
@@ -512,6 +512,26 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
           onClear={() => setSelectedModels([])}
         />
       </div>
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm ? `${pendingConfirm.action === "promote" ? "Promote" : pendingConfirm.action === "archive" ? "Archive" : "Restore"} ${pendingConfirm.model.model_name ?? "Model"} version ${pendingConfirm.model.version}?` : ""}
+        confirmLabel={pendingConfirm?.action === "promote" ? "Promote" : pendingConfirm?.action === "archive" ? "Archive" : "Restore"}
+        destructive={pendingConfirm?.action === "archive"}
+        busy={pendingLifecycleId !== null}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          if (!pendingConfirm) return;
+          const { model, action } = pendingConfirm;
+          setPendingConfirm(null);
+          void executeLifecycleAction(model, action);
+        }}
+      >
+        <p>{pendingConfirm?.action === "promote"
+          ? "This replaces the promoted version in this model family. Other versions stay in history."
+          : pendingConfirm?.action === "archive"
+            ? "It will remain in history with its metrics and artifact, but will no longer be active for prediction."
+            : "It returns to candidate status. It will not be promoted automatically."}</p>
+      </ConfirmDialog>
     </AppShell>
   );
 }

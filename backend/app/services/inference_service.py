@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import joblib
@@ -13,7 +15,7 @@ from sklearn.base import is_classifier, is_regressor
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
-from app.core.artifact_signing import verify_artifact
+from app.core.artifact_signing import read_verified_artifact_bytes
 from app.core.artifact_manifest import (
     ArtifactManifestError,
     dependency_version_mismatches,
@@ -491,6 +493,59 @@ def _validated_artifact_path(artifact_uri: str) -> Path:
         raise RuntimeError("Model artifact is unavailable.") from exc
 
 
+_artifact_cache: OrderedDict[tuple[str, str, int], object] = OrderedDict()
+_artifact_cache_lock = threading.Lock()
+_artifact_cache_bytes = 0
+
+
+def _load_artifact_cached(artifact_path: Path):
+    """Verify signature/size, then reuse the deserialized artifact.
+
+    The cache key includes mtime and size, so a replaced artifact is
+    reloaded; eviction is LRU bounded by INFERENCE_MODEL_CACHE_ENTRIES
+    (0 disables caching). Verification runs on every call (CR2-10).
+    """
+    # Single-open verified bytes (L-04): the deserialized bytes are
+    # exactly the bytes whose signature was checked.
+    import hashlib
+    import io
+
+    data = read_verified_artifact_bytes(artifact_path, kind="supervised_model")
+    capacity = int(settings.INFERENCE_MODEL_CACHE_ENTRIES)
+    if capacity <= 0:
+        return joblib.load(io.BytesIO(data))
+    key = (str(artifact_path), hashlib.sha256(data).hexdigest(), len(data))
+    with _artifact_cache_lock:
+        cached = _artifact_cache.get(key)
+        if cached is not None:
+            _artifact_cache.move_to_end(key)
+            return cached
+    artifact = joblib.load(io.BytesIO(data))
+    # Byte ceiling in addition to the entry ceiling (P-04): one
+    # artifact can be hundreds of MB, so entries alone do not bound
+    # API-process memory. An artifact larger than the whole budget
+    # is served uncached rather than evicting everything else.
+    global _artifact_cache_bytes
+    max_bytes = int(settings.INFERENCE_MODEL_CACHE_MAX_MB) * 1024 * 1024
+    if max_bytes > 0 and len(data) > max_bytes:
+        return artifact
+    with _artifact_cache_lock:
+        if not _artifact_cache:
+            _artifact_cache_bytes = 0
+        previous = _artifact_cache.pop(key, None)
+        if previous is not None:
+            _artifact_cache_bytes -= key[2]
+        _artifact_cache[key] = artifact
+        _artifact_cache_bytes += len(data)
+        _artifact_cache.move_to_end(key)
+        while len(_artifact_cache) > capacity or (
+            max_bytes > 0 and _artifact_cache_bytes > max_bytes
+        ):
+            evicted_key, _evicted = _artifact_cache.popitem(last=False)
+            _artifact_cache_bytes -= evicted_key[2]
+    return artifact
+
+
 def run_inference(
     db: DBSession,
     model_version_id: str,
@@ -517,8 +572,7 @@ def run_inference(
         logger.warning("Could not resolve artifact for model version %s", model_version_id)
         raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
     try:
-        verify_artifact(artifact_path, kind="supervised_model")
-        artifact = joblib.load(artifact_path)
+        artifact = _load_artifact_cached(artifact_path)
     except Exception as exc:
         logger.exception("Failed to load artifact for model version %s", model_version_id)
         raise ModelArtifactUnavailable("Model artifact could not be loaded.") from exc
@@ -593,6 +647,16 @@ def run_inference(
         raise InvalidPredictionInput(
             f"Missing required columns for prediction: {missing_cols}"
         )
+    # A batch record missing a column must not be silently NaN-filled
+    # just because another record supplied it (CR2-10); this matches
+    # the strict and CSV paths.
+    for index, record in enumerate(records):
+        record_missing = [c for c in expected_cols if c not in record]
+        if record_missing:
+            raise InvalidPredictionInput(
+                f"Prediction record {index} is missing required "
+                f"columns: {record_missing}"
+            )
 
     if task_type is None:
         raise ModelArtifactCompatibilityError(
@@ -871,8 +935,7 @@ def explain_prediction(
 
     try:
         artifact_path = _validated_artifact_path(model_version.artifact_uri)
-        verify_artifact(artifact_path, kind="supervised_model")
-        artifact = joblib.load(artifact_path)
+        artifact = _load_artifact_cached(artifact_path)
     except Exception as exc:
         logger.warning(
             "Local explanation could not load model artifact (error_type=%s)",

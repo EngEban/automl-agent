@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import logging
 import secrets
 import uuid
@@ -17,7 +18,8 @@ from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_
 from app.db.crud import get_user_by_email, create_user
 from app.db.models import RefreshSession, User
 from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
-from app.services import account_service, auth_service, notification_service
+from app.services import account_service, auth_service, email_outbox
+from app.services.audit import record_audit
 from app.config.settings import is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,7 @@ GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 GOOGLE_ERROR_CODES = {
     "cancelled", "not_configured", "invalid_state", "invalid_response",
     "account_conflict", "account_inactive", "provider_unavailable",
+    "registration_closed",
 }
 
 
@@ -39,13 +42,15 @@ def _cookie_options() -> dict:
         if settings.AUTH_COOKIE_SECURE is not None
         else production
     )
+    # Default Lax everywhere (M-02); SameSite=None only when the
+    # operator explicitly configures a genuine cross-site deployment.
     same_site = (
         settings.AUTH_COOKIE_SAMESITE.strip().lower()
         if settings.AUTH_COOKIE_SAMESITE
-        else ("none" if production else "lax")
+        else "lax"
     )
     if same_site not in {"lax", "strict", "none"}:
-        same_site = "none" if production else "lax"
+        same_site = "lax"
     options = {
         "httponly": True,
         "secure": secure,
@@ -66,6 +71,8 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
         **_cookie_options(),
     )
     refresh_options = _cookie_options()
+    # Refresh cookie is only sent to auth endpoints (M-02).
+    refresh_options["path"] = "/api/auth"
     response.set_cookie(
         REFRESH_COOKIE,
         refresh_token,
@@ -84,11 +91,16 @@ def _clear_auth_cookies(response: Response) -> None:
         if settings.AUTH_COOKIE_DOMAIN
         else None
     )
-    for name in (ACCESS_COOKIE, REFRESH_COOKIE, CSRF_COOKIE):
+    for name, cookie_path in (
+        (ACCESS_COOKIE, "/"),
+        (REFRESH_COOKIE, "/api/auth"),
+        (REFRESH_COOKIE, "/"),  # legacy pre-M-02 cookie
+        (CSRF_COOKIE, "/"),
+    ):
         deletion = Response()
         deletion.delete_cookie(
             name,
-            path="/",
+            path=cookie_path,
             domain=cookie_domain,
             secure=_cookie_options()["secure"],
             samesite=_cookie_options()["samesite"],
@@ -158,10 +170,53 @@ def _active_refresh_session(db, session_id: str, user_id: str) -> RefreshSession
         return None
     return row
 
+
+def _queue_email(db, kind: str, recipient: str, token: str) -> None:
+    """Enqueue via the outbox (M-01) and nudge the delivery task."""
+    email_outbox.enqueue_email(db, kind, recipient, {"token": token})
+    db.commit()
+    try:
+        from app.tasks.maintenance_tasks import dispatch_email_outbox_task
+
+        dispatch_email_outbox_task.apply_async()
+    except Exception:
+        # Broker down: the maintenance/beat pass delivers later.
+        logger.warning("Email outbox dispatch deferred (kind=%s)", kind)
+
+@router.get("/registration", response_model=dict)
+def registration_status():
+    """Public Beta gate state for the register page (no secrets)."""
+    mode = settings.REGISTRATION_MODE.strip().lower()
+    if mode not in {"open", "invite", "closed"}:
+        mode = "closed"
+    return {"mode": mode, "terms_required": True}
+
+
 @router.post("/register", response_model=dict)
 def register(payload: UserCreate, db: DB):
+    mode = settings.REGISTRATION_MODE.strip().lower()
+    if mode == "closed" or mode not in {"open", "invite", "closed"}:
+        raise HTTPException(403, "Registration is currently closed. Melyron is in private Beta.")
+    if mode == "invite":
+        provided = (payload.invite_code or "").strip()
+        valid = any(
+            secrets.compare_digest(provided, code.strip())
+            for code in settings.REGISTRATION_INVITE_CODES
+            if code.strip()
+        )
+        if not provided or not valid:
+            raise HTTPException(403, "A valid Beta invite code is required to register.")
+    if not payload.terms_accepted:
+        raise HTTPException(400, "Please accept the Beta terms and privacy notice to register.")
     if get_user_by_email(db, payload.email):
-        raise HTTPException(400, "Email already registered")
+        # Neutral response (M-01): never reveal that the email is
+        # registered. Spend comparable hashing time, send nothing;
+        # the owner can use resend-verification / password reset.
+        auth_service.get_password_hash(payload.password)
+        return {
+            "message": "Registration successful. Please check your email to verify.",
+            "email_sent": True,
+        }
     
     hashed_pw = auth_service.get_password_hash(payload.password)
     try:
@@ -173,13 +228,24 @@ def register(payload: UserCreate, db: DB):
         )
     
     except IntegrityError:
-        # Concurrent registration with the same email won the race.
+        # Concurrent registration with the same email won the race;
+        # answer neutrally like the duplicate case above (M-01).
         db.rollback()
-        raise HTTPException(400, "Email already registered")
-    token = auth_service.create_access_token({"sub": user.id, "type": "verify"})
-    notification_service.send_verification_email(user.email, token)
-    
-    return {"message": "Registration successful. Please check your email to verify."}
+        return {
+            "message": "Registration successful. Please check your email to verify.",
+            "email_sent": True,
+        }
+    token = auth_service.create_access_token(
+        {"sub": user.id, "type": "verify"},
+        expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
+    )
+    _queue_email(db, "verification", user.email, token)
+    record_audit(db, "auth.register", actor_user_id=str(user.id), commit=True)
+    return {
+        "message": "Registration successful. Please check your email to verify.",
+        "email_sent": True,
+        "email_queued": True,
+    }
 
 @router.get("/verify-email")
 def verify_email(token: str, db: DB):
@@ -195,8 +261,11 @@ def verify_email(token: str, db: DB):
     if user.deactivated_at is not None:
         raise HTTPException(403, "This account has been deactivated")
     if not user.is_active:
+        if not auth_service.consume_one_time_token(db, payload, "verify"):
+            raise HTTPException(400, "Invalid or expired verification token")
         user.is_active = True
         db.commit()
+        record_audit(db, "auth.email_verified", actor_user_id=str(user.id), commit=True)
         
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?verified=true")
 
@@ -216,6 +285,9 @@ def verify_email_change(token: str, db: DB):
         )
     except account_service.AccountServiceError as exc:
         raise HTTPException(exc.status_code, exc.detail) from None
+    if not auth_service.consume_one_time_token(db, payload, "email_change"):
+        raise HTTPException(400, "Invalid or expired email change confirmation.")
+    record_audit(db, "auth.email_changed", actor_user_id=str(payload.get("sub")), commit=True)
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?email_changed=true")
 
 def _password_fingerprint(user: User) -> str:
@@ -226,8 +298,13 @@ def _password_fingerprint(user: User) -> str:
 def resend_verification(payload: EmailRequest, db: DB):
     user = get_user_by_email(db, payload.email)
     if user is not None and not user.is_active and user.deactivated_at is None:
-        token = auth_service.create_access_token({"sub": str(user.id), "type": "verify"})
-        notification_service.send_verification_email(user.email, token)
+        token = auth_service.create_access_token(
+            {"sub": str(user.id), "type": "verify"},
+            expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
+        )
+        # The generic response must not reveal whether the account
+        # exists; delivery failure is logged/counted by the service.
+        _queue_email(db, "verification", user.email, token)
     return {"message": "If an unverified account exists, a verification email has been sent."}
 
 
@@ -235,12 +312,15 @@ def resend_verification(payload: EmailRequest, db: DB):
 def request_password_reset(payload: EmailRequest, db: DB):
     user = get_user_by_email(db, payload.email)
     if user is not None and user.is_active and user.deactivated_at is None and user.hashed_password:
-        token = auth_service.create_access_token({
-            "sub": str(user.id),
-            "type": "password_reset",
-            "pwf": _password_fingerprint(user),
-        })
-        notification_service.send_password_reset_email(user.email, token)
+        token = auth_service.create_access_token(
+            {
+                "sub": str(user.id),
+                "type": "password_reset",
+                "pwf": _password_fingerprint(user),
+            },
+            expires_minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES,
+        )
+        _queue_email(db, "password_reset", user.email, token)
     return {"message": "If an account exists, a password reset email has been sent."}
 
 
@@ -249,16 +329,27 @@ def complete_password_reset(payload: PasswordResetRequest, db: DB):
     claims = auth_service.decode_token(payload.token)
     if not claims or claims.get("type") != "password_reset":
         raise HTTPException(400, "Invalid or expired password reset token")
-    user = db.get(User, claims.get("sub"))
+    # Lock the user row so two completions of the same token (or a
+    # concurrent login creating a refresh session) serialize: the
+    # loser re-reads the changed fingerprint / its session is revoked
+    # by the winner's sweep instead of surviving the reset (CR2-21).
+    user = db.scalars(
+        select(User).where(User.id == str(claims.get("sub"))).with_for_update()
+    ).first()
     if (
         user is None
         or not user.is_active
         or user.deactivated_at is not None
         or claims.get("pwf") != _password_fingerprint(user)
     ):
+        db.rollback()
         raise HTTPException(400, "Invalid or expired password reset token")
     if len(payload.password.encode("utf-8")) > 72:
+        db.rollback()
         raise HTTPException(422, "Password must be at most 72 bytes.")
+    if not auth_service.consume_one_time_token(db, claims, "password_reset"):
+        db.rollback()
+        raise HTTPException(400, "Invalid or expired password reset token")
     user.hashed_password = auth_service.get_password_hash(payload.password)
     for session in db.execute(
         select(RefreshSession).where(RefreshSession.user_id == str(user.id))
@@ -399,7 +490,10 @@ async def google_callback(request: Request, db: DB):
     if oauth_state is None:
         return _google_result_redirect(error="invalid_state")
     try:
-        state_consumed = auth_service.consume_google_oauth_state(db, state)
+        # Sync DB work runs off the event loop (CR2-19).
+        state_consumed = await asyncio.to_thread(
+            auth_service.consume_google_oauth_state, db, state
+        )
     except Exception as exc:
         db.rollback()
         logger.warning("Google OAuth state verification failed (error_type=%s)", type(exc).__name__)
@@ -421,13 +515,17 @@ async def google_callback(request: Request, db: DB):
             code_verifier=oauth_state["verifier"],
             nonce=oauth_state["nonce"],
         )
-        user = auth_service.get_or_create_google_user(db, google_data)
+        user = await asyncio.to_thread(
+            auth_service.get_or_create_google_user, db, google_data
+        )
     except auth_service.GoogleAuthServiceError as exc:
         return _google_result_redirect(error=exc.code, destination=destination)
     except auth_service.GoogleAccountConflict:
         return _google_result_redirect(error="account_conflict", destination=destination)
     except auth_service.GoogleAccountInactive:
         return _google_result_redirect(error="account_inactive", destination=destination)
+    except auth_service.RegistrationClosed:
+        return _google_result_redirect(error="registration_closed", destination=destination)
     except ValueError:
         return _google_result_redirect(error="invalid_response", destination=destination)
     except Exception as exc:
@@ -445,7 +543,7 @@ async def google_callback(request: Request, db: DB):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     response.headers["Referrer-Policy"] = "no-referrer"
-    _issue_login_tokens(db, response, user)
+    await asyncio.to_thread(_issue_login_tokens, db, response, user)
     _clear_google_state_cookie(response)
     return response
 
@@ -470,7 +568,7 @@ def restore_session(request: Request, response: Response, db: DB):
         if payload and payload.get("type") == "access":
             user_id = payload.get("sub")
             user = db.get(User, str(user_id)) if user_id else None
-            if user is not None and user.is_active:
+            if user is not None and user.is_active and user.deactivated_at is None:
                 sid = payload.get("sid")
                 if isinstance(sid, str) and sid:
                     refresh_row = db.execute(
@@ -598,7 +696,7 @@ def refresh_session(request: Request, response: Response, db: DB):
     return _clearing_error(401, "Refresh-token reuse detected")
 
 
-@router.post("/logout")
+@router.post("/logout", response_model=dict)
 def logout(request: Request, response: Response, db: DB):
     _validate_csrf(request)
     sid = None
@@ -625,7 +723,7 @@ def logout(request: Request, response: Response, db: DB):
     _clear_auth_cookies(response)
     return {"message": "Logged out", "revoked": True}
 
-@router.post("/push-subscription")
+@router.post("/push-subscription", response_model=dict)
 def save_push_subscription(subscription: PushSubscription, db: DB, current_user: CurrentUser):
     """Save the browser push notification subscription."""
     current_user.push_subscription = subscription.model_dump()

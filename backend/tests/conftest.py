@@ -25,6 +25,12 @@ os.environ["SECRET_KEY"] = "melyron-test-only-secret-key-not-for-deployment"
 os.environ["GOOGLE_CLIENT_ID"] = ""
 os.environ["GOOGLE_CLIENT_SECRET"] = ""
 os.environ["RESEND_API_KEY"] = ""
+# Phase 8: local rate limiting now enforces via an in-process fallback
+# when Redis is absent; the suite makes far more auth calls per minute
+# from one test-client IP than a real user, so raise the ceilings here
+# (rate-limit tests monkeypatch their own small limits).
+os.environ["RATE_LIMIT_AUTH_PER_MINUTE"] = "10000"
+os.environ["RATE_LIMIT_EXPENSIVE_PER_MINUTE"] = "10000"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 _TEST_STORAGE_ROOT = Path(tempfile.gettempdir()) / f"melyron-backend-pytest-{os.getpid()}"

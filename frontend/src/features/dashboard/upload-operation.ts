@@ -9,7 +9,11 @@ export interface UploadSelection {
 export interface PendingUploadOperation {
   idempotencyKey: string;
   selection: UploadSelection;
+  /** CR4-13: pending metadata expires instead of living forever. */
+  savedAtMs?: number;
 }
+
+export const PENDING_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface UploadStorage {
   getItem(key: string): string | null;
@@ -57,6 +61,10 @@ function parseOperation(raw: string): PendingUploadOperation {
     return {
       idempotencyKey: candidate.idempotencyKey,
       selection: candidate.selection,
+      ...(typeof candidate.savedAtMs === "number"
+        && Number.isFinite(candidate.savedAtMs)
+        ? { savedAtMs: candidate.savedAtMs }
+        : {}),
     };
   } catch (error) {
     if (error instanceof PendingUploadStateError) throw error;
@@ -67,9 +75,20 @@ function parseOperation(raw: string): PendingUploadOperation {
 export function readPendingUpload(
   storage: UploadStorage,
   userId: string,
+  nowMs: number = Date.now(),
 ): PendingUploadOperation | null {
-  const raw = storage.getItem(pendingUploadStorageKey(userId));
-  return raw === null ? null : parseOperation(raw);
+  const key = pendingUploadStorageKey(userId);
+  const raw = storage.getItem(key);
+  if (raw === null) return null;
+  const operation = parseOperation(raw);
+  if (
+    operation.savedAtMs !== undefined
+    && nowMs - operation.savedAtMs > PENDING_UPLOAD_TTL_MS
+  ) {
+    storage.removeItem(key);
+    return null;
+  }
+  return operation;
 }
 
 export function ensurePendingUpload(
@@ -79,12 +98,12 @@ export function ensurePendingUpload(
   createKey: () => string,
 ): PendingUploadOperation {
   const key = pendingUploadStorageKey(userId);
-  const raw = storage.getItem(key);
-  if (raw !== null) return parseOperation(raw);
+  const existing = readPendingUpload(storage, userId);
+  if (existing !== null) return existing;
 
   const idempotencyKey = createKey();
   if (!UUID_PATTERN.test(idempotencyKey)) throw new PendingUploadStateError();
-  const operation = { idempotencyKey, selection };
+  const operation = { idempotencyKey, selection, savedAtMs: Date.now() };
   storage.setItem(key, JSON.stringify(operation));
   return operation;
 }
@@ -190,4 +209,15 @@ export class UploadSubmissionGate {
   release(): void {
     this.locked = false;
   }
+}
+
+/**
+ * CR4-12: upload timeout scales with file size. The old flat 120s
+ * needed >14 Mbps for a maximum-size file before any processing
+ * time. Budget: 120s base/processing + transfer at a conservative
+ * 256 KB/s, capped at 30 minutes.
+ */
+export function uploadTimeoutMs(fileSizeBytes: number): number {
+  const transferMs = Math.ceil(Math.max(0, fileSizeBytes) / (256 * 1024)) * 1000;
+  return Math.min(30 * 60 * 1000, 120_000 + transferMs);
 }

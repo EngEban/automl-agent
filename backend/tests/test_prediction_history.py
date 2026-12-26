@@ -171,7 +171,7 @@ def test_single_prediction_history_persists_result_without_inputs_or_credentials
         assert created.models[0].model_version_id == history_store.owner_model_id
         assert created.models[0].result.prediction == "class-A"
         assert created.duration_ms == 18
-        assert stored.summary_json == {}
+        assert stored.summary_json == {"_source": "client_reported"}
         assert "input" not in str(stored.summary_json).casefold()
         assert "artifact" not in str(stored.models[0].model_name).casefold()
         assert stored.models[0].result_json == {"prediction": "class-A"}
@@ -230,7 +230,7 @@ def test_batch_history_stores_summary_only_and_survives_model_deletion(history_s
         created = _create(db, history_store, payload)
         operation_id = created.id
         stored = db.get(PredictionHistoryOperation, operation_id)
-        assert stored.summary_json == {"total_rows": 5, "successful_rows": 3, "failed_rows": 2}
+        assert stored.summary_json == {"total_rows": 5, "successful_rows": 3, "failed_rows": 2, "_source": "client_reported"}
         assert stored.models[0].result_json is None
         assert "CSV" not in str(stored.summary_json)
         model = db.get(ModelVersion, history_store.owner_model_id)

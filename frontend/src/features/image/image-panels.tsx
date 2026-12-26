@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ImageIcon, Images, Play, Square, Table2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { createPollLoop, type PollLoop } from "@/lib/polling";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
@@ -29,6 +30,12 @@ import {
   getImageProfile,
   downloadImagePreview,
   getImageSummary,
+  getImageIntegrity,
+  getImageModelDeployment,
+  getImageSamples,
+  type ImageDeploymentReadiness,
+  type ImageIntegrity,
+  type ImageSample,
   getRunEvents,
   getRunStatus,
   listImagePlaygroundModels,
@@ -62,7 +69,9 @@ import {
   type EpochPoint,
   type ModalityFilter,
 } from "@/features/image/image-state";
-import { ApiError, isApiCancelled } from "@/lib/api/client";
+import { isApiCancelled } from "@/lib/api/client";
+import { shortId } from "@/lib/shared";
+import { apiErrorMessage } from "@/lib/api/errors";
 import { getModelRegistryDetail } from "@/features/models/model-registry-api";
 import {
   downloadSessionReport,
@@ -76,13 +85,13 @@ import type {
   ImagePredictionResponse,
   ImageTrainingConfig,
   ModelRegistryItem,
+  RunEventRead,
 } from "@/types/api";
 import styles from "./image-panels.module.css";
+import { validateImageBatch } from "@/lib/validation";
+import { createMutationGuard, mutationIdentity } from "@/lib/mutation-identity";
 
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message || fallback;
-  return fallback;
-}
+const errorMessage = apiErrorMessage;
 
 export function ModalitySwitch({
   value,
@@ -128,6 +137,11 @@ export function ImageDatasetPanel({
   const [meta, setMeta] = useState<ImageDatasetMeta | null>(null);
   const [error, setError] = useState("");
   const [previews, setPreviews] = useState<Array<{ url: string; className: string }>>([]);
+  const [integrity, setIntegrity] = useState<ImageIntegrity | null>(null);
+  const [integrityBusy, setIntegrityBusy] = useState(false);
+  const [samples, setSamples] = useState<{ total: number; items: ImageSample[] } | null>(null);
+  const [samplesBusy, setSamplesBusy] = useState(false);
+  const [toolsError, setToolsError] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -221,6 +235,74 @@ export function ImageDatasetPanel({
           </div>
         </section>
       )}
+      <section aria-label="Dataset integrity and samples">
+        <h4>Integrity &amp; samples</h4>
+        <div className={styles.actions}>
+          <Button type="button" variant="outline" loading={integrityBusy}
+            onClick={() => void (async () => {
+              setIntegrityBusy(true); setToolsError("");
+              try { setIntegrity(await getImageIntegrity(token, sessionId)); }
+              catch (err) { setToolsError(errorMessage(err, "Integrity check failed.")); }
+              finally { setIntegrityBusy(false); }
+            })()}>
+            Verify file integrity
+          </Button>
+          <Button type="button" variant="outline" loading={samplesBusy}
+            onClick={() => void (async () => {
+              setSamplesBusy(true); setToolsError("");
+              try {
+                const page = await getImageSamples(token, sessionId, { limit: 20 });
+                setSamples({ total: page.total, items: page.items });
+              } catch (err) { setToolsError(errorMessage(err, "Samples could not be loaded.")); }
+              finally { setSamplesBusy(false); }
+            })()}>
+            Browse samples
+          </Button>
+        </div>
+        {toolsError && <Alert tone="error" title="Dataset tools">{toolsError}</Alert>}
+        {integrity && (
+          <Alert tone={integrity.ok ? "success" : "warning"} title="Integrity check">
+            Checked {integrity.checked} files.{" "}
+            {integrity.ok
+              ? "All files match the recorded hashes."
+              : `${integrity.missing.length} missing, ${integrity.mismatched.length} mismatched` +
+                (integrity.missing.length ? ` — missing: ${integrity.missing.slice(0, 5).join(", ")}` : "") +
+                (integrity.mismatched.length ? ` — mismatched: ${integrity.mismatched.slice(0, 5).join(", ")}` : "")}
+          </Alert>
+        )}
+        {samples && (
+          <div>
+            <p className={styles.note}>
+              Showing {samples.items.length} of {samples.total.toLocaleString()} samples.
+            </p>
+            <ul>
+              {samples.items.map((sample) => (
+                <li key={sample.relative_path}>
+                  <code>{sample.relative_path}</code> · {sample.class_name}
+                  {sample.source_split ? ` · ${sample.source_split}` : ""}
+                  {sample.width && sample.height ? ` · ${sample.width}×${sample.height}` : ""}
+                  {sample.format ? ` · ${sample.format}` : ""}
+                </li>
+              ))}
+            </ul>
+            {samples.items.length < samples.total && (
+              <Button type="button" variant="ghost" loading={samplesBusy}
+                onClick={() => void (async () => {
+                  setSamplesBusy(true);
+                  try {
+                    const page = await getImageSamples(token, sessionId, {
+                      limit: 20, offset: samples.items.length,
+                    });
+                    setSamples({ total: page.total, items: [...samples.items, ...page.items] });
+                  } catch (err) { setToolsError(errorMessage(err, "More samples could not be loaded.")); }
+                  finally { setSamplesBusy(false); }
+                })()}>
+                Load more samples
+              </Button>
+            )}
+          </div>
+        )}
+      </section>
       <ImageParityPanel token={token} sessionId={sessionId} />
       <ImageGapsPanel token={token} sessionId={sessionId} />
       <p className={styles.note}>
@@ -241,7 +323,6 @@ export function ImageParityPanel({ token, sessionId }: { token: string; sessionI
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-
   async function run(action: string, fn: () => Promise<void>) {
     setBusy(action);
     setError("");
@@ -291,12 +372,12 @@ export function ImageParityPanel({ token, sessionId }: { token: string; sessionI
             anchor.href = url;
             anchor.download = file.filename || "image-dataset.zip";
             anchor.click();
-            URL.revokeObjectURL(url);
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
           })}>
           Export ZIP
         </Button>
       </div>
-      {error && <Alert tone="error" title="Image parity">{error}</Alert>}
+      {error && <Alert tone="error" title="Image tools">{error}</Alert>}
       {notice && <Alert tone="success" title="Done">{notice}</Alert>}
       {profile && (
         <div className={styles.panel} aria-live="polite">
@@ -384,13 +465,17 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
   const [errors, setErrors] = useState<ImageErrorAnalysis | null>(null);
   const [gradcam, setGradcam] = useState<ImageGradCamResult | null>(null);
   const [models, setModels] = useState<ModelRegistryItem[]>([]);
+  const [modelsTotal, setModelsTotal] = useState(0);
   const [onnxModelId, setOnnxModelId] = useState("");
   const [searchId, setSearchId] = useState<string | null>(null);
   const [confirmAdaptive, setConfirmAdaptive] = useState(false);
+  const [deploymentState, setDeploymentState] = useState<{
+    modelId: string;
+    value: ImageDeploymentReadiness | null;
+  } | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-
   async function run(action: string, fn: () => Promise<void>) {
     setBusy(action); setError("");
     try { await fn(); } catch (err) {
@@ -407,6 +492,7 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
       .then((page) => {
         const items = page.items.filter((item) => item.session_id === sessionId);
         setModels(items);
+        setModelsTotal(page.total);
         setOnnxModelId((current) => current || defaultOnnxModelId(items));
       })
       .catch((err: unknown) => {
@@ -418,6 +504,28 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
   }, [token, sessionId]);
 
   const onnxModel = models.find((model) => model.id === onnxModelId) ?? null;
+
+  // CR4-17: readiness first, so export/download failures are explained
+  // before the user clicks.
+  useEffect(() => {
+    if (!onnxModelId) return;
+    const controller = new AbortController();
+    getImageModelDeployment(token, onnxModelId, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setDeploymentState({ modelId: onnxModelId, value: result });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setDeploymentState({ modelId: onnxModelId, value: null });
+        }
+      });
+    return () => controller.abort();
+  }, [token, onnxModelId]);
+  const deployment = deploymentState?.modelId === onnxModelId
+    ? deploymentState.value
+    : null;
   const errorModelId = gradCamModelVersionId(errors);
 
   return (
@@ -488,9 +596,21 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
                 : ""}
             </p>
           )}
+          {deployment && (
+            <p className={styles.note} aria-live="polite">
+              Deployment readiness: {deployment.architecture} ·{" "}
+              {deployment.onnx_supported
+                ? deployment.onnx_exported
+                  ? `ONNX exported and verified${deployment.onnx_sha256 ? ` (sha256 ${deployment.onnx_sha256.slice(0, 12)}…)` : ""}.`
+                  : deployment.onnx_stale_or_unverified
+                    ? "an ONNX file exists but is stale/unverified; export again to refresh it."
+                    : "ONNX supported; not exported yet."
+                : "ONNX export is not supported for this architecture."}
+            </p>
+          )}
           <div className={styles.actions}>
             <Button type="button" variant="outline" loading={busy === "onnx"}
-              disabled={!onnxModel}
+              disabled={!onnxModel || deployment?.onnx_supported === false}
               onClick={() => void run("onnx", async () => {
                 if (!onnxModel) throw new Error("Select a registered image model first.");
                 const exported = await exportImageModelOnnx(token, onnxModel.id);
@@ -498,7 +618,7 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
                 const url = URL.createObjectURL(file.blob);
                 const anchor = document.createElement("a");
                 anchor.href = url; anchor.download = file.filename || "model.onnx"; anchor.click();
-                URL.revokeObjectURL(url);
+                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                 setNotice(
                   `ONNX exported for ${imageModelIdentityLabel(onnxModel)} ` +
                   `(validated, max diff ${exported.max_abs_diff}).`,
@@ -534,6 +654,12 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
           </Button>
         )}
       </div>
+      {modelsTotal > models.length && (
+        <p className={styles.note} role="note">
+          Showing the {models.length} most recent of {modelsTotal} registered
+          image models for this dataset.
+        </p>
+      )}
       {error && <Alert tone="error" title="Advanced image tools">{error}</Alert>}
       {notice && <Alert tone="success" title="Done">{notice}</Alert>}
       {errors && (
@@ -595,61 +721,108 @@ export function ImageTrainingPanel({
   const [run, setRun] = useState<AnalysisRunStatus | null>(null);
   const [epochs, setEpochs] = useState<EpochPoint[]>([]);
   const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
-  const pollRef = useRef<number | null>(null);
+  const pollRef = useRef<PollLoop | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollGenerationRef = useRef(0);
+  const eventsRef = useRef<RunEventRead[]>([]);
+  const cursorRef = useRef<string | null>(null);
 
   const errors = useMemo(() => validateImageConfig(config), [config]);
 
-  async function poll(runId: string) {
-    try {
-      const [status, events] = await Promise.all([
-        getRunStatus(token, runId),
-        getRunEvents(token, runId),
-      ]);
-      setRun(status);
-      setEpochs(epochHistoryFromEvents(events.items));
-      if (!isTerminalRunStatus(status.status)) {
-        pollRef.current = window.setTimeout(() => {
-          void poll(runId);
-        }, 3000);
-      }
-    } catch (err) {
-      if (!isApiCancelled(err)) {
-        setError(errorMessage(err, "Training status could not be refreshed."));
-      }
-    }
+  // CR4-21: polling is identity-bound (session + run + generation),
+  // aborted on unmount/switch, and follows the events cursor so the
+  // epoch curve does not freeze at the first 200 events.
+  function stopPolling() {
+    pollGenerationRef.current += 1;
+    pollRef.current?.stop();
+    pollRef.current = null;
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
   }
 
-  useEffect(() => () => {
-    if (pollRef.current) window.clearTimeout(pollRef.current);
-  }, []);
+  function poll(runId: string) {
+    stopPolling();
+    const generation = pollGenerationRef.current;
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    eventsRef.current = [];
+    cursorRef.current = null;
+    const isCurrent = () => generation === pollGenerationRef.current
+      && !controller.signal.aborted;
+    const readOnce = async (): Promise<boolean> => {
+      const status = await getRunStatus(token, runId, controller.signal);
+      // Drain every available events page (bounded per tick).
+      for (let page = 0; page < 10; page += 1) {
+        const events = await getRunEvents(token, runId, controller.signal, cursorRef.current);
+        if (!isCurrent()) return false;
+        const known = new Set(eventsRef.current.map((event) => event.id ?? event.sequence));
+        for (const event of events.items) {
+          if (!known.has(event.id ?? event.sequence)) eventsRef.current.push(event);
+        }
+        cursorRef.current = events.next_cursor;
+        if (!events.has_more || !events.next_cursor) break;
+      }
+      if (!isCurrent()) return false;
+      setRun(status);
+      setEpochs(epochHistoryFromEvents(eventsRef.current));
+      setError("");
+      return !isTerminalRunStatus(status.status);
+    };
+    const loop = createPollLoop({
+      intervalMs: 3000,
+      run: readOnce,
+      onError: (err) => {
+        if (isCurrent() && !isApiCancelled(err)) {
+          setError(errorMessage(err, "Training status could not be refreshed."));
+        }
+      },
+    });
+    pollRef.current = loop;
+    void readOnce()
+      .then((keepGoing) => { if (keepGoing && isCurrent()) loop.start(); })
+      .catch((err: unknown) => {
+        if (isCurrent() && !isApiCancelled(err)) {
+          setError(errorMessage(err, "Training status could not be refreshed."));
+        }
+        if (isCurrent()) loop.start();
+      });
+  }
+
+  useEffect(() => stopPolling, []);
+  // Starting only gates until the first run status arrives.
+  const startingActive = starting && run === null;
 
   function update(patch: Partial<ImageTrainingConfig>) {
     setConfig((current) => ({ ...current, ...patch }));
   }
 
   async function start() {
+    if (busy || startingActive || (run !== null && !isTerminalRunStatus(run.status))) return;
     setBusy(true);
+    setStarting(true);
     setError("");
     try {
       const accepted = await startImageTraining(token, sessionId, config);
       onRunStarted?.(accepted.run_id);
-      await poll(accepted.run_id);
+      poll(accepted.run_id);
     } catch (err) {
       setError(errorMessage(err, "Image training could not be started."));
+      setStarting(false);
     } finally {
       setBusy(false);
     }
   }
 
-  const running = run !== null && !isTerminalRunStatus(run.status);
+  const running = startingActive || (run !== null && !isTerminalRunStatus(run.status));
   return (
     <Card className={styles.panel}>
       <h3>Train image classifier</h3>
       <p className={styles.note}>
-        Recommended defaults for {meta.total_images.toLocaleString()} images across{" "}
-        {meta.classes.length} classes. Pretrained weights stay off unless you
-        explicitly name them (they download weights).
+        Simple setup: choose a model and how long to train — the defaults suit{" "}
+        {meta.total_images.toLocaleString()} images across {meta.classes.length} classes.
+        No AI key is needed. Open Advanced only if you want to tune the details.
       </p>
       <div className={styles.formGrid}>
         <SelectField
@@ -675,8 +848,12 @@ export function ImageTrainingPanel({
           ]}
           onChange={(event) => update({ training_mode: event.currentTarget.value as ImageTrainingConfig["training_mode"] })}
         />
-        <TextInput label="Epochs" type="number" min={1} max={200} value={config.epochs}
+        <TextInput label="Epochs (passes over your images)" type="number" min={1} max={200} value={config.epochs}
           onChange={(event) => update({ epochs: Number(event.currentTarget.value) })} />
+      </div>
+      <details className={styles.advancedDetails}>
+        <summary>Advanced training settings</summary>
+        <div className={styles.formGrid}>
         <TextInput label="Batch size" type="number" min={1} max={512} value={config.batch_size}
           onChange={(event) => update({ batch_size: Number(event.currentTarget.value) })} />
         <TextInput label="Image size" type="number" min={32} max={512} step={32}
@@ -749,7 +926,8 @@ export function ImageTrainingPanel({
             onChange={(event) => update({ pretrained_weights: event.currentTarget.value })}
           />
         )}
-      </div>
+        </div>
+      </details>
       {errors.map((message) => (
         <Alert key={message} tone="warning" title="Configuration">{message}</Alert>
       ))}
@@ -776,7 +954,7 @@ export function ImageTrainingPanel({
             <div className={styles.progressFill} style={{ width: `${run.progress_percent}%` }} />
           </div>
           <p className={styles.note}>
-            Run <code>{run.id}</code> · {run.progress_percent}% ·{" "}
+            Run <code title={run.id}>{shortId(run.id)}</code> · {run.progress_percent}% ·{" "}
             {epochs.length} epoch(s) recorded
             {run.error_message ? ` · ${run.error_message}` : ""}
           </p>
@@ -946,19 +1124,30 @@ export function ImagePlaygroundPanel({ token }: { token: string }) {
     return () => controller.abort();
   }, [token]);
 
+  const predictGuardRef = useRef(createMutationGuard());
   async function predict() {
     if (!modelId || files.length === 0) return;
+    const validation = validateImageBatch(files);
+    if (validation) {
+      setError(validation);
+      return;
+    }
+    const identity = mutationIdentity(token, `${modelId}:${mode}`);
+    const ticket = predictGuardRef.current.begin(identity);
     setBusy(true);
     setError("");
     try {
       const response = mode === "single"
         ? await predictImageSingle(token, modelId, files[0])
         : await predictImageBatch(token, modelId, files);
-      setResult(response);
+      // CR4-22: a late result for a previous model/mode is dropped.
+      if (predictGuardRef.current.isCurrent(ticket, identity)) setResult(response);
     } catch (err) {
-      setError(errorMessage(err, "Prediction failed."));
+      if (predictGuardRef.current.isCurrent(ticket, identity)) {
+        setError(errorMessage(err, "Prediction failed."));
+      }
     } finally {
-      setBusy(false);
+      if (predictGuardRef.current.isCurrent(ticket, identity)) setBusy(false);
     }
   }
 
@@ -985,7 +1174,7 @@ export function ImagePlaygroundPanel({ token }: { token: string }) {
             value: model.model_version_id,
             disabled: !model.artifact_available,
           }))}
-          onChange={(event) => setModelId(event.currentTarget.value)}
+          onChange={(event) => { predictGuardRef.current.invalidate(); setResult(null); setModelId(event.currentTarget.value); }}
         />
         <SelectField
           label="Prediction mode"
@@ -995,6 +1184,7 @@ export function ImagePlaygroundPanel({ token }: { token: string }) {
             { label: "Batch (up to 32 images)", value: "batch" },
           ]}
           onChange={(event) => {
+            predictGuardRef.current.invalidate();
             setMode(event.currentTarget.value as "single" | "batch");
             setFiles([]);
             setResult(null);
@@ -1005,7 +1195,11 @@ export function ImagePlaygroundPanel({ token }: { token: string }) {
           type="file"
           accept="image/jpeg,image/png,image/webp,image/bmp"
           multiple={mode === "batch"}
-          onChange={(event) => setFiles(Array.from(event.currentTarget.files ?? []))}
+          onChange={(event) => {
+            const selected = Array.from(event.currentTarget.files ?? []);
+            setFiles(selected);
+            setError(selected.length ? validateImageBatch(selected) ?? "" : "");
+          }}
         />
       </div>
       <p className={styles.note}>

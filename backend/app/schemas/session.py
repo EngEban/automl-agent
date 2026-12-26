@@ -155,7 +155,12 @@ class SessionRead(BaseModel):
 
 
 class SessionListItem(BaseModel):
-    """Lightweight session view for list endpoints."""
+    """Lightweight session view for list endpoints.
+
+    CR4-15: carries updated_at and slim dataset counts so list
+    consumers (dashboard) do not fan out one detail request per
+    session just to render row/column/image counts.
+    """
     id: str
     name: str
     modality: Literal["tabular", "image"] = "tabular"
@@ -165,8 +170,61 @@ class SessionListItem(BaseModel):
     task_type: Optional[str] = None
     archived_at: Optional[datetime] = None
     created_at: datetime
+    updated_at: Optional[datetime] = None
+    row_count: Optional[int] = None
+    column_count: Optional[int] = None
+    total_images: Optional[int] = None
+    class_count: Optional[int] = None
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_counts(cls, data: Any) -> Any:
+        meta = None
+        if isinstance(data, dict):
+            meta = data.get("dataset_meta")
+            if not isinstance(meta, dict):
+                return data
+            data = dict(data)
+        else:
+            meta = getattr(data, "dataset_meta", None)
+            if not isinstance(meta, dict):
+                return data
+            data = {
+                field: getattr(data, field, None)
+                for field in (
+                    "id", "name", "modality", "source_type", "status",
+                    "target_column", "task_type", "archived_at",
+                    "created_at", "updated_at",
+                )
+            }
+
+        def _count(*keys: str) -> Optional[int]:
+            for key in keys:
+                value = meta.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+            return None
+
+        loading = meta.get("loading_metadata")
+        original_rows = (
+            loading.get("original_row_count")
+            if isinstance(loading, dict)
+            else None
+        )
+        data.setdefault("row_count", _count("n_rows") or (
+            original_rows
+            if isinstance(original_rows, int) and original_rows >= 0
+            else None
+        ))
+        data.setdefault("column_count", _count("n_columns"))
+        data.setdefault("total_images", _count("total_images"))
+        classes = meta.get("classes")
+        data.setdefault(
+            "class_count", len(classes) if isinstance(classes, list) else None
+        )
+        return data
 
 class SessionCreateKaggle(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)

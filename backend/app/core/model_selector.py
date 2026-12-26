@@ -282,6 +282,22 @@ def infer_task_type(
             "reason": "Boolean, string, or categorical target schema indicates class labels.",
         }
 
+    # CR15: value structure outranks the column name. A two-valued numeric
+    # target (including 0.0/1.0 floats) is class labels even when named
+    # e.g. "rate"/"score"; a many-valued float named "grade" is regression.
+    if pd.api.types.is_numeric_dtype(y.dtype) and not pd.api.types.is_bool_dtype(y.dtype):
+        distinct_values = int(usable.nunique(dropna=True))
+        if distinct_values == 2:
+            return {
+                "status": "resolved", "task_type": "classification", "confidence": 90,
+                "reason": "A two-valued numeric target is treated as binary class labels.",
+            }
+        if pd.api.types.is_float_dtype(y.dtype) and distinct_values > 20:
+            return {
+                "status": "resolved", "task_type": "regression", "confidence": 90,
+                "reason": "Many distinct floating-point values indicate a continuous measurement.",
+            }
+
     if tokens & _REGRESSION_NAME_PARTS:
         return {
             "status": "resolved", "task_type": "regression", "confidence": 90,
@@ -435,6 +451,7 @@ def validate_manual_selection_resources(
     *,
     n_samples: int,
     n_cv_folds: int,
+    n_features: int | None = None,
 ) -> None:
     """Reject unsafe explicit model combinations before constructing estimators."""
     training_rows = int(n_samples)
@@ -451,6 +468,20 @@ def validate_manual_selection_resources(
             f"This selection is not safe for {training_rows:,} training rows: {limits}. "
             "Choose a lower-cost compatible model or reduce the training dataset."
         )
+
+    # CR16: heavy estimators also scale with width; reject n x p blowups
+    # for high-resource manual selections before constructing them.
+    if n_features is not None and int(n_features) > 0:
+        cells = int(n_samples) * int(n_features)
+        heavy = [spec for spec in specs if spec.resource_units >= 3]
+        if heavy and cells > 20_000_000:
+            names = ", ".join(spec.display_name for spec in heavy)
+            raise ValueError(
+                f"This selection is not safe for {n_samples:,} rows x "
+                f"{int(n_features):,} features ({cells:,} cells): {names} "
+                "scale with both dimensions. Reduce rows/features or choose "
+                "a lower-cost model."
+            )
 
     requested_units = sum(spec.resource_units for spec in specs) * max(2, n_cv_folds) / 3
     budget = manual_selection_resource_budget(training_rows)
@@ -472,8 +503,12 @@ def get_candidate_models(
     n_classes: int = 2,
     requested_models: list[str] | None = None,
     n_cv_folds: int = 3,
+    n_features: int | None = None,
 ) -> list[tuple[str, Any]]:
-    """Instantiate the selected catalog entries using a separate shortlist policy."""
+    """Instantiate the selected catalog entries using a separate shortlist policy.
+
+    ``n_features`` (CR16) bounds manual heavy-model selections by n x p.
+    """
     if task_type not in MODEL_REGISTRY:
         raise ValueError(f"Unsupported task type: {task_type}")
 
@@ -490,6 +525,7 @@ def get_candidate_models(
             candidates,
             n_samples=n_samples,
             n_cv_folds=n_cv_folds,
+            n_features=n_features,
         )
     else:
         candidates = [

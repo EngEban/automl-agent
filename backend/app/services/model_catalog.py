@@ -1,7 +1,11 @@
 """Projection from canonical estimator metadata to the public API contract."""
 from __future__ import annotations
 
-from app.core.model_catalog import list_estimators, operation_capabilities
+from app.core.model_catalog import (
+    effective_estimator_parameters,
+    list_estimators,
+    operation_capabilities,
+)
 from app.config.settings import settings
 from app.schemas.model_catalog import ModelCatalogEntryRead
 
@@ -97,7 +101,7 @@ def list_model_catalog(task_type: str | None = None) -> list[ModelCatalogEntryRe
             ),
             tuning_parameters=list(entry.tuning_parameters),
             optional_dependency=entry.optional_dependency,
-            default_parameters=dict(entry.default_parameters),
+            default_parameters=effective_estimator_parameters(entry),
             parameter_schemas=[
                 {
                     "name": parameter.name,

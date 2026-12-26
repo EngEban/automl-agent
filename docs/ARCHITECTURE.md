@@ -23,7 +23,11 @@ flowchart LR
   Agent --> Core
 ~~~
 
-The application entry point is `backend/app/main.py`. FastAPI mounts the route aggregator at `/api`. The API process and the worker process share PostgreSQL and storage. Redis is both the Celery broker/result backend and the store for attempt-scoped run execution leases. Alembic owns schema changes; importing the application does not call SQLAlchemy `create_all()` or migrate the database.
+The application entry point is `backend/app/main.py`. FastAPI mounts the route aggregator at `/api` (with a `/api/v1` alias mount of the same router). The API processes and the worker processes share PostgreSQL and storage. Redis is split by purpose: broker, result backend, and state (attempt-scoped run leases + rate limiting) on separate logical DBs, authenticated in compose. Alembic owns schema changes; importing the application does not call SQLAlchemy `create_all()` or migrate the database.
+
+Melyron has two first-class modalities with lifecycle parity: **tabular** (upload/URL/Kaggle/UCI import, Standard AutoML, targetless clustering/anomaly/dimensionality reduction, Agent orchestration) and **image classification** (ZIP/URL/Kaggle/UCI/sample import, profiling and integrity checks, ResNet18/MobileNetV3/EfficientNet-B0 training, comparison and adaptive search, Grad-CAM/error analysis, ONNX export, prediction). Image regression and Vision Transformers are explicitly outside V1. Both modalities share sessions, runs, events, registry, reports, notebooks, and ownership rules; `sessions.modality` and `model_versions.modality` discriminate them without JSON scans.
+
+Celery work is queue-isolated (P-02): `training` (Standard/targetless/image/benchmark/legacy analysis), `imports` (async dataset imports), `agent` (Pipeline Agent turns), and `light` (maintenance, email outbox, backup, PDF rendering). Compose runs a training worker and a light worker (`imports,agent,light`) with separate concurrency/memory limits, one beat scheduler, and a slim API image without Chromium (`REPORT_RENDER_MODE=worker` dispatches PDF rendering to the light queue). Scaling limits and sizing formulas are in [operations/SCALING.md](operations/SCALING.md).
 
 ## Frontend
 
@@ -37,10 +41,14 @@ The browser talks directly to the FastAPI origin through `frontend/src/lib/api/c
 - `app.services` contains account, session, provider, inference, registry, run, prediction-history, visualization, execution-planning, and provenance services.
 - `app.core` contains data loading and profiling, preprocessing, feature selection, training, report generation, run lifecycle helpers, and the shared deterministic execution path.
 - `app.agents.pipeline_agent` implements the Pipeline Agent's prompt, provider call, planning, allowlisted tool schemas, validation, execution, and conversation memory.
-- `app.tasks` contains separate Celery tasks for Standard AutoML, explicit targetless runs, the Pipeline Agent, and the retained task-ID analysis flow. Targetless runs currently support five clustering estimators and four anomaly detectors through one feature-only execution service.
-- `app.worker.worker:celery_app` is the Celery application. Its registered task modules are `app.tasks.analyze`, `app.tasks.agent_tasks`, and `app.tasks.standard_tasks`.
+- `app.tasks` contains separate Celery tasks for Standard AutoML, explicit targetless runs, image training, dataset imports, feature-selection benchmarks, the Pipeline Agent, maintenance/outbox/backup, PDF rendering, and the retained task-ID analysis flow. Targetless runs currently support five clustering estimators and four anomaly detectors through one feature-only execution service.
+- `app.worker.worker:celery_app` is the Celery application. Its registered task modules are `app.tasks.analyze`, `app.tasks.agent_tasks`, `app.tasks.standard_tasks`, `app.tasks.targetless_tasks`, `app.tasks.feature_selection_benchmark_tasks`, `app.tasks.image_tasks`, `app.tasks.dataset_import_tasks`, `app.tasks.maintenance_tasks`, and `app.tasks.report_tasks`, routed to the queues described above with `task_acks_late` redelivery and a one-hour result expiry (run state of record is PostgreSQL).
 
 Advanced Feature Selection recommendations use a dedicated PostgreSQL `feature_selection_recommendations` table. The row binds the owner and dataset session with a composite foreign key and stores only the validated request/configuration, policy explanation, context digest, content fingerprint, lifecycle timestamps, and optional associated training run. Approval recomputes the full dataset fingerprint and the P0 policy/context. Unsupported fingerprints cannot be approved. A caller-supplied idempotency key deduplicates a retry; identical requests without a key remain separate recommendation lifecycles.
+
+## Image classification
+
+Image datasets are sessions with `modality='image'`; detail lives in `dataset_meta["image"]` (class list, counts, fingerprint, split policy). Import paths (ZIP upload, URL, Kaggle, UCI, built-in sample, and the async import-job variants) share the same ZIP-safety, quota, and ownership gates as tabular imports. Training (`run_image_training_task`, training queue) fine-tunes ResNet18, MobileNetV3, or EfficientNet-B0 with bounded epochs/image size/batch, CPU-thread and memory budgets (`IMAGE_TRAIN_*` settings), optional CUDA when present and allowed, checkpoint/resume, and cooperative cancellation. Results include holdout metrics, per-class and error analysis, Grad-CAM explanations, run comparison and Optuna adaptive search (validation macro-F1 objective only), ONNX export with deployment readiness, and Playground prediction with the same manifest/dependency verification as tabular models. The Pipeline Agent can propose image training, but execution requires explicit plan approval exactly like tabular plans. Dataset versions, import jobs, reports, and reproduction notebooks (including direct Colab/Kaggle handoff) apply to image sessions unchanged.
 
 ## Planning, orchestration, and ML execution
 
@@ -137,17 +145,18 @@ The retained legacy `/api/analysis` task-ID routes share the worker, session, ru
 
 ## PostgreSQL models and Alembic history
 
-The current SQLAlchemy model metadata defines **19 tables**:
+The current SQLAlchemy model metadata defines **30 tables**:
 
 | Area | Tables |
 | --- | --- |
-| Accounts and authentication | `users`, `refresh_sessions`, `google_oauth_states` |
-| Datasets and activity | `sessions`, `session_recent_usage`, `messages`, `operations`, `artifacts`, `dataset_sources`, `feature_selection_recommendations` |
+| Accounts and authentication | `users`, `refresh_sessions`, `google_oauth_states`, `one_time_tokens`, `email_outbox`, `audit_logs` |
+| Datasets and activity | `sessions`, `dataset_versions`, `dataset_import_jobs`, `session_recent_usage`, `messages`, `operations`, `artifacts`, `dataset_sources`, `feature_selection_recommendations`, `feature_selection_benchmarks`, `feature_selection_benchmark_candidates`, `feature_selection_benchmark_fold_results` |
 | Runs and planning | `analysis_runs`, `run_events`, `analysis_plans` |
 | Registry and prediction history | `experiments`, `model_versions`, `prediction_history_operations`, `prediction_history_model_results` |
 | Provider profiles | `ai_provider_profiles`, `user_agent_provider_assignments` |
+| Notebook handoff | `notebook_provider_connections`, `notebook_handoff_records`, `notebook_oauth_states` |
 
-The on-disk revision history contains 17 linear revisions, from `0001_initial_schema` through `e3f6a8c1d204`:
+The on-disk revision history contains 27 linear revisions, from `0001_initial_schema` through `f9a2c7d41b03`. Do not trust this prose for the head during operations: run `alembic -c backend/alembic.ini heads` (DOC-02). The chain at the time of writing:
 
 ~~~text
 0001_initial_schema
@@ -167,6 +176,16 @@ The on-disk revision history contains 17 linear revisions, from `0001_initial_sc
   -> c9d0e1f2a3b4_dataset_lifecycle
   -> d7e0f1a2b3c4_agent_user_response
   -> e3f6a8c1d204_feature_selection_recommendation_lifecycle
+  -> b7c2e91a4f08_fs_recommendation_reserved_release
+  -> c4d8f2a61b93_feature_selection_benchmark
+  -> a1b2c3d4e5f6_user_pending_email
+  -> f2a9c4d81b07_notebook_handoff
+  -> a7c3e91f2b04_image_modality
+  -> b8d4f2a91c03_dataset_versioning
+  -> c9e5a31b72d4_dataset_import_jobs
+  -> d4b6f8a2c913_model_family_identity_and_indexes
+  -> e8a1c4f07b52_repair_phase8_ops_security
+  -> f9a2c7d41b03_repair_phase9_path_indexes
 ~~~
 
-The current head is `e3f6a8c1d204` in the checked-in revision chain. Apply migrations only through Alembic. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.
+The current head is `f9a2c7d41b03` in the checked-in revision chain. Apply migrations only through Alembic, as the explicit compose `migrate` profile step after a verified backup. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.

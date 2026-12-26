@@ -47,8 +47,10 @@ def test_each_production_clusterer_validates_without_using_evaluation_target(fra
     assert configuration.estimator_id == estimator_id
     assert configuration.feature_columns == ["x", "y"]
     assert configuration.evaluation_target_column == "reference"
-    assert configuration.estimator_parameters == dict(
-        get_estimator_spec(estimator_id).default_parameters
+    from app.core.model_catalog import effective_estimator_parameters
+
+    assert configuration.estimator_parameters == effective_estimator_parameters(
+        get_estimator_spec(estimator_id)
     )
 
 

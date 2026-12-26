@@ -111,6 +111,9 @@ def create_image_session_from_kaggle(
     from app.core.connectors.kaggle import KaggleConnector, normalize_kaggle_reference
 
     reference = normalize_kaggle_reference(kaggle_ref)
+    from app.services.session_service import assert_kaggle_shared_quota
+
+    assert_kaggle_shared_quota(db, user_id)
     connector = connector or KaggleConnector()
     with tempfile.TemporaryDirectory(prefix="melyron-image-kaggle-") as staging:
         result = connector.download_archive_to_staging(
@@ -125,7 +128,9 @@ def create_image_session_from_kaggle(
             provenance={
                 "type": "image_kaggle",
                 "kaggle_ref": reference,
-                "url": f"https://www.kaggle.com/datasets/{reference}",
+                "url": "https://www.kaggle.com/datasets/" + (
+                    f"{reference.rsplit('/', 1)[0]}/versions/{reference.rsplit('/', 1)[1]}"
+                    if reference.count("/") == 2 else reference),
             },
             dataset_source={
                 "provider": "kaggle",
@@ -148,24 +153,46 @@ def create_image_session_from_uci(
     """
     from app.core.uci_import import (
         UCIDatasetUnsupported,
-        fetch_uci_dataset,
         parse_uci_reference,
     )
 
     parsed = parse_uci_reference(reference)
-    fetch = fetcher or fetch_uci_dataset
-    try:
-        result = fetch(parsed)
-    except UCIDatasetUnsupported as exc:
-        raise ImageDatasetError(
-            "This UCI dataset is not available as an official ZIP archive. "
-            "Use URL or ZIP import for its direct archive link instead."
-        ) from exc
-    data_url = str((result.metadata or {}).get("data_url") or "")
+    if fetcher is not None:
+        try:
+            result = fetcher(parsed)
+        except UCIDatasetUnsupported as exc:
+            raise ImageDatasetError(
+                "This UCI dataset is not available as an official ZIP archive. "
+                "Use URL or ZIP import for its direct archive link instead."
+            ) from exc
+        metadata = result.metadata or {}
+        uci_id, repo_url, ds_name = result.uci_id, result.repository_url, result.name
+    else:
+        # Metadata only (CR3-04): never download/parse the tabular CSV
+        # just to find the ZIP URL; image datasets often have no CSV.
+        from app.core.uci_import import fetch_uci_metadata
+
+        try:
+            metadata = fetch_uci_metadata(parsed)
+        except UCIDatasetUnsupported as exc:
+            raise ImageDatasetError(
+                "This UCI dataset is not available as an official ZIP archive. "
+                "Use URL or ZIP import for its direct archive link instead."
+            ) from exc
+        uci_id = metadata.get("uci_id")
+        repo_url = f"https://archive.ics.uci.edu/dataset/{uci_id}"
+        ds_name = metadata.get("name")
+    data_url = str(metadata.get("data_url") or "")
     split = urlsplit(data_url)
+    try:
+        port = split.port
+    except ValueError:
+        port = -1
     if (
         split.scheme != "https"
         or (split.hostname or "").lower() != "archive.ics.uci.edu"
+        or split.username is not None or split.password is not None
+        or port not in (None, 443) or split.query or split.fragment
         or not split.path.lower().endswith(".zip")
     ):
         raise ImageDatasetError(
@@ -196,13 +223,13 @@ def create_image_session_from_uci(
             source_type="image_uci",
             provenance={
                 "type": "image_uci",
-                "uci_id": result.uci_id,
-                "url": result.repository_url,
-                "name": result.name,
+                "uci_id": uci_id,
+                "url": repo_url,
+                "name": ds_name,
             },
             dataset_source={
                 "provider": "uci",
-                "source_id": str(result.uci_id),
+                "source_id": str(uci_id),
             },
         )
     finally:

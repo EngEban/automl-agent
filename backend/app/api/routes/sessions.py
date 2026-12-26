@@ -9,10 +9,10 @@ import logging
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response
 import pandas as pd
 
 from app.core.artifact_signing import verify_artifact
@@ -256,7 +256,7 @@ def create_from_uci(
 
 
 @router.post("/upload", response_model=SessionRead, status_code=201)
-async def create_from_upload(
+def create_from_upload(
     db: DB,
     current_user: CurrentUser,
     name: str = Form(..., min_length=1, max_length=255),
@@ -299,7 +299,7 @@ async def create_from_upload(
             total_bytes = 0
             digest = hashlib.sha256()
             prefix = bytearray()
-            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
                     raise HTTPException(
@@ -360,12 +360,12 @@ async def create_from_upload(
                     "Could not remove a partial session upload (error_type=%s)",
                     type(exc).__name__,
                 )
-        await file.close()
+        file.file.close()
     return SessionRead.model_validate(obj)
 
 
 @router.post("/image-upload", response_model=SessionRead, status_code=201)
-async def create_image_dataset_from_upload(
+def create_image_dataset_from_upload(
     db: DB,
     current_user: CurrentUser,
     name: str = Form(..., min_length=1, max_length=255),
@@ -418,7 +418,7 @@ async def create_image_dataset_from_upload(
             total_bytes = 0
             digest = hashlib.sha256()
             prefix = bytearray()
-            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
                     raise HTTPException(
@@ -483,7 +483,7 @@ async def create_image_dataset_from_upload(
                     "Could not remove a partial image upload (error_type=%s)",
                     type(exc).__name__,
                 )
-        await file.close()
+        file.file.close()
     return SessionRead.model_validate(obj)
 
 
@@ -509,7 +509,7 @@ def get_image_dataset_preview(
     db: DB,
     current_user: CurrentUser,
     relative_path: str = Query(..., min_length=1, max_length=1024),
-) -> FileResponse:
+) -> Response:
     """Serve one dataset image, allowlisted by the dataset manifest."""
     session = image_dataset_service.get_owned_image_session(
         db, session_id=session_id, user_id=current_user.id
@@ -517,13 +517,15 @@ def get_image_dataset_preview(
     if session is None:
         raise HTTPException(404, "Session not found")
     try:
-        path, media_type = image_dataset_service.resolve_preview_image(
+        # Re-encoded preview: EXIF orientation applied, GPS/metadata
+        # stripped; the stored original is never served (CR3-13).
+        content, media_type = image_dataset_service.render_preview_image(
             session, relative_path
         )
     except image_dataset_service.ImageDatasetError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
-    return FileResponse(
-        path,
+    return Response(
+        content=content,
         media_type=media_type,
         headers={
             "X-Content-Type-Options": "nosniff",
@@ -594,7 +596,7 @@ def create_image_sample(payload: ImageSampleRequest, db: DB, current_user: Curre
 
 
 @router.post("/image-preview", response_model=ImageArchivePreviewRead)
-async def preview_image_archive(
+def preview_image_archive(
     current_user: CurrentUser,
     file: UploadFile = File(...),
 ) -> ImageArchivePreviewRead:
@@ -609,7 +611,7 @@ async def preview_image_archive(
         ) as partial:
             partial_path = Path(partial.name)
             total = 0
-            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total += len(chunk)
                 if total > max_bytes:
                     raise HTTPException(413, f"Archive exceeds {settings.IMAGE_MAX_ARCHIVE_SIZE_MB} MB.")
@@ -622,7 +624,7 @@ async def preview_image_archive(
     finally:
         if partial_path is not None:
             partial_path.unlink(missing_ok=True)
-        await file.close()
+        file.file.close()
 
 
 @router.get("/quota", response_model=SessionQuotaRead)
@@ -656,7 +658,7 @@ def _owned_image_or_404(db, session_id: str, user_id: str):
     return session
 
 
-@router.get("/{session_id}/image-samples")
+@router.get("/{session_id}/image-samples", response_model=dict)
 def get_image_samples(
     session_id: str, db: DB, current_user: CurrentUser,
     class_name: str | None = Query(default=None, max_length=255),
@@ -672,7 +674,7 @@ def get_image_samples(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
 
-@router.get("/{session_id}/image-profile")
+@router.get("/{session_id}/image-profile", response_model=dict)
 def get_image_profile(session_id: str, db: DB, current_user: CurrentUser):
     session = _owned_image_or_404(db, session_id, current_user.id)
     try:
@@ -681,7 +683,7 @@ def get_image_profile(session_id: str, db: DB, current_user: CurrentUser):
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
 
-@router.get("/{session_id}/image-integrity")
+@router.get("/{session_id}/image-integrity", response_model=dict)
 def get_image_integrity(session_id: str, db: DB, current_user: CurrentUser):
     session = _owned_image_or_404(db, session_id, current_user.id)
     try:
@@ -706,9 +708,17 @@ def clone_image_dataset(session_id: str, db: DB, current_user: CurrentUser) -> S
 
 @router.get("/{session_id}/image-export")
 def export_image_dataset(session_id: str, db: DB, current_user: CurrentUser):
-    """Download the dataset as a class-folder ZIP built from the manifest."""
-    import io as _io
+    """Download the dataset as a class-folder ZIP built from the manifest.
+
+    The archive is built in a temporary file, never fully in memory
+    (CR2-27), entries are containment-checked, and the download
+    filename is sanitized.
+    """
+    import re as _re
     import zipfile as _zipfile
+    from pathlib import PurePosixPath as _PurePosixPath
+
+    from starlette.background import BackgroundTask as _BackgroundTask
 
     session = _owned_image_or_404(db, session_id, current_user.id)
     try:
@@ -719,28 +729,46 @@ def export_image_dataset(session_id: str, db: DB, current_user: CurrentUser):
         image_dataset_service.SESSIONS_DIR / str(session.id)
         / image_dataset_service.IMAGES_DIRNAME
     )
-    buffer = _io.BytesIO()
-    with _zipfile.ZipFile(buffer, "w", _zipfile.ZIP_DEFLATED) as archive:
-        for entry in manifest["images"]:
-            if not isinstance(entry, dict):
-                continue
-            rel = str(entry.get("relative_path") or "")
-            path = images_dir / rel
-            if path.is_symlink() or not path.is_file():
-                continue
-            archive.write(path, rel)
-        archive.writestr(
-            "image_manifest.json",
-            json.dumps(manifest, ensure_ascii=False, indent=1),
-        )
-    buffer.seek(0)
-    return StreamingResponse(
-        buffer,
+    images_root = images_dir.resolve(strict=False)
+    settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb", prefix=".image-export-", suffix=".zip",
+        dir=settings.UPLOAD_DIR, delete=False,
+    ) as handle:
+        archive_path = Path(handle.name)
+    try:
+        with _zipfile.ZipFile(archive_path, "w", _zipfile.ZIP_DEFLATED) as archive:
+            for entry in manifest["images"]:
+                if not isinstance(entry, dict):
+                    continue
+                rel = str(entry.get("relative_path") or "")
+                parts = _PurePosixPath(rel.replace("\\", "/")).parts
+                if not parts or ".." in parts or rel.startswith("/"):
+                    continue
+                path = images_dir.joinpath(*parts)
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    path.resolve(strict=True).relative_to(images_root)
+                except (OSError, ValueError):
+                    continue
+                archive.write(path, "/".join(parts))
+            archive.writestr(
+                "image_manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=1),
+            )
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+    safe_name = _re.sub(
+        r"[^A-Za-z0-9._-]+", "_", str(session.name or "dataset")
+    ).strip("._") or "dataset"
+    return FileResponse(
+        archive_path,
         media_type="application/zip",
-        headers={
-            "Content-Disposition": f'attachment; filename="{session.name}-images.zip"',
-            "X-Content-Type-Options": "nosniff",
-        },
+        filename=f"{safe_name}-images.zip",
+        headers={"X-Content-Type-Options": "nosniff"},
+        background=_BackgroundTask(archive_path.unlink, missing_ok=True),
     )
 
 
@@ -772,7 +800,8 @@ def list_sessions(
     response: Response = None,
 ) -> list[SessionListItem]:
     """List active sessions or, for Dataset management, archived sessions."""
-    session_service.reconcile_session_deletion_storage(db)
+    # Read-only: deletion reconciliation runs in scheduled maintenance
+    # (CR2-14), not inside this GET.
     clean_search = search.strip() if isinstance(search, str) and search.strip() else None
     modality = modality if isinstance(modality, str) else None
     source_type = source_type if isinstance(source_type, str) else None
@@ -838,7 +867,7 @@ def _dispatch_import(job_id: str) -> None:
     run_dataset_import_task.apply_async(args=[job_id])
 
 
-@router.post("/import-jobs", status_code=202)
+@router.post("/import-jobs", status_code=202, response_model=dict)
 def create_import_job(payload: dict, db: DB, current_user: CurrentUser,
                       idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     try:
@@ -854,8 +883,8 @@ def create_import_job(payload: dict, db: DB, current_user: CurrentUser,
     return dataset_import_service.job_payload(job)
 
 
-@router.post("/import-jobs/upload", status_code=202)
-async def create_import_upload_job(
+@router.post("/import-jobs/upload", status_code=202, response_model=dict)
+def create_import_upload_job(
     db: DB, current_user: CurrentUser,
     modality: str = Form(...), name: str = Form(..., min_length=1, max_length=255),
     file: UploadFile = File(...), notes: Optional[str] = Form(None, max_length=5000),
@@ -872,6 +901,10 @@ async def create_import_upload_job(
         )
     except dataset_import_service.DatasetImportError as exc:
         raise HTTPException(exc.status_code, str(exc)) from None
+    if not dataset_import_service.reserve_staged_upload(str(current_user.id)):
+        raise HTTPException(
+            429, "Too many staged uploads are already in progress."
+        )
     max_mb = settings.IMAGE_MAX_ARCHIVE_SIZE_MB if modality == "image" else settings.MAX_FILE_SIZE_MB
     max_bytes = max_mb * 1024 * 1024
     staging_root = settings.UPLOAD_DIR / "imports" / str(uuid.uuid4())
@@ -879,11 +912,13 @@ async def create_import_upload_job(
     staged = staging_root / "archive.part"
     try:
         total = 0
+        digest = hashlib.sha256()
         with staged.open("wb") as handle:
-            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total += len(chunk)
                 if total > max_bytes:
                     raise HTTPException(413, f"File exceeds {max_mb} MB.")
+                digest.update(chunk)
                 handle.write(chunk)
         if total == 0:
             raise HTTPException(400, "The uploaded dataset is empty")
@@ -892,6 +927,7 @@ async def create_import_upload_job(
             request={"name": name, "notes": notes, "target_column": target_column,
                      "original_filename": Path(file.filename or "dataset").name},
             idempotency_key=idempotency_key, staged_path=str(staged),
+            staged_digest=(digest.hexdigest(), total),
             dispatch=_dispatch_import,
         )
         return dataset_import_service.job_payload(job)
@@ -910,15 +946,13 @@ async def create_import_upload_job(
             pass
         raise
     finally:
-        await file.close()
+        dataset_import_service.release_staged_upload(str(current_user.id))
+        file.file.close()
 
 
-@router.get("/import-jobs")
+@router.get("/import-jobs", response_model=list[dict])
 def list_import_jobs(db: DB, current_user: CurrentUser):
-    # Bounded recovery sweep for this user's orphaned jobs.
-    dataset_import_service.recover_stale_import_jobs(
-        db, user_id=str(current_user.id), dispatch=_dispatch_import
-    )
+    # Read-only: stale-job recovery runs in scheduled maintenance.
     from sqlalchemy import select as _select
     from app.db.models import DatasetImportJob as _Job
     rows = db.scalars(_select(_Job).where(_Job.user_id == current_user.id)
@@ -926,7 +960,7 @@ def list_import_jobs(db: DB, current_user: CurrentUser):
     return [dataset_import_service.job_payload(row) for row in rows]
 
 
-@router.get("/import-jobs/{job_id}")
+@router.get("/import-jobs/{job_id}", response_model=dict)
 def get_import_job(job_id: str, db: DB, current_user: CurrentUser):
     job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
     if job is None:
@@ -934,7 +968,7 @@ def get_import_job(job_id: str, db: DB, current_user: CurrentUser):
     return dataset_import_service.job_payload(job)
 
 
-@router.post("/import-jobs/{job_id}/cancel")
+@router.post("/import-jobs/{job_id}/cancel", response_model=dict)
 def cancel_import_job(job_id: str, db: DB, current_user: CurrentUser):
     job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
     if job is None:
@@ -942,7 +976,7 @@ def cancel_import_job(job_id: str, db: DB, current_user: CurrentUser):
     return dataset_import_service.job_payload(dataset_import_service.cancel_import_job(db, job))
 
 
-@router.post("/import-jobs/{job_id}/retry", status_code=202)
+@router.post("/import-jobs/{job_id}/retry", status_code=202, response_model=dict)
 def retry_import_job(job_id: str, db: DB, current_user: CurrentUser):
     job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
     if job is None:
@@ -954,26 +988,45 @@ def retry_import_job(job_id: str, db: DB, current_user: CurrentUser):
     return dataset_import_service.job_payload(job)
 
 
-@router.get("/{session_id}/versions")
-def list_dataset_versions(session_id: str, db: DB, current_user: CurrentUser):
+@router.get("/{session_id}/versions", response_model=list[dict])
+def list_dataset_versions(
+    session_id: str, db: DB, current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    include_metadata: bool = False,
+):
+    # Read-only (CR2-14): the current version is ensured at session /
+    # run creation, not written by this GET.
     obj = crud.get_session(db, session_id)
     if obj is None or obj.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
-    dataset_version_service.ensure_current_version(db, obj)
-    db.commit()
-    return [dataset_version_service.version_payload(v) for v in dataset_version_service.list_versions(db, session_id=session_id, user_id=current_user.id)]
+    return [
+        dataset_version_service.version_payload(
+            v, include_metadata=include_metadata
+        )
+        for v in dataset_version_service.list_versions(
+            db, session_id=session_id, user_id=current_user.id,
+            limit=limit, offset=offset,
+        )
+    ]
 
 
-@router.post("/{session_id}/versions", status_code=201)
+@router.post("/{session_id}/versions", status_code=201, response_model=dict)
 def create_dataset_version(session_id: str, db: DB, current_user: CurrentUser):
     obj = crud.get_session(db, session_id)
     if obj is None or obj.user_id != current_user.id:
         raise HTTPException(404, "Session not found")
-    version = dataset_version_service.create_version(db, obj, metadata={"created_via": "api_snapshot"})
+    try:
+        version = dataset_version_service.create_version(
+            db, obj, metadata={"created_via": "api_snapshot"}
+        )
+    except dataset_version_service.DatasetVersionError as exc:
+        db.rollback()
+        raise HTTPException(429, str(exc)) from None
     return dataset_version_service.version_payload(version)
 
 
-@router.get("/{session_id}/versions/{version_id}")
+@router.get("/{session_id}/versions/{version_id}", response_model=dict)
 def get_dataset_version(session_id: str, version_id: str, db: DB, current_user: CurrentUser):
     version = dataset_version_service.get_owned_version(db, session_id=session_id, version_id=version_id, user_id=current_user.id)
     if version is None:

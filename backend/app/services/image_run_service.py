@@ -147,6 +147,23 @@ def count_active_image_runs(db: DBSession, user_id: str) -> int:
     )
 
 
+_ALLOWED_EXTRA_CONFIG_KEYS = frozenset({
+    "image_benchmark", "image_adaptive_search", "image_resume", "_rerun_of",
+})
+# Sequential benchmark reservations are bounded; adaptive trials queue
+# one at a time under the same benchmark identity.
+_MAX_ACTIVE_SAME_BENCHMARK = 6
+
+
+def _benchmark_identity(config_json: Any) -> tuple[str | None, Any]:
+    if not isinstance(config_json, dict):
+        return None, None
+    benchmark = config_json.get("image_benchmark")
+    if not isinstance(benchmark, dict):
+        return None, None
+    return benchmark.get("benchmark_id"), benchmark.get("candidate_index")
+
+
 def queue_image_training_run(
     db: DBSession,
     *,
@@ -165,6 +182,13 @@ def queue_image_training_run(
     ``exclude_run_id`` ignores one active run (the unified Agent run
     handing off to a separate training run after plan approval); it
     never ignores any other active work.
+
+    CR3-17: caps are checked under the user+session row locks so
+    concurrent queues cannot race past them; a benchmark's sequential
+    candidates count as one unit against the caps (bounded, and never
+    a bypass when other work already fills the budget); idempotency
+    replay must carry the identical config snapshot; a dispatch
+    failure fails the run instead of leaving it queued forever.
     """
     if str(session.user_id) != str(user_id):
         raise ImageRunError("Session not found.", 404)
@@ -172,6 +196,45 @@ def queue_image_training_run(
         raise ImageRunError(
             "Restore this archived dataset before starting training.", 409
         )
+    extra_config = dict(extra_config or {})
+    unknown_keys = set(extra_config) - _ALLOWED_EXTRA_CONFIG_KEYS
+    if unknown_keys:
+        raise ImageRunError(
+            f"Unsupported run config keys: {sorted(unknown_keys)}", 422
+        )
+    benchmark = extra_config.get("image_benchmark")
+    benchmark_id = benchmark.get("benchmark_id") if isinstance(benchmark, dict) else None
+    candidate_index = (
+        benchmark.get("candidate_index") if isinstance(benchmark, dict) else None
+    )
+    # Snapshot (file/manifest reads) before taking row locks.
+    snapshot = snapshot_config(session, config)
+    snapshot_dump = snapshot.model_dump(mode="json")
+
+    from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
+    from app.db.models import AnalysisRun, User
+
+    locked_user = db.scalars(
+        select(User).where(User.id == str(user_id)).with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+    if locked_user is None or not locked_user.is_active or locked_user.deactivated_at is not None:
+        db.rollback()
+        raise ImageRunError("This account is not active.", 403)
+    locked_session = db.scalars(
+        select(SessionModel).where(SessionModel.id == str(session.id))
+        .with_for_update().execution_options(populate_existing=True)
+    ).first()
+    if locked_session is None or str(locked_session.user_id) != str(user_id):
+        db.rollback()
+        raise ImageRunError("Session not found.", 404)
+    if locked_session.archived_at is not None:
+        db.rollback()
+        raise ImageRunError(
+            "Restore this archived dataset before starting training.", 409
+        )
+    session = locked_session
+
     if idempotency_key is not None:
         existing = crud.get_run_by_idempotency_key(db, user_id, idempotency_key)
         if existing is not None:
@@ -181,46 +244,99 @@ def queue_image_training_run(
             if (
                 existing_config.get("execution_kind") != EXECUTION_KIND
                 or str(existing.session_id) != str(session.id)
+                or existing_config.get("image") != snapshot_dump
             ):
+                db.rollback()
                 raise ImageRunError(
                     "This idempotency key was already used for a different "
                     "run request.",
                     409,
                 )
+            db.rollback()
             return existing
-    benchmark_id = (extra_config or {}).get("image_benchmark", {}).get("benchmark_id") \
-        if isinstance((extra_config or {}).get("image_benchmark"), dict) else None
-    active = crud.get_active_run_for_session(db, session.id, user_id)
-    active_same_benchmark = bool(
-        benchmark_id and active is not None
-        and isinstance(active.config_json, dict)
-        and (active.config_json.get("image_benchmark") or {}).get("benchmark_id") == benchmark_id
-    )
-    if active is not None and str(active.id) != str(exclude_run_id) and not active_same_benchmark:
+
+    active_runs = list(db.scalars(
+        select(AnalysisRun).where(
+            AnalysisRun.requested_by == str(user_id),
+            AnalysisRun.status.in_(tuple(ACTIVE_RUN_STATUSES)),
+        )
+    ).all())
+
+    def _same_benchmark(run: Any) -> bool:
+        return bool(
+            benchmark_id
+            and _benchmark_identity(run.config_json)[0] == benchmark_id
+        )
+
+    same_benchmark_runs = [r for r in active_runs if _same_benchmark(r)]
+    if len(same_benchmark_runs) >= _MAX_ACTIVE_SAME_BENCHMARK:
+        db.rollback()
+        raise ImageRunError(
+            "This benchmark already has the maximum active candidates.", 429
+        )
+    if candidate_index is not None and any(
+        _benchmark_identity(r.config_json)[1] == candidate_index
+        for r in same_benchmark_runs
+    ):
+        db.rollback()
+        raise ImageRunError(
+            "This benchmark candidate is already queued.", 409
+        )
+    if "image_adaptive_search" in extra_config and same_benchmark_runs:
+        db.rollback()
+        raise ImageRunError(
+            "An adaptive trial is already active for this search.", 409
+        )
+    session_active = [
+        r for r in active_runs
+        if str(r.session_id) == str(session.id)
+        and str(r.id) != str(exclude_run_id)
+        and not _same_benchmark(r)
+    ]
+    if session_active:
+        db.rollback()
         raise ImageRunError(
             "An analysis is already active for this dataset.", 409
         )
-    if not benchmark_id and count_active_image_runs(db, user_id) >= settings.IMAGE_TRAIN_MAX_ACTIVE_PER_USER:
+    # Caps: same-benchmark sequential reservations count as one unit,
+    # but other active work always counts, benchmark or not.
+    counted = [
+        r for r in active_runs
+        if str(r.id) != str(exclude_run_id) and not _same_benchmark(r)
+    ]
+    image_counted = [
+        r for r in counted
+        if isinstance(r.config_json, dict)
+        and r.config_json.get("execution_kind") == EXECUTION_KIND
+    ]
+    if len(image_counted) >= settings.IMAGE_TRAIN_MAX_ACTIVE_PER_USER:
+        db.rollback()
         raise ImageRunError(
             "Too many active image training runs. Wait for one to finish "
             "or cancel it.",
             429,
         )
-    active_for_user = crud.count_active_runs_for_user(db, user_id)
-    if exclude_run_id is not None and active is not None:
-        # The handing-off Agent run completes as soon as training is
-        # queued, so it must not consume the user's active-run budget.
-        active_for_user -= 1
-    if not benchmark_id and active_for_user >= settings.MAX_ACTIVE_RUNS_PER_USER:
+    if len(counted) >= settings.MAX_ACTIVE_RUNS_PER_USER:
+        db.rollback()
         raise ImageRunError(
-            "Too many active analysis runs. Wait for one to finish or cancel it.",
+            "Too many active analysis runs. Wait for one to finish or "
+            "cancel it.",
             429,
         )
-    snapshot = snapshot_config(session, config)
+    from app.services.session_service import (
+        DatasetQuotaExceeded,
+        assert_storage_headroom,
+    )
+
+    try:
+        assert_storage_headroom(db, str(user_id))
+    except DatasetQuotaExceeded as exc:
+        db.rollback()
+        raise ImageRunError(str(exc), 429) from None
     run_id = str(uuid.uuid4())
     run_config = {
         "execution_kind": EXECUTION_KIND,
-        "image": snapshot.model_dump(mode="json"),
+        "image": snapshot_dump,
         "image_provenance": {
             "queued_config_snapshot": True,
             "dataset_fingerprint": snapshot.dataset_fingerprint,
@@ -229,8 +345,9 @@ def queue_image_training_run(
             "library_versions": library_versions(),
         },
     }
-    if extra_config:
-        run_config.update(extra_config)
+    run_config.update(extra_config)
+    # create_run commits, releasing the user/session locks with the
+    # caps check and the insert in one transaction.
     run = crud.create_run(
         db,
         id=run_id,
@@ -260,7 +377,29 @@ def queue_image_training_run(
         payload={"execution_kind": EXECUTION_KIND},
     )
     if dispatch is not None:
-        dispatch(run.id)
+        try:
+            dispatch(run.id)
+        except Exception as exc:
+            # Never leave an undispatched run holding the session and
+            # quota: fail it terminally so the user can start again.
+            emit_event(
+                db,
+                run.id,
+                "run.failed",
+                step="dispatch",
+                progress=0,
+                message="The image training run could not be queued.",
+                payload={"error_code": "task_dispatch_failed"},
+            )
+            failed_session = crud.get_session(db, session.id)
+            if failed_session is not None and str(failed_session.user_id) == str(user_id):
+                failed_session.status = "failed"
+                db.commit()
+            raise ImageRunError(
+                "The image training run could not be queued. "
+                "Please try again.",
+                503,
+            ) from exc
     return run
 
 
@@ -281,13 +420,28 @@ def register_image_model(
     selection (benchmark ranking, adaptive search) is allowed to use.
     The test summary is never a selection input.
     """
+    # Idempotent registration (CR3-17): a retry after a crash between
+    # registration and finalize returns the existing version for this
+    # run instead of creating duplicate experiments/versions.
+    existing = db.scalars(
+        select(ModelVersion)
+        .join(Experiment, ModelVersion.experiment_id == Experiment.id)
+        .where(Experiment.run_id == run.id,
+               ModelVersion.modality == "image")
+        .order_by(ModelVersion.version.desc())
+    ).first()
+    if existing is not None:
+        return existing
+    if not config.dataset_fingerprint:
+        raise ImageRunError(
+            "Cannot register a model without a dataset fingerprint.", 409)
     metadata = ImageModelMetadata(
         architecture=config.architecture,
         class_names=list(result.class_names),
         preprocessing=config.preprocessing,
         checkpoint=result.checkpoint,
         provenance=ImageProvenance(
-            dataset_fingerprint=config.dataset_fingerprint or "0" * 64,
+            dataset_fingerprint=config.dataset_fingerprint,
             session_id=str(session.id),
             run_id=str(run.id),
             seed=config.seed,

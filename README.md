@@ -2,13 +2,14 @@
 
 > **From Data to Intelligence**
 
-Melyron is an **AI-Powered Machine Learning Platform for Automated Tabular Data Analysis.** It helps users prepare datasets, run classification or regression workflows, review model results, manage reusable models, and make predictions.
+Melyron is an **AutoML platform for tabular data and image classification.** Import a table or an image ZIP, train with Standard AutoML — no AI key needed — or use the optional Pipeline Agent with your own provider, then compare models, read reports, and predict. The interface supports English and Arabic (RTL) on core screens.
 
 ## Capabilities
 
 Dimensionality reduction is available through Analysis Studio and the Pipeline Agent. Its fitted artifacts appear in Registry and Run History with links to Results, Visualization Lab, and supported Playground operations.
 
-- Import tabular datasets from uploads, URLs, Kaggle, and the UCI repository; preview and manage saved datasets.
+- Import tabular datasets from uploads, URLs, Kaggle, and the UCI repository; preview and manage saved datasets. One-click sample table and sample image set for a first model in minutes.
+- Image classification as a first-class modality: ZIP/URL/Kaggle/UCI/sample import, profiling and integrity checks, training (ResNet18, MobileNetV3, EfficientNet-B0), comparison, Grad-CAM/error analysis, ONNX export, and prediction — the same lifecycle as tabular.
 - Run provider-free Standard AutoML for classification and regression, plus explicit targetless clustering and anomaly detection through the backend and Pipeline Agent.
 - Optionally ask an AI planning assistant to suggest Standard AutoML settings. Review and approve the suggestion before execution.
 - Use the Pipeline Agent in Simple or Advanced mode to orchestrate bounded analysis and training tools.
@@ -34,7 +35,10 @@ See [Architecture](docs/ARCHITECTURE.md) for the execution flows, data model, an
 
 ## Screenshots
 
-Screenshots are not included yet. Add current product screenshots here before publication.
+The landing page ships with product illustrations. Real screenshots of the
+current Carbon & Citrus interface still need to be captured from a running
+deployment before public publication; do not substitute the illustrations
+for screenshots in launch material.
 
 ## Get started
 
@@ -49,18 +53,20 @@ The frontend has its own [development guide](frontend/README.md). For Pipeline A
 - [Pipeline Agent](docs/AGENT.md) — modes, tools, provider boundary, and safety checks.
 - [Setup](docs/SETUP.md) — environment, commands, migrations, and local checks.
 - [Contributing](docs/CONTRIBUTING.md) — development and review expectations.
+- [Documentation index](docs/README.md) — current vs historical documents.
+- [Scaling](docs/operations/SCALING.md) and [Dependencies](docs/operations/DEPENDENCIES.md) — queues/workers/pool sizing and lockfile/upgrade policy.
 - [Security policy](SECURITY.md) — private vulnerability reporting and responsible disclosure.
 
 ## Testing
 
-Backend tests use pytest. Frontend tests use Node.js's built-in test runner; the frontend package does not define an npm test script.
+Backend tests use pytest. Frontend tests use Node.js's built-in test runner via `npm test`.
 
 ~~~powershell
 # From backend/
 python -m pytest -q
 
 # From frontend/
-node --test
+npm test
 npm run lint
 npm run typecheck
 ~~~
@@ -69,4 +75,4 @@ See [Setup](docs/SETUP.md) for the complete commands and working directories.
 
 ## Project scope and status
 
-This repository implements supervised tabular classification and regression, five targetless clustering estimators, and four targetless anomaly detectors: Isolation Forest, Local Outlier Factor, One-Class SVM, and Elliptic Envelope. Anomaly detection uses the targetless worker, versioned manifest schema 2 inside format-1 artifacts, bounded fitted-row results, and manifest-verified new-row scoring where the selected mode allows it. LOF novelty mode scores unseen rows only. The Pipeline Agent exposes explicit anomaly detection through the same targetless execution service. Analysis Studio, dedicated Results and Visualization views, generated reports and reproduction notebooks, Registry metadata, and Playground scoring are integrated. Targetless artifacts remain separate from supervised ModelVersions. Standard AutoML and direct targetless runs do not require an AI provider; Agent orchestration remains provider-backed.
+This repository implements supervised tabular classification and regression, five targetless clustering estimators, and four targetless anomaly detectors: Isolation Forest, Local Outlier Factor, One-Class SVM, and Elliptic Envelope. Anomaly detection uses the targetless worker, versioned manifest schema 2 inside format-1 artifacts, bounded fitted-row results, and manifest-verified new-row scoring where the selected mode allows it. LOF novelty mode scores unseen rows only. The Pipeline Agent exposes explicit anomaly detection through the same targetless execution service. Analysis Studio, dedicated Results and Visualization views, generated reports and reproduction notebooks, Registry metadata, and Playground scoring are integrated. Targetless artifacts remain separate from supervised ModelVersions. Standard AutoML, image training, and direct targetless runs do not require an AI provider; Agent orchestration remains provider-backed. Image classification is fully integrated (import, training, evaluation, explainability, export, prediction); image regression and Vision Transformers are explicitly outside V1. Registration is gated for the private Beta (`REGISTRATION_MODE=open|invite|closed`) with Beta terms/privacy consent, and a Desktop edition is studied but deliberately sequenced after the web Beta (see `docs/hardening/DESKTOP_APP_STUDY_AR.md`).

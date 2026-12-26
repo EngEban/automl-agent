@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/surfaces";
 import {
   cancelDatasetImportJob,
   createDatasetVersion,
+  getDatasetVersion,
   listDatasetImportJobs,
   listDatasetVersions,
   retryDatasetImportJob,
@@ -24,12 +25,12 @@ import {
   importJobStatusLabel,
   isActiveImportJob,
 } from "@/features/datasets/dataset-lifecycle-state";
-import { ApiError, isApiCancelled } from "@/lib/api/client";
+import { isApiCancelled } from "@/lib/api/client";
+import { apiErrorMessage } from "@/lib/api/errors";
+import { createPollLoop } from "@/lib/polling";
 import styles from "./dataset-versions-imports.module.css";
 
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof ApiError ? error.message || fallback : fallback;
-}
+const errorMessage = apiErrorMessage;
 
 export function DatasetVersionsImportsPanel({
   token,
@@ -45,6 +46,7 @@ export function DatasetVersionsImportsPanel({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [versionDetail, setVersionDetail] = useState<DatasetVersionInfo | null>(null);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -77,18 +79,22 @@ export function DatasetVersionsImportsPanel({
   }, [refresh]);
 
   // Keep active import progress current without a manual refresh.
+  // CR4-06: self-scheduling loop survives unchanged progress and
+  // transient errors (bounded backoff) instead of stopping silently.
   const hasActiveJob = (jobs ?? []).some(isActiveImportJob);
   useEffect(() => {
     if (!hasActiveJob) return;
-    const timer = window.setTimeout(() => {
-      listDatasetImportJobs(token)
-        .then((nextJobs) => {
-          if (mounted.current) setJobs(nextJobs);
-        })
-        .catch(() => undefined);
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [token, hasActiveJob, jobs]);
+    const loop = createPollLoop({
+      intervalMs: 5000,
+      run: async () => {
+        const nextJobs = await listDatasetImportJobs(token);
+        if (mounted.current) setJobs(nextJobs);
+        return nextJobs.some(isActiveImportJob);
+      },
+    });
+    loop.start();
+    return () => loop.stop();
+  }, [token, hasActiveJob]);
 
   async function run(action: string, fn: () => Promise<void>) {
     setBusy(action);
@@ -155,6 +161,26 @@ export function DatasetVersionsImportsPanel({
                       : "Root version"}
                     {version.created_at ? ` · ${new Date(version.created_at).toLocaleString()}` : ""}
                   </span>
+                  <span className={styles.actions}>
+                    <Button type="button" variant="ghost" loading={busy === `version-${version.id}`}
+                      onClick={() => void run(`version-${version.id}`, async () => {
+                        setVersionDetail(await getDatasetVersion(token, sessionId, version.id));
+                      })}>
+                      Details
+                    </Button>
+                  </span>
+                  {versionDetail?.id === version.id && (
+                    <details open>
+                      <summary>Version {versionDetail.version_number} metadata</summary>
+                      <pre>{JSON.stringify(versionDetail.metadata ?? {}, null, 2)}</pre>
+                      <p className={styles.note}>
+                        Full fingerprint <code>{versionDetail.fingerprint}</code>
+                        {versionDetail.parent_version_id
+                          ? ` · parent ${versionDetail.parent_version_id}`
+                          : " · root version"}
+                      </p>
+                    </details>
+                  )}
                 </li>
               ))}
             </ul>

@@ -1,9 +1,20 @@
 """Celery application."""
 from __future__ import annotations
 
+import os
+
 from celery import Celery
 
-from app.config.settings import settings
+from celery.signals import beat_init, worker_ready
+
+from app.config.settings import settings, validate_security_settings
+
+# BLAS/OpenMP thread ceilings (P-09), set before any task module
+# imports numpy/torch so concurrent training tasks share cores
+# instead of each spawning a thread per core. Explicit operator
+# values in the environment always win.
+for _thread_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ.setdefault(_thread_var, str(settings.ESTIMATOR_MAX_JOBS))
 
 celery_app = Celery(
     "AutoML",
@@ -17,6 +28,8 @@ celery_app = Celery(
         "app.tasks.feature_selection_benchmark_tasks",
         "app.tasks.image_tasks",
         "app.tasks.dataset_import_tasks",
+        "app.tasks.maintenance_tasks",
+        "app.tasks.report_tasks",
     ],
 )
 
@@ -39,9 +52,69 @@ celery_app.conf.update(
     # Keep the application's logging configuration instead of letting Celery
     # replace root handlers during worker startup.
     worker_hijack_root_logger=False,
+    # Redelivery-safe by default (H-06): a worker dying mid-task must
+    # not lose the message. Run/import tasks are idempotent via their
+    # lease/attempt guards; maintenance/outbox/backup are idempotent.
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    task_acks_on_failure_or_timeout=True,
+    # Run/import/agent state of record lives in PostgreSQL; the Redis
+    # result is only a short-lived recovery signal (P-10), so expire
+    # it quickly instead of accumulating two-hour task results.
+    result_expires=3600,
+    # Queue isolation (P-02): long training must not head-of-line
+    # block imports, agent turns, or maintenance. Compose runs a
+    # training worker and a light worker (imports+agent+light) with
+    # separate concurrency/memory limits; scale each independently.
+    # The default queue is "light" so a newly added task can never
+    # silently land behind multi-hour training jobs.
+    task_default_queue="light",
+    task_routes={
+        "analyze_dataset": {"queue": "training"},
+        "run_standard_automl_task": {"queue": "training"},
+        "run_targetless_task": {"queue": "training"},
+        "run_image_training_task": {"queue": "training"},
+        "run_feature_selection_benchmark_task": {"queue": "training"},
+        "dataset_import.execute": {"queue": "imports"},
+        "run_agent_task": {"queue": "agent"},
+        "maintenance.run": {"queue": "light"},
+        "maintenance.dispatch_email_outbox": {"queue": "light"},
+        "maintenance.backup": {"queue": "light"},
+        "reports.render_pdf": {"queue": "light"},
+    },
+    broker_heartbeat=30,
+    # Beat schedule (H-06): recovery/retention/outbox/backup run on a
+    # clock, not when a user happens to open a page. Run exactly one
+    # beat process (compose service autodata-beat).
+    beat_schedule={
+        "maintenance": {
+            "task": "maintenance.run",
+            "schedule": float(settings.MAINTENANCE_INTERVAL_SECONDS),
+        },
+        "email-outbox": {
+            "task": "maintenance.dispatch_email_outbox",
+            "schedule": 60.0,
+        },
+        "backup": {
+            "task": "maintenance.backup",
+            "schedule": float(settings.BACKUP_INTERVAL_HOURS * 3600),
+        },
+    },
     task_soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
     task_time_limit=max(
         settings.CELERY_TASK_TIME_LIMIT_SECONDS,
         settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
     ),
 )
+
+
+@worker_ready.connect
+def _validate_worker_security(**_kwargs) -> None:
+    """Worker refuses the same unsafe config the API refuses (H-01)."""
+    validate_security_settings(settings)
+    settings.ensure_dirs()
+
+
+@beat_init.connect
+def _validate_beat_security(**_kwargs) -> None:
+    validate_security_settings(settings)

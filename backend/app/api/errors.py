@@ -371,6 +371,29 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
                     "status_url": expected_status_url,
                 }
 
+        # A well-formed machine code from a route is safe to pass even
+        # when its free-text message is not allowlisted: the client
+        # gets the code it can branch on plus the fixed server message,
+        # instead of the detail being silently swallowed (CR2-18).
+        known_code = (
+            detail_code in _SAFE_PROVIDER_ERROR_CODES
+            or detail_code in _SAFE_NOTEBOOK_HANDOFF_DETAILS
+            or detail_code in _SAFE_DATASET_DELETE_DETAILS
+        )
+        if (
+            isinstance(detail_code, str)
+            and _SAFE_CODE.fullmatch(detail_code)
+            and not known_code
+        ):
+            return {"code": detail_code, "message": message}
+
+    if detail is not None and not isinstance(detail, list):
+        # Developer visibility: a detail was replaced by the generic
+        # message. Log its shape (never its text) so new routes notice.
+        logger.warning(
+            "HTTP detail replaced by generic message (status=%s detail_type=%s)",
+            status_code, type(detail).__name__,
+        )
     return message
 
 
@@ -399,6 +422,19 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return safe_errors
 
 
+# CR4-26: stable machine codes for legacy auth details, so clients
+# branch on error.code instead of matching server message text. The
+# detail string itself is unchanged (additive contract).
+_LEGACY_DETAIL_CODES: dict[str, str] = {
+    "Email already registered": "email_already_registered",
+    "This account has been deactivated": "account_deactivated",
+    "Please verify your email first": "email_verification_required",
+    "Invalid credentials": "invalid_credentials",
+    "Inactive user": "account_inactive",
+    "This account is not active.": "account_inactive",
+}
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Register API error handlers without exposing exception text or inputs."""
 
@@ -408,6 +444,8 @@ def install_error_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         code, message = _error_for_status(exc.status_code)
         detail = _safe_http_detail(exc.status_code, exc.detail)
+        if isinstance(detail, str) and detail in _LEGACY_DETAIL_CODES:
+            code = _LEGACY_DETAIL_CODES[detail]
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": detail, "error": {"code": code, "message": message}},
@@ -423,6 +461,24 @@ def install_error_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=422,
             content={"detail": detail, "error": {"code": code, "message": message}},
+        )
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    @app.exception_handler(SQLAlchemyError)
+    async def handle_database_error(request: Request, exc: Exception) -> JSONResponse:
+        # A database outage is 503, not 404/500 (CR2-09).
+        route = request.scope.get("route")
+        logger.error(
+            "Database error (method=%s route=%s error_type=%s)",
+            request.method,
+            getattr(route, "path", "unknown"),
+            type(exc).__name__,
+        )
+        code, message = _error_for_status(503)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": message, "error": {"code": code, "message": message}},
         )
 
     @app.exception_handler(Exception)

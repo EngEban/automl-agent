@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     REPORT_DIR: Path = STORAGE_DIR / "reports"
     FIGURE_DIR: Path = STORAGE_DIR / "figures"
     MODEL_DIR: Path = STORAGE_DIR / "models"
+    # Storage backend seam (P-05): only "local" exists today; any
+    # other value fails loudly at first use instead of silently
+    # writing to a local path an operator believed was remote.
+    STORAGE_BACKEND: str = "local"
 
     # ---------- API ----------
     API_HOST: str = "0.0.0.0"
@@ -45,7 +49,13 @@ class Settings(BaseSettings):
 
     # ---------- Celery ----------
     CELERY_BROKER_URL: str = "redis://localhost:6479/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6479/0"
+    CELERY_RESULT_BACKEND: str = "redis://localhost:6479/1"
+    # Leases/rate-limit live on their own Redis DB so a broker flush or
+    # result-backend eviction cannot erase abuse controls (H-07).
+    REDIS_STATE_URL: str = "redis://localhost:6479/2"
+    # Only peers in this comma-separated CIDR/IP list may assert the
+    # client IP via X-Forwarded-For (H-03). Empty = never trust it.
+    TRUSTED_PROXY_IPS: str = ""
     RUN_WORKER_HEARTBEAT_SECONDS: float = Field(default=10, gt=0, le=120)
     RUN_WORKER_LEASE_SECONDS: int = Field(default=45, gt=0, le=600)
 
@@ -75,6 +85,13 @@ class Settings(BaseSettings):
     PROVIDER_CREDENTIAL_PREVIOUS_KEYS: str | None = None
     PROVIDER_TEST_TIMEOUT_SECONDS: int = Field(default=30, gt=0, le=60)
 
+    # ---------- Registration / Beta gate (PUX-08) ----------
+    # open: anyone may register. invite: a code from
+    # REGISTRATION_INVITE_CODES is required. closed: no new accounts
+    # (existing users, including Google-linked, still sign in).
+    REGISTRATION_MODE: str = "open"
+    REGISTRATION_INVITE_CODES: list[str] = []
+
     # ---------- Data limits ----------
     MAX_FILE_SIZE_MB: int = 200
     UPLOAD_RECONCILIATION_GRACE_SECONDS: int = Field(
@@ -85,6 +102,50 @@ class Settings(BaseSettings):
     MAX_DATASET_CELLS: int = Field(default=20_000_000, gt=0, le=200_000_000)
     RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, gt=0, le=10_000)
     RATE_LIMIT_EXPENSIVE_PER_MINUTE: int = Field(default=60, gt=0, le=10_000)
+    # Request-body ceilings enforced before multipart/JSON parsing (H-02).
+    MAX_REQUEST_BODY_MB: int = Field(default=16, gt=0, le=1_024)
+    MAX_UPLOAD_REQUEST_BODY_MB: int = Field(default=560, gt=0, le=4_096)
+    # Per-run artifact ceiling + post-run quota enforcement (H-04).
+    MAX_RUN_ARTIFACT_BYTES: int = Field(
+        default=2 * 1024 * 1024 * 1024, gt=0, le=64 * 1024 * 1024 * 1024)
+    # DB pool / SSE bounds (M-05).
+    DB_POOL_SIZE: int = Field(default=10, gt=0, le=200)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0, le=200)
+    DB_POOL_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=300)
+    DB_POOL_RECYCLE_SECONDS: int = Field(default=1800, gt=0, le=86_400)
+    DB_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, gt=0, le=3_600_000)
+    SSE_MAX_STREAMS_PER_USER: int = Field(default=4, gt=0, le=100)
+    SSE_MAX_DURATION_SECONDS: int = Field(default=3600, gt=0, le=86_400)
+    SSE_REVALIDATE_SECONDS: int = Field(default=60, gt=0, le=3600)
+    # SSE idle backoff (P-08): poll starts fast after activity and
+    # doubles up to the ceiling while no events arrive, so idle
+    # viewers cost a fraction of the old fixed 0.75s reconcile loop.
+    SSE_POLL_INITIAL_SECONDS: float = Field(default=0.75, gt=0, le=30)
+    SSE_POLL_MAX_SECONDS: float = Field(default=4.0, gt=0, le=60)
+    # Sync route handlers run in AnyIO's threadpool (P-01/P-07). Size
+    # it against the DB pool: API_WORKERS * (DB_POOL_SIZE +
+    # DB_MAX_OVERFLOW) + Celery concurrency must stay below the
+    # PostgreSQL max_connections budget (see docs/operations/SCALING.md).
+    API_THREADPOOL_TOKENS: int = Field(default=32, gt=0, le=256)
+    # PDF rendering bounds (M-12).
+    PDF_RENDER_TIMEOUT_MS: int = Field(default=60_000, gt=0, le=600_000)
+    PDF_MAX_HTML_MB: int = Field(default=32, gt=0, le=256)
+    # PDF rendering location (D-06): "local" renders in-process
+    # (needs Chromium in this image); "worker" dispatches rendering
+    # to the light Celery queue so the API image ships without
+    # Playwright/Chromium. Compose sets worker for the API service.
+    REPORT_RENDER_MODE: str = Field(default="local", pattern="^(local|worker)$")
+    # Scheduled encrypted backup (H-05). Empty dir disables scheduling;
+    # the passphrase is read from the environment only, never stored.
+    BACKUP_DIR: str = ""
+    BACKUP_OFFSITE_DIR: str = ""
+    BACKUP_PASSPHRASE: str = ""
+    BACKUP_RETENTION_DAYS: int = Field(default=30, gt=0, le=3650)
+    BACKUP_INTERVAL_HOURS: int = Field(default=24, gt=0, le=720)
+    # Shared operator Kaggle account guardrails (M-09).
+    KAGGLE_SHARED_MAX_PER_USER_PER_DAY: int = Field(default=10, gt=0, le=10_000)
+    ACCOUNT_DELETION_RETENTION_DAYS: int = Field(default=30, ge=0, le=365)
+    AUDIT_LOG_RETENTION_DAYS: int = Field(default=365, gt=0, le=3650)
     MAX_ACTIVE_RUNS_PER_USER: int = Field(default=3, gt=0, le=100)
     MAX_DATASETS_PER_USER: int = Field(default=100, gt=0, le=10_000)
     # Per-user stored-bytes ceiling enforced at dataset import time (see
@@ -93,6 +154,12 @@ class Settings(BaseSettings):
         default=5 * 1024 * 1024 * 1024, gt=0, le=1024 * 1024 * 1024 * 1024
     )
     STALE_QUEUED_RUN_SECONDS: int = Field(default=3600, gt=0, le=604_800)
+    # A run waiting for user input holds the session and one active-run
+    # slot; after this window without a reply it expires (CR2-03) so the
+    # quota is never held forever. Replies use POST /runs/{id}/input.
+    AWAITING_INPUT_TIMEOUT_SECONDS: int = Field(
+        default=7 * 24 * 3600, gt=0, le=30 * 24 * 3600
+    )
     # Async dataset import jobs: per-user concurrency/rate ceilings are
     # enforced at enqueue time (before any download or staging write),
     # and stale jobs are recovered by a bounded sweeper.  The running
@@ -103,6 +170,20 @@ class Settings(BaseSettings):
     DATASET_IMPORT_MAX_STAGED_UPLOADS_PER_USER: int = Field(default=3, gt=0, le=100)
     DATASET_IMPORT_STALE_QUEUED_SECONDS: int = Field(default=900, gt=0, le=604_800)
     DATASET_IMPORT_STALE_RUNNING_SECONDS: int = Field(default=7_560, gt=0, le=604_800)
+    # Terminal import jobs: encrypted secrets and staged files are
+    # cleared after this window; the row itself is deleted later
+    # (CR2-13). Maintenance runs on a schedule, not inside GETs.
+    DATASET_IMPORT_TERMINAL_SECRET_RETENTION_DAYS: int = Field(default=7, gt=0, le=365)
+    DATASET_IMPORT_TERMINAL_RETENTION_DAYS: int = Field(default=90, gt=0, le=3650)
+    MAINTENANCE_INTERVAL_SECONDS: int = Field(default=900, gt=0, le=86_400)
+    # Per-user creation caps / retention (CR2-15/16).
+    DATASET_VERSION_MAX_PER_SESSION: int = Field(default=100, gt=0, le=100_000)
+    PREDICTION_HISTORY_MAX_PER_USER: int = Field(default=1000, gt=0, le=1_000_000)
+    PREDICTION_HISTORY_RETENTION_DAYS: int = Field(default=180, gt=0, le=3650)
+    PROVIDER_PROFILE_MAX_PER_USER: int = Field(default=50, gt=0, le=10_000)
+    FS_RECOMMENDATION_RETENTION_DAYS: int = Field(default=90, gt=0, le=3650)
+    # Storage-usage walk cache (CR2-12).
+    STORAGE_USAGE_CACHE_SECONDS: int = Field(default=60, ge=0, le=3600)
     # Hard ceiling for a Kaggle archive download, checked before the
     # transfer starts (declared sizes / Content-Length) and again on
     # the downloaded file.  Image imports use the tighter archive cap.
@@ -124,6 +205,10 @@ class Settings(BaseSettings):
     # (zip-bomb guard); tiny entries are exempt via a size floor in code.
     IMAGE_MAX_COMPRESSION_RATIO: int = Field(default=100, gt=1, le=10_000)
     IMAGE_PREVIEW_PER_CLASS: int = Field(default=4, ge=0, le=50)
+    # Whole-archive decode budget (CR3-12): per-image caps alone allow
+    # 20k x 25MP of decode work in one import.
+    IMAGE_MAX_TOTAL_PIXELS: int = Field(
+        default=5_000_000_000, gt=0, le=100_000_000_000)
     # Conservative server-only training ceilings (Phase 4).  A run config
     # above any ceiling is rejected at queue time, before any compute.
     IMAGE_TRAIN_MAX_EPOCHS: int = Field(default=50, gt=0, le=200)
@@ -157,6 +242,23 @@ class Settings(BaseSettings):
     MAX_MANUAL_MODEL_RESOURCE_UNITS: int = Field(default=20, gt=0)
     MAX_DENSE_CONVERSION_MB: int = Field(default=512, gt=0)
     PREDICTION_BATCH_SIZE: int = Field(default=256, gt=0)
+    # Bounded in-process cache of deserialized inference artifacts,
+    # keyed by (path, mtime, size); signature verification still runs
+    # on every request (CR2-10).
+    INFERENCE_MODEL_CACHE_ENTRIES: int = Field(default=4, ge=0, le=64)
+    # Byte ceiling for that cache (P-04): entries alone do not bound
+    # memory when one artifact can be hundreds of MB. 0 disables the
+    # byte bound (entry bound still applies).
+    INFERENCE_MODEL_CACHE_MAX_MB: int = Field(default=512, ge=0, le=65_536)
+    # Bounded visualization frame cache (P-04), keyed by
+    # (session, mtime, size); 0 entries disables it.
+    VISUALIZATION_FRAME_CACHE_ENTRIES: int = Field(default=2, ge=0, le=32)
+    VISUALIZATION_FRAME_CACHE_MAX_MB: int = Field(default=256, ge=0, le=65_536)
+    # Estimator parallelism ceiling (P-09): catalog n_jobs=-1 is
+    # rewritten to this value at execution time so concurrent Celery
+    # training tasks cannot oversubscribe every core. Notebook
+    # exports keep their recorded parameters.
+    ESTIMATOR_MAX_JOBS: int = Field(default=2, ge=1, le=64)
     # Server-only ceilings for the future targetless execution path. The
     # request schema does not accept overrides for any of these values.
     TARGETLESS_MAX_ROWS: int = Field(default=100_000, gt=0, le=1_000_000)
@@ -210,6 +312,12 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, gt=0)
     REFRESH_TOKEN_EXPIRE_MINUTES: int = Field(default=10080, gt=0, le=525600)
+    # Email-link tokens have their own lifetimes (CR2-04): a verification
+    # or email-change link must survive a slow inbox, and a password-reset
+    # link is short-lived but independent of the 15-minute access token.
+    EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES: int = Field(default=1440, gt=0, le=10080)
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = Field(default=60, gt=0, le=1440)
+    EMAIL_CHANGE_TOKEN_EXPIRE_MINUTES: int = Field(default=1440, gt=0, le=10080)
     AUTH_COOKIE_SECURE: bool | None = None
     AUTH_COOKIE_SAMESITE: str | None = None
     AUTH_COOKIE_DOMAIN: str | None = None
@@ -241,6 +349,15 @@ class Settings(BaseSettings):
     # Fernet key encrypting stored provider tokens at rest. Falls back to
     # PROVIDER_CREDENTIAL_ENCRYPTION_KEY when unset.
     NOTEBOOK_HANDOFF_ENCRYPTION_KEY: str | None = None
+    # Comma-separated older handoff keys, decrypt-only (M-04 rotation).
+    NOTEBOOK_HANDOFF_PREVIOUS_KEYS: str | None = None
+    # Per-purpose JWT keys (L-03); empty falls back to SECRET_KEY locally,
+    # remote deployments must set distinct values (validated at startup).
+    JWT_ACCESS_KEY: str | None = None
+    JWT_REFRESH_KEY: str | None = None
+    JWT_EMAIL_KEY: str | None = None
+    JWT_ISSUER: str = "melyron"
+    JWT_AUDIENCE: str = "melyron-api"
 
     # ---------- Email (Resend) ----------
     RESEND_API_KEY: str = ""
@@ -362,6 +479,15 @@ def validate_security_settings(config: Settings) -> None:
         if same_site and same_site not in {"lax", "strict", "none"}:
             raise RuntimeError("AUTH_COOKIE_SAMESITE must be lax, strict, or none.")
 
+    if remote and not (config.RESEND_API_KEY or "").strip():
+        # Registration is open and verification/password-reset are
+        # email-only; a remote deployment without mail silently locks
+        # every new account (CR2-20). Fail at startup instead.
+        raise RuntimeError(
+            "RESEND_API_KEY is required for any remotely accessible "
+            "deployment (email verification and password reset)."
+        )
+
     enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
     if not enc_key:
         if remote:
@@ -398,6 +524,68 @@ def validate_security_settings(config: Settings) -> None:
         raise RuntimeError(
             "ARTIFACT_SIGNING_KEY must be at least 32 characters when configured."
         )
+
+    # Handoff key must be independent of provider credentials (M-04):
+    # rotating the provider key must not orphan stored Google/Kaggle
+    # tokens, and vice versa.
+    handoff_key = (config.NOTEBOOK_HANDOFF_ENCRYPTION_KEY or "").strip()
+    if remote and not handoff_key:
+        raise RuntimeError(
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY is required for any remotely "
+            "accessible deployment (it must not fall back to the provider "
+            "credential key)."
+        )
+    if handoff_key:
+        first = handoff_key.split(",")[0].strip()
+        if first == enc_key:
+            raise RuntimeError(
+                "NOTEBOOK_HANDOFF_ENCRYPTION_KEY must differ from "
+                "PROVIDER_CREDENTIAL_ENCRYPTION_KEY."
+            )
+        _validate_fernet_key(first, "NOTEBOOK_HANDOFF_ENCRYPTION_KEY")
+    for prev in (config.NOTEBOOK_HANDOFF_PREVIOUS_KEYS or "").split(","):
+        if prev.strip():
+            _validate_fernet_key(prev.strip(), "NOTEBOOK_HANDOFF_PREVIOUS_KEYS")
+    # Redis must be authenticated (and TLS when not loopback) remotely (H-07).
+    if remote:
+        for name, url in (
+            ("CELERY_BROKER_URL", config.CELERY_BROKER_URL),
+            ("CELERY_RESULT_BACKEND", config.CELERY_RESULT_BACKEND),
+            ("REDIS_STATE_URL", config.REDIS_STATE_URL),
+        ):
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"redis", "rediss"}:
+                raise RuntimeError(f"{name} must be a redis:// or rediss:// URL.")
+            if not parsed.password:
+                raise RuntimeError(
+                    f"{name} must include a Redis password for any remotely "
+                    "accessible deployment."
+                )
+            host = (parsed.hostname or "").lower()
+            if host not in _LOCAL_HOSTS and parsed.scheme != "rediss":
+                raise RuntimeError(
+                    f"{name} must use rediss:// (TLS) when Redis is not on "
+                    "loopback."
+                )
+        # Per-purpose JWT keys (L-03).
+        jwt_keys = {
+            "JWT_ACCESS_KEY": (config.JWT_ACCESS_KEY or "").strip(),
+            "JWT_REFRESH_KEY": (config.JWT_REFRESH_KEY or "").strip(),
+            "JWT_EMAIL_KEY": (config.JWT_EMAIL_KEY or "").strip(),
+        }
+        for name, value in jwt_keys.items():
+            if len(value) < 32 or _PLACEHOLDER_SECRET.search(value):
+                raise RuntimeError(
+                    f"{name} must be a unique random value of at least 32 "
+                    "characters for any remotely accessible deployment."
+                )
+        if len(set(jwt_keys.values())) != 3 or config.SECRET_KEY.strip() in set(
+            jwt_keys.values()
+        ):
+            raise RuntimeError(
+                "JWT_ACCESS_KEY, JWT_REFRESH_KEY and JWT_EMAIL_KEY must all "
+                "differ from each other and from SECRET_KEY."
+            )
 
     refresh_key = (config.REFRESH_RESPONSE_ENCRYPTION_KEY or "").strip()
     if refresh_key:

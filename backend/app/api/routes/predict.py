@@ -7,7 +7,9 @@ import math
 import re
 from decimal import Decimal, InvalidOperation
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from typing import Annotated
+
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
@@ -568,12 +570,14 @@ def list_models_for_session(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=500)] = 500,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> list[dict]:
     """List registered models only for a session owned by the user."""
     _owned_session_or_404(db, session_id, current_user.id)
     models = [
         model
-        for model in list_model_versions(db, session_id)
+        for model in list_model_versions(db, session_id, limit, offset)
         if getattr(model, "lifecycle_status", "candidate") != "archived"
     ]
     return [

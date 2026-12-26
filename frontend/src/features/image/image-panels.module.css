@@ -41,3 +41,6 @@
   .barRow { grid-template-columns: minmax(70px, 110px) 1fr 84px; }
   .probRow { grid-template-columns: minmax(70px, 110px) 1fr 60px; }
 }
+
+.advancedDetails { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius-control); padding: 6px 14px 14px; }
+.advancedDetails summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 650; }

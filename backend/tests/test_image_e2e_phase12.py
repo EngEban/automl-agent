@@ -162,7 +162,8 @@ def test_image_classification_full_lifecycle_e2e(client):
     )
     assert preview.status_code == 200, preview.text
     assert preview.headers["x-content-type-options"] == "nosniff"
-    assert preview.content[:8] == b"\x89PNG\r\n\x1a\n"
+    # Preview is re-encoded JPEG (EXIF stripped), never the original (CR3-13).
+    assert preview.content[:3] == b"\xff\xd8\xff"
     escape = http.get(
         f"/api/sessions/{session_id}/image-preview",
         params={"relative_path": "../image_manifest.json"},

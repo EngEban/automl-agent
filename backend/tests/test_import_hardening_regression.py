@@ -306,7 +306,7 @@ def test_recovery_sweeper_handles_stale_states(store, monkeypatch):
                  seconds=settings.DATASET_IMPORT_STALE_RUNNING_SECONDS + 60,
                  status="running")
         _age_job(db, cancelling.id,
-                 seconds=settings.DATASET_IMPORT_STALE_QUEUED_SECONDS + 60,
+                 seconds=settings.DATASET_IMPORT_STALE_RUNNING_SECONDS + 60,
                  status="cancelling")
         counts = dataset_import_service.recover_stale_import_jobs(
             db, user_id=owner_id, dispatch=dispatched.append

@@ -1,5 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
+import { isRecord, dateTimeLabel } from "../../lib/shared.ts";
+
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
@@ -26,8 +29,8 @@ import {
   NOTEBOOK_PROVIDERS,
   notebookExportNotice,
 } from "@/features/results/notebook-export-state";
-import { NotebookHandoffPanel } from "@/features/results/notebook-handoff-panel";
-import { ImageResultsPanel } from "@/features/image/image-panels";
+const NotebookHandoffPanel = dynamic(() => import("@/features/results/notebook-handoff-panel").then((m) => m.NotebookHandoffPanel), { loading: () => <Skeleton /> });
+const ImageResultsPanel = dynamic(() => import("@/features/image/image-panels").then((m) => m.ImageResultsPanel), { loading: () => <Skeleton /> });
 import { sessionModality } from "@/features/image/image-state";
 import {
   evaluationMetricBars,
@@ -39,11 +42,11 @@ import {
   unassociatedSessionArtifacts,
 } from "@/features/results/results-state";
 import { modelVersionDetailHref } from "@/features/models/model-registry-state";
-import { ResultsVisualizationWorkspace } from "@/features/results/visualization/results-visualization-workspace";
-import { ClusteringRunResults } from "@/features/results/clustering-run-results";
-import { AnomalyRunResults } from "@/features/results/anomaly-run-results";
-import { DimensionalityReductionRunResults } from "@/features/results/dimensionality-reduction-run-results";
-import { CompositeRunResults } from "@/features/results/composite-run-results";
+const ResultsVisualizationWorkspace = dynamic(() => import("@/features/results/visualization/results-visualization-workspace").then((m) => m.ResultsVisualizationWorkspace), { loading: () => <Skeleton /> });
+const ClusteringRunResults = dynamic(() => import("@/features/results/clustering-run-results").then((m) => m.ClusteringRunResults), { loading: () => <Skeleton /> });
+const AnomalyRunResults = dynamic(() => import("@/features/results/anomaly-run-results").then((m) => m.AnomalyRunResults), { loading: () => <Skeleton /> });
+const DimensionalityReductionRunResults = dynamic(() => import("@/features/results/dimensionality-reduction-run-results").then((m) => m.DimensionalityReductionRunResults), { loading: () => <Skeleton /> });
+const CompositeRunResults = dynamic(() => import("@/features/results/composite-run-results").then((m) => m.CompositeRunResults), { loading: () => <Skeleton /> });
 import { compositeVisualizationRefs } from "@/features/results/composite-workflow-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type {
@@ -110,9 +113,6 @@ function agentWorkspaceHref(sessionId: string, runId?: string | null, intent?: "
   return `/workspace/agent?${query.toString()}`;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function recordOf(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
@@ -162,13 +162,7 @@ function isAuthorizationError(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 401);
 }
 
-function dateLabel(value: string | null | undefined): string {
-  if (!value) return "Unavailable";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
+const dateLabel = dateTimeLabel;
 
 function metricLabel(metric: string): string {
   const names: Record<string, string> = {
@@ -902,7 +896,7 @@ export function ResultsPage({
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       setDownloadNotice(`${config.label} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -975,7 +969,7 @@ export function ResultsPage({
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       setDownloadNotice(`${artifactLabel} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -1018,7 +1012,7 @@ export function ResultsPage({
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       if (environment !== "download") {
         window.open(NOTEBOOK_PROVIDERS[environment].url, "_blank", "noopener,noreferrer");
       }
@@ -1053,10 +1047,9 @@ export function ResultsPage({
       eyebrow="MODEL EVALUATION"
       description="Review model comparisons, holdout metrics, and available analysis files for your dataset sessions."
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Results" }]}
-      activeItem="Results"
+      activeItem="Results & reports"
       homeHref="/workspace"
-      statusLabel="Private workspace"
-      embedded={embedded}
+            embedded={embedded}
     >
       <div className={`results-page ${styles.page}`}>
         {selectionErrorMessage && <Alert tone="error" title="Invalid results link">{selectionErrorMessage}</Alert>}

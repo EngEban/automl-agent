@@ -136,7 +136,7 @@ def _patch_convergence_behavior(monkeypatch, warn_plan, task: str = "classificat
             coefficients = np.full(n_features, 0.5)
             self.coef_ = coefficients.reshape(1, -1) if task == "classification" else coefficients
             if plan and plan.pop(0):
-                warnings.warn("simulated non-convergence", ConvergenceWarning)
+                warnings.warn("simulated non-convergence", ConvergenceWarning, stacklevel=2)
             return self
 
     name = "LogisticRegression" if task == "classification" else "Lasso"
@@ -616,7 +616,7 @@ def test_l1_full_trainer_run_reports_resolved_regression_configuration(monkeypat
     assert selection["retained_features"] >= 1
 
 
-def test_l1_selector_fits_never_receive_holdout_rows(monkeypatch):
+def test_l1_selector_fits_exclude_holdout_until_production_refit(monkeypatch):
     frame, target = _l1_frame(rows=80)
     X_train, X_holdout, y_train, _ = trainer._split_data(frame, target, "classification")
     training_ids = set(X_train["row_id"].astype(int))
@@ -654,14 +654,16 @@ def test_l1_selector_fits_never_receive_holdout_rows(monkeypatch):
         tuning_enabled=False,
     )
 
-    assert len(events["selector_fits"]) == len(result["feature_selection"]["cross_validation_folds"]) + 1
-    assert all(set(event["rows"]).issubset(training_ids) for event in events["selector_fits"])
-    assert all(set(event["rows"]).isdisjoint(holdout_ids) for event in events["selector_fits"])
+    # CR10: CV + evaluation fits exclude holdout; final refit uses all rows.
+    assert len(events["selector_fits"]) == len(result["feature_selection"]["cross_validation_folds"]) + 2
+    assert all(set(event["rows"]).issubset(training_ids) for event in events["selector_fits"][:-1])
+    assert all(set(event["rows"]).isdisjoint(holdout_ids) for event in events["selector_fits"][:-1])
+    assert set(events["selector_fits"][-1]["rows"]) == training_ids | holdout_ids
     for event in events["selector_fits"]:
         expected = tuple(target.loc[list(event["rows"])].tolist())
         assert event["target"] == expected
-    assert set(events["selector_fits"][-1]["rows"]) == training_ids
-    assert result["best_model"].named_steps["feature_selection"].n_samples_fit_ == len(X_train)
+    assert set(events["selector_fits"][-2]["rows"]) == training_ids
+    assert result["best_model"].named_steps["feature_selection"].n_samples_fit_ == len(frame)
 
 
 def _trainer_l1_run(monkeypatch, frame, target, task, warn_plan, **config_overrides):

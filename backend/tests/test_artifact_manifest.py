@@ -81,7 +81,9 @@ def test_current_catalog_manifests_keep_v1_and_use_v2_for_anomaly_entries():
 
 
 def _build_dr_manifest(spec, estimator, *, inverse: bool | None = None):
-    parameters = dict(spec.default_parameters)
+    from app.core.model_catalog import effective_estimator_parameters
+
+    parameters = effective_estimator_parameters(spec)
     if inverse is not None and spec.id == "dimensionality_reduction.kernel_pca":
         parameters["fit_inverse_transform"] = inverse
         estimator.set_params(fit_inverse_transform=inverse)

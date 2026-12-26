@@ -1,3 +1,5 @@
+import { isRecord } from "../../lib/shared.ts";
+
 export interface PerClassMetric {
   label: string;
   precision: number;
@@ -45,9 +47,6 @@ export interface EvaluationMetricBar {
   color: EvaluationMetricColor;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** Read a persisted execution record (Simple Auto or Advanced approved
  * recommendation); P0 shadow records are ignored. */

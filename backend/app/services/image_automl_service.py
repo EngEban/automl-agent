@@ -80,6 +80,13 @@ def _augmentation(strength: str) -> ImageAugmentationConfig:
     return ImageAugmentationConfig()
 
 
+_PRETRAINED_IDS = {
+    "resnet18": "ResNet18_Weights.IMAGENET1K_V1",
+    "mobilenet_v3_small": "MobileNet_V3_Small_Weights.IMAGENET1K_V1",
+    "efficientnet_b0": "EfficientNet_B0_Weights.IMAGENET1K_V1",
+}
+
+
 def recommend_candidates(
     session: SessionModel,
     *,
@@ -88,12 +95,25 @@ def recommend_candidates(
     image_size: int = 160,
     seed: int = 42,
     splits: ImageSplitConfig | None = None,
+    pretrained: bool = False,
 ) -> dict[str, Any]:
-    """Deterministic candidate set sized to the dataset (no training)."""
+    """Deterministic candidate set sized to the dataset (no training).
+
+    ``pretrained`` is explicit (CR3-18): without it, candidates are
+    honest random-init fine-tuning — never labelled "transfer" or
+    "feature extraction" over a frozen random backbone.  With it,
+    every candidate names its exact ImageNet weights identifier.
+    Clamping to server ceilings is declared in the budget.
+    """
     meta = parse_dataset_meta(session.dataset_meta)
+    requested = {"candidates": max_candidates, "epochs": epochs,
+                 "image_size": image_size}
     max_candidates = max(2, min(max_candidates, MAX_CANDIDATES))
     epochs = max(1, min(epochs, settings.IMAGE_TRAIN_MAX_EPOCHS))
     image_size = max(32, min(image_size, settings.IMAGE_TRAIN_MAX_IMAGE_SIZE))
+    if splits is not None and splits.seed != seed:
+        # One seed for the whole benchmark: split seed follows it.
+        splits = splits.model_copy(update={"seed": seed})
     per_class = meta.total_images / max(1, len(meta.classes))
     small = per_class < 50
     # Architecture order: efficient first on small data, capacity first
@@ -103,19 +123,33 @@ def recommend_candidates(
         if small else
         ["efficientnet_b0", "resnet18", "mobilenet_v3_small"]
     )
-    variants = [
-        # (architecture index, lr, augmentation, mode, freeze epochs)
-        (0, 1e-3, "standard", "transfer", 2),
-        (1, 1e-3, "standard", "transfer", 2),
-        (2, 7e-4, "light", "feature_extraction", 0),
-        (0, 3e-4, "strong", "fine_tuning", 0),
-        (1, 3e-3, "light", "transfer", 1),
-        (2, 1e-3, "strong", "transfer", 3),
-    ]
+    if pretrained:
+        variants = [
+            (0, 1e-3, "standard", "transfer", 2),
+            (1, 1e-3, "standard", "transfer", 2),
+            (2, 7e-4, "light", "feature_extraction", 0),
+            (0, 3e-4, "strong", "fine_tuning", 0),
+            (1, 3e-3, "light", "transfer", 1),
+            (2, 1e-3, "strong", "transfer", 3),
+        ]
+    else:
+        # Random init: freeze policies would freeze noise.  Vary
+        # architecture/lr/augmentation with full fine-tuning only.
+        variants = [
+            (0, 1e-3, "standard", "fine_tuning", 0),
+            (1, 1e-3, "standard", "fine_tuning", 0),
+            (2, 7e-4, "light", "fine_tuning", 0),
+            (0, 3e-4, "strong", "fine_tuning", 0),
+            (1, 3e-3, "light", "fine_tuning", 0),
+            (2, 1e-3, "strong", "fine_tuning", 0),
+        ]
     candidates = []
     for index, (arch_i, lr, aug, mode, freeze) in enumerate(variants[:max_candidates]):
         config = ImageTrainingConfig(
             architecture=architectures[arch_i],
+            pretrained=pretrained,
+            pretrained_weights=(
+                _PRETRAINED_IDS[architectures[arch_i]] if pretrained else None),
             epochs=epochs,
             batch_size=32 if meta.total_images >= 320 else 16,
             learning_rate=lr,
@@ -131,7 +165,8 @@ def recommend_candidates(
         )
         candidates.append({
             "candidate_index": index,
-            "label": f"{config.architecture} · lr {lr:g} · {aug} aug · {mode}",
+            "label": f"{config.architecture} · lr {lr:g} · {aug} aug · {mode}"
+                     + (" · pretrained" if pretrained else " · random init"),
             "rationale": (
                 "Small per-class sample: lighter backbone and stronger "
                 "regularization first." if small and index == 0 else
@@ -145,7 +180,11 @@ def recommend_candidates(
         "classes": meta.class_names,
         "imbalance_ratio": meta.imbalance_ratio,
         "budget": {"candidates": len(candidates), "epochs_each": epochs,
-                   "image_size": image_size},
+                   "image_size": image_size, "pretrained": pretrained,
+                   "requested": requested,
+                   "clamped": requested != {
+                       "candidates": max_candidates, "epochs": epochs,
+                       "image_size": image_size}},
         "candidates": candidates,
         "requires_approval": True,
         "selection_split": "val",
@@ -155,6 +194,27 @@ def recommend_candidates(
                 "the test split is a final report, never used for "
                 "selection. Nothing starts without explicit confirmation.",
     }
+
+
+def _cancel_queued_benchmark_runs(db: DBSession, run_ids: list[str]) -> None:
+    """Best-effort rollback of not-yet-dispatched benchmark candidates."""
+    from app.services.run_service import emit_event
+
+    for run_id in run_ids:
+        try:
+            run = db.get(AnalysisRun, run_id)
+            if run is not None and run.status == "queued":
+                emit_event(
+                    db,
+                    run_id,
+                    "run.cancelled",
+                    step="benchmark_creation",
+                    progress=0,
+                    message="Benchmark creation was rolled back.",
+                    payload={"error_code": "benchmark_creation_rolled_back"},
+                )
+        except Exception:
+            db.rollback()
 
 
 def create_benchmark(
@@ -168,39 +228,60 @@ def create_benchmark(
     seed: int = 42,
     splits: ImageSplitConfig | None = None,
     dispatch: Callable[[str], None] | None = None,
+    pretrained: bool = False,
 ) -> dict[str, Any]:
-    """Queue a sequential benchmark; only the first candidate dispatches."""
+    """Queue a sequential benchmark; only the first candidate dispatches.
+
+    CR3-03: every candidate is created before the first dispatch, so a
+    fast-finishing first candidate always finds its successor queued.
+    Any creation or dispatch failure rolls the whole benchmark back
+    (queued candidates are cancelled) instead of leaving a partial,
+    silently stuck set.
+    """
     _require_selection_split(splits)
     recommendation = recommend_candidates(
         session, max_candidates=max_candidates, epochs=epochs,
         image_size=image_size, seed=seed, splits=splits,
+        pretrained=pretrained,
     )
     benchmark_id = str(uuid.uuid4())
     runs = []
-    for candidate in recommendation["candidates"]:
-        config = ImageTrainingConfig.model_validate(candidate["config"])
-        run = queue_image_training_run(
-            db,
-            session=session,
-            user_id=user_id,
-            config=config,
-            dispatch=dispatch if not runs else None,
-            extra_config={
-                "image_benchmark": {
-                    "benchmark_id": benchmark_id,
-                    "candidate_index": candidate["candidate_index"],
-                    "label": candidate["label"],
-                    "dataset_fingerprint": recommendation["dataset_fingerprint"],
-                    "seed": seed,
-                }
-            },
-        )
-        runs.append({
-            "run_id": str(run.id),
-            "candidate_index": candidate["candidate_index"],
-            "label": candidate["label"],
-            "status": run.status,
-        })
+    try:
+        for candidate in recommendation["candidates"]:
+            config = ImageTrainingConfig.model_validate(candidate["config"])
+            run = queue_image_training_run(
+                db,
+                session=session,
+                user_id=user_id,
+                config=config,
+                dispatch=None,
+                extra_config={
+                    "image_benchmark": {
+                        "benchmark_id": benchmark_id,
+                        "candidate_index": candidate["candidate_index"],
+                        "label": candidate["label"],
+                        "dataset_fingerprint": recommendation["dataset_fingerprint"],
+                        "seed": seed,
+                    }
+                },
+            )
+            runs.append({
+                "run_id": str(run.id),
+                "candidate_index": candidate["candidate_index"],
+                "label": candidate["label"],
+                "status": run.status,
+            })
+    except Exception:
+        _cancel_queued_benchmark_runs(db, [r["run_id"] for r in runs])
+        raise
+    if dispatch is not None and runs:
+        try:
+            dispatch(runs[0]["run_id"])
+        except Exception as exc:
+            _cancel_queued_benchmark_runs(db, [r["run_id"] for r in runs])
+            raise ImageRunError(
+                "The benchmark could not be queued. Please try again.", 503
+            ) from exc
     return {
         "benchmark_id": benchmark_id,
         "session_id": str(session.id),
@@ -215,11 +296,12 @@ def _run_metrics(db: DBSession, run: AnalysisRun) -> dict[str, Any] | None:
     # Prefer registered model metrics; fall back to evaluation event.
     experiment = db.scalars(
         select(Experiment).where(Experiment.run_id == run.id)
+        .order_by(Experiment.created_at.desc(), Experiment.id.desc())
     ).first()
     if experiment is not None:
         version = db.scalars(
             select(ModelVersion).where(ModelVersion.experiment_id == experiment.id)
-            .order_by(ModelVersion.created_at.desc())
+            .order_by(ModelVersion.version.desc(), ModelVersion.created_at.desc())
         ).first()
         if version is not None and isinstance(version.metrics_json, dict):
             image = version.metrics_json.get("image")
@@ -240,6 +322,67 @@ def _run_metrics(db: DBSession, run: AnalysisRun) -> dict[str, Any] | None:
     return None
 
 
+def _run_metrics_batch(
+    db: DBSession, runs: list[AnalysisRun]
+) -> dict[str, dict[str, Any] | None]:
+    """Metrics for many runs in three queries, not 3 per run (P-11).
+
+    Same precedence as _run_metrics: newest experiment's newest
+    model version image metrics, else the latest evaluation event.
+    """
+    result: dict[str, dict[str, Any] | None] = {str(run.id): None for run in runs}
+    if not runs:
+        return result
+    run_ids = [str(run.id) for run in runs]
+    experiments = db.scalars(
+        select(Experiment)
+        .where(Experiment.run_id.in_(run_ids))
+        .order_by(Experiment.created_at.desc(), Experiment.id.desc())
+    ).all()
+    experiment_by_run: dict[str, Experiment] = {}
+    for experiment in experiments:
+        experiment_by_run.setdefault(str(experiment.run_id), experiment)
+    if experiment_by_run:
+        versions = db.scalars(
+            select(ModelVersion)
+            .where(
+                ModelVersion.experiment_id.in_(
+                    [str(exp.id) for exp in experiment_by_run.values()]
+                )
+            )
+            .order_by(ModelVersion.version.desc(), ModelVersion.created_at.desc())
+        ).all()
+        version_by_experiment: dict[str, ModelVersion] = {}
+        for version in versions:
+            version_by_experiment.setdefault(str(version.experiment_id), version)
+        for run_id, experiment in experiment_by_run.items():
+            version = version_by_experiment.get(str(experiment.id))
+            if version is not None and isinstance(version.metrics_json, dict):
+                image = version.metrics_json.get("image")
+                if isinstance(image, dict):
+                    selection = version.metrics_json.get("image_selection")
+                    result[run_id] = {
+                        **image,
+                        "selection": selection if isinstance(selection, dict) else None,
+                        "model_version_id": str(version.id),
+                    }
+    missing = [run_id for run_id, value in result.items() if value is None]
+    if missing:
+        events = db.scalars(
+            select(RunEvent)
+            .where(
+                RunEvent.run_id.in_(missing),
+                RunEvent.event_type == "image.evaluation",
+            )
+            .order_by(RunEvent.sequence.desc())
+        ).all()
+        for event in events:
+            run_id = str(event.run_id)
+            if result[run_id] is None and isinstance(event.payload, dict):
+                result[run_id] = dict(event.payload)
+    return result
+
+
 def _selection_summary(metrics: dict[str, Any] | None) -> dict[str, Any] | None:
     """Validation selection summary, or None when none was recorded.
 
@@ -251,7 +394,7 @@ def _selection_summary(metrics: dict[str, Any] | None) -> dict[str, Any] | None:
     selection = metrics.get("selection")
     if not isinstance(selection, dict):
         return None
-    if selection.get("evaluated_on") not in (None, SELECTION_SPLIT):
+    if selection.get("evaluated_on") != SELECTION_SPLIT:
         return None
     if selection.get(SELECTION_METRIC) is None:
         return None
@@ -271,7 +414,10 @@ def compare_runs(
     stmt = select(AnalysisRun).where(AnalysisRun.requested_by == user_id)
     if session_id:
         stmt = stmt.where(AnalysisRun.session_id == session_id)
-    runs = db.scalars(stmt.order_by(AnalysisRun.created_at.asc())).all()
+    if run_ids:
+        stmt = stmt.where(AnalysisRun.id.in_(list(run_ids)[:200]))
+    runs = db.scalars(
+        stmt.order_by(AnalysisRun.created_at.asc()).limit(500)).all()
     selected = []
     for run in runs:
         config = run.config_json if isinstance(run.config_json, dict) else {}
@@ -284,6 +430,7 @@ def compare_runs(
             if bench.get("benchmark_id") != benchmark_id:
                 continue
         selected.append(run)
+    metrics_by_run = _run_metrics_batch(db, selected)
     rows = []
     for run in selected:
         config = run.config_json or {}
@@ -301,7 +448,7 @@ def compare_runs(
             }
         except Exception:
             config_summary = {}
-        metrics = _run_metrics(db, run)
+        metrics = metrics_by_run.get(str(run.id))
         selection = _selection_summary(metrics)
         rows.append({
             "run_id": str(run.id),
@@ -343,10 +490,27 @@ def compare_runs(
          if r["metrics"] and r["metrics"].get("selection_macro_f1") is not None],
         key=lambda r: r["metrics"]["selection_macro_f1"], reverse=True,
     )
+    uncertainty = None
+    if ranked:
+        best_metrics = ranked[0]["metrics"] or {}
+        n = best_metrics.get("selection_sample_count") or 0
+        p = best_metrics.get("selection_macro_f1") or 0.0
+        if n:
+            import math
+
+            uncertainty = {
+                "approx_95ci_half_width": round(
+                    1.96 * math.sqrt(max(0.0, p * (1 - p)) / n), 4),
+                "selection_sample_count": n,
+                "note": "Approximate (binomial) uncertainty on the "
+                        "validation selection score; small validation "
+                        "sets rank candidates noisily.",
+            }
     return {
         "benchmark_id": benchmark_id,
         "runs": rows,
         "best_run_id": ranked[0]["run_id"] if ranked else None,
+        "best_selection_uncertainty": uncertainty,
         "selection_split": SELECTION_SPLIT,
         "selection_metric": SELECTION_METRIC,
         "selection_note": "best_run_id ranks validation macro-F1 only; "
@@ -360,14 +524,18 @@ def compare_runs(
 def adopt_benchmark_run(
     db: DBSession, *, user_id: str, benchmark_id: str, run_id: str
 ) -> dict[str, Any]:
-    """Mark one benchmark candidate adopted; cancel remaining queued ones."""
+    """Adopt one candidate: promote its model, really cancel the rest.
+
+    Queued siblings are cancelled and a running sibling gets a
+    cooperative cancellation request through the run lifecycle
+    (CR3-18) — not a direct status write the worker would ignore.
+    """
     comparison = compare_runs(db, user_id=user_id, benchmark_id=benchmark_id)
     target = next((r for r in comparison["runs"] if r["run_id"] == run_id), None)
     if target is None:
         raise ImageRunError("Benchmark run not found.", 404)
     if target["status"] not in ("completed", "succeeded"):
         raise ImageRunError("Only a completed benchmark run can be adopted.", 409)
-    cancelled = []
     for row in comparison["runs"]:
         run = db.get(AnalysisRun, row["run_id"])
         if run is None:
@@ -377,13 +545,35 @@ def adopt_benchmark_run(
         bench["adopted"] = row["run_id"] == run_id
         config["image_benchmark"] = bench
         run.config_json = config
-        if row["run_id"] != run_id and run.status == "queued":
-            run.status = "cancelled"
-            cancelled.append(row["run_id"])
     db.commit()
+    from app.services.run_service import request_cancellation
+
+    cancelled = []
+    for row in comparison["runs"]:
+        if row["run_id"] == run_id:
+            continue
+        run = db.get(AnalysisRun, row["run_id"])
+        if run is not None and run.status in ("queued", "running"):
+            _run, changed = request_cancellation(db, row["run_id"])
+            if changed:
+                cancelled.append(row["run_id"])
+    promoted_model_version_id = None
+    model_version_id = (target.get("metrics") or {}).get("model_version_id")
+    if model_version_id:
+        from app.services.model_registry import (
+            InvalidModelLifecycleTransition,
+            promote_model_version,
+        )
+
+        try:
+            promote_model_version(db, user_id, str(model_version_id))
+            promoted_model_version_id = str(model_version_id)
+        except InvalidModelLifecycleTransition as exc:
+            raise ImageRunError(str(exc), 409) from exc
     return {
         "benchmark_id": benchmark_id,
         "adopted_run_id": run_id,
+        "promoted_model_version_id": promoted_model_version_id,
         "cancelled_run_ids": cancelled,
         "comparison": compare_runs(db, user_id=user_id, benchmark_id=benchmark_id),
     }
@@ -411,8 +601,10 @@ def _adaptive_distributions():
         "optimizer": optuna.distributions.CategoricalDistribution(["adamw", "sgd"]),
         "weight_decay": optuna.distributions.FloatDistribution(1e-6, 1e-2, log=True),
         "augmentation": optuna.distributions.CategoricalDistribution(["light", "standard", "strong"]),
+        # Random-init trials only: transfer/feature_extraction over
+        # a frozen random backbone would mislabel the search.
         "training_mode": optuna.distributions.CategoricalDistribution(
-            ["transfer", "feature_extraction", "fine_tuning"]),
+            ["fine_tuning"]),
         "freeze_backbone_epochs": optuna.distributions.IntDistribution(0, 3),
         "class_weighting": optuna.distributions.CategoricalDistribution(["none", "balanced"]),
         "batch_size": optuna.distributions.CategoricalDistribution([8, 16, 32]),
@@ -427,9 +619,11 @@ def suggest_adaptive_params(history: list[tuple[dict, float]], *, seed: int) -> 
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     distributions = _adaptive_distributions()
+    # No MedianPruner: trials report no intermediate values, so it
+    # could never prune (CR3-18).  Budget control is the explicit
+    # stagnation stop in advance_adaptive_search.
     study = optuna.create_study(
         direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=3),
     )
     for index, (params, value) in enumerate(history):
         study.add_trial(FrozenTrial(
@@ -506,7 +700,7 @@ def create_adaptive_search(db, *, session, user_id, max_trials=4, epochs=6,
         "splits": splits.model_dump(mode="json") if splits else None,
         "deadline": (datetime.now(timezone.utc) + timedelta(
             minutes=max(5, min(time_budget_minutes, 24 * 60)))).isoformat(),
-        "pruner": "median", "state": "running",
+        "pruner": "trial_stagnation", "state": "running",
         "selection_split": SELECTION_SPLIT, "selection_metric": SELECTION_METRIC,
     }
     params = suggest_adaptive_params([], seed=seed)
@@ -580,6 +774,13 @@ def advance_adaptive_search(db, finished_run, *, dispatch=None) -> dict | None:
     search = dict(config.get("image_adaptive_search") or {})
     if not search or search.get("state") != "running":
         return None
+    # Serialize advance per session so two finishing trials cannot
+    # both queue a successor past max_trials (CR3-18).
+    db.execute(
+        select(SessionModel.id)
+        .where(SessionModel.id == finished_run.session_id)
+        .with_for_update()
+    ).scalar_one_or_none()
     runs = _adaptive_runs(db, user_id=finished_run.requested_by, search_id=search["search_id"])
     session = db.get(SessionModel, finished_run.session_id)
     drift = _adaptive_drift_reason(db, session=session, search=search, runs=runs)
@@ -613,7 +814,7 @@ def advance_adaptive_search(db, finished_run, *, dispatch=None) -> dict | None:
             return {"search_id": search["search_id"], "state": "pruned_stagnation",
                     "trials": len(runs)}
     assert session is not None  # drift check above covers a missing session
-    params = suggest_adaptive_params(history, seed=int(search["seed"]) + len(runs))
+    params = suggest_adaptive_params(history, seed=int(search["seed"]))
     run = _queue_adaptive_trial(db, session=session, user_id=finished_run.requested_by,
                                 search=search, trial_index=len(runs), params=params,
                                 dispatch=dispatch)
@@ -625,18 +826,19 @@ def cancel_adaptive_search(db, *, user_id: str, search_id: str) -> dict:
     runs = _adaptive_runs(db, user_id=user_id, search_id=search_id)
     if not runs:
         raise ImageRunError("Adaptive search not found.", 404)
-    cancelled = []
     for run in runs:
         config = dict(run.config_json or {})
         search = dict(config.get("image_adaptive_search") or {})
         search["state"] = "cancelled"
         config["image_adaptive_search"] = search
         run.config_json = config
-        if run.status == "queued":
-            run.status = "cancelled"
-            cancelled.append(str(run.id))
-        elif run.status == "running":
-            run.status = "cancelling"
-            cancelled.append(str(run.id))
     db.commit()
+    from app.services.run_service import request_cancellation
+
+    cancelled = []
+    for run in runs:
+        if run.status in ("queued", "running"):
+            _run, changed = request_cancellation(db, str(run.id))
+            if changed:
+                cancelled.append(str(run.id))
     return {"search_id": search_id, "state": "cancelled", "cancelled_run_ids": cancelled}

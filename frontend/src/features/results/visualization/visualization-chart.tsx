@@ -2,6 +2,7 @@
 
 import { forwardRef, type Ref, type SVGProps } from "react";
 import type { VisualizationResponse } from "./visualization-types";
+import { chartTextSummary } from "./visualization-state";
 
 const WIDTH = 760;
 const HEIGHT = 350;
@@ -36,9 +37,10 @@ const ChartSvgBase = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(function
   return <svg ref={ref} className="visualization-chart-svg" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" {...props} />;
 });
 
-function ChartFrame({ children, svgRef, height = HEIGHT }: { children: React.ReactNode; svgRef?: Ref<SVGSVGElement>; height?: number }) {
+function ChartFrame({ children, svgRef, height = HEIGHT, label }: { children: React.ReactNode; svgRef?: Ref<SVGSVGElement>; height?: number; label?: string }) {
   return (
-    <ChartSvgBase ref={svgRef} viewBox={`0 0 ${WIDTH} ${height}`}>
+    <ChartSvgBase ref={svgRef} viewBox={`0 0 ${WIDTH} ${height}`} aria-label={label}>
+      {label && <title>{label}</title>}
       <rect x="0" y="0" width={WIDTH} height={height} fill="var(--surface)" rx="12" />
       {children}
     </ChartSvgBase>
@@ -62,7 +64,7 @@ function HistogramChart({ response, svgRef }: { response: VisualizationResponse;
   const xDomain = extent(rows.flatMap((row) => [numberValue(row.bin_start) ?? 0, numberValue(row.bin_end) ?? 0]));
   const innerHeight = HEIGHT - PADDING.top - PADDING.bottom;
   return (
-    <ChartFrame svgRef={svgRef}>
+    <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>
       <line x1={PADDING.left} y1={HEIGHT - PADDING.bottom} x2={WIDTH - PADDING.right} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       {rows.map((row, index) => {
         const start = numberValue(row.bin_start) ?? 0;
@@ -100,7 +102,7 @@ function DensityChart({ response, svgRef }: { response: VisualizationResponse; s
   const xDomain = extent(estimated.map((point) => point.x));
   const yDomain = extent([...estimated, ...fitted].map((point) => point.y), [0, 1]);
   return (
-    <ChartFrame svgRef={svgRef}>
+    <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>
       <line x1={PADDING.left} y1={HEIGHT - PADDING.bottom} x2={WIDTH - PADDING.right} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       <line x1={PADDING.left} y1={PADDING.top} x2={PADDING.left} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       <path d={linePath(estimated, xDomain, yDomain)} fill="none" stroke="var(--chart-1)" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
@@ -146,7 +148,7 @@ function ScatterChart({ response, svgRef }: { response: VisualizationResponse; s
   const colors = new Map<string, string>();
   const groups = [...new Set(points.map((point) => point.group))];
   return (
-    <ChartFrame svgRef={svgRef}>
+    <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>
       <line x1={PADDING.left} y1={HEIGHT - PADDING.bottom} x2={WIDTH - PADDING.right} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       <line x1={PADDING.left} y1={PADDING.top} x2={PADDING.left} y2={HEIGHT - PADDING.bottom} className="visualization-grid-line" />
       {numericColor && colorValues.length > 0 && <>
@@ -200,7 +202,7 @@ function BoxChart({ response, svgRef }: { response: VisualizationResponse; svgRe
   const plotBottom = dynamicHeight - PADDING.bottom;
   const rowHeight = (plotBottom - plotTop) / Math.max(rows.length, 1);
   return (
-    <ChartFrame svgRef={svgRef} height={dynamicHeight}>
+    <ChartFrame svgRef={svgRef} height={dynamicHeight} label={chartTextSummary(response)}>
       <line x1={PADDING.left} y1={plotBottom} x2={WIDTH - PADDING.right} y2={plotBottom} className="visualization-grid-line" />
       {rows.map((row, index) => {
         const y = plotTop + (index + 0.5) * rowHeight;
@@ -222,8 +224,8 @@ function BoxChart({ response, svgRef }: { response: VisualizationResponse; svgRe
             <line x1={lowerX} y1={y} x2={upperX} y2={y} stroke="var(--text-muted)" strokeWidth="2" />
             <line x1={lowerX} y1={y - 5} x2={lowerX} y2={y + 5} stroke="var(--text-muted)" strokeWidth="2" />
             <line x1={upperX} y1={y - 5} x2={upperX} y2={y + 5} stroke="var(--text-muted)" strokeWidth="2" />
-            <rect x={Math.min(q1X, q3X)} y={y - 7} width={Math.max(1, q3X - q1X)} height="14" rx="3" fill="var(--brand-violet)" fillOpacity="0.32" stroke="var(--brand-violet)" />
-            <line x1={medianX} y1={y - 8} x2={medianX} y2={y + 8} stroke="var(--brand-violet)" strokeWidth="2.5" />
+            <rect x={Math.min(q1X, q3X)} y={y - 7} width={Math.max(1, q3X - q1X)} height="14" rx="3" fill="var(--accent-text)" fillOpacity="0.32" stroke="var(--accent-text)" />
+            <line x1={medianX} y1={y - 8} x2={medianX} y2={y + 8} stroke="var(--accent-text)" strokeWidth="2.5" />
             {outliers.map((value, outlierIndex) => <circle key={outlierIndex} cx={scale(value, xDomain, [PADDING.left, WIDTH - PADDING.right])} cy={y} r="3" fill="var(--data-cyan)"><title>{`Outlier: ${value}`}</title></circle>)}
             <text x={WIDTH - PADDING.right} y={y + 3} textAnchor="end" className="visualization-tiny-label">n={String(row.count ?? "?")}, outliers={String(row.outlier_count ?? 0)}</text>
           </g>
@@ -240,7 +242,7 @@ function CorrelationChart({ response, svgRef }: { response: VisualizationRespons
   const cell = Math.min(230 / size, 210 / size);
   const lookup = new Map(response.data.map((row) => [`${String(row.row)}:${String(row.column)}`, row]));
   return (
-    <ChartFrame svgRef={svgRef}>
+    <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>
       {columns.slice(0, 12).map((column, columnIndex) => <text key={`x-${column}`} x={PADDING.left + 150 + columnIndex * cell + cell / 2} y={HEIGHT - PADDING.bottom + 18} textAnchor="middle" className="visualization-tiny-label" transform={`rotate(-45 ${PADDING.left + 150 + columnIndex * cell + cell / 2} ${HEIGHT - PADDING.bottom + 18})`}>{column.slice(0, 14)}</text>)}
       {columns.slice(0, 12).map((row, rowIndex) => <g key={row}><text x={PADDING.left + 138} y={PADDING.top + 20 + rowIndex * cell} textAnchor="end" className="visualization-tiny-label">{row.slice(0, 14)}</text>{columns.slice(0, 12).map((column, columnIndex) => {
         const item = lookup.get(`${row}:${column}`);
@@ -248,7 +250,7 @@ function CorrelationChart({ response, svgRef }: { response: VisualizationRespons
         const x = PADDING.left + 150 + columnIndex * cell;
         const y = PADDING.top + 5 + rowIndex * cell;
         if (value === null) return <g key={column}><rect x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill="var(--surface-muted)" stroke="var(--border)" strokeDasharray="3 2"><title>{`${row} × ${column}: unavailable (${String(item?.reason ?? "insufficient data")}; n=${String(item?.valid_count ?? 0)})`}</title></rect><text x={x + cell / 2 - 1} y={y + cell / 2 + 3} textAnchor="middle" className="visualization-tiny-label">×</text></g>;
-        return <rect key={column} x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill={value >= 0 ? "var(--chart-1)" : "var(--chart-2)"} fillOpacity={0.15 + Math.min(1, Math.abs(value)) * 0.8}><title>{`${row} × ${column}: r=${value.toFixed(3)}, n=${String(item?.valid_count ?? 0)}`}</title></rect>;
+        return <g key={column}><rect x={x} y={y} width={cell - 2} height={cell - 2} rx="2" fill={value >= 0 ? "var(--chart-1)" : "var(--chart-2)"} fillOpacity={0.15 + Math.min(1, Math.abs(value)) * 0.8}><title>{`${row} × ${column}: r=${value.toFixed(3)}, n=${String(item?.valid_count ?? 0)}`}</title></rect>{cell >= 24 && <text x={x + cell / 2 - 1} y={y + cell / 2 + 3} textAnchor="middle" className="visualization-tiny-label">{value.toFixed(2)}</text>}</g>;
       })}</g>)}
       <text x={WIDTH - 70} y={HEIGHT - 16} className="visualization-axis-label">-1 ← 0 → +1</text>
     </ChartFrame>
@@ -262,7 +264,7 @@ function CategoryChart({ response, svgRef }: { response: VisualizationResponse; 
   const chartWidth = WIDTH - PADDING.left - PADDING.right - labelWidth;
   const rowHeight = Math.min(34, (HEIGHT - PADDING.top - PADDING.bottom) / Math.max(rows.length, 1));
   return (
-    <ChartFrame svgRef={svgRef}>
+    <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>
       {rows.map((row, index) => {
         const y = PADDING.top + index * rowHeight;
         const count = numberValue(row.count) ?? 0;
@@ -279,7 +281,7 @@ function HorizontalMetricChart({ response, labelKey, valueKey, svgRef }: { respo
   const max = Math.max(1, ...values.map((value) => Math.abs(value)));
   const rowHeight = Math.min(36, (HEIGHT - PADDING.top - PADDING.bottom) / Math.max(rows.length, 1));
   const chartWidth = WIDTH - 240;
-  return <ChartFrame svgRef={svgRef}>{rows.map((row, index) => { const value = numberValue(row[valueKey]) ?? 0; const y = PADDING.top + index * rowHeight; const barWidth = Math.abs(value) / max * chartWidth; return <g key={index}><text x={PADDING.left} y={y + rowHeight * 0.68} className="visualization-category-label">{String(row[labelKey]).slice(0, 24)}</text><rect x={PADDING.left + 190} y={y + 6} width={barWidth} height={Math.max(8, rowHeight - 12)} rx="4" className="visualization-bar" /><text x={PADDING.left + 198 + barWidth} y={y + rowHeight * 0.68} className="visualization-value-label">{value.toPrecision(4)}</text></g>; })}</ChartFrame>;
+  return <ChartFrame svgRef={svgRef} label={chartTextSummary(response)}>{rows.map((row, index) => { const value = numberValue(row[valueKey]) ?? 0; const y = PADDING.top + index * rowHeight; const barWidth = Math.abs(value) / max * chartWidth; return <g key={index}><text x={PADDING.left} y={y + rowHeight * 0.68} className="visualization-category-label">{String(row[labelKey]).slice(0, 24)}</text><rect x={PADDING.left + 190} y={y + 6} width={barWidth} height={Math.max(8, rowHeight - 12)} rx="4" className="visualization-bar" /><text x={PADDING.left + 198 + barWidth} y={y + rowHeight * 0.68} className="visualization-value-label">{value.toPrecision(4)}</text></g>; })}</ChartFrame>;
 }
 
 export const VisualizationChart = forwardRef<SVGSVGElement, { response: VisualizationResponse }>(function VisualizationChart({ response }, ref) {

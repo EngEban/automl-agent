@@ -172,7 +172,7 @@ def _cover_art_svg() -> str:
         nodes.append(column)
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" aria-hidden="true">']
     parts.append('<g stroke="#F5E24A" stroke-opacity=".16" stroke-width="1" fill="none">')
-    for left, right in zip(nodes, nodes[1:]):
+    for left, right in zip(nodes, nodes[1:], strict=False):
         for ax, ay in left:
             for bx, by in right:
                 parts.append(f'<path d="M{ax} {ay}L{bx} {by}"/>')
@@ -2222,14 +2222,35 @@ async def _render_pdf_async(
 ) -> None:
     from playwright.async_api import Error as PlaywrightError, async_playwright
 
+    if len(html.encode("utf-8")) > settings.PDF_MAX_HTML_MB * 1024 * 1024:
+        raise PdfRenderError("Report HTML exceeds the PDF size limit.")
+    timeout_ms = settings.PDF_RENDER_TIMEOUT_MS
     header_template, footer_template = _pdf_header_footer(report_label, reference)
     try:
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch()
+            browser = await playwright.chromium.launch(
+                timeout=timeout_ms,
+                args=["--disable-dev-shm-usage", "--no-first-run"],
+            )
             try:
                 page = await browser.new_page()
+                page.set_default_timeout(timeout_ms)
+                page.set_default_navigation_timeout(timeout_ms)
+                # Block every network request (M-12): report HTML is
+                # self-contained (data: URIs); anything else is a bug
+                # or an injection attempt from inside the worker.
+                async def _block_network(route):
+                    url = route.request.url
+                    if url.startswith(("data:", "about:", "blob:")):
+                        await route.continue_()
+                    else:
+                        await route.abort()
+
+                await page.route("**/*", _block_network)
                 try:
-                    await page.set_content(html, wait_until="load")
+                    await page.set_content(
+                        html, wait_until="load", timeout=timeout_ms
+                    )
                     await page.evaluate("document.fonts.ready")
                     await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
                     await page.pdf(
@@ -2250,12 +2271,13 @@ async def _render_pdf_async(
         raise PdfRenderError(f"PDF rendering failed: {exc}") from exc
 
 
-def _render_pdf_in_worker(
+def render_pdf_local(
     html: str,
     output_path: Path,
     report_label: str = "Automated analysis report",
     reference: str = "",
 ) -> None:
+    """Render with this process's Chromium (worker image only, D-06)."""
     def run_with_subprocess_loop() -> None:
         loop = (
             asyncio.ProactorEventLoop()
@@ -2271,7 +2293,51 @@ def _render_pdf_in_worker(
                 loop.close()
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="report-playwright") as worker:
-        worker.submit(run_with_subprocess_loop).result()
+        try:
+            worker.submit(run_with_subprocess_loop).result(
+                timeout=settings.PDF_RENDER_TIMEOUT_MS / 1000 + 30
+            )
+        except TimeoutError as exc:
+            raise PdfRenderError("PDF rendering timed out.") from exc
+
+
+def _render_pdf_in_worker(
+    html: str,
+    output_path: Path,
+    report_label: str = "Automated analysis report",
+    reference: str = "",
+) -> None:
+    """Render a PDF locally or on the light queue (D-06).
+
+    In worker mode the HTML travels through shared storage (never
+    through the broker: it can be tens of MB) and the API waits for
+    the result, preserving the synchronous report contract while
+    the API image carries no Chromium.
+    """
+    if settings.REPORT_RENDER_MODE != "worker":
+        render_pdf_local(html, output_path, report_label, reference)
+        return
+    if len(html.encode("utf-8")) > settings.PDF_MAX_HTML_MB * 1024 * 1024:
+        raise PdfRenderError("Report HTML exceeds the PDF size limit.")
+    html_path = output_path.with_suffix(".render.html")
+    html_path.write_text(html, encoding="utf-8")
+    try:
+        from app.tasks.report_tasks import render_pdf_task
+
+        result = render_pdf_task.apply_async(
+            args=[str(html_path), str(output_path), report_label, reference]
+        )
+        try:
+            result.get(
+                timeout=settings.PDF_RENDER_TIMEOUT_MS / 1000 + 60,
+                propagate=True,
+            )
+        except Exception as exc:
+            raise PdfRenderError(
+                "PDF rendering on the worker queue failed or timed out."
+            ) from exc
+    finally:
+        html_path.unlink(missing_ok=True)
 
 
 def _make_environment() -> Environment:

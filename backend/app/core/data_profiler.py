@@ -46,6 +46,24 @@ def is_date_like_series(series: pd.Series) -> bool:
     return bool(parsed.notna().mean() >= (0.6 if named_date else 0.8))
 
 
+def date_parse_rate(series: pd.Series) -> float | None:
+    """Fraction of non-missing text values that parse as dates (CR14)."""
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        return 1.0
+    if pd.api.types.is_numeric_dtype(series.dtype) or pd.api.types.is_bool_dtype(series.dtype):
+        return None
+    values = series.dropna()
+    text = values.astype("string").str.strip()
+    text = text[text.notna() & text.ne("")]
+    if text.empty:
+        return None
+    try:
+        parsed = pd.to_datetime(text, errors="coerce", format="mixed", utc=True)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return float(parsed.notna().mean())
+
+
 def _numeric_summary(series: pd.Series) -> tuple[dict[str, Any], int]:
     numeric = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
     if numeric.empty:
@@ -190,6 +208,12 @@ def profile_dataset(
             high_cardinality_count += 1
         if is_date:
             issues.append("Date-like values; training pipeline extracts calendar features.")
+            parse_rate = date_parse_rate(series)
+            if parse_rate is not None and parse_rate < 0.999:
+                issues.append(
+                    f"Only {parse_rate:.0%} of values parse as dates; the rest "
+                    "become missing in date features during training."
+                )
         if duplicate_of is not None:
             issues.append(f"Duplicates feature column '{duplicate_of}'.")
 

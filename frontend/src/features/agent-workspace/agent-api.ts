@@ -1,4 +1,6 @@
 import { apiRequest } from "@/lib/api/client";
+import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
+import { assertArray, assertRecord } from "@/lib/api/response-validation";
 import { EXECUTION_PLAN_ENDPOINT } from "@/features/agent-workspace/execution-planning-workflow";
 import { STANDARD_RUN_ENDPOINT } from "@/features/agent-workspace/standard-run-workflow";
 import type {
@@ -22,20 +24,44 @@ export function listAgentSessions(
   offset = 0,
   signal?: AbortSignal,
   archivedOnly = false,
+  search?: string,
 ): Promise<SessionListItem[]> {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (archivedOnly) query.set("archived_only", "true");
-  return apiRequest<SessionListItem[]>(`/sessions?${query.toString()}`, { token, signal });
+  if (search?.trim()) query.set("search", search.trim().slice(0, 100));
+  return apiRequest<SessionListItem[]>(`/sessions?${query.toString()}`, {
+    token, signal, validateResponse: (value) => assertArray(value),
+  });
 }
 
 export function getAgentSession(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionDetails> {
   return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}`, { token, signal });
 }
 
-export function listAgentMessages(token: string, sessionId: string): Promise<AgentMessageRead[]> {
+export function listAgentMessages(
+  token: string,
+  sessionId: string,
+  beforeMessageId?: string,
+): Promise<AgentMessageRead[]> {
+  // CR4-04: the backend returns the newest 200 messages; `before`
+  // pages backwards for older history.
+  const query = new URLSearchParams({ limit: "200" });
+  if (beforeMessageId) query.set("before", beforeMessageId);
   return apiRequest<AgentMessageRead[]>(
-    `/chat/${encodeURIComponent(sessionId)}/messages?limit=200`,
-    { token },
+    `/chat/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
+    { token, validateResponse: (value) => assertArray(value) },
+  );
+}
+
+export function replyToRunInput(
+  token: string,
+  runId: string,
+  message: string,
+): Promise<ChatAcceptedResponse> {
+  // CR2-03: answer a run waiting in awaiting_input and resume it.
+  return apiRequest<ChatAcceptedResponse, { message: string }>(
+    `/runs/${encodeURIComponent(runId)}/input`,
+    { method: "POST", token, body: { message } },
   );
 }
 
@@ -44,36 +70,45 @@ export function sendAgentMessage(
   sessionId: string,
   request: ChatRequest,
 ): Promise<ChatAcceptedResponse> {
-  return apiRequest<ChatAcceptedResponse, ChatRequest>(`/chat/${encodeURIComponent(sessionId)}`, {
-    method: "POST",
-    token,
-    body: request,
-    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
-  });
+  return withIntentKey("agent-message", payloadFingerprint({ sessionId, request }), (key) =>
+    apiRequest<ChatAcceptedResponse, ChatRequest>(`/chat/${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      token,
+      body: request,
+      timeoutMs: 60_000,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function startStandardRun(
   token: string,
   request: StandardRunRequest,
 ): Promise<ChatAcceptedResponse> {
-  return apiRequest<ChatAcceptedResponse, StandardRunRequest>(STANDARD_RUN_ENDPOINT, {
-    method: "POST",
-    token,
-    body: request,
-    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
-  });
+  return withIntentKey("standard-run", payloadFingerprint(request), (key) =>
+    apiRequest<ChatAcceptedResponse, StandardRunRequest>(STANDARD_RUN_ENDPOINT, {
+      method: "POST",
+      token,
+      body: request,
+      timeoutMs: 60_000,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function startTargetlessRun(
   token: string,
   request: TargetlessRunRequest,
 ): Promise<ChatAcceptedResponse> {
-  return apiRequest<ChatAcceptedResponse, TargetlessRunRequest>("/runs/targetless", {
-    method: "POST",
-    token,
-    body: request,
-    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
-  });
+  return withIntentKey("targetless-run", payloadFingerprint(request), (key) =>
+    apiRequest<ChatAcceptedResponse, TargetlessRunRequest>("/runs/targetless", {
+      method: "POST",
+      token,
+      body: request,
+      timeoutMs: 60_000,
+      headers: { "Idempotency-Key": key },
+      validateResponse: (value) => assertRecord(value),
+    }));
 }
 
 export function requestStandardExecutionPlan(

@@ -107,6 +107,8 @@ class BenchmarkMetricSummary(BaseModel):
     mean: float
     std: float = Field(ge=0)
     fold_values: list[float]
+    # CR8: fold aggregation is validation-size weighted.
+    aggregation: str = "validation_size_weighted"
 
 
 class BenchmarkFoldResultRead(BaseModel):

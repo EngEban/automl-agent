@@ -40,12 +40,12 @@
 .page :global(.reports-record-copy) { gap: 6px; }
 .page :global(.reports-record-title) { gap: 9px; }
 .page :global(.reports-record-title h3) { color: var(--text-primary); font-family: var(--font-family-display); font-size: 15px; }
-.page :global(.reports-record-title .badge) { font-size: 10px; }
+.page :global(.reports-record-title .badge) { font-size: 12px; }
 .page :global(.reports-record-copy p) { color: var(--text-secondary); font-size: 13px; }
 .page :global(.reports-record-copy small) { font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
-.page :global(.reports-record-copy code) { max-width: 100%; padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--radius-control-small); background: var(--surface-muted); font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
+.page :global(.reports-record-copy code) { max-width: 100%; padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--radius-control-small); background: var(--surface-muted); font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
 .page :global(.reports-record-actions), .page :global(.reports-format-actions) { justify-content: flex-start; gap: 7px; }
-.page :global(.reports-record-actions .button) { min-height: 35px; padding-inline: 10px; font-size: 10px; }
+.page :global(.reports-record-actions .button) { min-height: 35px; padding-inline: 10px; font-size: 12px; }
 .page :global(.reports-empty-card .empty-state) { padding: clamp(24px, 4vw, 42px); }
 .page :global(.reports-empty-card .empty-state h3) { color: var(--text-primary); font-family: var(--font-family-display); font-size: 20px; }
 .page :global(.reports-empty-card .empty-state p) { font-size: 13px; line-height: 1.65; }

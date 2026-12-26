@@ -638,7 +638,7 @@ def _serialize_item(
     *,
     version_count: int = 1,
 ) -> dict[str, Any]:
-    task_type, target_column, _ = _safe_config(experiment.config_json)
+    task_type, target_column = _family_identity(experiment)
     metrics_source = model.metrics_json if isinstance(model.metrics_json, dict) else {}
     metrics = {
         key: sanitized
@@ -702,6 +702,17 @@ def _serialize_item(
     }
 
 
+def _family_identity(experiment: Experiment) -> tuple[str | None, str | None]:
+    """Explicit family columns, falling back to config for legacy rows."""
+    task_type = getattr(experiment, "task_type", None)
+    target = getattr(experiment, "target_column", None)
+    if task_type is None or target is None:
+        config_task, config_target, _ = _safe_config(experiment.config_json)
+        task_type = task_type if task_type is not None else config_task
+        target = target if target is not None else config_target
+    return task_type, target
+
+
 def _model_family_rows(
     db: DBSession,
     owner_id: str,
@@ -717,6 +728,18 @@ def _model_family_rows(
         if model_name is None
         else ModelVersion.model_name == model_name
     )
+    # SQL family filter on the explicit columns; legacy null-column
+    # rows pass through to the exact Python identity check (CR2-24).
+    if task_type is not None:
+        query = query.where(or_(
+            Experiment.task_type == task_type,
+            Experiment.task_type.is_(None),
+        ))
+    if target_column is not None:
+        query = query.where(or_(
+            Experiment.target_column == target_column,
+            Experiment.target_column.is_(None),
+        ))
     rows = db.execute(
         query
         .order_by(ModelVersion.version.desc(), ModelVersion.created_at.desc())
@@ -725,7 +748,7 @@ def _model_family_rows(
     return [
         row
         for row in rows
-        if _safe_config(row[1].config_json)[:2] == (task_type, target_column)
+        if _family_identity(row[1]) == (task_type, target_column)
     ]
 
 
@@ -738,7 +761,7 @@ def _version_counts_for_rows(
         (
             str(session.id),
             model.model_name,
-            *_safe_config(experiment.config_json)[:2],
+            *_family_identity(experiment),
         )
         for model, experiment, session, _run in rows
     }
@@ -757,7 +780,7 @@ def _version_counts_for_rows(
         key = (
             str(session.id),
             model.model_name,
-            *_safe_config(experiment.config_json)[:2],
+            *_family_identity(experiment),
         )
         if key in family_keys:
             counts[key] = counts.get(key, 0) + 1
@@ -810,7 +833,13 @@ def list_model_registry(
         base_query = base_query.where(predicate)
         count_query = count_query.where(predicate)
     if task_type:
-        predicate = Experiment.config_json["task_type"].as_string() == task_type
+        predicate = or_(
+            Experiment.task_type == task_type,
+            and_(
+                Experiment.task_type.is_(None),
+                Experiment.config_json["task_type"].as_string() == task_type,
+            ),
+        )
         base_query = base_query.where(predicate)
         count_query = count_query.where(predicate)
     if modality:
@@ -846,7 +875,7 @@ def list_model_registry(
                     (
                         str(session.id),
                         model.model_name,
-                        *_safe_config(experiment.config_json)[:2],
+                        *_family_identity(experiment),
                     ),
                     1,
                 ),
@@ -881,8 +910,8 @@ def get_model_registry_detail(
         owner_id,
         session_id=str(session.id),
         model_name=model.model_name,
-        task_type=_safe_config(experiment.config_json)[0],
-        target_column=_safe_config(experiment.config_json)[1],
+        task_type=_family_identity(experiment)[0],
+        target_column=_family_identity(experiment)[1],
     )
     version_count = len(family_rows)
     item = _serialize_item(
@@ -1077,8 +1106,8 @@ def _prepare_lifecycle_transition(
         owner_id,
         session_id=str(session.id),
         model_name=model.model_name,
-        task_type=_safe_config(experiment.config_json)[0],
-        target_column=_safe_config(experiment.config_json)[1],
+        task_type=_family_identity(experiment)[0],
+        target_column=_family_identity(experiment)[1],
     )
     return model, experiment, session, run, family_rows
 

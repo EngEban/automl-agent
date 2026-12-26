@@ -191,7 +191,25 @@ class SparseToDenseGuard(BaseEstimator, TransformerMixin):
                 )
             self.projected_dense_bytes_ = required
         else:
-            self.projected_dense_bytes_ = 0
+            # CR25: already-dense input bypassed the size check entirely.
+            rows, columns = X.shape
+            projected_rows = rows if self.projected_rows is None else max(
+                rows, _dimension("projected_rows", self.projected_rows)
+            )
+            dtype = getattr(X, "dtype", None)
+            required = estimate_dense_matrix_bytes(
+                projected_rows, columns, dtype if dtype is not None else "float64"
+            )
+            limit = dense_conversion_limit_bytes(self.max_memory_mb)
+            if required > limit:
+                raise DenseConversionLimitError(
+                    f"This estimator needs a dense matrix estimated at {_format_megabytes(required)} "
+                    f"for up to {projected_rows:,} rows × {columns:,} encoded features; the "
+                    f"configured limit is {_format_megabytes(limit)} "
+                    "(MAX_DENSE_CONVERSION_MB). Use a sparse-compatible candidate or reduce "
+                    "the dataset size or categorical feature count."
+                )
+            self.projected_dense_bytes_ = required
         return self
 
     def transform(self, X):

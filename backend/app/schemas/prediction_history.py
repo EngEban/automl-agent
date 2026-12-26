@@ -181,6 +181,9 @@ class PredictionHistoryModelRead(PredictionHistoryModelSummary):
 
 class PredictionHistoryItem(BaseModel):
     id: str
+    # History rows are submitted by the client after a prediction;
+    # they are not server-verified audit records (CR2-16).
+    source: Literal["client_reported"] = "client_reported"
     operation_type: HistoryOperationType
     status: HistoryOperationStatus
     created_at: datetime

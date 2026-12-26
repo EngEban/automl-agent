@@ -37,9 +37,9 @@ import os
 import re
 import shutil
 import stat
+import time
 import unicodedata
 import uuid
-import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,6 +146,7 @@ class _StoredImage:
     size_bytes: int
     source_split: str | None = None
     original_path: str | None = None
+    phash: str = ""
 
 
 _SPLIT_TOKENS = {
@@ -210,14 +211,34 @@ def _check_entry_type(info: zipfile.ZipInfo) -> None:
             )
 
 
+_WINDOWS_RESERVED = (
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def _safe_filename(filename: str) -> str:
     cleaned = "".join(
         "_"
         if ord(char) < 32 or ord(char) == 127 or char in '<>:"|?*'
         else char
-        for char in filename
+        for char in unicodedata.normalize("NFC", filename)
     ).strip(" .")
-    return cleaned or "image"
+    cleaned = cleaned or "image"
+    stem, dot, extension = cleaned.rpartition(".")
+    if dot and stem.casefold() in _WINDOWS_RESERVED:
+        cleaned = f"_{cleaned}"
+        stem, dot, extension = cleaned.rpartition(".")
+    # Cap at 200 UTF-8 bytes so os.replace never hits ENAMETOOLONG on
+    # multibyte names, preserving the extension (CR3-12).
+    if len(cleaned.encode("utf-8")) > 200:
+        suffix = f".{extension}" if dot else ""
+        budget = 200 - len(suffix.encode("utf-8"))
+        stem = (stem if dot else cleaned).encode("utf-8")[:budget].decode(
+            "utf-8", errors="ignore").strip(" .") or "image"
+        cleaned = f"{stem}{suffix}"
+    return cleaned
 
 
 def _validate_class_name(name: str) -> str:
@@ -237,60 +258,52 @@ def _validate_class_name(name: str) -> str:
 
 
 def _decode_image(path: Path, expected_format: str, limits: ImageDatasetLimits,
-                  display_name: str) -> tuple[int, int, str]:
-    """Fully decode with Pillow under a pixel ceiling; return (w, h, format)."""
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = limits.max_pixels
+                  display_name: str) -> tuple[int, int, str, str]:
+    """Fully decode under explicit ceilings; return (w, h, format, phash).
+
+    No process-global ``MAX_IMAGE_PIXELS``/warnings mutation (CR3-13):
+    header dimensions are checked before pixel allocation.
+    """
+    from app.services.image_preprocessing import (
+        average_hash,
+        check_image_dimensions,
+    )
+
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(path) as image:
+            pil_format = _PIL_FORMATS.get(image.format or "")
+            if pil_format != expected_format:
+                raise ImageDatasetError(
+                    f"{display_name!r} content does not match its "
+                    f"extension (detected {image.format or 'unknown'})."
+                )
             try:
-                with Image.open(path) as image:
-                    pil_format = _PIL_FORMATS.get(image.format or "")
-                    if pil_format != expected_format:
-                        raise ImageDatasetError(
-                            f"{display_name!r} content does not match its "
-                            f"extension (detected {image.format or 'unknown'})."
-                        )
-                    width, height = image.size
-                    if width < 1 or height < 1:
-                        raise ImageDatasetError(f"{display_name!r} has no pixels.")
-                    if width > limits.max_dimension or height > limits.max_dimension:
-                        raise ImageDatasetError(
-                            f"{display_name!r} is {width}x{height}; the limit is "
-                            f"{limits.max_dimension}px per side."
-                        )
-                    if width * height > limits.max_pixels:
-                        raise ImageDatasetError(
-                            f"{display_name!r} has {width * height} pixels; "
-                            f"the limit is {limits.max_pixels}."
-                        )
-                    if getattr(image, "n_frames", 1) > 1:
-                        raise ImageDatasetError(
-                            f"{display_name!r} is animated/multi-frame; "
-                            "only still images are supported."
-                        )
-                    image.load()  # full decode: catches truncated/corrupt data
-            except ImageDatasetError:
-                raise
-            except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+                check_image_dimensions(
+                    image, max_pixels=limits.max_pixels,
+                    max_dimension=limits.max_dimension, display=display_name)
+            except ValueError as exc:
+                raise ImageArchiveTooLarge(str(exc)) from exc
+            width, height = image.size
+            if getattr(image, "n_frames", 1) > 1:
                 raise ImageDatasetError(
-                    f"{display_name!r} exceeds the pixel limit of "
-                    f"{limits.max_pixels} pixels."
-                ) from exc
-            except (
-                UnidentifiedImageError,
-                OSError,
-                ValueError,
-                SyntaxError,
-            ) as exc:
-                raise ImageDatasetError(
-                    f"{display_name!r} is corrupted or not a valid "
-                    f"{expected_format} image."
-                ) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
-    return width, height, expected_format
+                    f"{display_name!r} is animated/multi-frame; "
+                    "only still images are supported."
+                )
+            image.load()  # full decode: catches truncated/corrupt data
+            phash = average_hash(image)
+    except ImageDatasetError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ImageArchiveTooLarge(
+            f"{display_name!r} exceeds the pixel limit of "
+            f"{limits.max_pixels} pixels."
+        ) from exc
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise ImageDatasetError(
+            f"{display_name!r} is corrupted or not a valid "
+            f"{expected_format} image."
+        ) from exc
+    return width, height, expected_format, phash
 
 
 def _stream_entry(
@@ -337,6 +350,9 @@ def _read_labels_manifest(archive, rows):
     label_rows = [(i, parts) for i, parts in rows if parts[-1].lower() in _LABELS_BASENAMES]
     if not label_rows:
         return None
+    if len(label_rows) > 1:
+        raise ImageDatasetError(
+            "The archive contains multiple labels manifests; keep exactly one.")
     info, _ = label_rows[0]
     if info.file_size > 10 * 1024 * 1024:
         raise ImageDatasetError("The labels manifest exceeds the 10 MB limit.")
@@ -363,8 +379,17 @@ def _read_labels_manifest(archive, rows):
             continue
         if ".." in Path(name).parts:
             raise ImageDatasetError("The labels manifest contains an unsafe path.")
+        if name in mapping and mapping[name] != label:
+            raise ImageDatasetError(
+                f"The labels manifest assigns conflicting labels to {name!r}.")
         mapping[name] = label
-        mapping.setdefault(Path(name).name, label)
+        basename = Path(name).name
+        if basename in mapping and mapping[basename] != label:
+            # Ambiguous basename fallback: mark it unusable rather
+            # than silently picking one class (CR3-12).
+            mapping[basename] = ""
+        else:
+            mapping.setdefault(basename, label)
     if not mapping:
         raise ImageDatasetError("The labels manifest contains no usable rows.")
     return mapping
@@ -457,6 +482,17 @@ def _plan_entries(
             "refusing a possible zip bomb."
         )
 
+    # Layout facts computed once, not per image (was O(n^2); CR3-12).
+    depths = {len(p) for _i, p in image_rows}
+    first_parts = {p[0] for _i, p in image_rows if len(p) >= 3}
+    layout_ok = (
+        depths == {2}
+        or (depths == {3} and all(
+            p[0].lower() in _SPLIT_TOKENS for _i, p in image_rows))
+        or (depths == {3} and len(first_parts) == 1)
+        or (depths == {4} and len(first_parts) == 1 and all(
+            p[1].lower() in _SPLIT_TOKENS for _i, p in image_rows))
+    )
     planned: list[tuple[zipfile.ZipInfo, str, str, str | None, str]] = []
     for info, parts in image_rows:
         original_path = "/".join(parts)
@@ -464,13 +500,17 @@ def _plan_entries(
         source_split = None
         if labels is not None:
             label = labels.get(original_path) or labels.get(filename)
-            if label is None:
-                # Manifest paths may omit a wrapper/split prefix.
-                label = next(
-                    (v for k, v in labels.items()
-                     if original_path.endswith("/" + k) or k.endswith("/" + original_path)),
-                    None,
-                )
+            if not label:
+                # Manifest paths may omit a wrapper/split prefix:
+                # try progressively shorter suffixes (dict lookups,
+                # not a scan of the whole mapping per image).
+                label = None
+                segments = original_path.split("/")
+                for start in range(1, len(segments)):
+                    candidate = labels.get("/".join(segments[start:]))
+                    if candidate:
+                        label = candidate
+                        break
             if label is None:
                 raise ImageDatasetError(
                     f"{info.filename!r} has no row in the labels manifest."
@@ -488,16 +528,6 @@ def _plan_entries(
                     "folders), or images plus a labels.csv manifest."
                 )
             prefix = parts[:-2]
-            depths = {len(p) for _i, p in image_rows}
-            first_parts = {p[0] for _i, p in image_rows if len(p) >= 3}
-            layout_ok = (
-                depths == {2}
-                or (depths == {3} and all(
-                    p[0].lower() in _SPLIT_TOKENS for _i, p in image_rows))
-                or (depths == {3} and len(first_parts) == 1)
-                or (depths == {4} and len(first_parts) == 1 and all(
-                    p[1].lower() in _SPLIT_TOKENS for _i, p in image_rows))
-            )
             if not layout_ok:
                 raise ImageDatasetError(
                     f"{info.filename!r} is not inside a class folder. Expected "
@@ -551,6 +581,8 @@ def _extract(
     used_paths: set[str] = set()
     duplicate_copies = 0
     budget = [0]
+    total_pixels = 0
+    decode_deadline = time.monotonic() + 1800
     with archive:
         planned = _plan_entries(archive, limits)
         for info, class_name, filename, source_split, original_path in planned:
@@ -574,19 +606,29 @@ def _extract(
                     duplicate_groups.add((class_name, sha256))
                     staging.unlink(missing_ok=True)
                     continue
-                width, height, image_format = _decode_image(
+                width, height, image_format, phash = _decode_image(
                     staging, expected_format, limits, info.filename
                 )
-                if candidate in used_paths:
+                total_pixels += width * height
+                if total_pixels > settings.IMAGE_MAX_TOTAL_PIXELS:
+                    raise ImageArchiveTooLarge(
+                        "The archive exceeds the total pixel decode budget "
+                        f"({settings.IMAGE_MAX_TOTAL_PIXELS} pixels).")
+                if time.monotonic() > decode_deadline:
+                    raise ImageArchiveTooLarge(
+                        "Image import exceeded its decode time budget.")
+                # Case/Unicode-insensitive collision guard (Windows/
+                # macOS filesystems): compare NFC casefolded paths.
+                if unicodedata.normalize("NFC", candidate).casefold() in used_paths:
                     candidate = f"{class_name}/{stem}-{sha256[:8]}{extension}"
-                if candidate in used_paths:  # pragma: no cover - hash collision guard
+                if unicodedata.normalize("NFC", candidate).casefold() in used_paths:
                     candidate = f"{class_name}/{stem}-{sha256[:16]}{extension}"
                 destination = images_dir / candidate
                 os.replace(staging, destination)
             except BaseException:
                 staging.unlink(missing_ok=True)
                 raise
-            used_paths.add(candidate)
+            used_paths.add(unicodedata.normalize("NFC", candidate).casefold())
             seen_in_class.add((class_name, sha256))
             classes_by_hash.setdefault(sha256, set()).add(class_name)
             stored.append(
@@ -600,6 +642,7 @@ def _extract(
                     size_bytes=size,
                     source_split=source_split,
                     original_path=original_path,
+                    phash=phash,
                 )
             )
     cross_class = sum(1 for classes in classes_by_hash.values() if len(classes) > 1)
@@ -632,7 +675,8 @@ def _build_meta(
         format_counts[image.format] = format_counts.get(image.format, 0) + 1
     fingerprint = hashlib.sha256(
         "".join(
-            f"{image.class_name}\0{image.sha256}\n"
+            f"{image.class_name}\0{image.sha256}\0{image.source_split or ''}"
+            f"\0{image.original_path or ''}\n"
             for image in sorted(stored, key=lambda item: (item.class_name, item.sha256))
         ).encode("utf-8")
     ).hexdigest()
@@ -687,6 +731,7 @@ def _write_manifest(session_dir: Path, meta: ImageDatasetMeta,
                 "height": image.height,
                 "format": image.format,
                 "size_bytes": image.size_bytes,
+                "phash": image.phash or None,
             }
             for image in sorted(stored, key=lambda item: item.relative_path)
         ],
@@ -702,11 +747,15 @@ def load_manifest(session: SessionModel) -> dict:
     manifest_path = session_dir / MANIFEST_FILENAME
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ImageDatasetError("Image dataset manifest is missing.")
+    if manifest_path.stat().st_size > 64 * 1024 * 1024:
+        raise ImageDatasetError("Image dataset manifest is too large.")
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ImageDatasetError("Image dataset manifest is unreadable.") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("images"), list):
+        raise ImageDatasetError("Image dataset manifest is invalid.")
+    if len(payload["images"]) > settings.IMAGE_MAX_IMAGES:
         raise ImageDatasetError("Image dataset manifest is invalid.")
     return payload
 
@@ -734,7 +783,8 @@ def create_image_session_from_zip(
     if idempotency_key is not None:
         existing = db.scalars(
             select(SessionModel).where(
-                SessionModel.upload_idempotency_key == idempotency_key
+                SessionModel.user_id == user_id,
+                SessionModel.upload_idempotency_key == idempotency_key,
             )
         ).first()
         if existing is not None:
@@ -755,9 +805,25 @@ def create_image_session_from_zip(
         raise DatasetQuotaExceeded(
             "Dataset quota reached. Delete an existing dataset before importing another."
         )
-    if user_storage_usage_bytes(db, user_id) >= settings.MAX_STORAGE_BYTES_PER_USER:
+    usage = user_storage_usage_bytes(db, user_id)
+    if usage >= settings.MAX_STORAGE_BYTES_PER_USER:
         raise DatasetQuotaExceeded(
             "Storage quota reached. Delete an existing dataset before importing another."
+        )
+    # Declared-size pre-check (CR3-12): a user near quota is rejected
+    # before extraction/decode, not after gigabytes of work.  Declared
+    # sizes are only a pre-check; exact accounting still runs under
+    # the user-row lock after extraction.
+    try:
+        with zipfile.ZipFile(archive_path) as _archive:
+            declared = sum(info.file_size for info in _archive.infolist())
+    except (zipfile.BadZipFile, OSError):
+        declared = 0  # _extract raises the precise error
+    if declared and usage + declared > settings.MAX_STORAGE_BYTES_PER_USER:
+        raise DatasetQuotaExceeded(
+            "Storage quota would be exceeded by this archive "
+            f"({usage + declared} of {settings.MAX_STORAGE_BYTES_PER_USER} "
+            "bytes). Delete an existing dataset before importing another."
         )
 
     session_id = str(uuid.uuid4())
@@ -799,8 +865,12 @@ def create_image_session_from_zip(
                 "Delete an existing dataset before importing another."
             )
 
+        from app.core.source_url import scrub_sensitive
+
+        safe_original = str(scrub_sensitive(
+            Path(str(original_filename or "archive.zip")).name))[:255]
         dataset_meta = dataset_meta_payload(meta)
-        dataset_meta["original_filename"] = original_filename
+        dataset_meta["original_filename"] = safe_original
         archive_bytes = archive_path.stat().st_size if archive_path.is_file() else 0
         archive_sha = hashlib.sha256()
         if archive_path.is_file():
@@ -809,7 +879,7 @@ def create_image_session_from_zip(
                     archive_sha.update(chunk)
         provenance = dict(source_provenance or {})
         provenance.setdefault("type", source_type)
-        provenance.setdefault("original_filename", original_filename)
+        provenance.setdefault("original_filename", safe_original)
         provenance["archive_sha256"] = archive_sha.hexdigest()
         provenance["archive_size_bytes"] = archive_bytes
         dataset_meta["source"] = provenance
@@ -900,39 +970,99 @@ def resolve_preview_image(session: SessionModel, relative_path: str) -> tuple[Pa
     if entry is None:
         raise ImageDatasetError("Preview image not found in this dataset.")
     images_dir = (SESSIONS_DIR / str(session.id) / IMAGES_DIRNAME).resolve()
-    candidate = (images_dir / relative_path).resolve()
-    if images_dir not in candidate.parents or candidate.is_symlink():
+    raw_candidate = images_dir / relative_path
+    if raw_candidate.is_symlink():
+        raise ImageDatasetError("Preview image path is not allowed.")
+    candidate = raw_candidate.resolve()
+    if images_dir not in candidate.parents:
         raise ImageDatasetError("Preview image path is not allowed.")
     if not candidate.is_file():
         raise ImageDatasetError("Preview image file is missing.")
     return candidate, _MEDIA_TYPES.get(str(entry.get("format")), "application/octet-stream")
 
 
+def render_preview_image(session: SessionModel, relative_path: str) -> tuple[bytes, str]:
+    """Re-encoded preview bytes: EXIF applied, metadata stripped.
+
+    The stored original (which may carry GPS EXIF) is never served
+    directly (CR3-13); orientation matches training preprocessing.
+    """
+    import io as _io
+
+    from app.services.image_preprocessing import (
+        check_image_dimensions,
+        convert_to_rgb,
+    )
+
+    path, _media = resolve_preview_image(session, relative_path)
+    try:
+        with Image.open(path) as image:
+            check_image_dimensions(
+                image, max_pixels=settings.IMAGE_MAX_PIXELS,
+                max_dimension=settings.IMAGE_MAX_DIMENSION,
+                display=relative_path)
+            rgb = convert_to_rgb(image)
+    except (OSError, ValueError) as exc:
+        raise ImageDatasetError("Preview image could not be decoded.") from exc
+    buffer = _io.BytesIO()
+    rgb.save(buffer, format="JPEG", quality=88)
+    return buffer.getvalue(), "image/jpeg"
+
+
 def preview_image_archive(
     archive_path: Path, limits: ImageDatasetLimits | None = None
 ) -> dict:
-    """Dry-run an image ZIP: layout/classes/counts without persisting."""
+    """Dry-run an image ZIP: layout/classes/counts without persisting.
+
+    Honest scope (CR3-12): entry layout, declared sizes, magic bytes,
+    and within-class duplicate detection (by CRC+size) are checked;
+    full pixel decode happens only at import, so ``importable`` is an
+    estimate and is labelled as such.  Counts are after dedupe,
+    matching what import would store.
+    """
     limits = limits or ImageDatasetLimits.from_settings()
     try:
         archive = zipfile.ZipFile(archive_path)
     except (zipfile.BadZipFile, OSError) as exc:
         raise ImageDatasetError("The uploaded file is not a valid ZIP archive.") from exc
-    with archive:
-        planned = _plan_entries(archive, limits)
     classes: dict[str, int] = {}
     splits: dict[str, int] = {}
-    for _info, class_name, _fn, source_split, _orig in planned:
-        classes[class_name] = classes.get(class_name, 0) + 1
-        if source_split:
-            splits[source_split] = splits.get(source_split, 0) + 1
+    seen: set[tuple[str, int, int]] = set()
+    duplicates = 0
+    invalid_magic = 0
+    with archive:
+        planned = _plan_entries(archive, limits)
+        for info, class_name, _fn, source_split, _orig in planned:
+            key = (class_name, info.CRC, info.file_size)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            try:
+                with archive.open(info, "r") as handle:
+                    prefix = handle.read(16)
+            except (OSError, RuntimeError, zipfile.BadZipFile):
+                invalid_magic += 1
+                continue
+            expected = _EXTENSION_FORMATS[Path(info.filename).suffix.lower()]
+            if _magic_format(prefix) != expected:
+                invalid_magic += 1
+                continue
+            classes[class_name] = classes.get(class_name, 0) + 1
+            if source_split:
+                splits[source_split] = splits.get(source_split, 0) + 1
     too_small = {k: v for k, v in classes.items() if v < limits.min_images_per_class}
     return {
-        "total_images": len(planned),
+        "total_images": sum(classes.values()),
         "classes": [{"name": k, "count": classes[k]} for k in sorted(classes)],
         "source_splits": splits,
         "min_images_per_class": limits.min_images_per_class,
         "classes_below_minimum": too_small,
-        "importable": not too_small,
+        "duplicate_images": duplicates,
+        "invalid_images": invalid_magic,
+        "validated": "layout_magic_and_duplicates_only",
+        "importable": not too_small and invalid_magic == 0 and len(classes) >= 2,
+        "importable_is_estimate": True,
     }
 
 
@@ -976,6 +1106,11 @@ def image_integrity(session: SessionModel) -> dict:
             continue
         rel = str(entry.get("relative_path") or "")
         path = images_dir / rel
+        try:
+            path.resolve().relative_to(images_dir.resolve())
+        except (OSError, RuntimeError, ValueError):
+            missing.append(rel)
+            continue
         if path.is_symlink() or not path.is_file():
             missing.append(rel)
             continue
@@ -1016,7 +1151,21 @@ def clone_image_session(
     new_id = str(uuid.uuid4())
     dest = SESSIONS_DIR / new_id
     try:
-        shutil.copytree(source_dir, dest, symlinks=False)
+        # Copy only the manifest + images tree, never following
+        # symlinks and never dragging unrelated artifacts along
+        # (CR3-12).  A symlink anywhere aborts the clone.
+        dest.mkdir(parents=True, exist_ok=False)
+        shutil.copy2(source_dir / MANIFEST_FILENAME, dest / MANIFEST_FILENAME)
+        source_images = source_dir / IMAGES_DIRNAME
+        for path in source_images.rglob("*"):
+            if path.is_symlink():
+                raise ImageDatasetError(
+                    "Dataset contains a symbolic link; clone refused.")
+        shutil.copytree(source_images, dest / IMAGES_DIRNAME, symlinks=True)
+        actual = sum(p.stat().st_size for p in dest.rglob("*")
+                     if p.is_file() and not p.is_symlink())
+        if user_storage_usage_bytes(db, user_id) + actual > settings.MAX_STORAGE_BYTES_PER_USER:
+            raise DatasetQuotaExceeded("Storage quota reached.")
         meta = dict(session.dataset_meta or {})
         source = dict(meta.get("source") or {})
         source["cloned_from"] = str(session.id)

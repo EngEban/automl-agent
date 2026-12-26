@@ -1,5 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
+import { isRecord, UUID_PATTERN, dateLabel as sharedDateLabel } from "../../lib/shared.ts";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import Image from "next/image";
@@ -18,15 +21,15 @@ import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
-import { ProtectedRoute } from "@/features/auth/protected-route";
 import { useAuth } from "@/features/auth/auth-provider";
 import styles from "./agent-workspace-page.module.css";
-import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
-import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
+const UploadDatasetDialog = dynamic(() => import("@/features/dashboard/upload-dataset-dialog").then((m) => m.UploadDatasetDialog));
+const DatasetImportDialog = dynamic(() => import("@/features/datasets/dataset-import-dialog").then((m) => m.DatasetImportDialog));
 import {
   getAgentRun,
   getAgentSession,
   listAgentMessages,
+  replyToRunInput,
   listAgentSessions,
   requestStandardExecutionPlan,
   sendAgentMessage,
@@ -34,6 +37,10 @@ import {
   startTargetlessRun,
 } from "@/features/agent-workspace/agent-api";
 import { AgentMessageList } from "@/features/agent-workspace/agent-message-list";
+import {
+  hasOlderAgentMessages,
+  mergeAgentMessages,
+} from "@/features/agent-workspace/agent-message-state";
 import { AnalysisStudioSettings } from "@/features/agent-workspace/analysis-studio-settings";
 import {
   approveAIExecutionPlan,
@@ -92,7 +99,6 @@ import type {
 
 type LoadState = "loading" | "ready" | "error";
 const SESSION_PAGE_SIZE = 50;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_PREPROCESSING: PreprocessingDraft = {
   numericImputation: "automatic",
   numericFillValue: "0",
@@ -121,9 +127,6 @@ const SUGGESTED_PROMPTS = [
   "Explain the dataset's main characteristics in plain language.",
 ];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function safeErrorMessage(error: unknown, area: "sessions" | "messages" | "chat" | "standard" | "planning" | "run"): string {
   if (isApiCancelled(error)) return "";
@@ -183,10 +186,7 @@ function metadataNumber(session: SessionDetails, key: string): string {
 }
 
 function dateLabel(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
+  return sharedDateLabel(value, "Date unavailable");
 }
 
 function conflictRunId(error: unknown): string | null {
@@ -222,6 +222,8 @@ function AgentWorkspacePageContent() {
   const [messages, setMessages] = useState<AgentMessageRead[]>([]);
   const [messagesState, setMessagesState] = useState<LoadState>("ready");
   const [messagesError, setMessagesError] = useState("");
+  const [messagesHasOlder, setMessagesHasOlder] = useState(false);
+  const [messagesLoadingOlder, setMessagesLoadingOlder] = useState(false);
   const [targetColumn, setTargetColumn] = useState("");
   const [taskType, setTaskType] = useState<AnalysisTaskType>("");
   const [featureSelectionEnabled, setFeatureSelectionEnabled] = useState(false);
@@ -303,7 +305,8 @@ function AgentWorkspacePageContent() {
     try {
       const result = await listAgentMessages(accessToken, sessionId);
       if (selectedSessionRef.current === sessionId) {
-        setMessages(result);
+        setMessages((current) => mergeAgentMessages(current, result));
+        setMessagesHasOlder((current) => current || hasOlderAgentMessages(result));
         setMessagesState("ready");
         setMessagesError("");
       }
@@ -323,6 +326,24 @@ function AgentWorkspacePageContent() {
     }
   }, [accessToken, logout]);
 
+  const loadOlderMessages = useCallback(async () => {
+    if (!accessToken || !session || messagesLoadingOlder) return;
+    const oldest = messages[0];
+    if (!oldest) return;
+    setMessagesLoadingOlder(true);
+    try {
+      const older = await listAgentMessages(accessToken, session.id, oldest.id);
+      if (selectedSessionRef.current !== session.id) return;
+      setMessages((current) => mergeAgentMessages(current, older));
+      setMessagesHasOlder(hasOlderAgentMessages(older));
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) logout();
+      setMessagesError(safeErrorMessage(error, "messages"));
+    } finally {
+      setMessagesLoadingOlder(false);
+    }
+  }, [accessToken, logout, messages, messagesLoadingOlder, session]);
+
   const selectSession = useCallback(async (
     sessionId: string,
     knownSession?: SessionDetails,
@@ -334,6 +355,7 @@ function AgentWorkspacePageContent() {
     setSelectedSessionId(id);
     setSession(null);
     setMessages([]);
+    setMessagesHasOlder(false);
     setSessionError("");
     setMessagesError("");
     setRequestError("");
@@ -409,6 +431,7 @@ function AgentWorkspacePageContent() {
         const history = await listAgentMessages(accessToken, id);
         if (revision !== selectionRevision.current) return;
         setMessages(history);
+        setMessagesHasOlder(hasOlderAgentMessages(history));
         setMessagesState("ready");
       } catch (error) {
         if (revision !== selectionRevision.current) return;
@@ -565,6 +588,9 @@ function AgentWorkspacePageContent() {
       return;
     }
 
+    // CR4-16: debounce persistence; typing must not serialize the
+    // whole workspace to sessionStorage on every keystroke.
+    const timer = window.setTimeout(() => {
     const saved = saveWorkspaceState(storage, user.id, {
       sessionId: selectedSessionId,
       draft,
@@ -594,6 +620,8 @@ function AgentWorkspacePageContent() {
     if (persistenceMessage !== workspacePersistenceError) {
       queueMicrotask(() => setWorkspacePersistenceError(persistenceMessage));
     }
+    }, 500);
+    return () => window.clearTimeout(timer);
   }, [
     workspaceStateReady,
     workspaceStateOwner,
@@ -667,8 +695,13 @@ function AgentWorkspacePageContent() {
     setSessionsReload((current) => current + 1);
   }, []);
 
+  const conversationNearBottomRef = useRef(true);
   useEffect(() => {
-    messageEndRef.current?.scrollIntoView({ block: "end" });
+    // CR4-16: do not yank the reading position on every update;
+    // follow only when the user is already near the bottom.
+    if (conversationNearBottomRef.current) {
+      messageEndRef.current?.scrollIntoView({ block: "end" });
+    }
   }, [messages, runMonitor.run?.status, messagesState]);
 
   const completedRunId = runMonitor.run?.id;
@@ -687,7 +720,8 @@ function AgentWorkspacePageContent() {
     listAgentMessages(accessToken, activeSessionId)
       .then((result) => {
         if (!active || selectedSessionRef.current !== activeSessionId) return;
-        setMessages(result);
+        setMessages((current) => mergeAgentMessages(current, result));
+        setMessagesHasOlder((current) => current || hasOlderAgentMessages(result));
         setMessagesState("ready");
         setMessagesError("");
       })
@@ -707,6 +741,35 @@ function AgentWorkspacePageContent() {
 
   async function submitAnalysis(content: string) {
     const message = content.trim();
+    // CR2-03: a run waiting for input resumes with this reply instead
+    // of starting a new (blocked) analysis.
+    const awaitingRun = runMonitor.run;
+    if (
+      message && session && accessToken && !session.archived_at
+      && awaitingRun?.status === "awaiting_input"
+      && awaitingRun.session_id === session.id
+      && !isSubmitting && !sendLock.current
+    ) {
+      sendLock.current = true;
+      setIsSubmitting(true);
+      setRequestError("");
+      setRequestNotice("");
+      try {
+        const response = await replyToRunInput(accessToken, awaitingRun.id, message);
+        if (selectedSessionRef.current === session.id) {
+          setMessages((current) => [...current, optimisticUserMessage(message)]);
+          setDraft("");
+        }
+        runMonitor.startRun(response.run_id, session.id);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) logout();
+        setRequestError(safeErrorMessage(error, "chat"));
+      } finally {
+        sendLock.current = false;
+        setIsSubmitting(false);
+      }
+      return;
+    }
     if (session?.archived_at) {
       setRequestError("This dataset is archived. Restore it from Datasets before starting a new analysis.");
       return;
@@ -1101,7 +1164,9 @@ function AgentWorkspacePageContent() {
   }
 
   const columns = metadataColumns(session);
-  const isRunActive = runMonitor.blocksSubmission;
+  const isAwaitingInput = runMonitor.run?.status === "awaiting_input"
+    && runMonitor.run?.session_id === session?.id;
+  const isRunActive = runMonitor.blocksSubmission && !isAwaitingInput;
 
   return (
     <>
@@ -1112,7 +1177,6 @@ function AgentWorkspacePageContent() {
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Agent Workspace" }]}
         activeItem="Agent Workspace"
         homeHref="/workspace"
-        statusLabel="Agent workspace"
       >
         <div className={`agent-workspace ${styles.page}`}>
           {sessionsError && <Alert tone="error" title="Sessions unavailable">{sessionsError}</Alert>}
@@ -1324,7 +1388,10 @@ function AgentWorkspacePageContent() {
               </header>
 
               {sessionError && <div className="agent-inline-alert"><Alert tone="warning" title="Session unavailable">Choose another dataset session to continue.</Alert></div>}
-              <div className="agent-conversation-scroll" aria-busy={sessionLoading || messagesState === "loading" || undefined}>
+              <div className="agent-conversation-scroll" aria-busy={sessionLoading || messagesState === "loading" || undefined} onScroll={(event) => {
+                const el = event.currentTarget;
+                conversationNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+              }}>
                 {sessionsState === "loading" && !selectedSessionId ? (
                   <div className="agent-welcome agent-welcome-loading"><span /><span /><span /></div>
                 ) : sessionLoading || messagesState === "loading" ? (
@@ -1340,7 +1407,19 @@ function AgentWorkspacePageContent() {
                 ) : messagesState === "error" ? (
                   <div className="agent-welcome"><span className="section-overline">CONVERSATION</span><h2>History could not be loaded</h2><p>{messagesError || "Retry loading the saved messages before continuing this session."}</p><Button type="button" variant="outline" onClick={() => void refreshMessages(session.id)}>Retry history</Button></div>
                 ) : messages.length > 0 ? (
-                  <AgentMessageList messages={messages} />
+                  <>
+                    {messagesHasOlder && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        loading={messagesLoadingOlder}
+                        onClick={() => void loadOlderMessages()}
+                      >
+                        Load older messages
+                      </Button>
+                    )}
+                    <AgentMessageList messages={messages} />
+                  </>
                 ) : (
                   <div className="agent-welcome">
                     <Image
@@ -1365,6 +1444,15 @@ function AgentWorkspacePageContent() {
                 <div ref={messageEndRef} />
               </div>
 
+              {pipelineAssignmentState === "ready" && !pipelineAssignment && (
+                <div className="agent-inline-alert">
+                  <Alert tone="info" title="The Agent needs your AI provider — training does not">
+                    Chat uses your own provider key, so it is unavailable until you configure and test one.{" "}
+                    <Link href="/workspace/settings/ai-providers">Configure a provider</Link>, or train now with
+                    Standard AutoML in Analysis Studio — free, no key needed.
+                  </Alert>
+                </div>
+              )}
               <form className="agent-composer" onSubmit={(event) => { void handleSend(event); }}>
                 <label className="sr-only" htmlFor="agent-message">Message the Pipeline Agent</label>
                 <textarea
@@ -1372,7 +1460,7 @@ function AgentWorkspacePageContent() {
                   value={draft}
                   maxLength={20_000}
                   rows={3}
-                  placeholder={session ? "Ask about your dataset…" : "Select a dataset session first"}
+                  placeholder={isAwaitingInput ? "Provide the requested details to continue…" : session ? "Ask about your dataset…" : "Select a dataset session first"}
                   disabled={!session || Boolean(session.archived_at) || sessionLoading || messagesState !== "ready" || isSubmitting || isRunActive}
                   onChange={(event) => setDraft(event.currentTarget.value)}
                   onKeyDown={handleComposerKeyDown}
@@ -1380,7 +1468,7 @@ function AgentWorkspacePageContent() {
                 <div className="agent-composer-footer">
                   <span>Enter to send · Shift+Enter for a new line{draft.length > 18_000 ? ` · ${draft.length.toLocaleString()}/20,000` : ""}</span>
                   <Button type="submit" loading={isSubmitting} disabled={!session || Boolean(session.archived_at) || messagesState !== "ready" || !draft.trim() || isRunActive} leadingIcon={<Send size={14} />}>
-                    {isRunActive ? "Agent working" : session?.archived_at ? "Archived" : "Send"}
+                    {isRunActive ? "Agent working" : isAwaitingInput ? "Reply" : session?.archived_at ? "Archived" : "Send"}
                   </Button>
                 </div>
               </form>
@@ -1415,5 +1503,5 @@ function AgentWorkspacePageContent() {
 }
 
 export function AgentWorkspacePage() {
-  return <ProtectedRoute><AgentWorkspacePageContent /></ProtectedRoute>;
+  return <AgentWorkspacePageContent />;
 }

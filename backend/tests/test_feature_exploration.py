@@ -83,7 +83,10 @@ def test_selection_comparison_runs_real_methods_and_is_deterministic():
     assert all(len(method["selected_features"]) <= 3 for method in first["methods"] if method["name"] not in {"Constant / zero-variance filter", "Correlation filter"})
     assert all(method["name"] != "Sequential Feature Selection (SFS)" for method in first["methods"])
     assert any("SFS" in note and "nested cross-validation" in note for note in first["notes"])
-    assert any(item["feature"] == "signal_copy" for item in successful["Correlation filter"]["excluded_features"])
+    # CR19: greedy correlation keeps the higher target-correlation twin and
+    # excludes the other (either signal or signal_copy).
+    corr_excluded = {item["feature"] for item in successful["Correlation filter"]["excluded_features"]}
+    assert len(corr_excluded & {"signal", "signal_copy"}) == 1
     assert [
         (method["name"], method["selected_features"], method["ranking"])
         for method in first["methods"]

@@ -6,6 +6,7 @@
  * feature_selection_shadow). Truncation is always surfaced, never silent,
  * and SFS selection order is never presented as an importance ranking.
  */
+import { isRecord } from "../../lib/shared.ts";
 
 export interface FeatureSelectionFeatureRow {
   name: string;
@@ -124,9 +125,6 @@ export interface FeatureSelectionDisplay {
   sourceLabel: string | null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function rowGroup(value: unknown): FeatureSelectionRowGroup {
   const group = isRecord(value) ? value : {};

@@ -229,8 +229,51 @@ def _policy_training_partition(
     task_type: str,
     target_is_categorical: bool,
     target_name: str,
+    split_strategy: str = "random",
+    split_column: str | None = None,
+    split_values: Any = None,
 ) -> tuple[pd.DataFrame, pd.Series, str]:
-    """Reproduce the trainer's outer split and return only its training rows."""
+    """Reproduce the trainer's outer split and return only its training rows.
+
+    Group/time runs use the same leakage-safe holdout as the trainer
+    (CR2): the policy/recommendation decision never sees held-out
+    groups or future rows, and the split column is never a feature.
+    """
+    if split_strategy != "random":
+        from app.core.split_strategy import holdout_indices, validate_split_column
+
+        if not split_column:
+            raise ValueError(
+                f"split_strategy '{split_strategy}' requires a split column."
+            )
+        # The trainer rejects auto task inference for group/time; the
+        # policy partition must not silently invent a different split.
+        trainer_mod.infer_task_type(y, explicit_task_type=task_type)
+        values = (
+            list(split_values)
+            if split_values is not None
+            else X[split_column].tolist()
+        )
+        if len(values) != len(X):
+            raise ValueError("split_values must align with the training rows.")
+        split_frame = pd.DataFrame({split_column: values})
+        validate_split_column(
+            split_frame,
+            strategy=split_strategy,
+            split_column=split_column,
+            target_column=target_name,
+        )
+        train_idx, _test_idx, _metadata = holdout_indices(
+            split_frame,
+            y,
+            strategy=split_strategy,
+            split_column=split_column,
+            task_type=task_type,
+            test_size=float(settings.TEST_SIZE),
+            random_state=int(settings.RANDOM_STATE),
+        )
+        features = X.drop(columns=[split_column]) if split_column in X.columns else X
+        return features.iloc[train_idx], y.iloc[train_idx], task_type
     if task_type == "auto":
         X_train, _X_test, y_train, _y_test, resolved_task = (
             trainer_mod._split_data_after_training_inference(
@@ -561,7 +604,7 @@ def _run_selector_attempt_plan(
                     target_name=target_name,
                     cancel_check=cancel_callback,
                     progress_callback=(
-                        lambda event_type, details: attempt_progress.append(
+                        lambda event_type, details, _progress=attempt_progress: _progress.append(
                             (event_type, details)
                         )
                     ) if run_id is not None else None,
@@ -914,6 +957,9 @@ def _execute_training(
             task_type=task_type,
             target_is_categorical=target_is_categorical,
             target_name=target,
+            split_strategy=configuration.split_strategy or "random",
+            split_column=_split_column,
+            split_values=training_controls.get("split_values"),
         )
         resolver_started = time.perf_counter()
         auto_policy_resolution = feature_selection_resolution_service.resolve_feature_selection(

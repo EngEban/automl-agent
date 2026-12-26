@@ -144,14 +144,15 @@ def _run_immediate_mock(coroutine):
 
 
 def _run_async_without_loop(coroutine):
-    """Drive async route fixtures whose awaited boundaries are mocked as immediate."""
-    while True:
-        try:
-            yielded = coroutine.send(None)
-        except StopIteration as completed:
-            return completed.value
-        if yielded is not None:
-            raise AssertionError("The mocked async route unexpectedly suspended")
+    """Drive async route fixtures to completion on a real event loop.
+
+    Phase 9 moved SSE setup DB checks to asyncio.to_thread (P-01),
+    which requires a running loop; mocked boundaries still complete
+    immediately.
+    """
+    import asyncio
+
+    return asyncio.run(coroutine)
 
 
 class _FakeRunLease:

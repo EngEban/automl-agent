@@ -483,15 +483,15 @@ def test_agent_tool_model_options_are_derived_from_catalog_ids_and_legacy_aliase
 
 
 def test_notebook_model_mapping_uses_catalog_for_ids_and_legacy_names():
-    from app.core.code_generator import _model_code
+    # CR36: dead _model_code removed; the live spec resolver is the contract.
+    from app.core.code_generator import _notebook_estimator_spec
 
     for entry in model_catalog.list_estimators("classification") + model_catalog.list_estimators("regression"):
-        expected = f"{entry.estimator_class}("
-        assert _model_code(entry.task_type, entry.id).startswith(expected)
-        assert _model_code(entry.task_type, entry.legacy_name).startswith(expected)
+        assert _notebook_estimator_spec(entry.task_type, entry.id).id == entry.id
+        assert _notebook_estimator_spec(entry.task_type, entry.legacy_name).id == entry.id
 
     with pytest.raises(ValueError, match="Notebook generation supports supervised tasks"):
-        _model_code("clustering", "clustering.kmeans")
+        _notebook_estimator_spec("clustering", "clustering.kmeans")
 
 
 def test_notebook_generation_uses_recorded_model_and_no_fallback(monkeypatch, tmp_path):

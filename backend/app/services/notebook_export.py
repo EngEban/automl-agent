@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from app.config.settings import settings
 from app.core import model_catalog
 from app.core.portable_notebook import (
     Environment,
@@ -23,7 +24,7 @@ from app.services.image_training import KNOWN_PRETRAINED_WEIGHTS
 from app.services.report_training_state import load_report_training_state
 
 
-def _model_record(identifier: str, task_type: str, params: dict | None) -> dict[str, Any]:
+def _model_record(identifier: str, task_type: str, params: dict | None, seed: int | None = None) -> dict[str, Any]:
     try:
         spec = model_catalog.get_estimator_spec(identifier, task_type=task_type)
     except (ValueError, KeyError) as exc:
@@ -35,7 +36,12 @@ def _model_record(identifier: str, task_type: str, params: dict | None) -> dict[
     merged.update(model_catalog.effective_estimator_parameters(spec, params or {}))
     # Catalog factories resolve this placeholder from server settings; the
     # recorded split seed is the portable equivalent.
-    merged = {k: (42 if v == "__RANDOM_STATE__" else v) for k, v in merged.items()}
+    # Recorded seed wins over the server default (CR3-27).
+    merged = {
+        k: ((int(seed) if seed is not None else int(settings.RANDOM_STATE))
+            if v == "__RANDOM_STATE__" else v)
+        for k, v in merged.items()
+    }
     return {
         "name": spec.display_name,
         "id": spec.id,
@@ -155,7 +161,7 @@ def _supervised_recorded(session, run) -> dict[str, Any] | None:
         "feature_selection": _fs_provenance(
             state.get("feature_selection"), execution, state.get("feature_selection_shadow")
         ),
-        "model": _model_record(str(model_name), task_type, state.get("tuning_params")),
+        "model": _model_record(str(model_name), task_type, state.get("tuning_params"), seed=split.get("random_state")),
         "split": split,
         "seed": split.get("random_state"),
         "training_controls": state.get("training_controls") or {},
@@ -245,7 +251,7 @@ def _targetless_recorded(session, run) -> dict[str, Any] | None:
             "excluded_session_target_column": execution_config.get(
                 "excluded_session_target_column"
             ),
-            "seed": 42,
+            "seed": int(settings.RANDOM_STATE),
         }
     if execution_config.get("operation_kind") != "targetless":
         return None
@@ -288,7 +294,7 @@ def _targetless_recorded(session, run) -> dict[str, Any] | None:
         "excluded_session_target_column": execution_config.get(
             "excluded_session_target_column"
         ),
-        "seed": 42,
+        "seed": int(settings.RANDOM_STATE),
     }
 
 
@@ -321,13 +327,30 @@ def _image_recorded(session, run) -> dict[str, Any] | None:
             f"are not a known identifier for {config.architecture}; no "
             "fallback weights are substituted."
         )
+    content_fingerprint = None
+    try:
+        from app.services.image_dataset_service import load_manifest
+
+        manifest = load_manifest(session)
+        if manifest.fingerprint == config.dataset_fingerprint:
+            import hashlib as _hashlib
+
+            content_fingerprint = _hashlib.sha256("".join(
+                f"{image.class_name}\0{image.sha256}\n"
+                for image in sorted(
+                    manifest.images, key=lambda i: (i.class_name, i.sha256))
+            ).encode("utf-8")).hexdigest()
+    except Exception:
+        content_fingerprint = None
     return {
         "task_type": "image_classification",
         "config": config.model_dump(mode="json"),
         "dataset": {
-            "layout": "one folder per class (optional single wrapper or ZIP)",
+            "layout": "class folders, split/class folders, wrapper, "
+                      "ZIP, or labels.csv manifest",
             "class_names": list(config.class_names),
             "dataset_fingerprint": config.dataset_fingerprint,
+            "content_fingerprint": content_fingerprint,
             "extensions": ["jpg", "jpeg", "png", "webp", "bmp"],
         },
         "seed": config.seed,
@@ -382,5 +405,5 @@ def export_notebook(session, run, environment: Environment) -> tuple[dict[str, A
             recorded=recorded,
         )
     suffix = {"download": "notebook", "colab": "colab", "kaggle": "kaggle"}[environment]
-    filename = f"melyron-{suffix}-{str(run.id)[:8]}.ipynb"
+    filename = f"melyron-{suffix}-{str(run.id).replace(chr(45), chr(95))[:16]}.ipynb"
     return notebook, filename

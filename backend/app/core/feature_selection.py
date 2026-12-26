@@ -154,14 +154,59 @@ def _as_score_array(values: Any) -> np.ndarray:
 
 
 def _moments(X: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Column means/variances without catastrophic cancellation (CR20).
+
+    ``E[x^2] - mean^2`` returns 0 for x = 1e9 + [0..4] (true variance 2).
+    Dense input is centered first; sparse input sums squared deviations
+    of stored entries plus the implicit-zero contribution.
+    """
     if sparse.issparse(X):
-        means = np.asarray(X.mean(axis=0)).ravel()
-        second = np.asarray(X.multiply(X).mean(axis=0)).ravel()
-    else:
-        values = np.asarray(X, dtype=float)
-        means = np.mean(values, axis=0)
-        second = np.mean(values * values, axis=0)
-    return means, np.maximum(0.0, second - means * means)
+        csc = X.tocsc()
+        n_rows = max(1, csc.shape[0])
+        means = np.asarray(csc.mean(axis=0)).ravel().astype(float)
+        variances = np.zeros(csc.shape[1], dtype=float)
+        for column in range(csc.shape[1]):
+            start, end = csc.indptr[column], csc.indptr[column + 1]
+            stored = np.asarray(csc.data[start:end], dtype=float)
+            deviations = stored - means[column]
+            implicit_zeros = csc.shape[0] - len(stored)
+            variances[column] = (
+                float(deviations @ deviations)
+                + implicit_zeros * means[column] ** 2
+            ) / n_rows
+        return means, np.maximum(0.0, variances)
+    values = np.asarray(X, dtype=float)
+    means = np.mean(values, axis=0)
+    centered = values - means
+    return means, np.maximum(0.0, np.mean(centered * centered, axis=0))
+
+
+def _normalized_variance(means: np.ndarray, variances: np.ndarray) -> np.ndarray:
+    """Scale-free dispersion in [0, 1): invariant to feature units (CR19)."""
+    denominator = variances + np.square(means)
+    return np.divide(
+        variances, denominator,
+        out=np.zeros_like(variances, dtype=float), where=denominator > 0,
+    )
+
+
+def _correlation_matrix(X, indices, means, variances, n_rows):
+    """Absolute Pearson correlation via chunked centered Gram (CR19/CR20)."""
+    width = len(indices)
+    gram = np.zeros((width, width), dtype=float)
+    block = 1000
+    for start in range(0, n_rows, block):
+        stop = min(n_rows, start + block)
+        chunk = X[start:stop][:, indices]
+        dense = chunk.toarray() if sparse.issparse(chunk) else np.asarray(chunk, dtype=float)
+        centered = dense - means
+        gram += centered.T @ centered
+    covariance = gram / max(1, n_rows)
+    denominator = np.sqrt(np.outer(variances, variances))
+    return np.divide(
+        np.abs(covariance), denominator,
+        out=np.zeros_like(covariance), where=denominator > 0,
+    )
 
 
 class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
@@ -238,12 +283,16 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
             self._validate_finite_l1_input(X)
         elif self.method == "rfe":
             self._validate_finite_rfe_input(X)
-        _, variances = _moments(X)
+        means, variances = _moments(X)
         active = variances > 1e-12
         if not np.any(active):
             raise FeatureSelectionError("All transformed features are constant in this training fold.")
         self.scores_ = np.zeros(self.n_features_in_, dtype=float)
-        self.scores_[active] = variances[active]
+        # CR19: ranking score is scale-free; raw variance would let a
+        # large-unit column always beat one-hot/small-unit features. The
+        # variance_filter threshold still applies to raw variance.
+        self.scores_[active] = _normalized_variance(means, variances)[active]
+        self.score_kind_ = "normalized_variance"
         self.excluded_reasons_ = {
             int(index): "Constant or zero-variance in this training partition."
             for index in np.flatnonzero(~active)
@@ -258,7 +307,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
                         f"Training-partition variance did not exceed threshold {threshold:g}."
                     )
             elif self.method == "correlation_filter":
-                selected = self._correlation_mask(X, variances, active)
+                selected = self._correlation_mask(X, variances, active, y=np.asarray(y))
             elif self.method == "rfe":
                 rfe_active_indices = np.flatnonzero(active)
                 selected = self._rfe_elimination_mask(
@@ -452,6 +501,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         )
         scorer_names = {
             "Accuracy": "accuracy",
+            "Balanced_Accuracy": "balanced_accuracy",
             "F1_Weighted": "f1_weighted",
             "F1_Macro": "f1_macro",
             "R2": "r2",
@@ -459,7 +509,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
             "MAE": "neg_mean_absolute_error",
         }
         compatible_scorings = (
-            {"Accuracy", "F1_Weighted", "F1_Macro"}
+            {"Accuracy", "Balanced_Accuracy", "F1_Weighted", "F1_Macro"}
             if self.task_type == "classification"
             else {"R2", "RMSE", "MAE"}
         )
@@ -718,7 +768,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         if preprocessor is not None and hasattr(preprocessor, "kept_columns_"):
             kept_columns = set(preprocessor.kept_columns_)
             if any(name not in kept_columns for name in candidate_names):
-                for index, name in zip(feature_indices, candidate_names):
+                for index, name in zip(feature_indices, candidate_names, strict=False):
                     if name not in kept_columns:
                         self.sfs_invalid_feature_reasons_.setdefault(
                             int(index),
@@ -992,7 +1042,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         mask[active_indices[order[:count]]] = True
         return mask
 
-    def _correlation_mask(self, X, variances: np.ndarray, active: np.ndarray) -> np.ndarray:
+    def _correlation_mask(self, X, variances: np.ndarray, active: np.ndarray, y=None) -> np.ndarray:
         threshold = 0.95 if self.threshold is None else float(self.threshold)
         indices = np.flatnonzero(active)
         if len(indices) > MAX_SCORED_FEATURES:
@@ -1000,21 +1050,41 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
                 f"Correlation filtering is limited to {MAX_SCORED_FEATURES} nonconstant features; "
                 f"found {len(indices)}."
             )
-        if sparse.issparse(X):
-            gram = X[:, indices].T @ X[:, indices]
-            gram = gram.toarray() if sparse.issparse(gram) else np.asarray(gram)
-        else:
-            values = np.asarray(X, dtype=float)[:, indices]
-            gram = values.T @ values
         means, _ = _moments(X[:, indices])
-        covariance = gram / max(1, self.n_samples_fit_) - np.outer(means, means)
         active_variances = variances[indices]
-        denominator = np.sqrt(np.outer(active_variances, active_variances))
-        correlation = np.divide(
-            np.abs(covariance), denominator,
-            out=np.zeros_like(covariance, dtype=float), where=denominator > 0,
+        correlation = _correlation_matrix(
+            X, indices, means, active_variances, self.n_samples_fit_
         )
-        ranked_local = sorted(range(len(indices)), key=lambda local: (-active_variances[local], int(indices[local])))
+        # CR19: rank by |correlation with the target| when labels are
+        # numeric/encoded, else scale-free normalized variance — never by
+        # raw variance, which is a units contest.
+        ranking = _normalized_variance(means, active_variances)
+        if y is not None:
+            try:
+                y_values = np.asarray(y, dtype=float).reshape(-1)
+            except (TypeError, ValueError):
+                # Categorical labels: rank by correlation with class codes.
+                codes, _uniques = pd.factorize(np.asarray(y).reshape(-1))
+                y_values = codes.astype(float) if (codes >= 0).all() else None
+            if y_values is not None and len(y_values) == self.n_samples_fit_ and np.isfinite(y_values).all():
+                y_centered = y_values - y_values.mean()
+                y_norm = float(np.sqrt(y_centered @ y_centered))
+                if y_norm > 0:
+                    target_corr = np.zeros(len(indices), dtype=float)
+                    block = 1000
+                    for start in range(0, self.n_samples_fit_, block):
+                        stop = min(self.n_samples_fit_, start + block)
+                        chunk = X[start:stop][:, indices]
+                        dense = chunk.toarray() if sparse.issparse(chunk) else np.asarray(chunk, dtype=float)
+                        target_corr += (dense - means).T @ y_centered[start:stop]
+                    denom = np.sqrt(active_variances * self.n_samples_fit_) * y_norm
+                    ranking = np.abs(np.divide(
+                        target_corr, denom,
+                        out=np.zeros_like(target_corr), where=denom > 0,
+                    ))
+                    self.scores_[indices] = ranking
+                    self.score_kind_ = "abs_target_correlation"
+        ranked_local = sorted(range(len(indices)), key=lambda local: (-ranking[local], int(indices[local])))
         kept_local: list[int] = []
         for local in ranked_local:
             if any(correlation[local, prior] >= threshold for prior in kept_local):
@@ -1590,7 +1660,8 @@ class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
                     f"{MAX_SCORED_FEATURES} transformed features; found {n_features}."
                 )
 
-        _, variances = _moments(X)
+        means, variances = _moments(X)
+        normalized = _normalized_variance(means, variances)
         active = np.isfinite(variances) & (variances > 1e-12)
         selected = active.copy()
         self.excluded_reasons_ = {
@@ -1604,19 +1675,20 @@ class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
                     f"Variance did not exceed threshold {float(self.threshold):g}."
                 )
         else:
-            selected = self._correlation_mask(X, variances, active)
+            selected = self._correlation_mask(X, variances, active, normalized)
 
         selected_indices = np.flatnonzero(selected)
         if self.top_k is not None and len(selected_indices) > self.top_k:
+            # CR19: scale-free ranking, not raw variance.
             ranked = sorted(
                 selected_indices.tolist(),
-                key=lambda index: (-variances[index], index),
+                key=lambda index: (-normalized[index], index),
             )
             retained = set(ranked[: self.top_k])
             for index in selected_indices:
                 if int(index) not in retained:
                     self.excluded_reasons_[int(index)] = (
-                        f"Ranked below top_k={self.top_k} by variance."
+                        f"Ranked below top_k={self.top_k} by scale-free normalized variance."
                     )
             selected_indices = np.asarray(
                 sorted(retained), dtype=int
@@ -1648,25 +1720,23 @@ class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
         X,
         variances: np.ndarray,
         active: np.ndarray,
+        normalized: np.ndarray | None = None,
     ) -> np.ndarray:
         indices = np.flatnonzero(active)
         if not len(indices):
             return np.zeros(len(active), dtype=bool)
-        selected = X[:, indices]
-        gram = selected.T @ selected
-        gram = gram.toarray() if sparse.issparse(gram) else np.asarray(gram)
-        means, _ = _moments(selected)
-        covariance = gram / max(1, int(X.shape[0])) - np.outer(means, means)
-        denominator = np.sqrt(np.outer(variances[indices], variances[indices]))
-        correlation = np.divide(
-            np.abs(covariance),
-            denominator,
-            out=np.zeros_like(covariance, dtype=float),
-            where=denominator > 0,
+        means, _ = _moments(X[:, indices])
+        correlation = _correlation_matrix(
+            X, indices, means, variances[indices], int(X.shape[0])
         )
+        if normalized is None:
+            normalized = _normalized_variance(means, variances[indices])
+            ranking = normalized
+        else:
+            ranking = normalized[indices]
         ranked = sorted(
             range(len(indices)),
-            key=lambda local: (-variances[indices[local]], int(indices[local])),
+            key=lambda local: (-ranking[local], int(indices[local])),
         )
         retained: list[int] = []
         for local in ranked:
@@ -1677,7 +1747,7 @@ class TargetlessFeatureSelector(BaseEstimator, TransformerMixin):
             ):
                 self.excluded_reasons_[original_index] = (
                     "Absolute correlation exceeds the configured threshold with "
-                    "a higher-variance feature."
+                    "a higher-ranked feature."
                 )
             else:
                 retained.append(local)

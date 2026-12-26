@@ -70,3 +70,29 @@ export function handleConfirmedInvalidSessionStatus(
   return true;
 }
 
+
+/**
+ * CR4-03: generation counter for auth state. Every identity
+ * transition (login start, restore start, confirmed invalidation)
+ * begins a new epoch; async completions capture their epoch and must
+ * not write state if a newer transition has superseded them, so a
+ * slow restore/refresh can never resurrect or overwrite a newer
+ * login/logout.
+ */
+export interface AuthEpoch {
+  begin: () => number;
+  current: () => number;
+  isCurrent: (epoch: number) => boolean;
+}
+
+export function createAuthEpoch(): AuthEpoch {
+  let epoch = 0;
+  return {
+    begin: () => {
+      epoch += 1;
+      return epoch;
+    },
+    current: () => epoch,
+    isCurrent: (candidate: number) => candidate === epoch,
+  };
+}

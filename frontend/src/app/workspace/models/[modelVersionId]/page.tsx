@@ -1,4 +1,3 @@
-import { ProtectedRoute } from "@/features/auth/protected-route";
 import { ModelVersionDetailPage } from "@/features/models/model-version-detail-page";
 
 export default async function WorkspaceModelVersionRoute({
@@ -8,8 +7,8 @@ export default async function WorkspaceModelVersionRoute({
 }) {
   const { modelVersionId } = await params;
   return (
-    <ProtectedRoute>
+    <>
       <ModelVersionDetailPage modelVersionId={modelVersionId} />
-    </ProtectedRoute>
+    </>
   );
 }

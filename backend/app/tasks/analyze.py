@@ -660,7 +660,7 @@ def analyze_dataset(
         raise
     except TrainingCancelled:
         if lease is None or not lease.renew_once():
-            raise RuntimeError("The run execution lease was lost during cancellation.")
+            raise RuntimeError("The run execution lease was lost during cancellation.") from None
         final_status = _finish_legacy_analysis(task_id, status="cancelled")
         _cleanup_cancelled_outputs(
             task_id,
@@ -668,7 +668,7 @@ def analyze_dataset(
             report_result=report_result,
         )
         if final_status != "cancelled":
-            raise RuntimeError("The legacy analysis could not be finalized as cancelled.")
+            raise RuntimeError("The legacy analysis could not be finalized as cancelled.") from None
         return {"status": "cancelled", "task_id": task_id}
     except Exception as exc:
         retry_number = None
@@ -698,7 +698,7 @@ def analyze_dataset(
                     exc=exc,
                     countdown=1,
                     max_retries=MAX_DATA_SOURCE_TIMEOUT_RETRIES,
-                )
+                ) from exc
             logger.warning(
                 "Transient retry is queued but its old lease could not be released (run_id=%s)",
                 run_id,

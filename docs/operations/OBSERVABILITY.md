@@ -32,3 +32,17 @@ own; aggregate in Prometheus).
 
 Tracing (OpenTelemetry) and log aggregation remain future work; request
 IDs already correlate logs (`X-Request-ID`).
+
+## Operational gauges & audit (M-06)
+`/metrics` also renders `melyron_storage_free_bytes`,
+`melyron_db_pool_checked_out`, `melyron_celery_queue_depth` and
+`melyron_email_delivery_total{outcome}` (best-effort; -1 = probe
+failed). Every log line carries `req=<request-id>` (contextvar),
+matching the `X-Request-ID` response header. Security events
+(login, register, email change, export, deletion scheduling,
+account deletion) are written to the `audit_logs` table (ids and
+event names only, retained `AUDIT_LOG_RETENTION_DAYS`).
+
+Additional alerts: storage free < 10% for 15m; queue depth > 100
+for 15m; `melyron_email_delivery_total{outcome="failed"}` rising;
+DB pool checked-out at pool size for 10m.

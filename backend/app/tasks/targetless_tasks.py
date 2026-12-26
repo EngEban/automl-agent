@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
+from app.config.settings import settings
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
 from app.db import crud
 from app.db.session import SessionLocal
@@ -206,8 +207,11 @@ def _validate_persisted_identity(run, config: dict[str, Any]) -> TargetlessExecu
     max_retries=0,
     # Runtime deadlines are enforced by the task checkpoints. These worker
     # limits are a final process-level ceiling for supported Celery pools.
-    soft_time_limit=7_210,
-    time_limit=7_220,
+    soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=max(
+        settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+        settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
+    ),
 )
 def run_targetless_task(run_id: str) -> dict[str, Any]:
     """Execute one independent targetless run under the shared lease lifecycle."""

@@ -33,6 +33,8 @@ import math
 import random
 import shutil
 import os
+import tempfile
+import uuid
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -299,11 +301,18 @@ def build_model(
     try:
         model = builder(weights=weights)
         info["loaded"] = bool(pretrained)
-    except Exception as exc:  # download/cache failure: documented fallback
+    except Exception as exc:
         if not pretrained:
             raise
-        info["fallback_reason"] = f"{type(exc).__name__}: {exc}"[:500]
-        model = builder(weights=None)
+        # Explicit failure (CR3-15): a run that asked for pretrained
+        # weights must not silently succeed from random init.  The
+        # reason is sanitized (no URLs/paths from downloader errors).
+        raise ImageTrainingError(
+            "Pretrained weights could not be downloaded/loaded "
+            f"({type(exc).__name__}); the run was not started from "
+            "random initialization. Retry, or queue explicitly "
+            "without pretrained weights."
+        ) from exc
 
     if architecture == "resnet18":
         model.fc = nn.Linear(model.fc.in_features, num_classes)
@@ -327,7 +336,7 @@ def set_backbone_frozen(model: Any, architecture: str, frozen: bool) -> dict[str
     # requires_grad alone would still let model.train() mutate them.
     head_module_ids = {id(module) for module in _head_modules(model, architecture)}
     for module in model.modules():
-        if module.__class__.__name__.startswith("BatchNorm") and id(module) not in head_module_ids:
+        if module.__class__.__name__.startswith(("BatchNorm", "Dropout")) and id(module) not in head_module_ids:
             if frozen:
                 module.eval()
             else:
@@ -444,7 +453,7 @@ def load_optimizer_state(optimizer: Any, state: dict[str, Any], *,
         raise ImageTrainingError(
             "Resume checkpoint optimizer state is incompatible.")
     migrated_state: dict[int, Any] = {}
-    for saved_id, (group_index, position) in zip(saved_params, targets):
+    for saved_id, (group_index, position) in zip(saved_params, targets, strict=False):
         if saved_id in saved_state:
             migrated_state[sum(counts[:group_index]) + position] = saved_state[saved_id]
     base = {key: value for key, value in groups[0].items() if key != "params"}
@@ -518,7 +527,7 @@ def save_checkpoint(
     """Atomically save ``state_dict`` only; return hashed metadata."""
     torch = _require_torch()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     state = {key: value.detach().cpu() for key, value in model.state_dict().items()}
     torch.save(state, tmp_path)
     size = tmp_path.stat().st_size
@@ -549,6 +558,8 @@ def load_checkpoint(
 ) -> None:
     """Restore a state_dict checkpoint with ``weights_only=True``."""
     torch = _require_torch()
+    if path.stat().st_size > settings.IMAGE_TRAIN_MAX_CHECKPOINT_MB * 1024 * 1024:
+        raise ImageTrainingError("Checkpoint exceeds the configured size limit.")
     if expected_sha256 is not None and sha256_file(path) != expected_sha256:
         raise ImageTrainingError("Checkpoint SHA-256 does not match its metadata.")
     state = torch.load(path, map_location=device, weights_only=True)
@@ -622,22 +633,58 @@ def save_resume_checkpoint(path: Path, *, model, optimizer, epoch: int,
         "best_checkpoint": best_checkpoint.model_dump(mode="json") if best_checkpoint else None,
         "split_provenance": split_provenance, "rng_state": _rng_state(),
     }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        torch.save(payload, tmp)
+        size = tmp.stat().st_size
+        max_bytes = settings.IMAGE_TRAIN_MAX_CHECKPOINT_MB * 1024 * 1024 * 2
+        if size > max_bytes:
+            raise ImageTrainingError(
+                f"Resume checkpoint of {size} bytes exceeds the limit "
+                f"of {max_bytes} bytes.")
+        with tmp.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     metadata = {"filename": path.name, "sha256": sha256_file(path),
                 "size_bytes": path.stat().st_size, "epoch": epoch,
-                "next_epoch": epoch + 1, "global_step": global_step}
-    path.with_suffix(".json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+                "next_epoch": epoch + 1, "global_step": global_step,
+                "split_assignment_fingerprint": (
+                    split_provenance.get("splits", {}).get(
+                        "assignment_fingerprint")
+                    if isinstance(split_provenance, dict) else None)}
+    # Metadata published atomically after the checkpoint it describes.
+    meta_path = path.with_suffix(".json")
+    fd, meta_tmp = tempfile.mkstemp(dir=path.parent, prefix=".resume-meta-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(metadata, indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(meta_tmp, meta_path)
+    except BaseException:
+        Path(meta_tmp).unlink(missing_ok=True)
+        raise
     return metadata
 
 
 def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
-                           class_names: Sequence[str]) -> dict[str, Any]:
+                           class_names: Sequence[str],
+                           split_provenance: dict | None = None) -> dict[str, Any]:
     torch = _require_torch()
     if not path.is_file():
         raise ImageTrainingError("Resume checkpoint is missing.")
+    if path.stat().st_size > settings.IMAGE_TRAIN_MAX_CHECKPOINT_MB * 1024 * 1024 * 2:
+        raise ImageTrainingError("Resume checkpoint exceeds the size limit.")
     metadata_path = path.with_suffix(".json")
+    if not metadata_path.is_file():
+        # No integrity record: refuse rather than load unverified
+        # state (CR3-16).  weights_only=True limits code execution,
+        # not training on tampered weights/history.
+        raise ImageTrainingError(
+            "Resume checkpoint metadata is missing; integrity cannot "
+            "be verified, so resume is refused.")
     if metadata_path.is_file():
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -661,6 +708,31 @@ def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
             raise ImageTrainingError(f"Resume checkpoint {key} does not match the run config.")
     if saved.get("preprocessing") != config.preprocessing.model_dump(mode="json"):
         raise ImageTrainingError("Resume checkpoint preprocessing does not match the run config.")
+    # Payload shape validation (CR3-16): history/next_epoch/stopper
+    # drive the resumed run and must be sane.
+    next_epoch = payload.get("next_epoch")
+    if not isinstance(next_epoch, int) or not 0 < next_epoch <= config.epochs:
+        raise ImageTrainingError("Resume checkpoint next_epoch is invalid.")
+    history = payload.get("history")
+    if not isinstance(history, list) or len(history) > config.epochs:
+        raise ImageTrainingError("Resume checkpoint history is invalid.")
+    for row in history:
+        if not isinstance(row, dict) or not isinstance(row.get("epoch"), int):
+            raise ImageTrainingError("Resume checkpoint history is invalid.")
+    early = payload.get("early_stopping")
+    if early is not None and not isinstance(early, dict):
+        raise ImageTrainingError("Resume checkpoint early-stopping state is invalid.")
+    if split_provenance is not None:
+        saved_split = payload.get("split_provenance") or {}
+        saved_fp = (saved_split.get("splits", {}) or {}).get(
+            "assignment_fingerprint") or saved_split.get("assignment_fingerprint")
+        current_fp = (split_provenance.get("splits", {}) or {}).get(
+            "assignment_fingerprint") or split_provenance.get(
+                "assignment_fingerprint")
+        if saved_fp and current_fp and saved_fp != current_fp:
+            raise ImageTrainingError(
+                "Resume checkpoint split assignment does not match the "
+                "recomputed split; refusing to resume on different data.")
     return payload
 
 
@@ -683,7 +755,8 @@ def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
 
 def _run_epoch(model, loader, *, device, criterion, optimizer=None,
                should_cancel=None, architecture=None,
-               backbone_frozen=False) -> tuple[float, float, int]:
+               backbone_frozen=False, deadline: float | None = None,
+               ) -> tuple[float, float, int]:
     torch = _require_torch()
     training = optimizer is not None
     model.train(training)
@@ -696,6 +769,11 @@ def _run_epoch(model, loader, *, device, criterion, optimizer=None,
     for inputs, targets in loader:
         if should_cancel is not None and should_cancel():
             raise TrainingCancelled("Cancellation requested during training.")
+        if deadline is not None and time.monotonic() > deadline:
+            # Runtime ceiling enforced inside the epoch, not only at
+            # epoch boundaries (CR3-15).
+            raise ImageTrainingError(
+                "Training exceeded its runtime limit during an epoch.")
         inputs = inputs.to(device)
         targets = targets.to(device)
         if training:
@@ -705,6 +783,7 @@ def _run_epoch(model, loader, *, device, criterion, optimizer=None,
             loss = criterion(logits, targets)
             if training:
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
                 optimizer.step()
         batch = int(targets.shape[0])
         total_loss += float(loss.detach().cpu()) * batch
@@ -715,19 +794,37 @@ def _run_epoch(model, loader, *, device, criterion, optimizer=None,
     return total_loss / seen, correct / seen, seen
 
 
-def collect_predictions(model, loader, *, device: str) -> tuple[list[int], list[list[float]]]:
-    """Return ``(y_true, y_prob)`` for an evaluation loader."""
+def collect_predictions(model, loader, *, device: str,
+                        should_cancel=None,
+                        deadline: float | None = None,
+                        ) -> tuple[list[int], list[list[float]]]:
+    """Return ``(y_true, y_prob)`` for an evaluation loader.
+
+    Probabilities accumulate as float32 arrays (not Python float
+    lists) and cancellation/deadline are polled per batch (CR3-15/17).
+    """
     torch = _require_torch()
+    import numpy as np
+
     model.eval()
     y_true: list[int] = []
-    y_prob: list[list[float]] = []
+    chunks: list[Any] = []
     with torch.no_grad():
         for inputs, targets in loader:
+            if should_cancel is not None and should_cancel():
+                raise TrainingCancelled(
+                    "Cancellation requested during evaluation.")
+            if deadline is not None and time.monotonic() > deadline:
+                raise ImageTrainingError(
+                    "Evaluation exceeded its runtime limit.")
             logits = model(inputs.to(device))
-            probs = torch.softmax(logits, dim=1).cpu()
-            y_prob.extend([[float(value) for value in row] for row in probs])
+            chunks.append(
+                torch.softmax(logits, dim=1).cpu().numpy().astype("float32"))
             y_true.extend(int(value) for value in targets)
-    return y_true, y_prob
+    if not chunks:
+        return [], []
+    matrix = np.concatenate(chunks, axis=0)
+    return y_true, matrix.tolist()
 
 
 def train_image_classifier(
@@ -798,7 +895,9 @@ def train_image_classifier(
     global_step = 0
     if resume_from is not None:
         resume_payload = load_resume_checkpoint(
-            resume_from, config=config, class_names=class_names)
+            resume_from, config=config, class_names=class_names,
+            split_provenance=preprocessing_provenance(
+                config.preprocessing, splits))
         try:
             model.load_state_dict(resume_payload["model_state_dict"])
         except Exception as exc:
@@ -808,6 +907,12 @@ def train_image_classifier(
         if start_epoch >= config.epochs:
             raise ImageTrainingError("Resume checkpoint already completed all configured epochs.")
 
+    absent = [name for name in class_names
+              if splits.counts["train"][name] == 0]
+    if absent:
+        raise ImageTrainingError(
+            f"Class(es) {absent} have no training images in this split; "
+            "adjust ratios/strategy so every class can be learned.")
     class_weights = None
     if config.class_weighting == "balanced":
         counts = [
@@ -834,14 +939,19 @@ def train_image_classifier(
                 resume_payload["best_checkpoint"])
         _restore_rng_state(resume_payload.get("rng_state") or {})
         if best_checkpoint is not None and resume_from is not None:
+            # Filename must be a plain name inside the resume dir, and
+            # the recorded SHA must match before copying (CR3-16) —
+            # never re-hash whatever happens to be there into trust.
+            if Path(best_checkpoint.filename).name != best_checkpoint.filename:
+                raise ImageTrainingError(
+                    "Resume checkpoint best-checkpoint filename is invalid.")
             previous_best = resume_from.with_name(best_checkpoint.filename)
             if previous_best.is_file() and previous_best.resolve() != checkpoint_path.resolve():
+                if sha256_file(previous_best) != best_checkpoint.sha256:
+                    raise ImageTrainingError(
+                        "Previous best checkpoint failed its SHA-256 check.")
                 checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(previous_best, checkpoint_path)
-                best_checkpoint = best_checkpoint.model_copy(update={
-                    "sha256": sha256_file(checkpoint_path),
-                    "size_bytes": checkpoint_path.stat().st_size,
-                })
     stopped_early = False
     started = time.monotonic()
     current_frozen: bool | None = None
@@ -888,6 +998,7 @@ def train_image_classifier(
             model, train_loader, device=device, criterion=criterion,
             optimizer=optimizer, should_cancel=should_cancel,
             architecture=config.architecture, backbone_frozen=frozen,
+            deadline=started + limits.max_runtime_seconds,
         )
         val_loss = val_accuracy = None
         if val_dataset is not None:
@@ -898,6 +1009,7 @@ def train_image_classifier(
             val_loss, val_accuracy, _ = _run_epoch(
                 model, val_loader, device=device, criterion=criterion,
                 should_cancel=should_cancel,
+                deadline=started + limits.max_runtime_seconds,
             )
         monitor_value = val_loss if has_val else train_loss
         assert monitor_value is not None
@@ -957,6 +1069,7 @@ def train_image_classifier(
         "device_info": device_info,
         "requested_batch_size": config.batch_size,
         "effective_batch_size": batch_size,
+        "batch_size_adjusted": batch_size != config.batch_size,
         "dataloader_workers": workers,
         "monitor_metric": monitor_name,
         "library_versions": library_versions(),

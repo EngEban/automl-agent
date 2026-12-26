@@ -1,15 +1,28 @@
 import { apiRequest } from "@/lib/api/client";
 import type { UploadProgress } from "@/lib/api/upload-transport";
+import { uploadTimeoutMs } from "@/features/dashboard/upload-operation";
+import { assertArray, assertFields } from "@/lib/api/response-validation";
 import type { DashboardSession, DashboardSummary, SessionDetails, SessionListItem } from "@/types/api";
 
 const SESSION_PAGE_SIZE = 50;
 
 export function listRecentSessions(token: string): Promise<SessionListItem[]> {
-  return apiRequest<SessionListItem[]>(`/sessions?limit=${SESSION_PAGE_SIZE}&offset=0`, { token });
+  return apiRequest<SessionListItem[]>(`/sessions?limit=${SESSION_PAGE_SIZE}&offset=0`, {
+    token, validateResponse: (value) => assertArray(value),
+  });
 }
 
 export function getDashboardSummary(token: string): Promise<DashboardSummary> {
-  return apiRequest<DashboardSummary>("/dashboard/summary?activity_limit=10", { token });
+  return apiRequest<DashboardSummary>("/dashboard/summary?activity_limit=10", {
+    token,
+    validateResponse: (value) => assertFields(value, {
+      datasets_total: "number",
+      runs_total: "number",
+      models_total: "number",
+      activity: "array",
+      recent_runs: "array",
+    }),
+  });
 }
 
 export interface DashboardData {
@@ -26,27 +39,9 @@ export async function loadDashboard(token: string): Promise<DashboardData> {
 }
 
 export async function listDashboardSessions(token: string): Promise<DashboardSession[]> {
-  const sessions = await listRecentSessions(token);
-  const metadataById = new Map<string, SessionDetails>();
-  const recent = sessions.slice(0, 5);
-  const details = await Promise.all(recent.map(async (session) => {
-    try {
-      return await apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(session.id)}`, { token });
-    } catch (error) {
-      if (error instanceof Error && "status" in error) {
-        const status = (error as Error & { status: number }).status;
-        if (status === 401) throw error;
-      }
-      return null;
-    }
-  }));
-  for (const detail of details) {
-    if (detail) metadataById.set(detail.id, detail);
-  }
-  return sessions.map((session) => {
-    const detail = metadataById.get(session.id);
-    return detail ? { ...session, updated_at: detail.updated_at, dataset_meta: detail.dataset_meta } : session;
-  });
+  // CR4-15: the list payload carries updated_at + dataset counts;
+  // no per-session detail fan-out.
+  return listRecentSessions(token);
 }
 
 export function uploadDatasetSession(
@@ -71,7 +66,7 @@ export function uploadDatasetSession(
     body,
     signal: values.signal,
     headers: { "Idempotency-Key": values.idempotencyKey },
-    timeoutMs: 120_000,
+    timeoutMs: uploadTimeoutMs(values.file.size),
     onUploadProgress: values.onProgress,
   });
 }

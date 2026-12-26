@@ -1,4 +1,5 @@
 import { NOTEBOOK_PROVIDERS } from "./notebook-export-state.ts";
+import { isRecord } from "../../lib/shared.ts";
 
 /**
  * Pure state/logic for the direct Colab/Kaggle notebook handoff.
@@ -46,9 +47,6 @@ export const NOTEBOOK_HANDOFF_PROVIDERS: Record<
   kaggle: { label: NOTEBOOK_PROVIDERS.kaggle.label, accountLabel: "Kaggle" },
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function booleanField(record: Record<string, unknown>, key: string): boolean {
   return record[key] === true;
@@ -229,11 +227,32 @@ export function notebookHandoffCallbackMessage(result: NotebookHandoffCallbackRe
     : "Google Drive could not be connected. Nothing was linked — try again, or download the notebook and upload it to Colab manually.";
 }
 
-/** Only navigate a pre-opened tab (or the page) to an https provider URL. */
-export function isSafeNotebookHandoffUrl(value: unknown): value is string {
+/**
+ * CR4-20: only navigate to an https URL on an allowlisted provider
+ * host for the purpose at hand — a compromised/misconfigured server
+ * response must not turn "Open in Colab" into a phishing redirect.
+ */
+export type NotebookHandoffUrlPurpose = "colab" | "kaggle" | "google-auth";
+
+const HANDOFF_HOSTS: Record<NotebookHandoffUrlPurpose, ReadonlySet<string>> = {
+  colab: new Set(["colab.research.google.com", "drive.google.com"]),
+  kaggle: new Set(["kaggle.com", "www.kaggle.com"]),
+  "google-auth": new Set(["accounts.google.com"]),
+};
+
+export function isSafeNotebookHandoffUrl(
+  value: unknown,
+  purpose?: NotebookHandoffUrlPurpose,
+): value is string {
   if (typeof value !== "string" || !value.trim()) return false;
   try {
-    return new URL(value).protocol === "https:";
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (purpose) return HANDOFF_HOSTS[purpose].has(host);
+    return Object.values(HANDOFF_HOSTS).some((hosts) => hosts.has(host));
   } catch {
     return false;
   }

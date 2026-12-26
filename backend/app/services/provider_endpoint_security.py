@@ -324,7 +324,7 @@ async def resolve_and_pin_endpoint_async(
             ),
             timeout=timeout_seconds,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         raise ProviderManagementError(
             "endpoint_dns_timeout", "Endpoint DNS resolution exceeded its timeout.", 422,
         ) from None

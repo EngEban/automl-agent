@@ -295,7 +295,7 @@ def test_chi2_full_trainer_run_keeps_fold_fits_and_reports_metadata(monkeypatch)
     )
 
 
-def test_chi2_selector_fits_never_receive_holdout_rows(monkeypatch):
+def test_chi2_selector_fits_exclude_holdout_until_production_refit(monkeypatch):
     X, y = _nonneg_dataset(rows=80)
     X_train, X_holdout, y_train, _ = trainer._split_data(X, y, "classification")
     training_ids = set(X_train["row_id"].astype(int))
@@ -333,14 +333,18 @@ def test_chi2_selector_fits_never_receive_holdout_rows(monkeypatch):
         tuning_enabled=False,
     )
 
-    assert len(events["selector_fits"]) == len(result["feature_selection"]["cross_validation_folds"]) + 1
-    assert all(set(event["rows"]).issubset(training_ids) for event in events["selector_fits"])
-    assert all(set(event["rows"]).isdisjoint(holdout_ids) for event in events["selector_fits"])
+    # CR10: CV folds + evaluation fit + final production refit on all rows.
+    assert len(events["selector_fits"]) == len(result["feature_selection"]["cross_validation_folds"]) + 2
+    # Every selection/evaluation fit excludes the holdout; only the final
+    # post-evaluation production refit sees all rows.
+    assert all(set(event["rows"]).issubset(training_ids) for event in events["selector_fits"][:-1])
+    assert all(set(event["rows"]).isdisjoint(holdout_ids) for event in events["selector_fits"][:-1])
+    assert set(events["selector_fits"][-1]["rows"]) == training_ids | holdout_ids
     for event in events["selector_fits"]:
         expected = tuple(y.loc[list(event["rows"])].tolist())
         assert event["target"] == expected
-    assert set(events["selector_fits"][-1]["rows"]) == training_ids
-    assert result["best_model"].named_steps["feature_selection"].n_samples_fit_ == len(X_train)
+    assert set(events["selector_fits"][-2]["rows"]) == training_ids
+    assert result["best_model"].named_steps["feature_selection"].n_samples_fit_ == len(X)
 
 
 @pytest.mark.parametrize("name", sorted(selector_tests.SELECTOR_CONFIGS))

@@ -1,4 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
+import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
 import type {
   FeatureSelectionRecommendation,
   FeatureSelectionRecommendationRequest,
@@ -9,17 +10,18 @@ export function createFeatureSelectionRecommendation(
   token: string,
   request: FeatureSelectionRecommendationRequest,
 ): Promise<FeatureSelectionRecommendation> {
-  return apiRequest<
-    FeatureSelectionRecommendation,
-    FeatureSelectionRecommendationRequest
-  >("/feature-selection/recommendation", {
-    method: "POST",
-    token,
-    body: request,
-    headers: { "Idempotency-Key": globalThis.crypto.randomUUID() },
-    // Recommendation creation computes fingerprints/proposals synchronously.
-    timeoutMs: 300_000,
-  });
+  return withIntentKey("fs-recommendation", payloadFingerprint(request), (key) =>
+    apiRequest<FeatureSelectionRecommendation, FeatureSelectionRecommendationRequest>(
+      "/feature-selection/recommendation",
+      {
+        method: "POST",
+        token,
+        body: request,
+        headers: { "Idempotency-Key": key },
+        // Recommendation creation computes fingerprints/proposals synchronously.
+        timeoutMs: 300_000,
+      },
+    ));
 }
 
 export function getFeatureSelectionRecommendation(

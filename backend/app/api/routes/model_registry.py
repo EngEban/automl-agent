@@ -49,7 +49,7 @@ def list_available_estimators(
 def list_registered_models(
     db: DB,
     current_user: CurrentUser,
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=1_000_000),
     page_size: int = Query(default=25, ge=1, le=100),
     run_id: UUID | None = None,
     session_id: UUID | None = None,
