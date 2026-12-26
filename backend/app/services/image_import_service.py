@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.core.data_loader import download_url_to_temp
+from app.core.source_url import safe_source_url
 from app.db.models import Session as SessionModel
 from app.services import image_dataset_service
 from app.services.image_dataset_service import ImageDatasetError
@@ -29,9 +30,8 @@ logger = logging.getLogger(__name__)
 
 
 def _safe_source_url(url: str) -> str:
-    """Scheme/host/path only — drop query/fragment (may carry signatures)."""
-    parsed = urlsplit(url)
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    """Scheme/host/path only — drop userinfo/query/fragment (secrets)."""
+    return safe_source_url(url)
 
 
 def _ingest_archive(
@@ -113,7 +113,10 @@ def create_image_session_from_kaggle(
     reference = normalize_kaggle_reference(kaggle_ref)
     connector = connector or KaggleConnector()
     with tempfile.TemporaryDirectory(prefix="melyron-image-kaggle-") as staging:
-        result = connector.download_archive_to_staging(reference, Path(staging))
+        result = connector.download_archive_to_staging(
+            reference, Path(staging),
+            max_bytes=settings.IMAGE_MAX_ARCHIVE_SIZE_MB * 1024 * 1024,
+        )
         archive_path = Path(result["archive_path"])
         return _ingest_archive(
             db, user_id=user_id, name=name, archive_path=archive_path,

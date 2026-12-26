@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from app.config.settings import settings
 from app.core.connectors.base import DataSourceConnector
 
 logger = logging.getLogger(__name__)
@@ -185,9 +186,11 @@ class KaggleConnector(DataSourceConnector):
     def _configure_http_timeouts(self) -> None:
         """Bound calls made by the Kaggle SDK's requests-based HTTP client."""
         build_client = getattr(self.api, "build_kaggle_client", None)
-        if not callable(build_client):
-            return
+        if callable(build_client):
+            self._wrap_kaggle_client_builder(build_client)
+        self._wrap_download_file()
 
+    def _wrap_kaggle_client_builder(self, build_client) -> None:
         def build_timed_client():
             client = build_client()
             http_client = client.http_client()
@@ -210,11 +213,39 @@ class KaggleConnector(DataSourceConnector):
             return client
 
         self.api.build_kaggle_client = build_timed_client
+
+    def _wrap_download_file(self) -> None:
+        """Timeout + size-cap wrapper; applied even without the new client."""
         download_file = getattr(self.api, "download_file", None)
         if callable(download_file):
             def download_with_timeout(*args, **kwargs):
                 kwargs.setdefault("timeout", (5.0, 120.0))
-                return download_file(*args, **kwargs)
+                cap = getattr(self, "_download_cap_bytes", None)
+                response = args[0] if args else kwargs.get("response")
+                headers = getattr(response, "headers", None) or {}
+                declared = headers.get("Content-Length") or headers.get(
+                    "content-length"
+                )
+                if cap and declared:
+                    try:
+                        declared_bytes = int(declared)
+                    except (TypeError, ValueError):
+                        declared_bytes = 0
+                    if declared_bytes > cap:
+                        raise KaggleDownloadError(
+                            "The Kaggle dataset exceeds the maximum "
+                            f"download size of {cap // (1024 * 1024)} MB."
+                        )
+                result = download_file(*args, **kwargs)
+                outfile = args[1] if len(args) > 1 else kwargs.get("outfile")
+                if cap and outfile and Path(outfile).is_file():
+                    if Path(outfile).stat().st_size > cap:
+                        Path(outfile).unlink(missing_ok=True)
+                        raise KaggleDownloadError(
+                            "The Kaggle dataset exceeds the maximum "
+                            f"download size of {cap // (1024 * 1024)} MB."
+                        )
+                return result
 
             self.api.download_file = download_with_timeout
 
@@ -225,11 +256,60 @@ class KaggleConnector(DataSourceConnector):
         except (TypeError, ValueError):
             return False
 
-    def download_to_staging(self, reference: str, destination: Path) -> dict[str, Any]:
-        reference = normalize_kaggle_reference(reference)
-        logger.info("Downloading Kaggle dataset %s", reference)
-        destination.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _resolve_cap(max_bytes: int | None) -> int:
+        if max_bytes and max_bytes > 0:
+            return int(max_bytes)
+        return settings.KAGGLE_MAX_DOWNLOAD_MB * 1024 * 1024
+
+    def _assert_declared_size(self, reference: str, cap: int) -> None:
+        """Reject oversized datasets before any bytes are downloaded.
+
+        Best-effort: when the file listing is unavailable or its shape
+        is unrecognised, the Content-Length check in the download
+        wrapper and the post-download size check still bound the
+        transfer.  A listing that does declare sizes is authoritative.
+        """
+        list_files = getattr(self.api, "dataset_list_files", None)
+        if not callable(list_files):
+            return
+        try:
+            response = list_files(reference)
+        except Exception:
+            return
+        files = None
+        for attr in ("dataset_files", "files"):
+            files = getattr(response, attr, None)
+            if files:
+                break
+        if files is None and isinstance(response, dict):
+            files = response.get("dataset_files") or response.get("files")
+        if not files:
+            return
+        total = 0
+        seen = False
+        for entry in files:
+            for attr in ("total_bytes", "totalBytes", "size_bytes", "size"):
+                value = (
+                    entry.get(attr) if isinstance(entry, dict)
+                    else getattr(entry, attr, None)
+                )
+                if isinstance(value, (int, float)) and value > 0:
+                    total += int(value)
+                    seen = True
+                    break
+        if seen and total > cap:
+            raise KaggleDownloadError(
+                "The Kaggle dataset exceeds the maximum download size "
+                f"of {cap // (1024 * 1024)} MB."
+            )
+
+    def _download_archive(
+        self, reference: str, destination: Path, cap: int
+    ) -> Path:
+        self._assert_declared_size(reference, cap)
+        self._download_cap_bytes = cap
         try:
             self.api.dataset_download_files(
                 reference, path=str(destination), unzip=False,
@@ -255,10 +335,28 @@ class KaggleConnector(DataSourceConnector):
             raise KaggleSourceUnavailable(
                 "The Kaggle dataset source could not be reached."
             ) from exc
-
+        finally:
+            self._download_cap_bytes = None
         zip_path = next(destination.glob("*.zip"), None)
         if zip_path is None:
             raise KaggleDownloadError("Kaggle did not return a zip archive.")
+        if zip_path.stat().st_size > cap:
+            zip_path.unlink(missing_ok=True)
+            raise KaggleDownloadError(
+                "The Kaggle dataset exceeds the maximum download size "
+                f"of {cap // (1024 * 1024)} MB."
+            )
+        return zip_path
+
+    def download_to_staging(
+        self, reference: str, destination: Path, max_bytes: int | None = None
+    ) -> dict[str, Any]:
+        reference = normalize_kaggle_reference(reference)
+        logger.info("Downloading Kaggle dataset %s", reference)
+        destination.mkdir(parents=True, exist_ok=True)
+        zip_path = self._download_archive(
+            reference, destination, self._resolve_cap(max_bytes)
+        )
 
         try:
             _safe_extract_zip(zip_path, destination)
@@ -277,7 +375,9 @@ class KaggleConnector(DataSourceConnector):
         }
 
 
-    def download_archive_to_staging(self, reference: str, destination: Path) -> dict[str, Any]:
+    def download_archive_to_staging(
+        self, reference: str, destination: Path, max_bytes: int | None = None
+    ) -> dict[str, Any]:
         """Download the dataset ZIP without extracting or requiring CSV.
 
         Image ingestion validates/extracts the archive itself with its
@@ -285,34 +385,9 @@ class KaggleConnector(DataSourceConnector):
         """
         reference = normalize_kaggle_reference(reference)
         destination.mkdir(parents=True, exist_ok=True)
-        try:
-            self.api.dataset_download_files(
-                reference, path=str(destination), unzip=False,
-            )
-        except requests.Timeout as exc:
-            raise KaggleSourceTimeout(
-                "The Kaggle dataset request timed out."
-            ) from exc
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else None
-            if status in {401, 403}:
-                raise KaggleAuthenticationError(
-                    "Kaggle rejected the configured credentials or dataset access."
-                ) from exc
-            if status == 404:
-                raise KaggleDownloadError(
-                    "The Kaggle dataset was not found or is not accessible."
-                ) from exc
-            raise KaggleSourceUnavailable(
-                "The Kaggle dataset source could not complete the request."
-            ) from exc
-        except requests.RequestException as exc:
-            raise KaggleSourceUnavailable(
-                "The Kaggle dataset source could not be reached."
-            ) from exc
-        zip_path = next(destination.glob("*.zip"), None)
-        if zip_path is None:
-            raise KaggleDownloadError("Kaggle did not return a zip archive.")
+        zip_path = self._download_archive(
+            reference, destination, self._resolve_cap(max_bytes)
+        )
         return {
             "provider": "kaggle",
             "source_id": reference,

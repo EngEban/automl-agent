@@ -93,6 +93,20 @@ class Settings(BaseSettings):
         default=5 * 1024 * 1024 * 1024, gt=0, le=1024 * 1024 * 1024 * 1024
     )
     STALE_QUEUED_RUN_SECONDS: int = Field(default=3600, gt=0, le=604_800)
+    # Async dataset import jobs: per-user concurrency/rate ceilings are
+    # enforced at enqueue time (before any download or staging write),
+    # and stale jobs are recovered by a bounded sweeper.  The running
+    # lease exceeds the Celery hard time limit so a live worker is
+    # never declared dead.
+    DATASET_IMPORT_MAX_ACTIVE_PER_USER: int = Field(default=3, gt=0, le=100)
+    DATASET_IMPORT_MAX_PER_MINUTE: int = Field(default=20, gt=0, le=10_000)
+    DATASET_IMPORT_MAX_STAGED_UPLOADS_PER_USER: int = Field(default=3, gt=0, le=100)
+    DATASET_IMPORT_STALE_QUEUED_SECONDS: int = Field(default=900, gt=0, le=604_800)
+    DATASET_IMPORT_STALE_RUNNING_SECONDS: int = Field(default=7_560, gt=0, le=604_800)
+    # Hard ceiling for a Kaggle archive download, checked before the
+    # transfer starts (declared sizes / Content-Length) and again on
+    # the downloaded file.  Image imports use the tighter archive cap.
+    KAGGLE_MAX_DOWNLOAD_MB: int = Field(default=1_024, gt=0, le=8_192)
     CSV_CHUNK_SIZE: int = Field(default=10_000, gt=0, le=1_000_000)
     # ---------- Image classification dataset limits (V1) ----------
     # Server-only ceilings for image ZIP ingestion.  The request schema

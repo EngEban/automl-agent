@@ -22,6 +22,8 @@ _EXPENSIVE_MARKERS = (
     "/api/sessions/uci-preview",
     "/api/sessions/uci-import",
     "/api/sessions/kaggle",
+    # Async import jobs download/stage datasets like the sync paths.
+    "/api/sessions/import-jobs",
     "/feature-analysis",
     "/api/analysis/analyze/",
     "/api/chat",

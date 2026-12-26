@@ -6,7 +6,11 @@ Split contract:
   manifest + same config => identical splits, on any machine);
 - exact duplicates (same content SHA-256) are grouped and assigned to
   a single split, including cross-class duplicates, so identical bytes
-  can never leak across train/val/test;
+  can never leak across train/val/test; group/time strategies link
+  groups transitively with union-find over shared hashes, time
+  positions a duplicate component by its earliest dated member, and
+  wholly undated time components join train only (undated duplicates
+  of dated images follow their component);
 - every positive-ratio split receives at least one image per class
   when the class has enough images.
 
@@ -80,6 +84,10 @@ class SplitResult:
             "strategy": self.config.strategy,
             "group_by": self.config.group_by,
             "group_duplicates": self.config.group_duplicates,
+            "duplicate_grouping": (
+                "union_find_exact_hash" if self.config.group_duplicates
+                else "disabled"
+            ),
             "class_names": list(self.class_names),
             "counts": {split: dict(self.counts[split]) for split in SPLIT_NAMES},
             "assignment_fingerprint": self.assignment_fingerprint,
@@ -181,6 +189,39 @@ def _split_source(items, classes, config):
     return _finish_split(splits, classes, config)
 
 
+def _union_find_components(keys: list, links: Iterable[tuple]) -> dict:
+    """Group ``keys`` into components linked by shared link values.
+
+    ``links`` yields ``(key, link_value)`` pairs; keys sharing a link
+    value (here: an exact-duplicate content hash) end up in one
+    component, transitively — A~B and B~C put A, B, C together even
+    when A and C share no hash directly.  Returns ``{root: [keys]}``
+    with keys in input order.
+    """
+    parent = {key: key for key in keys}
+
+    def find(key):
+        root = key
+        while parent[root] != root:
+            root = parent[root]
+        while parent[key] != root:
+            parent[key], key = root, parent[key]
+        return root
+
+    first_by_link: dict = {}
+    for key, link in links:
+        if link in first_by_link:
+            root_a, root_b = find(first_by_link[link]), find(key)
+            if root_a != root_b:
+                parent[root_b] = root_a
+        else:
+            first_by_link[link] = key
+    components: dict = {}
+    for key in keys:
+        components.setdefault(find(key), []).append(key)
+    return components
+
+
 def _group_key(item, config):
     if config.group_by == "duplicate":
         return item.sha256
@@ -197,17 +238,22 @@ def _split_group(items, classes, config, ratios):
         groups.setdefault(_group_key(item, config), []).append(item)
     if len(groups) < 3:
         raise ValueError("Group split needs at least 3 distinct groups.")
-    # Duplicate hashes must never straddle groups/splits.
-    hash_groups: dict[str, set[str]] = {}
-    for key, group in groups.items():
-        for item in group:
-            hash_groups.setdefault(item.sha256, set()).add(key)
-    merged: dict[str, list[ManifestImage]] = {}
-    for key, group in groups.items():
-        canonical = min(
-            min(hash_groups[item.sha256]) for item in group
+    # Duplicate hashes must never straddle groups/splits.  Union-find
+    # over groups linked by a shared hash: linkage is transitive, so
+    # A~B (hash 1) and B~C (hash 2) keep A, B, C in one component —
+    # a per-group canonical key would split C away and leak hash 2.
+    if config.group_duplicates:
+        components = _union_find_components(
+            list(groups),
+            ((key, item.sha256) for key, group in groups.items() for item in group),
         )
-        merged.setdefault(canonical, []).extend(group)
+    else:
+        components = {key: [key] for key in groups}
+    merged: dict[str, list[ManifestImage]] = {}
+    for component_keys in components.values():
+        canonical = min(component_keys)
+        for key in component_keys:
+            merged.setdefault(canonical, []).extend(groups[key])
     targets = {
         name: _class_targets(
             sum(1 for i in items if i.class_name == name), ratios
@@ -215,12 +261,14 @@ def _split_group(items, classes, config, ratios):
     }
     remaining = {name: dict(targets[name]) for name in classes}
     splits = {name: [] for name in SPLIT_NAMES}
-    ordered = sorted(
-        merged.values(),
-        key=lambda g: hashlib.sha256(
-            f"{config.seed}\0{_group_key(g[0], config)}".encode()
-        ).hexdigest(),
-    )
+    ordered = [
+        group for _canonical, group in sorted(
+            merged.items(),
+            key=lambda pair: hashlib.sha256(
+                f"{config.seed}\0{pair[0]}".encode()
+            ).hexdigest(),
+        )
+    ]
     for group in ordered:
         def deficit(split):
             score = 0.0
@@ -263,28 +311,75 @@ def _filename_time(item) -> float | None:
 
 
 def _split_time(items, classes, config, ratios):
-    timed = [( _filename_time(item), item) for item in items]
-    known = [(t, i) for t, i in timed if t is not None]
+    """Chronological split that exact duplicates can never straddle.
+
+    Duplicate components (union-find over content hashes) are assigned
+    as one unit, positioned by their earliest dated member — the
+    content existed from that moment, so later copies follow it
+    instead of leaking into a future split.  Components are walked in
+    chronological order and placed in the earliest split that still
+    needs one of their classes (per-class targets, so every class is
+    represented); this preserves per-class chronology exactly for
+    single-class components and as closely as possible for cross-class
+    duplicates, which may overfill a class target by the component
+    size rather than split identical bytes.
+
+    Undated handling: an undated image that duplicates a dated one
+    follows its component (splitting it into train would leak).  A
+    wholly undated component joins train only — never val/test, where
+    unknown-age content could be future leakage.
+    """
+    times = {id(item): _filename_time(item) for item in items}
+    known = [item for item in items if times[id(item)] is not None]
     if len(known) < max(6, int(len(items) * 0.8)):
         raise ValueError(
             "Time split needs dates (YYYYMMDD) or epoch timestamps in "
             "filenames for at least 80% of images."
         )
-    splits = {name: [] for name in SPLIT_NAMES}
-    # Chronological within each class so every class is represented.
-    for class_name in classes:
-        class_items = sorted(
-            [(t, i) for t, i in known if i.class_name == class_name],
-            key=lambda pair: (pair[0], pair[1].relative_path),
+    if config.group_duplicates:
+        components = _union_find_components(
+            list(range(len(items))),
+            ((index, item.sha256) for index, item in enumerate(items)),
         )
-        targets = _class_targets(len(class_items), ratios)
-        cursor = 0
-        for split in SPLIT_NAMES:
-            take = targets[split]
-            splits[split].extend(i for _t, i in class_items[cursor:cursor + take])
-            cursor += take
-    # Undated remainder joins train only (never future leakage into test).
-    splits["train"].extend(i for t, i in timed if t is None)
+        groups = [[items[index] for index in indices]
+                  for indices in components.values()]
+    else:
+        groups = [[item] for item in items]
+
+    def component_time(group) -> float | None:
+        dated = [times[id(item)] for item in group
+                 if times[id(item)] is not None]
+        return min(dated) if dated else None
+
+    dated_groups = []
+    splits = {name: [] for name in SPLIT_NAMES}
+    for group in groups:
+        when = component_time(group)
+        if when is None:
+            splits["train"].extend(group)
+        else:
+            dated_groups.append((when, group))
+    dated_groups.sort(
+        key=lambda pair: (pair[0], min(i.relative_path for i in pair[1])))
+
+    dated_items = [item for _when, group in dated_groups for item in group]
+    targets = {
+        name: _class_targets(
+            sum(1 for i in dated_items if i.class_name == name), ratios)
+        for name in classes
+    }
+    remaining = {name: dict(targets[name]) for name in classes}
+    candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    for _when, group in dated_groups:
+        group_classes = {item.class_name for item in group}
+        chosen = next(
+            (split for split in candidates
+             if any(remaining[name][split] > 0 for name in group_classes)),
+            candidates[-1],
+        )
+        splits[chosen].extend(group)
+        for item in group:
+            remaining[item.class_name][chosen] -= 1
     return _finish_split(splits, classes, config)
 
 

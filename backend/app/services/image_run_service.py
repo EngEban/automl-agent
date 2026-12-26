@@ -62,6 +62,31 @@ def checkpoint_path_for(run_id: str) -> Path:
     return Path(settings.MODEL_DIR) / "image" / str(run_id) / "best.pt"
 
 
+def resume_checkpoint_path_for(run_id: str) -> Path:
+    return Path(settings.MODEL_DIR) / "image" / str(run_id) / "resume.pt"
+
+
+def queue_resume_run(db, *, original_run, session, user_id, dispatch=None):
+    """Queue a new run resuming an interrupted run's exact config/version."""
+    from app.services.image_contracts import parse_run_config
+    config_json = original_run.config_json if isinstance(original_run.config_json, dict) else {}
+    if config_json.get("execution_kind") != EXECUTION_KIND:
+        raise ImageRunError("Only image training runs can be resumed.", 422)
+    if str(original_run.requested_by) != str(user_id) or str(original_run.session_id) != str(session.id):
+        raise ImageRunError("Run not found.", 404)
+    if original_run.status not in {"failed", "cancelled", "partially_completed"}:
+        raise ImageRunError("Only interrupted image runs can be resumed.", 409)
+    resume_path = resume_checkpoint_path_for(str(original_run.id))
+    if not resume_path.is_file():
+        raise ImageRunError("No resume checkpoint is available for this run.", 409)
+    config = parse_run_config(config_json)
+    return queue_image_training_run(
+        db, session=session, user_id=user_id, config=config, dispatch=dispatch,
+        extra_config={"image_resume": {"source_run_id": str(original_run.id),
+                                       "dataset_version_id": str(original_run.dataset_version_id) if original_run.dataset_version_id else None}},
+    )
+
+
 def snapshot_config(
     session: SessionModel, config: ImageTrainingConfig
 ) -> ImageTrainingConfig:
@@ -247,8 +272,15 @@ def register_image_model(
     config: ImageTrainingConfig,
     result: TrainingResult,
     evaluation: ImageEvaluationSummary | None = None,
+    selection_evaluation: ImageEvaluationSummary | None = None,
 ) -> ModelVersion:
-    """Register the best checkpoint as a candidate image ModelVersion."""
+    """Register the best checkpoint as a candidate image ModelVersion.
+
+    ``evaluation`` is the final held-out report (test when available);
+    ``selection_evaluation`` is the validation-split summary that model
+    selection (benchmark ranking, adaptive search) is allowed to use.
+    The test summary is never a selection input.
+    """
     metadata = ImageModelMetadata(
         architecture=config.architecture,
         class_names=list(result.class_names),
@@ -300,6 +332,12 @@ def register_image_model(
     }
     if evaluation is not None:
         metrics_json["image_evaluation"] = evaluation.model_dump(mode="json")
+    if selection_evaluation is not None:
+        # Selection metrics live under their own key so ranking code can
+        # never silently fall back to the final (test) evaluation.
+        metrics_json["image_selection"] = selection_evaluation.model_dump(
+            mode="json"
+        )
     experiment = crud.create_experiment(
         db,
         run_id=run.id,

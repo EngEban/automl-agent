@@ -134,6 +134,7 @@ class SessionRead(BaseModel):
     source: Optional[dict[str, Any]] = None
     notes: Optional[str] = None
     archived_at: Optional[datetime] = None
+    current_dataset_version_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

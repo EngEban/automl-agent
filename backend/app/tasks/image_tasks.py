@@ -38,6 +38,7 @@ from app.services.image_run_service import (
     images_root_for,
     persist_evaluation_artifact,
     register_image_model,
+    resume_checkpoint_path_for,
 )
 from app.services.image_resources import plan_training_resources, resource_snapshot
 from app.services.image_training import (
@@ -124,7 +125,17 @@ def _finalize(
             "failed": "failed",
         }[status]
         db.commit()
-    _dispatch_next_benchmark_candidate(db, run)
+    try:
+        from app.services.image_automl_service import advance_adaptive_search
+        advanced = advance_adaptive_search(
+            db, run,
+            dispatch=lambda rid: run_image_training_task.apply_async(args=[rid], task_id=rid),
+        )
+        if not advanced or advanced.get("state") != "running":
+            _dispatch_next_benchmark_candidate(db, run)
+    except Exception:
+        logger.warning("Could not advance adaptive search", exc_info=True)
+        _dispatch_next_benchmark_candidate(db, run)
     config = run.config_json if isinstance(run.config_json, dict) else {}
     is_benchmark = bool((config.get("image_benchmark") or {}).get("benchmark_id"))
     if status in {"succeeded", "partially_completed"} and not is_benchmark:
@@ -317,6 +328,11 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
             on_epoch=on_epoch,
             should_cancel=lambda: is_cancellation_requested(run_id),
             split_result=split_result,
+            resume_from=(
+                resume_checkpoint_path_for(str(config_json["image_resume"]["source_run_id"]))
+                if isinstance(config_json.get("image_resume"), dict)
+                and config_json["image_resume"].get("source_run_id") else None
+            ),
         )
         if is_cancellation_requested(run_id):
             status = _finalize_claimed(
@@ -328,16 +344,17 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
         if not lease.renew_once():
             raise RuntimeError("The image training execution lease was lost.")
         evaluation = None
+        selection_evaluation = None
         evaluation_error = None
+        error_examples = []
         try:
-            eval_split = (
-                "test"
-                if split_result.splits["test"]
-                else "val"
-                if split_result.splits["val"]
-                else None
-            )
-            if eval_split is None:
+            # Selection vs final reporting are separate evaluations:
+            # benchmark ranking / adaptive search may only ever see the
+            # validation summary; the test split is touched once, here,
+            # for the final report of the already-selected checkpoint.
+            has_val = bool(split_result.splits["val"])
+            has_test = bool(split_result.splits["test"])
+            if not has_val and not has_test:
                 raise ImageTrainingError(
                     "No held-out split is available for evaluation."
                 )
@@ -351,30 +368,51 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                 device=device,
             )
             eval_model.to(device)
-            eval_dataset = ImageClassificationDataset(
-                split_result.splits[eval_split],
-                images_root=images_root_for(session),
-                class_names=config.class_names,
-                transform=build_eval_transform(config.preprocessing),
-            )
-            eval_loader = make_loader(
-                eval_dataset,
-                batch_size=device_info.effective_batch_size or config.batch_size,
-                shuffle=False,
-                seed=config.seed,
-                num_workers=0,
-            )
-            y_true, y_prob = collect_predictions(
-                eval_model, eval_loader, device=device
-            )
-            evaluation = evaluate_predictions(
-                y_true,
-                y_prob,
-                class_names=config.class_names,
-                evaluated_on=eval_split,
-                selection_split="val" if split_result.splits["val"] else "train",
-            )
+
+            def _evaluate_split(split: str):
+                dataset = ImageClassificationDataset(
+                    split_result.splits[split],
+                    images_root=images_root_for(session),
+                    class_names=config.class_names,
+                    transform=build_eval_transform(config.preprocessing),
+                )
+                loader = make_loader(
+                    dataset,
+                    batch_size=device_info.effective_batch_size or config.batch_size,
+                    shuffle=False,
+                    seed=config.seed,
+                    num_workers=0,
+                )
+                y_true, y_prob = collect_predictions(
+                    eval_model, loader, device=device
+                )
+                summary = evaluate_predictions(
+                    y_true,
+                    y_prob,
+                    class_names=config.class_names,
+                    evaluated_on=split,
+                    selection_split="val" if has_val else "train",
+                )
+                return summary, y_true, y_prob
+
+            if has_val:
+                selection_evaluation, _y_true, _y_prob = _evaluate_split("val")
+            if has_test:
+                evaluation, y_true, y_prob = _evaluate_split("test")
+                eval_split = "test"
+            else:
+                # No test split: the validation summary doubles as the
+                # final report (flagged via evaluation_is_selection_split).
+                evaluation, y_true, y_prob = (
+                    selection_evaluation, _y_true, _y_prob,
+                )
+                eval_split = "val"
             result.evaluation_split = eval_split
+            from app.services.image_error_analysis import build_error_examples
+            error_examples = build_error_examples(
+                split_result.splits[eval_split], y_true, y_prob,
+                class_names=config.class_names, split=eval_split, run_id=run_id,
+            )
         except Exception as exc:  # training succeeded; evaluation is partial
             evaluation_error = f"{type(exc).__name__}: {exc}"[:500]
             logger.warning(
@@ -384,6 +422,7 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
         version = register_image_model(
             db, run=run, session=session, config=config, result=result,
             evaluation=evaluation,
+            selection_evaluation=selection_evaluation,
         )
         artifact_id = None
         if evaluation is not None:
@@ -394,6 +433,16 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                 session_id=session_id,
                 architecture=config.architecture,
                 model_version_id=str(version.id),
+            )
+            for example in error_examples:
+                example["model_version_id"] = str(version.id)
+            report_payload["error_analysis"] = {"examples": error_examples}
+            report_payload["selection_evaluation"] = (
+                selection_evaluation.model_dump(mode="json")
+                if selection_evaluation is not None else None
+            )
+            report_payload["selection_split"] = (
+                "val" if selection_evaluation is not None else "train"
             )
             artifact = persist_evaluation_artifact(
                 db, session=session, run=run, payload=report_payload
@@ -434,6 +483,23 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                     "training_curves": training_curves(result.history_dicts()),
                     "artifact_id": artifact_id,
                     "model_version_id": str(version.id),
+                    # Selection (validation) summary: the only metrics
+                    # benchmark/adaptive ranking may consume.  The
+                    # headline fields above are the final evaluation.
+                    "selection_split": (
+                        "val" if selection_evaluation is not None else "train"
+                    ),
+                    "selection": (
+                        {
+                            "evaluated_on": selection_evaluation.evaluated_on,
+                            "accuracy": selection_evaluation.accuracy,
+                            "macro_f1": selection_evaluation.macro_f1,
+                            "weighted_f1": selection_evaluation.weighted_f1,
+                            "loss": selection_evaluation.loss,
+                            "sample_count": selection_evaluation.sample_count,
+                        }
+                        if selection_evaluation is not None else None
+                    ),
                 },
             )
         pretrained_info = result.provenance.get("pretrained", {})
@@ -487,6 +553,13 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                         "loss": evaluation.loss,
                         "roc_auc": evaluation.roc_auc,
                         "pr_auc": evaluation.pr_auc,
+                        "selection_split": (
+                            "val" if selection_evaluation is not None else "train"
+                        ),
+                        "selection_macro_f1": (
+                            selection_evaluation.macro_f1
+                            if selection_evaluation is not None else None
+                        ),
                     }
                     if evaluation is not None
                     else None

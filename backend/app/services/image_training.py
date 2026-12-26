@@ -28,7 +28,10 @@ Design contract:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import random
+import shutil
 import os
 import time
 from dataclasses import dataclass, field
@@ -351,11 +354,44 @@ def backbone_frozen_for_epoch(config: ImageTrainingConfig, epoch: int) -> bool:
     return epoch < config.freeze_backbone_epochs  # transfer
 
 
-def build_optimizer(model: Any, config: ImageTrainingConfig):
+def _backbone_head_params(model: Any, architecture: str):
+    """``(backbone_params, head_params)`` in ``named_parameters`` order."""
+    head_ids = {
+        id(param)
+        for module in _head_modules(model, architecture)
+        for param in module.parameters()
+    }
+    backbone, head = [], []
+    for param in model.parameters():
+        (head if id(param) in head_ids else backbone).append(param)
+    return backbone, head
+
+
+def build_optimizer(model: Any, config: ImageTrainingConfig,
+                    architecture: str | None = None):
+    """Build the optimizer with a shape that never changes mid-run.
+
+    With ``architecture`` the optimizer always has exactly two param
+    groups (backbone, head) containing *all* parameters; freezing is
+    expressed only through ``requires_grad`` (frozen params get no
+    gradient and are skipped by the step, weight decay included).
+    Rebuilding the optimizer at the unfreeze boundary — the old
+    behaviour — changed the param-group shape, so a resume checkpoint
+    saved while frozen could not load into the unfrozen optimizer.
+    """
     torch = _require_torch()
-    params = [param for param in model.parameters() if param.requires_grad]
-    if not params:
-        raise ImageTrainingError("No trainable parameters for this configuration.")
+    if architecture is not None:
+        backbone, head = _backbone_head_params(model, architecture)
+        if not head:
+            raise ImageTrainingError("Model has no classifier head parameters.")
+        params: Any = [
+            {"params": backbone, "group_name": "backbone"},
+            {"params": head, "group_name": "head"},
+        ]
+    else:
+        params = [param for param in model.parameters() if param.requires_grad]
+        if not params:
+            raise ImageTrainingError("No trainable parameters for this configuration.")
     if config.optimizer == "sgd":
         return torch.optim.SGD(
             params,
@@ -367,6 +403,61 @@ def build_optimizer(model: Any, config: ImageTrainingConfig):
     return torch.optim.AdamW(
         params, lr=config.learning_rate, weight_decay=config.weight_decay
     )
+
+
+def load_optimizer_state(optimizer: Any, state: dict[str, Any], *,
+                         model: Any, architecture: str) -> None:
+    """Load optimizer state, migrating legacy single-group checkpoints.
+
+    Checkpoints saved before the fixed two-group optimizer hold one
+    param group: either head-only (saved while the backbone was
+    frozen) or all parameters in ``model.parameters()`` order (saved
+    unfrozen).  Both map deterministically onto the backbone/head
+    groups; anything else is rejected instead of guessed.
+    """
+    groups = state.get("param_groups") or []
+    backbone, head = _backbone_head_params(model, architecture)
+    counts = [len(backbone), len(head)]
+    if len(groups) == 2 and [len(g.get("params") or []) for g in groups] == counts:
+        names = [g.get("group_name") for g in groups]
+        if names not in ([None, None], ["backbone", "head"]):
+            raise ImageTrainingError(
+                "Resume checkpoint optimizer param groups do not match.")
+        optimizer.load_state_dict(state)
+        return
+    if len(groups) != 1:
+        raise ImageTrainingError(
+            "Resume checkpoint optimizer state is incompatible.")
+    saved_params = list(groups[0].get("params") or [])
+    saved_state = state.get("state") or {}
+    if len(saved_params) == len(head):
+        # Head-only legacy group: every saved entry belongs to the head.
+        targets = [(1, position) for position in range(len(head))]
+    elif len(saved_params) == len(backbone) + len(head):
+        # Full legacy group in model order = backbone params then head
+        # params for every V1 architecture (head modules come last).
+        targets = (
+            [(0, position) for position in range(len(backbone))]
+            + [(1, position) for position in range(len(head))]
+        )
+    else:
+        raise ImageTrainingError(
+            "Resume checkpoint optimizer state is incompatible.")
+    migrated_state: dict[int, Any] = {}
+    for saved_id, (group_index, position) in zip(saved_params, targets):
+        if saved_id in saved_state:
+            migrated_state[sum(counts[:group_index]) + position] = saved_state[saved_id]
+    base = {key: value for key, value in groups[0].items() if key != "params"}
+    migrated = {
+        "state": migrated_state,
+        "param_groups": [
+            {**base, "group_name": "backbone",
+             "params": list(range(counts[0]))},
+            {**base, "group_name": "head",
+             "params": list(range(counts[0], counts[0] + counts[1]))},
+        ],
+    }
+    optimizer.load_state_dict(migrated)
 
 
 def build_loss(config: ImageTrainingConfig, class_weights: Sequence[float] | None):
@@ -466,6 +557,113 @@ def load_checkpoint(
     model.load_state_dict(state)
 
 
+def resume_checkpoint_path(checkpoint_path: Path) -> Path:
+    return checkpoint_path.with_name("resume.pt")
+
+
+def _rng_state() -> dict[str, Any]:
+    torch = _require_torch()
+    state: dict[str, Any] = {
+        "python": [list(part) if isinstance(part, tuple) else part for part in random.getstate()],
+        "torch": torch.get_rng_state(),
+    }
+    try:
+        import numpy as np
+        name, keys, pos, has_gauss, cached = np.random.get_state()
+        state["numpy"] = {"name": name, "keys": keys.tolist(), "pos": int(pos),
+                          "has_gauss": int(has_gauss), "cached_gaussian": float(cached)}
+    except ImportError:
+        pass
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    torch = _require_torch()
+    python_state = state.get("python")
+    if isinstance(python_state, list) and len(python_state) == 3:
+        random.setstate((python_state[0], tuple(python_state[1]), python_state[2]))
+    if state.get("torch") is not None:
+        torch.set_rng_state(state["torch"].cpu())
+    numpy_state = state.get("numpy")
+    if isinstance(numpy_state, dict):
+        try:
+            import numpy as np
+            np.random.set_state((numpy_state["name"], np.array(numpy_state["keys"], dtype=np.uint32),
+                                 numpy_state["pos"], numpy_state["has_gauss"],
+                                 numpy_state["cached_gaussian"]))
+        except ImportError:
+            pass
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def save_resume_checkpoint(path: Path, *, model, optimizer, epoch: int,
+                           global_step: int, config: ImageTrainingConfig,
+                           class_names: Sequence[str], history: list[EpochRecord],
+                           stopper: EarlyStopper, best_checkpoint,
+                           split_provenance: dict) -> dict[str, Any]:
+    """Atomically persist full resumable training state beside best.pt."""
+    torch = _require_torch()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": "melyron_image_resume_v1",
+        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
+        "scheduler_state_dict": {"type": "constant", "learning_rate": config.learning_rate},
+        "epoch": epoch, "next_epoch": epoch + 1, "global_step": global_step,
+        "config": config.model_dump(mode="json"), "class_names": list(class_names),
+        "dataset_fingerprint": config.dataset_fingerprint,
+        "preprocessing": config.preprocessing.model_dump(mode="json"),
+        "history": [record.as_dict() for record in history],
+        "early_stopping": {"best_value": stopper.best_value, "best_epoch": stopper.best_epoch,
+                           "epochs_without_improvement": stopper.epochs_without_improvement},
+        "best_checkpoint": best_checkpoint.model_dump(mode="json") if best_checkpoint else None,
+        "split_provenance": split_provenance, "rng_state": _rng_state(),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+    metadata = {"filename": path.name, "sha256": sha256_file(path),
+                "size_bytes": path.stat().st_size, "epoch": epoch,
+                "next_epoch": epoch + 1, "global_step": global_step}
+    path.with_suffix(".json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    return metadata
+
+
+def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
+                           class_names: Sequence[str]) -> dict[str, Any]:
+    torch = _require_torch()
+    if not path.is_file():
+        raise ImageTrainingError("Resume checkpoint is missing.")
+    metadata_path = path.with_suffix(".json")
+    if metadata_path.is_file():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ImageTrainingError("Resume checkpoint metadata is corrupted.") from exc
+        if metadata.get("sha256") != sha256_file(path):
+            raise ImageTrainingError("Resume checkpoint SHA-256 does not match its metadata.")
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise ImageTrainingError("Resume checkpoint is corrupted or incompatible.") from exc
+    if not isinstance(payload, dict) or payload.get("format") != "melyron_image_resume_v1":
+        raise ImageTrainingError("Resume checkpoint format is incompatible.")
+    if payload.get("class_names") != list(class_names):
+        raise ImageTrainingError("Resume checkpoint class mapping does not match the dataset.")
+    if payload.get("dataset_fingerprint") != config.dataset_fingerprint:
+        raise ImageTrainingError("Resume checkpoint dataset fingerprint does not match.")
+    saved = payload.get("config") or {}
+    for key in ("architecture", "optimizer", "training_mode", "seed"):
+        if saved.get(key) != getattr(config, key):
+            raise ImageTrainingError(f"Resume checkpoint {key} does not match the run config.")
+    if saved.get("preprocessing") != config.preprocessing.model_dump(mode="json"):
+        raise ImageTrainingError("Resume checkpoint preprocessing does not match the run config.")
+    return payload
+
+
 def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
                  num_workers: int):
     torch = _require_torch()
@@ -547,6 +745,7 @@ def train_image_classifier(
     should_cancel: Callable[[], bool] | None = None,
     split_result: SplitResult | None = None,
     device_info: dict[str, Any] | None = None,
+    resume_from: Path | None = None,
 ) -> TrainingResult:
     """Train end-to-end and persist the best state_dict checkpoint."""
     torch = _require_torch()
@@ -594,6 +793,20 @@ def train_image_classifier(
         pretrained_weights=config.pretrained_weights,
     )
     model.to(device)
+    resume_payload = None
+    start_epoch = 0
+    global_step = 0
+    if resume_from is not None:
+        resume_payload = load_resume_checkpoint(
+            resume_from, config=config, class_names=class_names)
+        try:
+            model.load_state_dict(resume_payload["model_state_dict"])
+        except Exception as exc:
+            raise ImageTrainingError("Resume checkpoint model state is incompatible.") from exc
+        start_epoch = int(resume_payload["next_epoch"])
+        global_step = int(resume_payload.get("global_step") or 0)
+        if start_epoch >= config.epochs:
+            raise ImageTrainingError("Resume checkpoint already completed all configured epochs.")
 
     class_weights = None
     if config.class_weighting == "balanced":
@@ -610,12 +823,48 @@ def train_image_classifier(
     )
     history: list[EpochRecord] = []
     best_checkpoint: ImageCheckpointMetadata | None = None
+    if resume_payload is not None:
+        history = [EpochRecord(**row) for row in resume_payload.get("history", [])]
+        early = resume_payload.get("early_stopping") or {}
+        stopper.best_value = early.get("best_value")
+        stopper.best_epoch = early.get("best_epoch")
+        stopper.epochs_without_improvement = int(early.get("epochs_without_improvement") or 0)
+        if resume_payload.get("best_checkpoint"):
+            best_checkpoint = ImageCheckpointMetadata.model_validate(
+                resume_payload["best_checkpoint"])
+        _restore_rng_state(resume_payload.get("rng_state") or {})
+        if best_checkpoint is not None and resume_from is not None:
+            previous_best = resume_from.with_name(best_checkpoint.filename)
+            if previous_best.is_file() and previous_best.resolve() != checkpoint_path.resolve():
+                checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(previous_best, checkpoint_path)
+                best_checkpoint = best_checkpoint.model_copy(update={
+                    "sha256": sha256_file(checkpoint_path),
+                    "size_bytes": checkpoint_path.stat().st_size,
+                })
     stopped_early = False
     started = time.monotonic()
     current_frozen: bool | None = None
-    optimizer = None
+    # One optimizer for the whole run (fixed backbone/head groups);
+    # freeze/unfreeze only toggles requires_grad, so resume state has
+    # the same shape on both sides of the unfreeze boundary and head
+    # momentum survives it.
+    optimizer = build_optimizer(model, config, config.architecture)
+    if resume_payload is not None:
+        optimizer_state = resume_payload.get("optimizer_state_dict")
+        if optimizer_state is not None:
+            try:
+                load_optimizer_state(
+                    optimizer, optimizer_state,
+                    model=model, architecture=config.architecture,
+                )
+            except ImageTrainingError:
+                raise
+            except Exception as exc:
+                raise ImageTrainingError(
+                    "Resume checkpoint optimizer state is incompatible.") from exc
 
-    for epoch in range(config.epochs):
+    for epoch in range(start_epoch, config.epochs):
         if should_cancel is not None and should_cancel():
             raise TrainingCancelled("Cancellation requested before epoch start.")
         if time.monotonic() - started > limits.max_runtime_seconds:
@@ -626,11 +875,7 @@ def train_image_classifier(
         frozen = backbone_frozen_for_epoch(config, epoch)
         if frozen != current_frozen:
             set_backbone_frozen(model, config.architecture, frozen)
-            # Rebuild the optimizer so newly unfrozen params are included
-            # (and frozen ones excluded) from this epoch onward.
-            optimizer = build_optimizer(model, config)
             current_frozen = frozen
-        assert optimizer is not None
         epoch_started = time.monotonic()
         train_loader = make_loader(
             train_dataset,
@@ -669,6 +914,7 @@ def train_image_classifier(
             is_best=improved,
         )
         history.append(record)
+        global_step += max(1, (len(splits.splits["train"]) + batch_size - 1) // batch_size)
         if improved:
             best_checkpoint = save_checkpoint(
                 model,
@@ -680,6 +926,12 @@ def train_image_classifier(
                 best_metric_value=monitor_value,
                 max_bytes=limits.max_checkpoint_bytes,
             )
+        save_resume_checkpoint(
+            resume_checkpoint_path(checkpoint_path), model=model, optimizer=optimizer,
+            epoch=epoch, global_step=global_step, config=config,
+            class_names=class_names, history=history, stopper=stopper,
+            best_checkpoint=best_checkpoint, split_provenance=splits.provenance(),
+        )
         if on_epoch is not None:
             on_epoch(record)
         if should_stop:
@@ -710,6 +962,8 @@ def train_image_classifier(
         "library_versions": library_versions(),
         "preprocessing": preprocessing_provenance(config.preprocessing, splits),
         "config": config.model_dump(mode="json"),
+        "resumed_from_epoch": start_epoch if resume_payload is not None else None,
+        "global_step": global_step,
     }
     return TrainingResult(
         history=history,

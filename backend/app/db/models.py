@@ -163,6 +163,12 @@ class Session(Base):
     upload_idempotency_key: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     upload_request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_dataset_version_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -171,6 +177,12 @@ class Session(Base):
     )
 
     user: Mapped["User"] = relationship("User", back_populates="sessions")
+    dataset_versions: Mapped[list["DatasetVersion"]] = relationship(
+        "DatasetVersion",
+        back_populates="session",
+        cascade="all, delete-orphan",
+        foreign_keys=lambda: [DatasetVersion.session_id],
+    )
     messages: Mapped[list["Message"]] = relationship(
         "Message", back_populates="session", cascade="all, delete-orphan"
     )
@@ -193,6 +205,102 @@ class Session(Base):
 
     def __repr__(self) -> str:
         return f"<Session id={self.id} name={self.name!r} status={self.status}>"
+
+
+class DatasetVersion(Base):
+    """Immutable snapshot identity for a tabular or image dataset session."""
+
+    __tablename__ = "dataset_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id", "version_number", name="uq_dataset_versions_session_number"
+        ),
+        UniqueConstraint(
+            "id", "session_id", "user_id", name="uq_dataset_versions_id_session_user"
+        ),
+        ForeignKeyConstraint(
+            ["session_id", "user_id"],
+            ["sessions.id", "sessions.user_id"],
+            name="fk_dataset_versions_owned_session",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "modality IN ('tabular', 'image')", name="ck_dataset_versions_modality"
+        ),
+        CheckConstraint(
+            "version_number > 0", name="ck_dataset_versions_number_positive"
+        ),
+        Index("ix_dataset_versions_session_created", "session_id", "created_at"),
+        Index("ix_dataset_versions_parent", "parent_version_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    session_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    parent_version_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    modality: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    source_path: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    session: Mapped["Session"] = relationship(
+        "Session", back_populates="dataset_versions", foreign_keys=[session_id]
+    )
+    parent: Mapped[Optional["DatasetVersion"]] = relationship(
+        "DatasetVersion", remote_side=[id]
+    )
+
+
+class DatasetImportJob(Base):
+    """Durable asynchronous dataset import lifecycle (both modalities)."""
+
+    __tablename__ = "dataset_import_jobs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_dataset_import_jobs_user_key"),
+        CheckConstraint("modality IN ('tabular', 'image')", name="ck_dataset_import_jobs_modality"),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'cancelling', 'cancelled', 'failed', 'succeeded')",
+            name="ck_dataset_import_jobs_status",
+        ),
+        CheckConstraint("progress_percent >= 0 AND progress_percent <= 100", name="ck_dataset_import_jobs_progress"),
+        Index("ix_dataset_import_jobs_user_created", "user_id", "created_at"),
+        Index("ix_dataset_import_jobs_status", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    modality: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="queued", nullable=False)
+    progress_percent: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    request_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    secret_ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    secret_key_version: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    staged_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    session_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SessionRecentUsage(Base):
@@ -865,6 +973,12 @@ class AnalysisRun(Base):
     user_response_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    dataset_version_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
@@ -945,6 +1059,12 @@ class Experiment(Base):
     run_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)
     session_id: Mapped[str] = mapped_column(
         UUID(as_uuid=False), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    dataset_version_id: Mapped[Optional[str]] = mapped_column(
+        UUID(as_uuid=False),
+        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

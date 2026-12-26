@@ -87,8 +87,8 @@ All `/api/sessions` routes require access and operate only on the caller's owned
 | `POST /api/sessions/{session_id}/clone` | Path ID. | Independent image dataset clone with lineage metadata. |
 | `GET /api/sessions/{session_id}/image-export` | Path ID. | ZIP export rebuilt from the owned image manifest. |
 | `GET /api/sessions/{session_id}/image-automl/recommendation` | Optional candidate/epoch/image-size bounds. | Deterministic bounded image AutoML candidates; proposal only. |
-| `POST /api/image-automl/benchmark` | JSON session/candidate budget with `confirm: true`. | `202` sequential benchmark runs on identical splits; confirmation is mandatory. |
-| `GET /api/image-automl/compare` | `benchmark_id`, `session_id`, or comma-separated `run_ids`. | Owner-scoped recorded run metrics/config comparison. |
+| `POST /api/image-automl/benchmark` | JSON session/candidate budget with `confirm: true`. | `202` sequential benchmark runs on identical splits; confirmation is mandatory. Selection ranks validation macro-F1 only (`selection_split: "val"`); requires `val_ratio > 0`. |
+| `GET /api/image-automl/compare` | `benchmark_id`, `session_id`, or comma-separated `run_ids`. | Owner-scoped recorded run metrics/config comparison. `best_run_id` ranks `selection_macro_f1` (validation); headline metrics are the final evaluation (`evaluated_on`, usually test) and never drive selection. Runs without selection metrics are not ranked. |
 | `POST /api/image-automl/benchmark/{benchmark_id}/adopt` | JSON `{run_id}`. | Adopts a completed candidate and cancels remaining queued benchmark candidates. |
 | `POST /api/sessions/kaggle` | JSON `{name, kaggle_ref, target_column?, notes?}`. | `201` `SessionRead`. Kaggle credential/configuration errors return `503`; timeout/unreachable/invalid dataset errors are mapped to `504`/`502`/`422`. |
 | `GET /api/sessions` | Query `limit` (1–100, default 50), `offset`, `search` (up to 100 chars), `archived_only`. | List of `SessionListItem` values for active or archived datasets. |
@@ -308,3 +308,10 @@ The existing session artifact listing includes bounded DR schema previews, manif
 ## Contract source
 
 Route registration is in `backend/app/api/router.py` and route handlers are in `backend/app/api/routes`. Request and response schemas are in `backend/app/schemas`. The live OpenAPI document remains authoritative if this summary and the generated schema differ.
+
+## Dataset versions, async imports and advanced image tools
+
+- `GET|POST /api/sessions/{session_id}/versions` and `GET /api/sessions/{session_id}/versions/{version_id}` expose immutable shared tabular/image dataset versions.
+- `POST /api/sessions/import-jobs`, `POST /api/sessions/import-jobs/upload`, `GET /api/sessions/import-jobs[/{job_id}]`, and cancel/retry endpoints provide the asynchronous import lifecycle. Supported async sources: image URL/Kaggle/UCI/sample/upload and tabular URL/Kaggle/upload (tabular UCI/sample stay synchronous). The frontend creates these jobs from the existing import/upload dialogs with status, progress, cancel, and retry; synchronous import APIs remain available. Dataset versions and import jobs are shown in dataset details for both tabular and image datasets.
+- `POST /api/image-automl/adaptive-search` requires `confirm=true`; cancel is available per search. Deterministic benchmark remains available. The Optuna objective is validation macro-F1 only; the test split is a final report and never steers trials.
+- `GET /api/image-automl/runs/{run_id}/errors`, `POST /api/image-automl/models/{model_version_id}/gradcam`, `POST /api/image-automl/runs/{run_id}/resume`, ONNX export/download, and deployment readiness are owner-scoped.

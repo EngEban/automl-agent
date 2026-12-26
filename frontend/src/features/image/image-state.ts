@@ -270,3 +270,67 @@ export function formatPercent(value: number | null | undefined): string {
   }
   return `${(value * 100).toFixed(1)}%`;
 }
+
+/** Model identity shown before any Grad-CAM / ONNX action. */
+export interface ImageModelIdentity {
+  id: string;
+  model_name?: string | null;
+  version?: number | null;
+  image_architecture?: string | null;
+  lifecycle_status?: string | null;
+}
+
+export function imageModelIdentityLabel(model: ImageModelIdentity): string {
+  const name = model.model_name || model.image_architecture || "Image model";
+  const version = model.version != null ? ` v${model.version}` : "";
+  const architecture = model.image_architecture ? ` · ${model.image_architecture}` : "";
+  const lifecycle = model.lifecycle_status ? ` · ${model.lifecycle_status}` : "";
+  return `${name}${version}${architecture}${lifecycle} · ${model.id}`;
+}
+
+/**
+ * Grad-CAM must explain the exact model that produced the recorded
+ * errors, never whatever model happens to be newest in the registry.
+ */
+export function gradCamModelVersionId(
+  errors: { model_version_id?: string | null } | null | undefined,
+): string | null {
+  const id = errors?.model_version_id?.trim();
+  return id ? id : null;
+}
+
+/** Default ONNX target: newest non-archived model, else newest overall. */
+export function defaultOnnxModelId(
+  models: Array<Pick<ImageModelIdentity, "id" | "lifecycle_status">>,
+): string {
+  const active = models.find(
+    (model) => (model.lifecycle_status ?? "").toLowerCase() !== "archived",
+  );
+  return (active ?? models[0])?.id ?? "";
+}
+
+export interface RunSelectionMetrics {
+  selection_split?: string | null;
+  selection_macro_f1?: number | null;
+  selection_accuracy?: number | null;
+  selection_sample_count?: number | null;
+}
+
+/** Validation selection_* summary for a compared run, or null if absent. */
+export function runSelectionSummary(
+  metrics: RunSelectionMetrics | null | undefined,
+): string | null {
+  if (!metrics) return null;
+  const parts: string[] = [];
+  if (metrics.selection_split) parts.push(`selection split ${metrics.selection_split}`);
+  if (metrics.selection_macro_f1 != null) {
+    parts.push(`selection macro F1 ${metrics.selection_macro_f1.toFixed(3)}`);
+  }
+  if (metrics.selection_accuracy != null) {
+    parts.push(`selection accuracy ${metrics.selection_accuracy.toFixed(3)}`);
+  }
+  if (metrics.selection_sample_count != null) {
+    parts.push(`selection samples ${metrics.selection_sample_count}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}

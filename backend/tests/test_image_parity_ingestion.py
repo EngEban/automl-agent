@@ -148,7 +148,7 @@ def test_kaggle_import_with_fake_connector(store):
     archive = _write_zip(store.tmp / "kaggle.zip", _entries(prefix="dataset/train/"))
 
     class FakeConnector:
-        def download_archive_to_staging(self, reference, destination):
+        def download_archive_to_staging(self, reference, destination, max_bytes=None):
             target = Path(destination) / "dataset.zip"
             target.write_bytes(archive.read_bytes())
             return {"provider": "kaggle", "source_id": reference,

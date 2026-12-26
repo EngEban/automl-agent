@@ -24,6 +24,7 @@ from app.db.models import (
     User,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, transition_run_status
+from app.core.source_url import sanitize_source_path
 
 # ==========================================
 # USER
@@ -52,9 +53,14 @@ def update_user(db: DBSession, user_id: str, **updates) -> Optional[User]:
 # SESSION
 # ==========================================
 def create_session(db: DBSession, *, commit: bool = True, **kwargs) -> Session:
+    if "source_path" in kwargs:
+        kwargs["source_path"] = sanitize_source_path(kwargs["source_path"])
     obj = Session(**kwargs)
     db.add(obj)
     try:
+        db.flush()
+        from app.services.dataset_version_service import ensure_current_version
+        ensure_current_version(db, obj)
         if commit:
             db.commit()
         else:
@@ -328,6 +334,11 @@ def list_artifacts(db: DBSession, session_id: str) -> list[Artifact]:
 # ANALYSIS RUN
 # ==========================================
 def create_run(db: DBSession, **kwargs) -> AnalysisRun:
+    if not kwargs.get('dataset_version_id') and kwargs.get('session_id'):
+        session = db.get(Session, kwargs['session_id'])
+        if session is not None:
+            from app.services.dataset_version_service import ensure_current_version
+            kwargs['dataset_version_id'] = ensure_current_version(db, session).id
     obj = AnalysisRun(**kwargs)
     db.add(obj)
     db.commit()
@@ -590,6 +601,10 @@ def list_events_for_run(db: DBSession, run_id: str, limit: int = 100) -> list[Ru
 # EXPERIMENT
 # ==========================================
 def create_experiment(db: DBSession, *, commit: bool = True, **kwargs) -> Experiment:
+    if not kwargs.get('dataset_version_id') and kwargs.get('run_id'):
+        run = db.get(AnalysisRun, kwargs['run_id'])
+        if run is not None:
+            kwargs['dataset_version_id'] = run.dataset_version_id
     obj = Experiment(**kwargs)
     db.add(obj)
     if commit:
