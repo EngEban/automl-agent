@@ -825,6 +825,41 @@ TOOL_SCHEMAS = (*TOOL_SCHEMAS,
         "parameters": copy.deepcopy(_NO_ARGS),
     }},
     {"type": "function", "function": {
+        "name": "profile_image_dataset",
+        "description": (
+            "Profile image dataset quality and visual representation: "
+            "quality score, issues, near-duplicates, brightness/aspect "
+            "distributions, PCA/clustering/anomaly summary. Read-only."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "recommend_image_automl",
+        "description": (
+            "Recommend a bounded AutoML candidate set (architectures, "
+            "learning rates, augmentation) for fair benchmark comparison. "
+            "Does not train; benchmark needs explicit user confirmation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "max_candidates": {"type": "integer", "minimum": 2, "maximum": 6},
+                "epochs": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "compare_image_runs",
+        "description": (
+            "Compare recorded image training/benchmark runs for this "
+            "dataset on evaluation metrics and configuration. Read-only; "
+            "never invents metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
         "name": "generate_image_notebook",
         "description": (
             "Generate the portable notebook locally from a completed "

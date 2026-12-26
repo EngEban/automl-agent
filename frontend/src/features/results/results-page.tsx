@@ -1200,7 +1200,7 @@ export function ResultsPage({
               </Card>
             )}
 
-            {(!visibleData.run?.composition_provenance || composition) && <ResultsVisualizationWorkspace
+            {visibleData.session.modality !== "image" && (!visibleData.run?.composition_provenance || composition) && <ResultsVisualizationWorkspace
               token={accessToken ?? ""}
               sessionId={visibleData.session.id}
               runId={selectedRunId}

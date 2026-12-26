@@ -78,6 +78,18 @@ All `/api/sessions` routes require access and operate only on the caller's owned
 | `POST /api/sessions/image-upload` | Multipart `name`, `file` (ZIP, one folder per class), optional `notes`; optional `Idempotency-Key` UUID header. | `201` `SessionRead` with `modality: "image"`. Unsafe archives (traversal/symlink/zip-bomb/magic-byte mismatch) return `422`, oversize `413`, quota `429`; any failure rolls back fully. |
 | `GET /api/sessions/{session_id}/image-summary` | Path ID. | `ImageDatasetMeta`: classes/counts, imbalance, dimensions, formats, duplicates, fingerprint, preview items. `404` if not an owned image session. |
 | `GET /api/sessions/{session_id}/image-preview` | Query `relative_path` from the summary preview list. | The allowlisted dataset image (`nosniff`, private cache). `404` otherwise. |
+| `POST /api/sessions/image-url` / `image-kaggle` / `image-uci` / `image-sample` | Source-specific JSON (`url`, `kaggle_ref`, UCI reference, or sample name) plus name/notes. | `201` image `SessionRead` with provenance. URL import is SSRF-hardened; Kaggle uses server-configured credentials only; UCI image import requires an official ZIP archive and otherwise returns an explicit fallback error. |
+| `POST /api/sessions/image-preview` | Multipart image ZIP. | Dry-run layout/class/count preview; creates no session or permanent files. |
+| `GET /api/sessions/quota` | None. | Owner dataset/storage quota usage and limits. |
+| `GET /api/sessions/{session_id}/image-samples` | Optional `class_name`, `limit`, `offset`. | Paginated manifest samples for an owned image dataset. |
+| `GET /api/sessions/{session_id}/image-profile` | Path ID. | Bounded quality/representation profile: near-duplicates, blur/brightness, histograms, PCA/clustering/anomaly summary. |
+| `GET /api/sessions/{session_id}/image-integrity` | Path ID. | Manifest/file hash integrity result. |
+| `POST /api/sessions/{session_id}/clone` | Path ID. | Independent image dataset clone with lineage metadata. |
+| `GET /api/sessions/{session_id}/image-export` | Path ID. | ZIP export rebuilt from the owned image manifest. |
+| `GET /api/sessions/{session_id}/image-automl/recommendation` | Optional candidate/epoch/image-size bounds. | Deterministic bounded image AutoML candidates; proposal only. |
+| `POST /api/image-automl/benchmark` | JSON session/candidate budget with `confirm: true`. | `202` sequential benchmark runs on identical splits; confirmation is mandatory. |
+| `GET /api/image-automl/compare` | `benchmark_id`, `session_id`, or comma-separated `run_ids`. | Owner-scoped recorded run metrics/config comparison. |
+| `POST /api/image-automl/benchmark/{benchmark_id}/adopt` | JSON `{run_id}`. | Adopts a completed candidate and cancels remaining queued benchmark candidates. |
 | `POST /api/sessions/kaggle` | JSON `{name, kaggle_ref, target_column?, notes?}`. | `201` `SessionRead`. Kaggle credential/configuration errors return `503`; timeout/unreachable/invalid dataset errors are mapped to `504`/`502`/`422`. |
 | `GET /api/sessions` | Query `limit` (1–100, default 50), `offset`, `search` (up to 100 chars), `archived_only`. | List of `SessionListItem` values for active or archived datasets. |
 | `GET /api/sessions/recommendations` | None. | Up to five owner-scoped recent suggestions. |
@@ -285,7 +297,7 @@ These authenticated routes use a task-ID submission/status flow. New UI workflow
 
 `GET /api/runs` accepts optional `task_type`, `has_targetless_model`, `run_id`, and `session_id` filters alongside the existing pagination and sorting options. A completed DR entry includes a bounded `dimensionality_reduction_summary` with dimensions, diagnostics, warnings, resource usage, and run-specific artifact IDs. Older entries may omit the summary.
 
-`GET /api/runs/{run_id}` includes `pending_dimensionality_reduction_plan` while a DR proposal awaits approval. Submit its `plan_id` to the existing `POST /api/runs/{run_id}/approve` endpoint. The Agent uses the approved configuration for execution.
+`GET /api/runs/{run_id}` includes `pending_dimensionality_reduction_plan`, `pending_composition_plan`, or `pending_image_plan` while the corresponding Agent proposal awaits approval. Submit its `plan_id` to the existing `POST /api/runs/{run_id}/approve` endpoint. Image training starts only from the approved saved configuration; tabular Standard/Plan/Targetless endpoints reject image sessions with `422 modality_mismatch`.
 
 Run History also accepts `task_type=targetless_composition` and returns a bounded `composition_summary` for recorded composite runs. The summary includes stage identities and artifact references, dimensions, warnings, associated deliverables and manifest-based prediction availability. The Registry uses this same history and its recorded stage associations.
 

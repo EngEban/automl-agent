@@ -586,9 +586,10 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           value={playgroundMode === "image" ? "image" : "tabular"}
           onChange={(modality) => setPlaygroundMode(modality === "image" ? "image" : "single")}
         />
-        {playgroundMode === "image" ? (
-          accessToken ? <ImagePlaygroundPanel token={accessToken} /> : <Skeleton />
-        ) : (<>
+        {playgroundMode === "image" ? (<>
+          {accessToken ? <ImagePlaygroundPanel token={accessToken} /> : <Skeleton />}
+          {accessToken && <PredictionHistoryPanel accessToken={accessToken} userId={user?.id ?? ""} onUnauthorized={logout} />}
+        </>) : (<>
         <div className="playground-mode-switch" role="group" aria-label="Playground mode">
           <Button
             type="button"

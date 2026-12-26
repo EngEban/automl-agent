@@ -320,6 +320,15 @@ def set_backbone_frozen(model: Any, architecture: str, frozen: bool) -> dict[str
         for module in _head_modules(model, architecture)
         for param in module.parameters()
     }
+    # BatchNorm running statistics are buffers, not parameters: freezing
+    # requires_grad alone would still let model.train() mutate them.
+    head_module_ids = {id(module) for module in _head_modules(model, architecture)}
+    for module in model.modules():
+        if module.__class__.__name__.startswith("BatchNorm") and id(module) not in head_module_ids:
+            if frozen:
+                module.eval()
+            else:
+                module.train()
     trainable = frozen_count = 0
     for param in model.parameters():
         if id(param) in head_params:
@@ -475,10 +484,14 @@ def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
 
 
 def _run_epoch(model, loader, *, device, criterion, optimizer=None,
-               should_cancel=None) -> tuple[float, float, int]:
+               should_cancel=None, architecture=None,
+               backbone_frozen=False) -> tuple[float, float, int]:
     torch = _require_torch()
     training = optimizer is not None
     model.train(training)
+    if training and backbone_frozen and architecture:
+        # model.train() re-enables BatchNorm updates; restore frozen BN.
+        set_backbone_frozen(model, architecture, True)
     total_loss = 0.0
     correct = 0
     seen = 0
@@ -629,6 +642,7 @@ def train_image_classifier(
         train_loss, train_accuracy, _ = _run_epoch(
             model, train_loader, device=device, criterion=criterion,
             optimizer=optimizer, should_cancel=should_cancel,
+            architecture=config.architecture, backbone_frozen=frozen,
         )
         val_loss = val_accuracy = None
         if val_dataset is not None:

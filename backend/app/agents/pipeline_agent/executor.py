@@ -1850,6 +1850,32 @@ def _tool_image_prediction_help(session_id, args, db, *, user_id=None):
     return image_prediction_guidance(db, session, str(user_id or session.user_id))
 
 
+def _tool_profile_image_dataset(session_id, args, db, *, user_id=None):
+    from app.services.image_profile_service import image_profile
+
+    return image_profile(_image_session(session_id, db, user_id))
+
+
+def _tool_recommend_image_automl(session_id, args, db, *, user_id=None):
+    from app.services.image_automl_service import recommend_candidates
+
+    session = _image_session(session_id, db, user_id)
+    return recommend_candidates(
+        session,
+        max_candidates=int(args.get("max_candidates") or 6),
+        epochs=int(args.get("epochs") or 8),
+    )
+
+
+def _tool_compare_image_runs(session_id, args, db, *, user_id=None):
+    from app.services.image_automl_service import compare_runs
+
+    session = _image_session(session_id, db, user_id)
+    return compare_runs(
+        db, user_id=str(user_id or session.user_id), session_id=str(session.id)
+    )
+
+
 def _tool_generate_image_notebook(session_id, args, db, *, user_id=None):
     from app.services.image_agent_service import generate_image_notebook_info
 
@@ -1861,6 +1887,7 @@ _IMAGE_TOOLS = frozenset({
     "propose_image_training_plan", "start_image_training",
     "get_image_training_status", "explain_image_results",
     "list_image_models", "image_prediction_help", "generate_image_notebook",
+    "profile_image_dataset", "recommend_image_automl", "compare_image_runs",
 })
 
 
@@ -1893,6 +1920,9 @@ _DISPATCH = {
     "list_image_models": _tool_list_image_models,
     "image_prediction_help": _tool_image_prediction_help,
     "generate_image_notebook": _tool_generate_image_notebook,
+    "profile_image_dataset": _tool_profile_image_dataset,
+    "recommend_image_automl": _tool_recommend_image_automl,
+    "compare_image_runs": _tool_compare_image_runs,
 }
 
 

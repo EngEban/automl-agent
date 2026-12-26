@@ -41,5 +41,24 @@ def reusable_agent_request(config_json: Any) -> dict[str, Any] | None:
     }
 
 
+def reusable_image_config(config_json: Any) -> dict[str, Any] | None:
+    if not isinstance(config_json, dict):
+        return None
+    if config_json.get("execution_kind") != "image_classification":
+        return None
+    raw = config_json.get("image")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        from app.schemas.image_classification import ImageTrainingConfig
+
+        return ImageTrainingConfig.model_validate(raw).model_dump(mode="json")
+    except Exception:
+        return None
+
+
 def can_rerun_run(status: str, config_json: Any) -> bool:
-    return status in RERUNNABLE_STATUSES and reusable_agent_request(config_json) is not None
+    return status in RERUNNABLE_STATUSES and (
+        reusable_agent_request(config_json) is not None
+        or reusable_image_config(config_json) is not None
+    )

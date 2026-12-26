@@ -125,6 +125,7 @@ export interface DashboardActivityItem {
   title: string;
   detail: string;
   created_at: string;
+  modality?: "tabular" | "image";
 }
 
 export interface DashboardRecentRun {
@@ -135,10 +136,12 @@ export interface DashboardRecentRun {
   progress_percent: number;
   created_at: string;
   updated_at: string;
+  modality?: "tabular" | "image";
 }
 
 export interface DashboardSummary {
   datasets_total: number;
+  datasets_by_modality?: Record<string, number>;
   runs_total: number;
   runs_completed: number;
   runs_failed: number;
@@ -1032,6 +1035,16 @@ export interface AnalysisRunStatus {
   composition_provenance?: CompositionProvenance | null;
   pending_dimensionality_reduction_plan?: { plan_id: string; options: TargetlessExecutionOptions } | null;
   pending_composition_plan?: { plan_id: string; configuration: TargetlessCompositionOptions & { resource_limits: Record<string, number> } } | null;
+  pending_image_plan?: {
+    plan_id: string;
+    architecture: string;
+    epochs: number;
+    batch_size: number;
+    image_size: number;
+    class_names: string[];
+    training_mode: string;
+    augmentation: Record<string, number>;
+  } | null;
 }
 
 export interface ProviderAttribution {
@@ -1262,6 +1275,8 @@ export interface ImageTrainingConfig {
     seed: number;
     stratify?: boolean;
     group_duplicates?: boolean;
+    strategy?: "stratified" | "group" | "time" | "source_split";
+    group_by?: "filename_prefix" | "source_split" | "duplicate";
   };
   class_names?: string[];
   dataset_fingerprint?: string | null;
@@ -1294,6 +1309,14 @@ export interface ImageEvaluationSummary {
   weighted_f1: number;
   loss: number | null;
   sample_count: number;
+  balanced_accuracy?: number | null;
+  matthews_correlation?: number | null;
+  cohen_kappa?: number | null;
+  top_3_accuracy?: number | null;
+  brier_score?: number | null;
+  expected_calibration_error?: number | null;
+  selection_split?: "train" | "val" | "test" | null;
+  evaluation_is_selection_split?: boolean;
   roc_auc: number | null;
   pr_auc: number | null;
   roc_curve: Array<{ x: number; y: number }>;

@@ -142,6 +142,7 @@ def evaluate_predictions(
     *,
     class_names: Sequence[str],
     evaluated_on: str = "test",
+    selection_split: str | None = None,
 ) -> ImageEvaluationSummary:
     """Full evaluation summary for one split's predictions."""
     num_classes = len(class_names)
@@ -215,8 +216,51 @@ def evaluate_predictions(
         roc_auc = macro(roc_aucs) if roc_aucs else None
         pr_auc = macro(pr_aucs) if pr_aucs else None
 
+    balanced_accuracy = macro([
+        recall for recall, support in zip(recalls, supports) if support > 0
+    ]) if any(supports) else 0.0
+    # Multiclass MCC and Cohen's kappa from the confusion matrix.
+    correct = sum(matrix[i][i] for i in range(num_classes))
+    row_totals = [sum(row) for row in matrix]
+    col_totals = [sum(matrix[row][i] for row in range(num_classes)) for i in range(num_classes)]
+    numerator = correct * total - sum(row * col for row, col in zip(row_totals, col_totals))
+    denominator = math.sqrt(
+        max(0, total * total - sum(col * col for col in col_totals))
+        * max(0, total * total - sum(row * row for row in row_totals))
+    )
+    matthews = numerator / denominator if denominator else 0.0
+    expected_agreement = sum(row * col for row, col in zip(row_totals, col_totals)) / (total * total)
+    kappa = (
+        (accuracy - expected_agreement) / (1.0 - expected_agreement)
+        if expected_agreement < 1.0 else 0.0
+    )
+    top_k = min(3, num_classes)
+    top_3_accuracy = sum(
+        int(label) in sorted(range(num_classes), key=lambda i: -probs[i])[:top_k]
+        for label, probs in zip(y_true, y_prob)
+    ) / total
+    brier = sum(
+        sum((float(prob) - (1.0 if index == int(label) else 0.0)) ** 2 for index, prob in enumerate(probs))
+        for label, probs in zip(y_true, y_prob)
+    ) / total
+    bins: dict[int, list[tuple[float, int]]] = {}
+    for label, pred, probs in zip(y_true, y_pred, y_prob):
+        confidence = float(probs[pred])
+        bins.setdefault(min(9, int(confidence * 10)), []).append((confidence, int(pred == int(label))))
+    ece = sum(
+        len(rows) / total * abs(sum(row[1] for row in rows) / len(rows) - sum(row[0] for row in rows) / len(rows))
+        for rows in bins.values()
+    )
     return ImageEvaluationSummary(
         evaluated_on=evaluated_on,  # type: ignore[arg-type]
+        balanced_accuracy=balanced_accuracy,
+        matthews_correlation=max(-1.0, min(1.0, matthews)),
+        cohen_kappa=max(-1.0, min(1.0, kappa)),
+        top_3_accuracy=top_3_accuracy,
+        brier_score=brier,
+        expected_calibration_error=ece,
+        selection_split=selection_split,  # type: ignore[arg-type]
+        evaluation_is_selection_split=bool(selection_split and selection_split == evaluated_on),
         accuracy=accuracy,
         macro_precision=macro(precisions),
         macro_recall=macro(recalls),

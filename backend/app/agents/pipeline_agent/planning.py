@@ -290,7 +290,22 @@ _IMAGE_INSPECT = re.compile(
 IMAGE_READ_TOOLS = frozenset({
     "get_session_status", "inspect_image_dataset",
     "get_image_training_status", "explain_image_results", "list_image_models",
+    "profile_image_dataset", "compare_image_runs",
 })
+_IMAGE_BENCHMARK = re.compile(
+    r"\b(?:benchmark|automl|compare\s+(?:models?|runs?|candidates?)|"
+    r"hyperparameter|tuning|best\s+(?:model|architecture))\b"
+    r"|(?:مقارنة\s+(?:النماذج|الموديلات|التشغيلات)|بنچمارك|بينشمارك|"
+    r"أفضل\s+(?:نموذج|موديل|معمارية)|بحث\s+عن\s+الإعدادات|ضبط\s+الإعدادات)",
+    re.IGNORECASE,
+)
+_IMAGE_PROFILE = re.compile(
+    r"\b(?:profile|quality\s+score|near[- ]duplicates?|blurry|representation|"
+    r"clustering|anomal(?:y|ies))\b"
+    r"|(?:جودة\s+الصور|ملف\s+الجودة|صور\s+مكررة|تمثيل\s+بصري|"
+    r"تجميع\s+الصور|شذوذ\s+الصور)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -396,6 +411,21 @@ def _image_request_plan(
                 "explicit user approval of the proposed image training "
                 "plan before training starts",
             ),
+        )
+    if _IMAGE_BENCHMARK.search(intent_text):
+        return plan(
+            "recommend_image_automl",
+            {"inspect_image_dataset", "recommend_image_automl", "compare_image_runs"},
+            ("inspect_image_dataset", "recommend_image_automl"),
+            missing=(
+                "explicit user confirmation before benchmark training starts",
+            ),
+        )
+    if _IMAGE_PROFILE.search(intent_text):
+        return plan(
+            "profile_image_dataset",
+            {"profile_image_dataset"},
+            ("profile_image_dataset",),
         )
     if _IMAGE_NOTEBOOK.search(intent_text) and "report" not in denied:
         return plan(

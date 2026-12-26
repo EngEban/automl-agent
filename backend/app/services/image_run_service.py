@@ -131,6 +131,7 @@ def queue_image_training_run(
     idempotency_key: str | None = None,
     dispatch: Callable[[str], None] | None = None,
     exclude_run_id: str | None = None,
+    extra_config: dict | None = None,
 ) -> Any:
     """Create the queued AnalysisRun snapshot and dispatch the task.
 
@@ -162,12 +163,19 @@ def queue_image_training_run(
                     409,
                 )
             return existing
+    benchmark_id = (extra_config or {}).get("image_benchmark", {}).get("benchmark_id") \
+        if isinstance((extra_config or {}).get("image_benchmark"), dict) else None
     active = crud.get_active_run_for_session(db, session.id, user_id)
-    if active is not None and str(active.id) != str(exclude_run_id):
+    active_same_benchmark = bool(
+        benchmark_id and active is not None
+        and isinstance(active.config_json, dict)
+        and (active.config_json.get("image_benchmark") or {}).get("benchmark_id") == benchmark_id
+    )
+    if active is not None and str(active.id) != str(exclude_run_id) and not active_same_benchmark:
         raise ImageRunError(
             "An analysis is already active for this dataset.", 409
         )
-    if count_active_image_runs(db, user_id) >= settings.IMAGE_TRAIN_MAX_ACTIVE_PER_USER:
+    if not benchmark_id and count_active_image_runs(db, user_id) >= settings.IMAGE_TRAIN_MAX_ACTIVE_PER_USER:
         raise ImageRunError(
             "Too many active image training runs. Wait for one to finish "
             "or cancel it.",
@@ -178,7 +186,7 @@ def queue_image_training_run(
         # The handing-off Agent run completes as soon as training is
         # queued, so it must not consume the user's active-run budget.
         active_for_user -= 1
-    if active_for_user >= settings.MAX_ACTIVE_RUNS_PER_USER:
+    if not benchmark_id and active_for_user >= settings.MAX_ACTIVE_RUNS_PER_USER:
         raise ImageRunError(
             "Too many active analysis runs. Wait for one to finish or cancel it.",
             429,
@@ -196,6 +204,8 @@ def queue_image_training_run(
             "library_versions": library_versions(),
         },
     }
+    if extra_config:
+        run_config.update(extra_config)
     run = crud.create_run(
         db,
         id=run_id,

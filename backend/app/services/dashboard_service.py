@@ -64,6 +64,13 @@ def get_dashboard_summary(
     datasets_total = db.scalar(
         select(func.count(SessionModel.id)).where(SessionModel.user_id == owner_id)
     ) or 0
+    datasets_by_modality = {"tabular": 0, "image": 0}
+    for modality, count in db.execute(
+        select(SessionModel.modality, func.count(SessionModel.id))
+        .where(SessionModel.user_id == owner_id)
+        .group_by(SessionModel.modality)
+    ):
+        datasets_by_modality[str(modality or "tabular")] = int(count)
 
     grouped_statuses = db.execute(
         select(AnalysisRun.status, func.count(AnalysisRun.id))
@@ -94,14 +101,14 @@ def get_dashboard_summary(
     ) or 0
 
     recent_sessions = db.execute(
-        select(SessionModel.id, SessionModel.name, SessionModel.created_at)
+        select(SessionModel.id, SessionModel.name, SessionModel.created_at, SessionModel.modality)
         .where(SessionModel.user_id == owner_id)
         .order_by(SessionModel.created_at.desc(), SessionModel.id.desc())
         .limit(activity_limit)
     ).all()
 
     recent_events = db.execute(
-        select(RunEvent, SessionModel.name)
+        select(RunEvent, SessionModel.name, SessionModel.modality)
         .join(AnalysisRun, AnalysisRun.id == RunEvent.run_id)
         .join(
             SessionModel,
@@ -119,7 +126,7 @@ def get_dashboard_summary(
     ).all()
 
     recent_models = db.execute(
-        select(ModelVersion.id, ModelVersion.model_name, ModelVersion.created_at)
+        select(ModelVersion.id, ModelVersion.model_name, ModelVersion.created_at, ModelVersion.modality)
         .join(Experiment, Experiment.id == ModelVersion.experiment_id)
         .join(
             AnalysisRun,
@@ -140,8 +147,9 @@ def get_dashboard_summary(
             "title": "Dataset session created",
             "detail": name,
             "created_at": created_at,
+            "modality": modality or "tabular",
         }
-        for session_id, name, created_at in recent_sessions
+        for session_id, name, created_at, modality in recent_sessions
     ]
     activity.extend(
         {
@@ -150,8 +158,9 @@ def get_dashboard_summary(
             "title": _ACTIVITY_TITLES[event.event_type],
             "detail": session_name,
             "created_at": event.created_at,
+            "modality": modality or "tabular",
         }
-        for event, session_name in recent_events
+        for event, session_name, modality in recent_events
     )
     activity.extend(
         {
@@ -160,8 +169,9 @@ def get_dashboard_summary(
             "title": "Model version registered",
             "detail": model_name,
             "created_at": created_at,
+            "modality": modality or "tabular",
         }
-        for model_id, model_name, created_at in recent_models
+        for model_id, model_name, created_at, modality in recent_models
     )
     activity.sort(
         key=lambda item: (_timestamp_key(item["created_at"]), item["id"]),
@@ -173,6 +183,7 @@ def get_dashboard_summary(
             AnalysisRun.id,
             AnalysisRun.session_id,
             SessionModel.name,
+            SessionModel.modality,
             AnalysisRun.status,
             AnalysisRun.progress_percent,
             AnalysisRun.created_at,
@@ -192,6 +203,7 @@ def get_dashboard_summary(
 
     return {
         "datasets_total": int(datasets_total),
+        "datasets_by_modality": datasets_by_modality,
         "runs_total": runs_total,
         "runs_completed": status_counts["succeeded"] + status_counts["partially_completed"],
         "runs_failed": status_counts["failed"],
@@ -208,11 +220,13 @@ def get_dashboard_summary(
                 "progress_percent": int(progress_percent or 0),
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "modality": modality or "tabular",
             }
             for (
                 run_id,
                 session_id,
                 session_name,
+                modality,
                 status,
                 progress_percent,
                 created_at,

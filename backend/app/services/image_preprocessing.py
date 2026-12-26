@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.schemas.image_classification import (
     ImagePreprocessingConfig,
@@ -44,6 +46,8 @@ class ManifestImage:
     relative_path: str
     class_name: str
     sha256: str
+    source_split: str | None = None
+    original_path: str | None = None
 
 
 @dataclass
@@ -73,6 +77,8 @@ class SplitResult:
                 "test": self.config.test_ratio,
             },
             "stratify": self.config.stratify,
+            "strategy": self.config.strategy,
+            "group_by": self.config.group_by,
             "group_duplicates": self.config.group_duplicates,
             "class_names": list(self.class_names),
             "counts": {split: dict(self.counts[split]) for split in SPLIT_NAMES},
@@ -99,7 +105,9 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
             raise ValueError(f"Image manifest entry is invalid: {relative_path!r}")
         items.append(
             ManifestImage(
-                relative_path=relative_path, class_name=class_name, sha256=sha256
+                relative_path=relative_path, class_name=class_name, sha256=sha256,
+                source_split=entry.get("source_split"),
+                original_path=entry.get("original_path"),
             )
         )
     if not items:
@@ -136,6 +144,150 @@ def _class_targets(count: int, ratios: dict[str, float]) -> dict[str, int]:
     return targets
 
 
+
+def _finish_split(splits, classes, config):
+    for split in SPLIT_NAMES:
+        splits[split].sort(key=lambda item: item.relative_path)
+    counts = {
+        split: {
+            name: sum(1 for item in splits[split] if item.class_name == name)
+            for name in classes
+        }
+        for split in SPLIT_NAMES
+    }
+    if not splits["train"]:
+        raise ValueError("Split strategy produced an empty training split.")
+    return SplitResult(splits=splits, class_names=classes, config=config, counts=counts)
+
+
+def _split_source(items, classes, config):
+    splits = {name: [] for name in SPLIT_NAMES}
+    # Duplicate bytes across recorded splits move together to train.
+    hash_splits: dict[str, set[str]] = {}
+    for item in items:
+        if item.source_split in SPLIT_NAMES:
+            hash_splits.setdefault(item.sha256, set()).add(item.source_split)
+    for item in items:
+        target = item.source_split
+        if target not in SPLIT_NAMES:
+            raise ValueError(
+                "source_split strategy requires recorded train/val/test folders."
+            )
+        if len(hash_splits.get(item.sha256, set())) > 1:
+            target = "train"
+        splits[target].append(item)
+    if not splits["test"] and not splits["val"]:
+        raise ValueError("Recorded source splits contain no validation/test images.")
+    return _finish_split(splits, classes, config)
+
+
+def _group_key(item, config):
+    if config.group_by == "duplicate":
+        return item.sha256
+    if config.group_by == "source_split":
+        return item.source_split or "unsplit"
+    stem = Path(item.relative_path).stem
+    prefix = re.split(r"[-_]", stem, maxsplit=1)[0]
+    return f"{item.class_name}:{prefix}" if prefix else item.relative_path
+
+
+def _split_group(items, classes, config, ratios):
+    groups: dict[str, list[ManifestImage]] = {}
+    for item in items:
+        groups.setdefault(_group_key(item, config), []).append(item)
+    if len(groups) < 3:
+        raise ValueError("Group split needs at least 3 distinct groups.")
+    # Duplicate hashes must never straddle groups/splits.
+    hash_groups: dict[str, set[str]] = {}
+    for key, group in groups.items():
+        for item in group:
+            hash_groups.setdefault(item.sha256, set()).add(key)
+    merged: dict[str, list[ManifestImage]] = {}
+    for key, group in groups.items():
+        canonical = min(
+            min(hash_groups[item.sha256]) for item in group
+        )
+        merged.setdefault(canonical, []).extend(group)
+    targets = {
+        name: _class_targets(
+            sum(1 for i in items if i.class_name == name), ratios
+        ) for name in classes
+    }
+    remaining = {name: dict(targets[name]) for name in classes}
+    splits = {name: [] for name in SPLIT_NAMES}
+    ordered = sorted(
+        merged.values(),
+        key=lambda g: hashlib.sha256(
+            f"{config.seed}\0{_group_key(g[0], config)}".encode()
+        ).hexdigest(),
+    )
+    for group in ordered:
+        def deficit(split):
+            score = 0.0
+            for item in group:
+                target = targets[item.class_name][split]
+                if target > 0:
+                    score += remaining[item.class_name][split] / target
+            return score
+        candidates = [n for n in SPLIT_NAMES if ratios[n] > 0]
+        chosen = max(candidates, key=lambda sp: (deficit(sp), -SPLIT_NAMES.index(sp)))
+        splits[chosen].extend(group)
+        for item in group:
+            remaining[item.class_name][chosen] -= 1
+    return _finish_split(splits, classes, config)
+
+
+_DATE_PATTERNS = [
+    (re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)"), "%Y%m%d"),
+    (re.compile(r"(20\d{2})-(0[1-9]|1[0-2])-([0-3]\d)"), "%Y-%m-%d"),
+]
+
+
+def _filename_time(item) -> float | None:
+    name = Path(item.original_path or item.relative_path).name
+    for pattern, _fmt in _DATE_PATTERNS:
+        match = pattern.search(name)
+        if match:
+            try:
+                return datetime(
+                    int(match.group(1)), int(match.group(2)), int(match.group(3)),
+                    tzinfo=timezone.utc,
+                ).timestamp()
+            except ValueError:
+                continue
+    epoch = re.search(r"(1[5-9]\d{8}|20\d{8})", name)
+    if epoch:
+        value = int(epoch.group(1))
+        return float(value if value < 2_000_000_000 else value / 1000)
+    return None
+
+
+def _split_time(items, classes, config, ratios):
+    timed = [( _filename_time(item), item) for item in items]
+    known = [(t, i) for t, i in timed if t is not None]
+    if len(known) < max(6, int(len(items) * 0.8)):
+        raise ValueError(
+            "Time split needs dates (YYYYMMDD) or epoch timestamps in "
+            "filenames for at least 80% of images."
+        )
+    splits = {name: [] for name in SPLIT_NAMES}
+    # Chronological within each class so every class is represented.
+    for class_name in classes:
+        class_items = sorted(
+            [(t, i) for t, i in known if i.class_name == class_name],
+            key=lambda pair: (pair[0], pair[1].relative_path),
+        )
+        targets = _class_targets(len(class_items), ratios)
+        cursor = 0
+        for split in SPLIT_NAMES:
+            take = targets[split]
+            splits[split].extend(i for _t, i in class_items[cursor:cursor + take])
+            cursor += take
+    # Undated remainder joins train only (never future leakage into test).
+    splits["train"].extend(i for t, i in timed if t is None)
+    return _finish_split(splits, classes, config)
+
+
 def split_images(
     items: Sequence[ManifestImage],
     config: ImageSplitConfig,
@@ -156,14 +308,32 @@ def split_images(
         "val": config.val_ratio,
         "test": config.test_ratio,
     }
+    if config.strategy == "source_split":
+        return _split_source(items, classes, config)
+    if config.strategy == "group":
+        return _split_group(items, classes, config, ratios)
+    if config.strategy == "time":
+        return _split_time(items, classes, config, ratios)
     class_counts = {name: 0 for name in classes}
     for item in items:
         class_counts[item.class_name] += 1
-    targets = {
-        name: _class_targets(class_counts[name], ratios) for name in classes
-    }
-    # remaining[class][split]
+    if config.stratify:
+        targets = {
+            name: _class_targets(class_counts[name], ratios) for name in classes
+        }
+    else:
+        # Non-stratified assignment targets only the global split sizes;
+        # class proportions are deliberately allowed to vary.
+        global_targets = _class_targets(len(items), ratios)
+        targets = {
+            name: {split: global_targets[split] for split in SPLIT_NAMES}
+            for name in classes
+        }
+    # remaining[class][split] when stratified; global remaining otherwise.
     remaining = {name: dict(targets[name]) for name in classes}
+    global_remaining = (
+        None if config.stratify else _class_targets(len(items), ratios)
+    )
 
     # Group duplicates by content hash (or singletons when disabled).
     groups: dict[str, list[ManifestImage]] = {}
@@ -191,6 +361,9 @@ def split_images(
         group_classes = [item.class_name for item in group]
 
         def deficit(split: str) -> float:
+            if global_remaining is not None:
+                target = _class_targets(len(items), ratios)[split]
+                return global_remaining[split] / target if target else -1.0
             # Normalized remaining need across the group's classes.
             score = 0.0
             for class_name in group_classes:
@@ -207,6 +380,8 @@ def split_images(
             key=lambda split: (deficit(split), -SPLIT_NAMES.index(split)),
         )
         splits[chosen].extend(group)
+        if global_remaining is not None:
+            global_remaining[chosen] -= len(group)
         for item in group:
             remaining[item.class_name][chosen] -= 1
 
@@ -225,8 +400,19 @@ def split_images(
 
 
 def convert_to_rgb(image: Image.Image) -> Image.Image:
-    """Module-level (picklable for DataLoader workers) RGB conversion."""
-    return image.convert("RGB")
+    """EXIF-correct, alpha-composite on white, then convert to RGB.
+
+    Module-level (picklable for DataLoader workers) and shared by train,
+    evaluation, and inference so orientation/transparency cannot drift.
+    """
+    oriented = ImageOps.exif_transpose(image)
+    if oriented.mode in {"RGBA", "LA"} or (
+        oriented.mode == "P" and "transparency" in oriented.info
+    ):
+        rgba = oriented.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    return oriented.convert("RGB")
 
 
 def _interpolation_mode(name: str):

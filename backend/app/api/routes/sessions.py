@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 import pandas as pd
 
 from app.core.artifact_signing import verify_artifact
@@ -46,6 +46,12 @@ from app.core.uci_import import (
 from app.core.upload_validation import safe_upload_name, validate_upload_content
 from app.db import crud
 from app.schemas.session import (
+    ImageArchivePreviewRead,
+    ImageImportKaggleRequest,
+    ImageImportUCIRequest,
+    ImageImportURLRequest,
+    ImageSampleRequest,
+    SessionQuotaRead,
     SessionCreateURL,
     SessionListItem,
     SessionRead,
@@ -63,7 +69,7 @@ from app.schemas.session import (
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
 from app.schemas.image_classification import ImageDatasetMeta
-from app.services import image_dataset_service, session_service
+from app.services import image_dataset_service, image_import_service, image_profile_service, session_service
 from app.services.account_service import AccountServiceError
 from app.services.uci_import_service import (
     URLPreviewNotFound,
@@ -526,6 +532,218 @@ def get_image_dataset_preview(
         },
     )
 
+
+def _image_import_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, image_dataset_service.ImageDatasetError):
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+    if isinstance(exc, session_service.DatasetQuotaExceeded):
+        return HTTPException(status_code=429, detail=str(exc))
+    return _session_creation_error(exc)
+
+
+@router.post("/image-url", response_model=SessionRead, status_code=201)
+def create_image_from_url(payload: ImageImportURLRequest, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Import an image ZIP dataset from a public URL."""
+    try:
+        obj = image_import_service.create_image_session_from_url(
+            db, user_id=current_user.id, name=payload.name, url=payload.url, notes=payload.notes,
+        )
+    except Exception as exc:
+        raise _image_import_error(exc) from None
+    return SessionRead.model_validate(obj)
+
+
+@router.post("/image-kaggle", response_model=SessionRead, status_code=201)
+def create_image_from_kaggle(payload: ImageImportKaggleRequest, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Import an image dataset from Kaggle."""
+    try:
+        obj = image_import_service.create_image_session_from_kaggle(
+            db, user_id=current_user.id, name=payload.name,
+            kaggle_ref=payload.kaggle_ref, notes=payload.notes,
+        )
+    except Exception as exc:
+        raise _image_import_error(exc) from None
+    return SessionRead.model_validate(obj)
+
+
+@router.post("/image-uci", response_model=SessionRead, status_code=201)
+def create_image_from_uci(payload: ImageImportUCIRequest, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Import a UCI image dataset where an official ZIP archive exists."""
+    try:
+        obj = image_import_service.create_image_session_from_uci(
+            db, user_id=current_user.id, name=payload.name,
+            reference=payload.reference, notes=payload.notes,
+        )
+    except Exception as exc:
+        if isinstance(exc, image_dataset_service.ImageDatasetError):
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        raise _uci_import_error(exc) from None
+    return SessionRead.model_validate(obj)
+
+
+@router.post("/image-sample", response_model=SessionRead, status_code=201)
+def create_image_sample(payload: ImageSampleRequest, db: DB, current_user: CurrentUser) -> SessionRead:
+    """Create the built-in synthetic image sample dataset."""
+    try:
+        obj = image_import_service.create_image_sample_session(
+            db, user_id=current_user.id, name=payload.name, notes=payload.notes,
+        )
+    except Exception as exc:
+        raise _image_import_error(exc) from None
+    return SessionRead.model_validate(obj)
+
+
+@router.post("/image-preview", response_model=ImageArchivePreviewRead)
+async def preview_image_archive(
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+) -> ImageArchivePreviewRead:
+    """Dry-run an image ZIP layout without creating a dataset."""
+    max_bytes = settings.IMAGE_MAX_ARCHIVE_SIZE_MB * 1024 * 1024
+    settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    partial_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".image-preview-", suffix=".part",
+            dir=settings.UPLOAD_DIR, delete=False,
+        ) as partial:
+            partial_path = Path(partial.name)
+            total = 0
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, f"Archive exceeds {settings.IMAGE_MAX_ARCHIVE_SIZE_MB} MB.")
+                partial.write(chunk)
+        return ImageArchivePreviewRead.model_validate(
+            image_dataset_service.preview_image_archive(partial_path)
+        )
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    finally:
+        if partial_path is not None:
+            partial_path.unlink(missing_ok=True)
+        await file.close()
+
+
+@router.get("/quota", response_model=SessionQuotaRead)
+def get_session_quota(db: DB, current_user: CurrentUser) -> SessionQuotaRead:
+    """Dataset/storage quota usage for the current user."""
+    from sqlalchemy import func as _func, select as _select
+    from app.db.models import Session as _SessionModel
+
+    rows = db.execute(
+        _select(_SessionModel.modality, _func.count(_SessionModel.id))
+        .where(_SessionModel.user_id == current_user.id)
+        .group_by(_SessionModel.modality)
+    ).all()
+    by_modality = {str(m): int(c) for m, c in rows}
+    return SessionQuotaRead(
+        datasets_used=sum(by_modality.values()),
+        datasets_limit=settings.MAX_DATASETS_PER_USER,
+        storage_bytes_used=session_service.user_storage_usage_bytes(db, current_user.id),
+        storage_bytes_limit=settings.MAX_STORAGE_BYTES_PER_USER,
+        image_datasets=by_modality.get("image", 0),
+        tabular_datasets=by_modality.get("tabular", 0),
+    )
+
+
+def _owned_image_or_404(db, session_id: str, user_id: str):
+    session = image_dataset_service.get_owned_image_session(
+        db, session_id=session_id, user_id=user_id
+    )
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    return session
+
+
+@router.get("/{session_id}/image-samples")
+def get_image_samples(
+    session_id: str, db: DB, current_user: CurrentUser,
+    class_name: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100_000),
+):
+    session = _owned_image_or_404(db, session_id, current_user.id)
+    try:
+        return image_dataset_service.image_samples(
+            session, class_name=class_name, limit=limit, offset=offset
+        )
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.get("/{session_id}/image-profile")
+def get_image_profile(session_id: str, db: DB, current_user: CurrentUser):
+    session = _owned_image_or_404(db, session_id, current_user.id)
+    try:
+        return image_profile_service.image_profile(session)
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.get("/{session_id}/image-integrity")
+def get_image_integrity(session_id: str, db: DB, current_user: CurrentUser):
+    session = _owned_image_or_404(db, session_id, current_user.id)
+    try:
+        return image_dataset_service.image_integrity(session)
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.post("/{session_id}/clone", response_model=SessionRead, status_code=201)
+def clone_image_dataset(session_id: str, db: DB, current_user: CurrentUser) -> SessionRead:
+    session = _owned_image_or_404(db, session_id, current_user.id)
+    try:
+        clone = image_dataset_service.clone_image_session(
+            db, session=session, user_id=current_user.id
+        )
+    except session_service.DatasetQuotaExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    return SessionRead.model_validate(clone)
+
+
+@router.get("/{session_id}/image-export")
+def export_image_dataset(session_id: str, db: DB, current_user: CurrentUser):
+    """Download the dataset as a class-folder ZIP built from the manifest."""
+    import io as _io
+    import zipfile as _zipfile
+
+    session = _owned_image_or_404(db, session_id, current_user.id)
+    try:
+        manifest = image_dataset_service.load_manifest(session)
+    except image_dataset_service.ImageDatasetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    images_dir = (
+        image_dataset_service.SESSIONS_DIR / str(session.id)
+        / image_dataset_service.IMAGES_DIRNAME
+    )
+    buffer = _io.BytesIO()
+    with _zipfile.ZipFile(buffer, "w", _zipfile.ZIP_DEFLATED) as archive:
+        for entry in manifest["images"]:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("relative_path") or "")
+            path = images_dir / rel
+            if path.is_symlink() or not path.is_file():
+                continue
+            archive.write(path, rel)
+        archive.writestr(
+            "image_manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=1),
+        )
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{session.name}-images.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.post("/kaggle", response_model=SessionRead, status_code=201)
 def create_from_kaggle(
     payload: SessionCreateKaggle, db: DB, current_user: CurrentUser
@@ -549,17 +767,31 @@ def list_sessions(
     offset: int = Query(default=0, ge=0, le=100_000),
     search: str | None = Query(default=None, max_length=100),
     archived_only: bool = False,
+    modality: str | None = Query(default=None, pattern="^(tabular|image)$"),
+    source_type: str | None = Query(default=None, max_length=50),
+    response: Response = None,
 ) -> list[SessionListItem]:
     """List active sessions or, for Dataset management, archived sessions."""
     session_service.reconcile_session_deletion_storage(db)
+    clean_search = search.strip() if isinstance(search, str) and search.strip() else None
+    modality = modality if isinstance(modality, str) else None
+    source_type = source_type if isinstance(source_type, str) else None
     items = crud.list_sessions(
         db,
         user_id=current_user.id,
         limit=limit,
         offset=offset,
-        search=search.strip() if isinstance(search, str) and search.strip() else None,
+        search=clean_search,
         archived_only=archived_only,
+        modality=modality,
+        source_type=source_type,
     )
+    if response is not None:
+        response.headers["X-Total-Count"] = str(crud.count_sessions(
+            db, user_id=current_user.id, search=clean_search,
+            archived_only=archived_only, modality=modality,
+            source_type=source_type,
+        ))
     return [SessionListItem.model_validate(x) for x in items]
 
 
@@ -678,6 +910,11 @@ def analyze_session_features(
             status_code=409,
             detail="Restore this archived dataset before running feature analysis.",
         )
+    if getattr(session, "modality", "tabular") == "image":
+        raise HTTPException(
+            status_code=422,
+            detail="Feature analysis is for tabular datasets; use image profile for image datasets.",
+        )
 
     sessions_root = (settings.STORAGE_DIR / "sessions").resolve()
     try:
@@ -749,6 +986,8 @@ def rename_session(
             session_id=session_id,
             user_id=current_user.id,
             name=payload.name,
+            notes=payload.notes,
+            update_notes="notes" in payload.model_fields_set,
         )
     except session_service.SessionNotFound as exc:
         raise HTTPException(404, "Session not found") from exc

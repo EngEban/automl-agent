@@ -143,6 +143,11 @@ class ImageSplitConfig(BaseModel):
     test_ratio: float = Field(default=0.15, ge=0.0, lt=1.0)
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
     stratify: bool = True
+    # stratified: seeded per-class; group: whole filename-prefix/source
+    # groups stay together; time: chronological by filename date;
+    # source_split: honour recorded train/val/test folders.
+    strategy: Literal["stratified", "group", "time", "source_split"] = "stratified"
+    group_by: Literal["filename_prefix", "source_split", "duplicate"] = "filename_prefix"
     # Exact-duplicate images (same content hash) are kept in one split so
     # they can never leak across train/val/test.
     group_duplicates: bool = True
@@ -273,6 +278,14 @@ class ImageEvaluationSummary(BaseModel):
     # ROC AUC / average precision: binary directly, multiclass as
     # macro one-vs-rest over classes present with both outcomes.
     # None when mathematically undefined (e.g. a single class present).
+    balanced_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    matthews_correlation: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    cohen_kappa: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    top_3_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    brier_score: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    expected_calibration_error: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    selection_split: Optional[Literal["train", "val", "test"]] = None
+    evaluation_is_selection_split: bool = False
     roc_auc: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     pr_auc: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     # Curve points are recorded for binary problems; multiclass keeps

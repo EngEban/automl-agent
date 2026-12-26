@@ -124,7 +124,55 @@ def _finalize(
             "failed": "failed",
         }[status]
         db.commit()
+    _dispatch_next_benchmark_candidate(db, run)
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    is_benchmark = bool((config.get("image_benchmark") or {}).get("benchmark_id"))
+    if status in {"succeeded", "partially_completed"} and not is_benchmark:
+        try:
+            from app.db.models import User
+            from app.services.notification_service import send_completion_email
+
+            user = db.get(User, owner_id)
+            if user is not None and user.email:
+                image_config = config.get("image") or {}
+                send_completion_email(
+                    email=user.email,
+                    session_id=session_id,
+                    best_model=str(image_config.get("architecture") or "image classifier"),
+                )
+        except Exception:
+            logger.warning("Image completion notification failed", exc_info=True)
     return status
+
+
+def _dispatch_next_benchmark_candidate(db, finished_run) -> None:
+    """Sequentially dispatch the next queued AutoML benchmark candidate."""
+    try:
+        config = finished_run.config_json if isinstance(finished_run.config_json, dict) else {}
+        benchmark = config.get("image_benchmark") or {}
+        benchmark_id = benchmark.get("benchmark_id")
+        if not benchmark_id or benchmark.get("adopted"):
+            return
+        from app.db.models import AnalysisRun
+        from sqlalchemy import select as _select
+
+        candidates = db.scalars(
+            _select(AnalysisRun)
+            .where(
+                AnalysisRun.session_id == finished_run.session_id,
+                AnalysisRun.requested_by == finished_run.requested_by,
+                AnalysisRun.status == "queued",
+            )
+            .order_by(AnalysisRun.created_at.asc(), AnalysisRun.id.asc())
+        ).all()
+        for candidate in candidates:
+            candidate_config = candidate.config_json if isinstance(candidate.config_json, dict) else {}
+            candidate_benchmark = candidate_config.get("image_benchmark") or {}
+            if candidate_benchmark.get("benchmark_id") == benchmark_id:
+                run_image_training_task.apply_async(args=[str(candidate.id)])
+                return
+    except Exception:
+        logger.warning("Could not dispatch next benchmark candidate", exc_info=True)
 
 
 def _finalize_claimed(lease: RunExecutionLease, db, **kwargs) -> str:
@@ -324,6 +372,7 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                 y_prob,
                 class_names=config.class_names,
                 evaluated_on=eval_split,
+                selection_split="val" if split_result.splits["val"] else "train",
             )
             result.evaluation_split = eval_split
         except Exception as exc:  # training succeeded; evaluation is partial

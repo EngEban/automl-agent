@@ -275,3 +275,47 @@ class KaggleConnector(DataSourceConnector):
             "license": "Kaggle API (See dataset page)",
             "file_path": str(csv_files[0]),
         }
+
+
+    def download_archive_to_staging(self, reference: str, destination: Path) -> dict[str, Any]:
+        """Download the dataset ZIP without extracting or requiring CSV.
+
+        Image ingestion validates/extracts the archive itself with its
+        own stricter limits, so this only fetches the raw archive.
+        """
+        reference = normalize_kaggle_reference(reference)
+        destination.mkdir(parents=True, exist_ok=True)
+        try:
+            self.api.dataset_download_files(
+                reference, path=str(destination), unzip=False,
+            )
+        except requests.Timeout as exc:
+            raise KaggleSourceTimeout(
+                "The Kaggle dataset request timed out."
+            ) from exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in {401, 403}:
+                raise KaggleAuthenticationError(
+                    "Kaggle rejected the configured credentials or dataset access."
+                ) from exc
+            if status == 404:
+                raise KaggleDownloadError(
+                    "The Kaggle dataset was not found or is not accessible."
+                ) from exc
+            raise KaggleSourceUnavailable(
+                "The Kaggle dataset source could not complete the request."
+            ) from exc
+        except requests.RequestException as exc:
+            raise KaggleSourceUnavailable(
+                "The Kaggle dataset source could not be reached."
+            ) from exc
+        zip_path = next(destination.glob("*.zip"), None)
+        if zip_path is None:
+            raise KaggleDownloadError("Kaggle did not return a zip archive.")
+        return {
+            "provider": "kaggle",
+            "source_id": reference,
+            "license": "Kaggle API (See dataset page)",
+            "archive_path": str(zip_path),
+        }

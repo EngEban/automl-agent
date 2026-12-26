@@ -28,7 +28,9 @@ across train/val/test.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import logging
 import os
@@ -48,7 +50,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
-from app.db.models import Session as SessionModel
+from app.db.models import DatasetSource, Session as SessionModel
 from app.schemas.image_classification import (
     ImageClassStats,
     ImageDatasetMeta,
@@ -142,6 +144,17 @@ class _StoredImage:
     height: int
     format: str
     size_bytes: int
+    source_split: str | None = None
+    original_path: str | None = None
+
+
+_SPLIT_TOKENS = {
+    "train": "train", "training": "train",
+    "val": "val", "valid": "val", "validation": "val", "dev": "val",
+    "test": "test", "testing": "test", "eval": "test", "evaluation": "test",
+}
+_METADATA_EXTENSIONS = {".csv", ".txt", ".md", ".json", ".yaml", ".yml", ".xml", ".gitkeep"}
+_LABELS_BASENAMES = {"labels.csv", "metadata.csv", "annotations.csv"}
 
 
 def _magic_format(prefix: bytes) -> str | None:
@@ -319,12 +332,58 @@ def _stream_entry(
     return digest.hexdigest(), size, bytes(prefix)
 
 
+def _read_labels_manifest(archive, rows):
+    """Return {path-or-basename: class} from a labels CSV, or None."""
+    label_rows = [(i, parts) for i, parts in rows if parts[-1].lower() in _LABELS_BASENAMES]
+    if not label_rows:
+        return None
+    info, _ = label_rows[0]
+    if info.file_size > 10 * 1024 * 1024:
+        raise ImageDatasetError("The labels manifest exceeds the 10 MB limit.")
+    try:
+        raw = archive.read(info)
+        text = raw.decode("utf-8-sig")
+    except (OSError, RuntimeError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
+        raise ImageDatasetError("The labels manifest could not be read as UTF-8 CSV.") from exc
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise ImageDatasetError("The labels manifest has no header row.")
+    fields = {str(f).strip().lower(): f for f in reader.fieldnames if f}
+    path_field = next((fields[k] for k in ("filename", "file", "path", "image", "image_path", "filepath") if k in fields), None)
+    label_field = next((fields[k] for k in ("label", "class", "target", "category", "class_name") if k in fields), None)
+    if path_field is None or label_field is None:
+        raise ImageDatasetError(
+            "The labels manifest needs a filename/path column and a label/class column."
+        )
+    mapping: dict[str, str] = {}
+    for row in reader:
+        name = str(row.get(path_field) or "").strip().replace(chr(92), "/").lstrip("/")
+        label = str(row.get(label_field) or "").strip()
+        if not name or not label:
+            continue
+        if ".." in Path(name).parts:
+            raise ImageDatasetError("The labels manifest contains an unsafe path.")
+        mapping[name] = label
+        mapping.setdefault(Path(name).name, label)
+    if not mapping:
+        raise ImageDatasetError("The labels manifest contains no usable rows.")
+    return mapping
+
+
 def _plan_entries(
     archive: zipfile.ZipFile, limits: ImageDatasetLimits
-) -> list[tuple[zipfile.ZipInfo, str, str]]:
-    """Validate the central directory; return (info, class, filename) rows."""
+) -> list[tuple[zipfile.ZipInfo, str, str, str | None, str]]:
+    """Validate the central directory.
+
+    Returns (info, class, filename, source_split, original_path) rows.
+    Supported layouts: class/file, wrapper/class/file,
+    split/class/file, wrapper/split/class/file, and flat/nested images
+    described by a labels.csv/metadata.csv/annotations.csv manifest.
+    Bounded non-image metadata files (README, CSV/JSON/YAML notes) are
+    ignored rather than rejecting an otherwise valid dataset.
+    """
     infos = archive.infolist()
-    if len(infos) > limits.max_images + limits.max_classes + 16:
+    if len(infos) > limits.max_images + limits.max_classes + 64:
         raise ImageArchiveTooLarge(
             f"The archive has {len(infos)} entries; the limit is "
             f"{limits.max_images} images."
@@ -340,7 +399,16 @@ def _plan_entries(
         parts = _validate_entry_name(info.filename)
         if parts is None:
             continue
-        if info.file_size > limits.max_image_bytes:
+        extension = Path(parts[-1]).suffix.lower()
+        is_labels = parts[-1].lower() in _LABELS_BASENAMES
+        if extension in _METADATA_EXTENSIONS and not is_labels:
+            continue
+        if extension not in _EXTENSION_FORMATS and not is_labels:
+            raise ImageDatasetError(
+                f"{info.filename!r} is not a supported image "
+                "(allowed: jpg, jpeg, png, webp, bmp)."
+            )
+        if info.file_size > limits.max_image_bytes and not is_labels:
             raise ImageArchiveTooLarge(
                 f"{info.filename!r} exceeds the per-image limit of "
                 f"{limits.max_image_bytes // (1024 * 1024)} MB."
@@ -358,14 +426,20 @@ def _plan_entries(
         total_declared += info.file_size
         total_compressed += info.compress_size
         rows.append((info, parts))
-    if not rows:
+    labels = _read_labels_manifest(archive, rows)
+    image_rows = [
+        (info, parts) for info, parts in rows
+        if Path(parts[-1]).suffix.lower() in _EXTENSION_FORMATS
+    ]
+    if not image_rows:
         raise ImageDatasetError(
             "The archive contains no images. Expected one folder per class "
-            "with jpg/png/webp/bmp images inside."
+            "with jpg/png/webp/bmp images inside, split/class folders, or "
+            "images plus a labels.csv manifest."
         )
-    if len(rows) > limits.max_images:
+    if len(image_rows) > limits.max_images:
         raise ImageArchiveTooLarge(
-            f"The archive contains {len(rows)} images; the limit is "
+            f"The archive contains {len(image_rows)} images; the limit is "
             f"{limits.max_images}."
         )
     if total_declared > limits.max_uncompressed_bytes:
@@ -383,29 +457,61 @@ def _plan_entries(
             "refusing a possible zip bomb."
         )
 
-    # Optional single wrapper folder: dataset/<class>/<file>.
-    depths = {len(parts) for _, parts in rows}
-    if depths == {3} and len({parts[0] for _, parts in rows}) == 1:
-        rows = [(info, parts[1:]) for info, parts in rows]
-    planned: list[tuple[zipfile.ZipInfo, str, str]] = []
-    for info, parts in rows:
-        if len(parts) != 2:
-            raise ImageDatasetError(
-                f"{info.filename!r} is not inside a class folder. Expected "
-                "layout: one folder per class with images directly inside "
-                "(optionally under one wrapper folder)."
+    planned: list[tuple[zipfile.ZipInfo, str, str, str | None, str]] = []
+    for info, parts in image_rows:
+        original_path = "/".join(parts)
+        filename = parts[-1]
+        source_split = None
+        if labels is not None:
+            label = labels.get(original_path) or labels.get(filename)
+            if label is None:
+                # Manifest paths may omit a wrapper/split prefix.
+                label = next(
+                    (v for k, v in labels.items()
+                     if original_path.endswith("/" + k) or k.endswith("/" + original_path)),
+                    None,
+                )
+            if label is None:
+                raise ImageDatasetError(
+                    f"{info.filename!r} has no row in the labels manifest."
+                )
+            class_name = _validate_class_name(label)
+            for part in parts[:-1]:
+                if part.lower() in _SPLIT_TOKENS:
+                    source_split = _SPLIT_TOKENS[part.lower()]
+        else:
+            if len(parts) < 2:
+                raise ImageDatasetError(
+                    f"{info.filename!r} is not inside a class folder. Expected "
+                    "layout: one folder per class with images directly inside "
+                    "(optionally under a wrapper and/or train/val/test split "
+                    "folders), or images plus a labels.csv manifest."
+                )
+            prefix = parts[:-2]
+            depths = {len(p) for _i, p in image_rows}
+            first_parts = {p[0] for _i, p in image_rows if len(p) >= 3}
+            layout_ok = (
+                depths == {2}
+                or (depths == {3} and all(
+                    p[0].lower() in _SPLIT_TOKENS for _i, p in image_rows))
+                or (depths == {3} and len(first_parts) == 1)
+                or (depths == {4} and len(first_parts) == 1 and all(
+                    p[1].lower() in _SPLIT_TOKENS for _i, p in image_rows))
             )
-        class_name = _validate_class_name(parts[0])
-        filename = parts[1]
-        extension = Path(filename).suffix.lower()
-        if extension not in _EXTENSION_FORMATS:
-            raise ImageDatasetError(
-                f"{info.filename!r} is not a supported image "
-                "(allowed: jpg, jpeg, png, webp, bmp)."
-            )
-        planned.append((info, class_name, filename))
+            if not layout_ok:
+                raise ImageDatasetError(
+                    f"{info.filename!r} is not inside a class folder. Expected "
+                    "layout: one folder per class with images directly inside "
+                    "(optionally under a wrapper and/or train/val/test split "
+                    "folders), or images plus a labels.csv manifest."
+                )
+            for part in prefix:
+                if part.lower() in _SPLIT_TOKENS:
+                    source_split = _SPLIT_TOKENS[part.lower()]
+            class_name = _validate_class_name(parts[-2])
+        planned.append((info, class_name, filename, source_split, original_path))
 
-    class_names = {class_name for _, class_name, _ in planned}
+    class_names = {class_name for _, class_name, _, _, _ in planned}
     if len(class_names) < 2:
         raise ImageDatasetError(
             "Image classification needs at least 2 class folders; "
@@ -447,7 +553,7 @@ def _extract(
     budget = [0]
     with archive:
         planned = _plan_entries(archive, limits)
-        for info, class_name, filename in planned:
+        for info, class_name, filename, source_split, original_path in planned:
             extension = Path(filename).suffix.lower()
             expected_format = _EXTENSION_FORMATS[extension]
             safe_name = _safe_filename(filename)
@@ -492,6 +598,8 @@ def _extract(
                     height=height,
                     format=image_format,
                     size_bytes=size,
+                    source_split=source_split,
+                    original_path=original_path,
                 )
             )
     cross_class = sum(1 for classes in classes_by_hash.values() if len(classes) > 1)
@@ -571,6 +679,8 @@ def _write_manifest(session_dir: Path, meta: ImageDatasetMeta,
         "images": [
             {
                 "relative_path": image.relative_path,
+                "source_split": image.source_split,
+                "original_path": image.original_path,
                 "class_name": image.class_name,
                 "sha256": image.sha256,
                 "width": image.width,
@@ -612,6 +722,9 @@ def create_image_session_from_zip(
     idempotency_key: str | None = None,
     request_hash: str | None = None,
     limits: ImageDatasetLimits | None = None,
+    source_type: str = "image_zip",
+    source_provenance: dict | None = None,
+    dataset_source: dict | None = None,
 ) -> SessionModel:
     """Ingest an image ZIP into a new owned Session (modality='image')."""
     name = normalize_session_name(name)
@@ -688,12 +801,36 @@ def create_image_session_from_zip(
 
         dataset_meta = dataset_meta_payload(meta)
         dataset_meta["original_filename"] = original_filename
+        archive_bytes = archive_path.stat().st_size if archive_path.is_file() else 0
+        archive_sha = hashlib.sha256()
+        if archive_path.is_file():
+            with archive_path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
+                    archive_sha.update(chunk)
+        provenance = dict(source_provenance or {})
+        provenance.setdefault("type", source_type)
+        provenance.setdefault("original_filename", original_filename)
+        provenance["archive_sha256"] = archive_sha.hexdigest()
+        provenance["archive_size_bytes"] = archive_bytes
+        dataset_meta["source"] = provenance
+        # Duplicate warning (never a hard block): same content fingerprint
+        # already owned by this user.
+        for other in db.scalars(
+            select(SessionModel).where(
+                SessionModel.user_id == user_id,
+                SessionModel.modality == "image",
+            )
+        ).all():
+            other_meta = (other.dataset_meta or {}).get("image") or {}
+            if other_meta.get("dataset_fingerprint") == meta.dataset_fingerprint:
+                dataset_meta["duplicate_of"] = str(other.id)
+                break
         session = SessionModel(
             id=session_id,
             user_id=user_id,
             name=name,
             modality="image",
-            source_type="image_zip",
+            source_type=source_type,
             source_path=str(session_dir / IMAGES_DIRNAME),
             target_column=None,
             task_type="image_classification",
@@ -704,6 +841,15 @@ def create_image_session_from_zip(
             upload_request_hash=request_hash,
         )
         db.add(session)
+        if dataset_source:
+            db.add(DatasetSource(
+                session_id=session_id,
+                provider=str(dataset_source.get("provider") or source_type)[:50],
+                source_id=str(dataset_source.get("source_id") or original_filename)[:255],
+                revision=(str(dataset_source["revision"])[:50] if dataset_source.get("revision") else None),
+                license=(str(dataset_source["license"])[:100] if dataset_source.get("license") else None),
+                checksum=archive_sha.hexdigest(),
+            ))
         db.commit()
         db.refresh(session)
         logger.info(
@@ -725,6 +871,8 @@ def get_owned_image_session(
 ) -> SessionModel | None:
     session = db.get(SessionModel, session_id)
     if session is None or session.user_id != user_id:
+        return None
+    if getattr(session, "modality", "tabular") != "image":
         return None
     return session
 
@@ -755,3 +903,134 @@ def resolve_preview_image(session: SessionModel, relative_path: str) -> tuple[Pa
     if not candidate.is_file():
         raise ImageDatasetError("Preview image file is missing.")
     return candidate, _MEDIA_TYPES.get(str(entry.get("format")), "application/octet-stream")
+
+
+def preview_image_archive(
+    archive_path: Path, limits: ImageDatasetLimits | None = None
+) -> dict:
+    """Dry-run an image ZIP: layout/classes/counts without persisting."""
+    limits = limits or ImageDatasetLimits.from_settings()
+    try:
+        archive = zipfile.ZipFile(archive_path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ImageDatasetError("The uploaded file is not a valid ZIP archive.") from exc
+    with archive:
+        planned = _plan_entries(archive, limits)
+    classes: dict[str, int] = {}
+    splits: dict[str, int] = {}
+    for _info, class_name, _fn, source_split, _orig in planned:
+        classes[class_name] = classes.get(class_name, 0) + 1
+        if source_split:
+            splits[source_split] = splits.get(source_split, 0) + 1
+    too_small = {k: v for k, v in classes.items() if v < limits.min_images_per_class}
+    return {
+        "total_images": len(planned),
+        "classes": [{"name": k, "count": classes[k]} for k in sorted(classes)],
+        "source_splits": splits,
+        "min_images_per_class": limits.min_images_per_class,
+        "classes_below_minimum": too_small,
+        "importable": not too_small,
+    }
+
+
+def image_samples(
+    session: SessionModel, *, class_name: str | None = None,
+    limit: int = 50, offset: int = 0,
+) -> dict:
+    """Paginated manifest samples, optionally filtered by class."""
+    manifest = load_manifest(session)
+    items = [
+        {
+            "relative_path": e.get("relative_path"),
+            "class_name": e.get("class_name"),
+            "source_split": e.get("source_split"),
+            "width": e.get("width"),
+            "height": e.get("height"),
+            "format": e.get("format"),
+            "size_bytes": e.get("size_bytes"),
+        }
+        for e in manifest["images"] if isinstance(e, dict)
+        and (class_name is None or e.get("class_name") == class_name)
+    ]
+    items.sort(key=lambda e: str(e["relative_path"]))
+    return {
+        "total": len(items),
+        "limit": limit,
+        "offset": offset,
+        "items": items[offset:offset + limit],
+    }
+
+
+def image_integrity(session: SessionModel) -> dict:
+    """Verify manifest images exist and match recorded hashes."""
+    manifest = load_manifest(session)
+    images_dir = SESSIONS_DIR / str(session.id) / IMAGES_DIRNAME
+    missing: list[str] = []
+    mismatched: list[str] = []
+    checked = 0
+    for entry in manifest["images"]:
+        if not isinstance(entry, dict):
+            continue
+        rel = str(entry.get("relative_path") or "")
+        path = images_dir / rel
+        if path.is_symlink() or not path.is_file():
+            missing.append(rel)
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
+                digest.update(chunk)
+        checked += 1
+        if digest.hexdigest() != entry.get("sha256"):
+            mismatched.append(rel)
+    return {
+        "ok": not missing and not mismatched,
+        "checked": checked,
+        "missing": missing[:50],
+        "mismatched": mismatched[:50],
+        "dataset_fingerprint": manifest.get("dataset_fingerprint"),
+    }
+
+
+def clone_image_session(
+    db: DBSession, *, session: SessionModel, user_id: str, name: str | None = None
+) -> SessionModel:
+    """Independent copy (new files) with lineage; original untouched."""
+    if str(session.user_id) != str(user_id) or getattr(session, "modality", "") != "image":
+        raise ImageDatasetError("Session not found.")
+    source_dir = SESSIONS_DIR / str(session.id)
+    if not (source_dir / MANIFEST_FILENAME).is_file():
+        raise ImageDatasetError("Image dataset manifest is missing.")
+    lock_active_user(db, user_id)
+    owned = int(db.scalar(select(func.count(SessionModel.id)).where(
+        SessionModel.user_id == user_id)) or 0)
+    if owned >= settings.MAX_DATASETS_PER_USER:
+        raise DatasetQuotaExceeded("Dataset quota reached.")
+    incoming = sum(p.stat().st_size for p in source_dir.rglob("*")
+                   if p.is_file() and not p.is_symlink())
+    if user_storage_usage_bytes(db, user_id) + incoming > settings.MAX_STORAGE_BYTES_PER_USER:
+        raise DatasetQuotaExceeded("Storage quota reached.")
+    new_id = str(uuid.uuid4())
+    dest = SESSIONS_DIR / new_id
+    try:
+        shutil.copytree(source_dir, dest, symlinks=False)
+        meta = dict(session.dataset_meta or {})
+        source = dict(meta.get("source") or {})
+        source["cloned_from"] = str(session.id)
+        meta["source"] = source
+        clone = SessionModel(
+            id=new_id, user_id=user_id,
+            name=normalize_session_name(name or f"{session.name} copy"),
+            modality="image", source_type="image_clone",
+            source_path=str(dest / IMAGES_DIRNAME), target_column=None,
+            task_type="image_classification", status="created",
+            dataset_meta=meta, notes=session.notes,
+        )
+        db.add(clone)
+        db.commit()
+        db.refresh(clone)
+        return clone
+    except BaseException:
+        db.rollback()
+        shutil.rmtree(dest, ignore_errors=True)
+        raise

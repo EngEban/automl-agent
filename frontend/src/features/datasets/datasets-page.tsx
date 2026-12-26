@@ -39,7 +39,15 @@ import {
   ImageTrainingPanel,
   ModalitySwitch,
 } from "@/features/image/image-panels";
-import { uploadImageDataset } from "@/features/image/image-api";
+import {
+  createImageSample,
+  importImageFromKaggle,
+  importImageFromUci,
+  importImageFromUrl,
+  previewImageArchive,
+  uploadImageDataset,
+  type ImageArchivePreview,
+} from "@/features/image/image-api";
 import {
   filterSessionsByModality,
   sessionModality,
@@ -259,6 +267,10 @@ function DatasetsPageContent() {
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imageUploadBusy, setImageUploadBusy] = useState(false);
   const [imageUploadError, setImageUploadError] = useState("");
+  const [imageSource, setImageSource] = useState<"upload" | "url" | "kaggle" | "uci" | "sample">("upload");
+  const [imageReference, setImageReference] = useState("");
+  const [imageNotes, setImageNotes] = useState("");
+  const [imagePreview, setImagePreview] = useState<ImageArchivePreview | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -375,25 +387,52 @@ function DatasetsPageContent() {
 
   async function submitImageUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!accessToken || !imageFile || !imageName.trim()) return;
+    if (!accessToken || !imageName.trim()) return;
+    if (imageSource === "upload" && !imageFile) return;
+    if (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim()) return;
     setImageUploadBusy(true);
     setImageUploadError("");
     try {
-      const created = await uploadImageDataset(accessToken, {
-        name: imageName.trim(),
-        file: imageFile,
-      });
+      const name = imageName.trim();
+      const notes = imageNotes.trim() || undefined;
+      const created =
+        imageSource === "upload"
+          ? await uploadImageDataset(accessToken, { name, file: imageFile as File, notes })
+          : imageSource === "url"
+            ? await importImageFromUrl(accessToken, { name, url: imageReference.trim(), notes })
+            : imageSource === "kaggle"
+              ? await importImageFromKaggle(accessToken, { name, kaggle_ref: imageReference.trim(), notes })
+              : imageSource === "uci"
+                ? await importImageFromUci(accessToken, { name, reference: imageReference.trim(), notes })
+                : await createImageSample(accessToken, { name, notes });
       setImageUploadOpen(false);
       setImageName("");
       setImageFile(null);
+      setImageReference("");
+      setImageNotes("");
+      setImagePreview(null);
       setModalityFilter("image");
       handleSessionCreated(created);
     } catch (error) {
       setImageUploadError(
         error instanceof ApiError
           ? error.message
-          : "The image dataset could not be uploaded. Check the ZIP layout (one folder per class) and try again.",
+          : "The image dataset could not be imported. Check the source and ZIP layout (class folders, split/class folders, or labels.csv) and try again.",
       );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function previewImageFile() {
+    if (!accessToken || !imageFile) return;
+    setImageUploadBusy(true);
+    setImageUploadError("");
+    try {
+      setImagePreview(await previewImageArchive(accessToken, imageFile));
+    } catch (error) {
+      setImagePreview(null);
+      setImageUploadError(error instanceof ApiError ? error.message : "The archive could not be previewed.");
     } finally {
       setImageUploadBusy(false);
     }
@@ -624,7 +663,7 @@ function DatasetsPageContent() {
         actions={(
           <>
             <Button variant="outline" onClick={() => { setUploadNotice(""); setImageUploadError(""); setImageUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-              Upload image dataset
+              Add image dataset
             </Button>
             <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
               Import dataset
@@ -864,8 +903,8 @@ function DatasetsPageContent() {
       <Modal
         open={imageUploadOpen}
         onClose={() => { if (!imageUploadBusy) setImageUploadOpen(false); }}
-        title="Upload image classification dataset"
-        description="ZIP with one folder per class (jpg, png, webp, or bmp images directly inside each class folder; one optional wrapper folder)."
+        title="Add image classification dataset"
+        description="Class folders, train/val/test split folders, or images with labels.csv (jpg, png, webp, bmp). Import from a local ZIP, public URL, Kaggle, UCI archive, or the built-in sample."
       >
         <form className="dataset-management-form" onSubmit={submitImageUpload}>
           <TextInput
@@ -876,20 +915,78 @@ function DatasetsPageContent() {
             disabled={imageUploadBusy}
             onChange={(event) => setImageName(event.currentTarget.value)}
           />
-          <TextInput
-            label="Image ZIP archive"
-            type="file"
-            accept=".zip,application/zip"
-            required
-            disabled={imageUploadBusy}
-            onChange={(event) => setImageFile(event.currentTarget.files?.[0] ?? null)}
-            hint="Classes are discovered from folder names. Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
-          />
-          {imageUploadError && <Alert tone="error" title="Upload failed">{imageUploadError}</Alert>}
+          <div role="group" aria-label="Image dataset source" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {([
+              ["upload", "Local ZIP"],
+              ["url", "Public URL"],
+              ["kaggle", "Kaggle"],
+              ["uci", "UCI"],
+              ["sample", "Sample"],
+            ] as const).map(([value, label]) => (
+              <Button
+                key={value}
+                type="button"
+                variant={imageSource === value ? "primary" : "outline"}
+                aria-pressed={imageSource === value}
+                disabled={imageUploadBusy}
+                onClick={() => { setImageSource(value); setImagePreview(null); setImageUploadError(""); }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          {imageSource === "upload" && (
+            <TextInput
+              label="Image ZIP archive"
+              type="file"
+              accept=".zip,application/zip"
+              required
+              disabled={imageUploadBusy}
+              onChange={(event) => { setImageFile(event.currentTarget.files?.[0] ?? null); setImagePreview(null); }}
+              hint="Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
+            />
+          )}
+          {imageSource === "url" && (
+            <TextInput label="Public ZIP URL" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="Direct HTTPS link to an image ZIP. Private/internal addresses are blocked." />
+          )}
+          {imageSource === "kaggle" && (
+            <TextInput label="Kaggle dataset" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="owner/dataset or a Kaggle dataset URL. Uses the server-configured Kaggle credentials." />
+          )}
+          {imageSource === "uci" && (
+            <TextInput label="UCI dataset ID, name, or URL" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="Supported where UCI exposes an official ZIP archive of images; otherwise use URL/ZIP import." />
+          )}
+          {imageSource === "sample" && (
+            <p>Creates a synthetic shapes dataset (circles, squares, triangles) so you can try the full image workflow immediately.</p>
+          )}
+          <TextInput label="Notes (optional)" value={imageNotes} maxLength={5000} disabled={imageUploadBusy}
+            onChange={(event) => setImageNotes(event.currentTarget.value)} />
+          {imagePreview && (
+            <Alert tone={imagePreview.importable ? "success" : "warning"} title="Archive preview">
+              {imagePreview.total_images} images · {imagePreview.classes.map((c) => `${c.name} ${c.count}`).join(", ")}
+              {Object.keys(imagePreview.source_splits).length > 0
+                ? ` · splits ${Object.entries(imagePreview.source_splits).map(([k, v]) => `${k} ${v}`).join(", ")}`
+                : ""}
+              {imagePreview.importable ? "" : " · some classes are below the minimum per class"}
+            </Alert>
+          )}
+          {imageUploadError && <Alert tone="error" title="Import failed">{imageUploadError}</Alert>}
           <div className="dataset-management-actions">
             <Button type="button" variant="ghost" disabled={imageUploadBusy} onClick={() => setImageUploadOpen(false)}>Cancel</Button>
-            <Button type="submit" loading={imageUploadBusy} disabled={imageUploadBusy || !imageFile || !imageName.trim()}>
-              Upload image dataset
+            {imageSource === "upload" && (
+              <Button type="button" variant="outline" disabled={imageUploadBusy || !imageFile}
+                onClick={() => void previewImageFile()}>
+                Preview layout
+              </Button>
+            )}
+            <Button type="submit" loading={imageUploadBusy}
+              disabled={imageUploadBusy || !imageName.trim() || (imageSource === "upload" && !imageFile) || (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim())}>
+              Add image dataset
             </Button>
           </div>
         </form>

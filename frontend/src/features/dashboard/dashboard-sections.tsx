@@ -16,10 +16,10 @@ export function DashboardHero({ onImport }: { onImport: () => void }) {
       <div>
         <p className="dashboard-eyebrow">Melyron workspace</p>
         <h1 id="dashboard-title">From Data to <em>Intelligence.</em></h1>
-        <p className="dashboard-hero-description">Import a dataset, describe your goal, approve a plan, and follow your analysis as it runs.</p>
+        <p className="dashboard-hero-description">Import tabular data or an image-classification ZIP, describe your goal, approve a plan, and follow your analysis as it runs.</p>
         <div className="dashboard-hero-actions">
           <Link className="button button-primary" href="/workspace/agent"><Sparkles size={16} aria-hidden="true" /> Ask the Agent</Link>
-          <Button variant="outline" leadingIcon={<Database size={16} aria-hidden="true" />} onClick={onImport}>Import dataset</Button>
+          <Button variant="outline" leadingIcon={<Database size={16} aria-hidden="true" />} onClick={onImport}>Import tabular or image dataset</Button>
         </div>
       </div>
     </section>
@@ -83,7 +83,7 @@ export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; st
             const status = dashboardRunStatus(run.status);
             const progress = dashboardProgress(run.progress_percent);
             return <tr key={run.id}>
-              <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"}</span>
+              <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"} {run.modality === "image" && <Badge tone="blue">Image</Badge>}</span>
                 <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)}>{run.id}</Link></th>
               <td><StatusChip status={run.status} /></td>
               <td><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
@@ -164,7 +164,7 @@ export function DashboardQuickActions({ onImport }: { onImport: () => void }) {
     <div className="dashboard-panel-heading"><div><h2>Start an analysis</h2><p>From dataset to prediction</p></div></div>
     <ol className="dashboard-start-list">
       <li><span className="dashboard-step">1</span><div><strong>Import a dataset</strong><p>Upload a file or import from a supported source.</p></div><Button size="compact" onClick={onImport}>Import</Button></li>
-      <li><span className="dashboard-step">2</span><div><strong>Choose how to run</strong><p>Configure Standard AutoML or use the Agent.</p></div><Link className="button button-outline button-size-compact" href="/workspace/agent">Open Agent</Link></li>
+      <li><span className="dashboard-step">2</span><div><strong>Choose how to run</strong><p>Configure Standard AutoML, image training, or use the Agent.</p></div><Link className="button button-outline button-size-compact" href="/workspace/agent">Open Agent</Link></li>
       <li><span className="dashboard-step">3</span><div><strong>Predict with your model</strong><p>Open the Playground for a saved model.</p></div><Link className="button button-outline button-size-compact" href="/workspace/playground"><FlaskConical size={14} aria-hidden="true" /> Playground</Link></li>
     </ol>
   </Card>;
@@ -208,7 +208,12 @@ function SessionRow({ session }: { session: DashboardSession }) {
   const columnCount = metadataCount(session.dataset_meta, "n_columns");
   const sourceRowCount = metadataCount(nestedMetadata(session.dataset_meta, "loading_metadata"), "original_row_count");
   const timestamp = session.updated_at ?? session.created_at;
-  const rowSummary = rowCount === null
+  const isImage = session.modality === "image";
+  const imageCount = metadataCount(session.dataset_meta, "total_images");
+  const classCount = Array.isArray(session.dataset_meta?.classes) ? session.dataset_meta.classes.length : null;
+  const rowSummary = isImage
+    ? `${imageCount === null ? "Image count unavailable" : `${new Intl.NumberFormat().format(imageCount)} images`}${classCount !== null ? ` · ${classCount} classes` : ""}`
+    : rowCount === null
     ? "Row count unavailable"
     : sourceRowCount !== null && sourceRowCount > rowCount
       ? `${new Intl.NumberFormat().format(rowCount)} loaded of ${new Intl.NumberFormat().format(sourceRowCount)} source rows`
@@ -217,11 +222,11 @@ function SessionRow({ session }: { session: DashboardSession }) {
     <tr>
       <th scope="row">
         <span className="dashboard-dataset-name">{session.name}</span>
-        <span className="dashboard-dataset-meta">{rowSummary}{columnCount !== null && ` · ${columnCount} columns`}</span>
+        <span className="dashboard-dataset-meta">{rowSummary}{!isImage && columnCount !== null && ` · ${columnCount} columns`}</span>
       </th>
       <td><Badge tone={status.tone}>{status.label}</Badge></td>
-      <td>{session.target_column || "—"}</td>
-      <td>{session.task_type || "—"}</td>
+      <td>{isImage ? "Class folders" : session.target_column || "—"}</td>
+      <td>{isImage ? "Image classification" : session.task_type || "—"}</td>
       <td><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
     </tr>
   );

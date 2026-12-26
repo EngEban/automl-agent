@@ -63,7 +63,7 @@ from app.services.execution_provenance import (
 from app.services.run_lease import LeaseStoreUnavailable, inspect_execution_lease
 from app.services.run_history import list_run_history as query_run_history
 from app.services.run_public_view import to_public_run_event, to_public_run_status
-from app.services.run_replay import RERUNNABLE_STATUSES, reusable_agent_request
+from app.services.run_replay import RERUNNABLE_STATUSES, reusable_agent_request, reusable_image_config
 from app.services.run_service import (
     emit_event,
     reconcile_run_task_state,
@@ -199,6 +199,20 @@ def _public_composition_provenance(config, run):
     return result if result.run_id == str(run.id) and result.session_id == str(run.session_id) else None
 
 
+def _require_tabular_session(session, operation: str) -> None:
+    if getattr(session, "modality", "tabular") == "image":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "modality_mismatch",
+                "message": (
+                    f"{operation} applies to tabular datasets only. "
+                    "Use the image training controls for this image dataset."
+                ),
+            },
+        )
+
+
 def _owned_run(run_id: str, db, current_user):
     run = crud.get_run(db, run_id)
     if run is None or str(run.requested_by) != str(current_user.id):
@@ -241,6 +255,7 @@ def plan_standard_execution(
     session = lock_active_session_for_new_analysis(
         db, payload.session_id, str(current_user.id)
     )
+    _require_tabular_session(session, "Standard AutoML planning")
     try:
         frame = load_dataset(db, session.id)
     except Exception as exc:
@@ -293,6 +308,7 @@ def start_standard_run(
     session = lock_active_session_for_new_analysis(
         db, payload.session_id, str(current_user.id)
     )
+    _require_tabular_session(session, "Standard AutoML")
 
     orphaned_runs = crud.reconcile_orphaned_queued_runs(
         db, session.id, str(current_user.id)
@@ -561,6 +577,7 @@ def start_targetless_run(
     session = lock_active_session_for_new_analysis(
         db, payload.session_id, str(current_user.id)
     )
+    _require_tabular_session(session, "Targetless tabular execution")
     orphaned_runs = crud.reconcile_orphaned_queued_runs(
         db, session.id, str(current_user.id)
     )
@@ -755,7 +772,7 @@ def get_run_history(
     page: int = Query(default=1, ge=1, le=1_000_000),
     page_size: int = Query(default=25, ge=1, le=100),
     status: str | None = Query(default=None, max_length=50),
-    task_type: Literal["classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition"] | None = None,
+    task_type: Literal["classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition", "image_classification"] | None = None,
     has_targetless_model: bool = False,
     run_id: uuid.UUID | None = None,
     session_id: uuid.UUID | None = None,
@@ -812,6 +829,7 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
     targetless_result = None
     pending_dr_plan = None
     pending_composition_plan = None
+    pending_image_plan = None
     if run.status == "awaiting_approval":
         plan = crud.get_latest_plan_for_run(db, run.id)
         if plan is not None and plan.approval_status == "pending" and isinstance(plan.plan_json, dict):
@@ -833,6 +851,24 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
                     )
                 except (TypeError, ValueError):
                     pending_composition_plan = None
+            elif plan.plan_json.get("kind") == "image_classification_training":
+                from app.schemas.run import PendingImagePlan
+
+                raw_image = plan.plan_json.get("image_config")
+                try:
+                    image_config = ImageTrainingConfig.model_validate(raw_image)
+                    pending_image_plan = PendingImagePlan(
+                        plan_id=str(plan.id),
+                        architecture=image_config.architecture,
+                        epochs=image_config.epochs,
+                        batch_size=image_config.batch_size,
+                        image_size=image_config.preprocessing.image_size,
+                        class_names=list(image_config.class_names),
+                        training_mode=image_config.training_mode,
+                        augmentation=image_config.preprocessing.augmentation.model_dump(mode="json"),
+                    )
+                except (TypeError, ValueError):
+                    pending_image_plan = None
     raw_result = config.get("targetless_result")
     if (
         config.get("execution_kind") == "targetless"
@@ -858,6 +894,7 @@ def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
         composition_provenance=_public_composition_provenance(config, run),
         pending_dimensionality_reduction_plan=pending_dr_plan,
         pending_composition_plan=pending_composition_plan,
+        pending_image_plan=pending_image_plan,
     )
 
 
@@ -900,6 +937,39 @@ def rerun_run(
             run_id=existing.id,
             status=existing.status,
             status_url=f"/api/runs/{existing.id}",
+        )
+
+    image_config = reusable_image_config(original.config_json)
+    if image_config is not None:
+        session = crud.get_session_for_update(db, original.session_id)
+        if session is None or str(session.user_id) != str(current_user.id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        if getattr(session, "modality", "tabular") != "image":
+            raise HTTPException(status_code=409, detail="The original image dataset is unavailable.")
+        try:
+            new_run = queue_image_training_run(
+                db,
+                session=session,
+                user_id=str(current_user.id),
+                config=ImageTrainingConfig.model_validate(image_config),
+                idempotency_key=key,
+                dispatch=lambda run_id: run_image_training_task.apply_async(
+                    args=[run_id], task_id=run_id
+                ),
+                extra_config={"_rerun_of": original.id},
+            )
+        except ImageRunError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except Exception:
+            logger.exception("Image rerun could not be queued (run_id=%s)", original.id)
+            raise HTTPException(
+                status_code=503,
+                detail="The rerun remains queued and can be safely dispatched again.",
+            ) from None
+        return RerunAcceptedResponse(
+            run_id=new_run.id,
+            status=new_run.status,
+            status_url=f"/api/runs/{new_run.id}",
         )
 
     replay = reusable_agent_request(original.config_json)
@@ -1072,6 +1142,19 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
                 detail="The queued targetless execution identity is invalid or its dataset is archived.",
             )
         task = run_targetless_task
+        task_args = [run.id]
+    elif config.get("execution_kind") == "image_classification":
+        if getattr(session, "modality", "tabular") != "image" or session.archived_at is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="The queued image run dataset is unavailable or archived.",
+            )
+        if reusable_image_config(config) is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The queued image run does not contain a valid training configuration.",
+            )
+        task = run_image_training_task
         task_args = [run.id]
     elif config.get("legacy_analysis") is True:
         if session.source_type not in {"upload", "url"} or not session.source_path:

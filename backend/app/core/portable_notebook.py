@@ -933,14 +933,54 @@ def split_images(items):
         "val": split_config["val_ratio"],
         "test": split_config["test_ratio"],
     }
+    strategy = split_config.get("strategy", "stratified")
+    if strategy == "time":
+        import re
+        from datetime import datetime, timezone
+
+        def filename_time(item):
+            match = re.search(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)", Path(item["relative_path"]).name)
+            if not match:
+                return None
+            return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)), tzinfo=timezone.utc).timestamp()
+
+        timed = [(filename_time(item), item) for item in items]
+        known = [(t, i) for t, i in timed if t is not None]
+        if len(known) < max(6, int(len(items) * 0.8)):
+            raise ValueError("Time split needs YYYYMMDD dates in at least 80% of filenames.")
+        splits = {name: [] for name in SPLIT_NAMES}
+        for class_name in CLASS_NAMES:
+            class_items = sorted([(t, i) for t, i in known if i["class_name"] == class_name], key=lambda pair: (pair[0], pair[1]["relative_path"]))
+            targets = _class_targets(len(class_items), ratios)
+            cursor = 0
+            for split in SPLIT_NAMES:
+                splits[split].extend(i for _t, i in class_items[cursor:cursor + targets[split]])
+                cursor += targets[split]
+        splits["train"].extend(i for t, i in timed if t is None)
+        for split in SPLIT_NAMES:
+            splits[split].sort(key=lambda i: i["relative_path"])
+        return splits
+    if strategy == "source_split":
+        raise ValueError("Recorded source_split folders are not present in a class-folder notebook dataset; provide the original split folders and set strategy to stratified, or rerun in Melyron.")
     class_counts = {name: 0 for name in CLASS_NAMES}
     for item in items:
         class_counts[item["class_name"]] += 1
-    targets = {name: _class_targets(class_counts[name], ratios) for name in CLASS_NAMES}
+    stratify = split_config.get("stratify", True)
+    if stratify:
+        targets = {name: _class_targets(class_counts[name], ratios) for name in CLASS_NAMES}
+    else:
+        global_targets = _class_targets(len(items), ratios)
+        targets = {name: dict(global_targets) for name in CLASS_NAMES}
     remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
+    global_remaining = None if stratify else _class_targets(len(items), ratios)
     groups = {}
     for item in items:
-        key = item["sha256"] if split_config.get("group_duplicates", True) else item["relative_path"]
+        if strategy == "group":
+            stem = Path(item["relative_path"]).stem
+            prefix = stem.replace("-", "_").split("_", 1)[0]
+            key = f"{item['class_name']}:{prefix}"
+        else:
+            key = item["sha256"] if split_config.get("group_duplicates", True) else item["relative_path"]
         groups.setdefault(key, []).append(item)
 
     def seeded_order(key):
@@ -959,6 +999,9 @@ def split_images(items):
         group_classes = [item["class_name"] for item in group]
 
         def deficit(split):
+            if global_remaining is not None:
+                target = _class_targets(len(items), ratios)[split]
+                return global_remaining[split] / target if target else -1.0
             score = 0.0
             for class_name in group_classes:
                 target = targets[class_name][split]
@@ -971,6 +1014,8 @@ def split_images(items):
         candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
         chosen = max(candidates, key=lambda s: (deficit(s), -SPLIT_NAMES.index(s)))
         splits[chosen].extend(group)
+        if global_remaining is not None:
+            global_remaining[chosen] -= len(group)
         for item in group:
             remaining[item["class_name"]][chosen] -= 1
     for split in SPLIT_NAMES:
@@ -984,7 +1029,14 @@ def split_images(items):
 
 
 def convert_to_rgb(image):
-    return image.convert("RGB")
+    from PIL import Image, ImageOps
+
+    oriented = ImageOps.exif_transpose(image)
+    if oriented.mode in {"RGBA", "LA"} or (oriented.mode == "P" and "transparency" in oriented.info):
+        rgba = oriented.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    return oriented.convert("RGB")
 
 
 def _interpolation(name):

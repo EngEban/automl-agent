@@ -342,9 +342,14 @@ def load_from_bytes(content: bytes, filename: str) -> pd.DataFrame:
     return _post_process(df, source=f"upload:{filename}")
 
 
-def _download_url_to_temp(url: str, content) -> str:
-    """Download a URL into an already size-bounded temporary file."""
-    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+def download_url_to_temp(url: str, content, max_bytes: int | None = None) -> str:
+    """Download a URL into a size-bounded temp file (SSRF-hardened).
+
+    Shared by tabular URL import and image ZIP URL import; callers pass
+    their own ceiling.  Returns the final URL after redirects.
+    """
+    if max_bytes is None:
+        max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     current_url = url
     downloaded_bytes = 0
     for redirect_number in range(MAX_REDIRECTS + 1):
@@ -421,7 +426,7 @@ def _download_url_to_temp(url: str, content) -> str:
                         try:
                             if int(content_length) > max_bytes:
                                 raise DataLoadError(
-                                    f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                    f"File exceeds {max_bytes // (1024 * 1024)} MB."
                                 )
                         except ValueError:
                             logger.warning(
@@ -434,7 +439,7 @@ def _download_url_to_temp(url: str, content) -> str:
                         downloaded_bytes += len(chunk)
                         if downloaded_bytes > max_bytes:
                             raise DataLoadError(
-                                f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                f"File exceeds {max_bytes // (1024 * 1024)} MB."
                             )
                         content.write(chunk)
                     return current_url
@@ -457,6 +462,9 @@ def _download_url_to_temp(url: str, content) -> str:
                 "The remote dataset source could not be reached."
             ) from exc
     raise DataLoadError("Too many URL redirects.")
+
+
+_download_url_to_temp = download_url_to_temp
 
 
 def _zip_dataset_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:

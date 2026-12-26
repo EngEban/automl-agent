@@ -280,6 +280,7 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "id": str(row.id),
                 "name": _safe_export_label(row.name),
                 "source_type": _safe_export_label(row.source_type, 50),
+                "modality": _safe_export_label(getattr(row, "modality", "tabular"), 20),
                 "target_column": _safe_export_label(row.target_column),
                 "task_type": _safe_export_label(row.task_type, 50),
                 "status": _safe_export_label(row.status, 50),
@@ -304,6 +305,12 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             {
                 "id": str(row.id),
                 "dataset_id": str(row.session_id),
+                "modality": _safe_export_label(
+                    next((getattr(s, "modality", "tabular") for s in sessions if str(s.id) == str(row.session_id)), "tabular"), 20
+                ),
+                "execution_kind": _safe_export_label(
+                    (row.config_json or {}).get("execution_kind") if isinstance(row.config_json, dict) else None, 50
+                ),
                 "status": row.status,
                 "current_step": _safe_export_label(row.current_step, 100),
                 "progress_percent": row.progress_percent,
