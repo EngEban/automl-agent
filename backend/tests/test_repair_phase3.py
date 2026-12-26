@@ -306,7 +306,7 @@ def test_cr29_probability_metric_notes():
 
 
 def test_cr30_safe_errors_do_not_leak_values():
-    secret = "patient-12345-secret"
+    secret = "sensitive-test-value"
     message = trainer._safe_candidate_error(ValueError(f"bad value {secret}"))
     assert secret not in message
     _code, bench_message = _safe_error(ValueError(f"bad value {secret}"))
