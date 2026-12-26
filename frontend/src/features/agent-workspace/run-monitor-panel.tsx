@@ -246,8 +246,9 @@ export function RunMonitorPanel({
     ? compositeHistoryNavigation({ id: composite.run_id, session_id: composite.session_id }) : null;
   const pendingReduction = run?.status === "awaiting_approval" ? run.pending_dimensionality_reduction_plan : null;
   const pendingComposition = run?.status === "awaiting_approval" ? run.pending_composition_plan : null;
+  const pendingImage = run?.status === "awaiting_approval" ? run.pending_image_plan : null;
   const approveReduction = async () => {
-    const planId = pendingReduction?.plan_id ?? pendingComposition?.plan_id;
+    const planId = pendingReduction?.plan_id ?? pendingComposition?.plan_id ?? pendingImage?.plan_id;
     if (!accessToken || !run || !planId || approving) return;
     setApproving(true);
     setApprovalError("");
@@ -344,6 +345,15 @@ export function RunMonitorPanel({
         <p>Features · {Array.isArray(pendingReduction.options.feature_columns) ? pendingReduction.options.feature_columns.join(", ") : "All eligible features"}</p>
         <pre>{JSON.stringify({ parameters: pendingReduction.options.estimator_parameters, preprocessing: pendingReduction.options.preprocessing }, null, 2)}</pre>
         <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve plan and run</Button>
+        {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
+      </section>}
+      {pendingImage && <section className="run-user-response" aria-label="Image training plan">
+        <h3>Review image training plan</h3>
+        <p>{pendingImage.architecture} · {pendingImage.training_mode} · {pendingImage.epochs} epochs · batch {pendingImage.batch_size} · {pendingImage.image_size}px</p>
+        <p>Classes · {pendingImage.class_names.join(", ")}</p>
+        <pre>{JSON.stringify({ augmentation: pendingImage.augmentation }, null, 2)}</pre>
+        <p>Training starts only after you approve this exact plan.</p>
+        <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve image plan and run</Button>
         {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
       </section>}
       {pendingComposition && <section className="run-user-response" aria-label="Composite plan">

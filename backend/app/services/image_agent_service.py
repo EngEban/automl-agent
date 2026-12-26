@@ -278,6 +278,7 @@ def _config_summary(config: ImageTrainingConfig) -> dict[str, Any]:
         "device": config.device,
         "seed": config.seed,
         "image_size": config.preprocessing.image_size,
+        "augmentation": config.preprocessing.augmentation.model_dump(mode="json"),
         "splits": config.splits.model_dump(mode="json"),
     }
 
@@ -327,8 +328,14 @@ def build_plan_config(
 
 
 def _expand_summary(summary: dict[str, Any]) -> dict[str, Any]:
-    expanded = {k: v for k, v in summary.items() if k != "image_size"}
-    expanded["preprocessing"] = {"image_size": summary["image_size"]}
+    expanded = {
+        k: v for k, v in summary.items()
+        if k not in {"image_size", "augmentation"}
+    }
+    expanded["preprocessing"] = {
+        "image_size": summary["image_size"],
+        "augmentation": summary.get("augmentation") or {},
+    }
     return expanded
 
 

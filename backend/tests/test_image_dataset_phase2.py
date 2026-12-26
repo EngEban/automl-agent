@@ -204,7 +204,7 @@ def test_zip_bomb_ratio_rejected(store):
          "corrupted"),
         (lambda e: e.update({"cats/fake.jpg": _image_bytes(fmt="PNG")}),
          "does not match"),
-        (lambda e: e.update({"cats/readme.txt": b"hello"}), "not a supported image"),
+        (lambda e: e.update({"cats/payload.exe": b"hello"}), "not a supported image"),
         (lambda e: e.update({"loose.png": _image_bytes()}), "not inside a class folder"),
         (lambda e: e.update({"cats/nested/deep.png": _image_bytes()}),
          "not inside a class folder"),

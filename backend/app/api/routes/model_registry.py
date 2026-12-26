@@ -37,6 +37,7 @@ def list_available_estimators(
         "clustering",
         "anomaly_detection",
         "dimensionality_reduction",
+        "image_classification",
     ] | None = None,
 ) -> list[ModelCatalogEntryRead]:
     """Return capabilities for the currently supported estimator catalog."""

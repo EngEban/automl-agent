@@ -261,6 +261,7 @@ def to_public_run_status(
     composition_provenance=None,
     pending_dimensionality_reduction_plan=None,
     pending_composition_plan=None,
+    pending_image_plan=None,
 ) -> AnalysisRunRead:
     status = str(run.status)
     response = public_agent_response(getattr(run, "user_response_json", None), status)
@@ -288,6 +289,7 @@ def to_public_run_status(
         composition_provenance=composition_provenance,
         pending_dimensionality_reduction_plan=pending_dimensionality_reduction_plan,
         pending_composition_plan=pending_composition_plan,
+        pending_image_plan=pending_image_plan,
     )
 
 

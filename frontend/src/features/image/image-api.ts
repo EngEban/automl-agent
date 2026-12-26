@@ -107,11 +107,21 @@ export function cancelRun(token: string, runId: string): Promise<unknown> {
 export function listImageRegistryModels(
   token: string,
   signal?: AbortSignal,
+  sessionId?: string,
+  runId?: string | null,
 ): Promise<ModelRegistryPage> {
-  return apiRequest<ModelRegistryPage>(
-    "/models?modality=image&task_type=image_classification&page=1&page_size=50",
-    { token, signal },
-  );
+  const params = new URLSearchParams({
+    modality: "image",
+    task_type: "image_classification",
+    page: "1",
+    page_size: "50",
+  });
+  if (sessionId) params.set("session_id", sessionId);
+  if (runId) params.set("run_id", runId);
+  return apiRequest<ModelRegistryPage>(`/models?${params.toString()}`, {
+    token,
+    signal,
+  });
 }
 
 export function listImagePlaygroundModels(
@@ -153,5 +163,153 @@ export function predictImageBatch(
   return apiRequest<ImagePredictionResponse>(
     `/predict/image/${encodeURIComponent(modelVersionId)}/batch`,
     { method: "POST", token, body: form, signal, timeoutMs: 300_000 },
+  );
+}
+
+export interface ImageArchivePreview {
+  total_images: number;
+  classes: Array<{ name: string; count: number }>;
+  source_splits: Record<string, number>;
+  importable: boolean;
+  classes_below_minimum: Record<string, number>;
+}
+
+export interface ImageProfile {
+  quality_score: number;
+  sampled_images: number;
+  total_images: number;
+  issues: Array<{ code: string; severity: string; message: string }>;
+  near_duplicate_pairs_sampled: number;
+  blurry_sampled: number;
+  per_class: Record<string, { sampled: number; brightness_mean: number; sharpness_mean: number }>;
+  representation: {
+    pca_explained_variance_ratio: number[];
+    clustering: { k: number; silhouette: number | null } | null;
+    anomaly: { anomaly_rate: number } | null;
+  };
+}
+
+export interface ImageAutomlCandidate {
+  candidate_index: number;
+  label: string;
+  rationale: string;
+  config: ImageTrainingConfig;
+}
+
+export interface ImageAutomlRecommendation {
+  candidates: ImageAutomlCandidate[];
+  budget: { candidates: number; epochs_each: number; image_size: number };
+  requires_approval: boolean;
+  note: string;
+}
+
+export interface ImageBenchmarkCreated {
+  benchmark_id: string;
+  runs: Array<{ run_id: string; candidate_index: number; label: string; status: string }>;
+}
+
+export interface ImageRunComparison {
+  benchmark_id: string | null;
+  best_run_id: string | null;
+  completed: number;
+  total: number;
+  runs: Array<{
+    run_id: string;
+    status: string;
+    label: string | null;
+    adopted: boolean;
+    config: { architecture?: string; learning_rate?: number; epochs?: number };
+    metrics: { accuracy?: number; macro_f1?: number; loss?: number } | null;
+  }>;
+}
+
+export function importImageFromUrl(token: string, values: { name: string; url: string; notes?: string }) {
+  return apiRequest<SessionDetails, typeof values>("/sessions/image-url", {
+    method: "POST", token, body: values, timeoutMs: 600_000,
+  });
+}
+
+export function importImageFromKaggle(token: string, values: { name: string; kaggle_ref: string; notes?: string }) {
+  return apiRequest<SessionDetails, typeof values>("/sessions/image-kaggle", {
+    method: "POST", token, body: values, timeoutMs: 600_000,
+  });
+}
+
+export function importImageFromUci(token: string, values: { name: string; reference: string; notes?: string }) {
+  return apiRequest<SessionDetails, typeof values>("/sessions/image-uci", {
+    method: "POST", token, body: values, timeoutMs: 600_000,
+  });
+}
+
+export function createImageSample(token: string, values: { name: string; notes?: string }) {
+  return apiRequest<SessionDetails, typeof values>("/sessions/image-sample", {
+    method: "POST", token, body: values, timeoutMs: 120_000,
+  });
+}
+
+export function previewImageArchive(token: string, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  return apiRequest<ImageArchivePreview>("/sessions/image-preview", {
+    method: "POST", token, body: form, timeoutMs: 300_000,
+  });
+}
+
+export function getImageProfile(token: string, sessionId: string, signal?: AbortSignal) {
+  return apiRequest<ImageProfile>(
+    `/sessions/${encodeURIComponent(sessionId)}/image-profile`,
+    { token, signal, timeoutMs: 120_000 },
+  );
+}
+
+export function cloneImageDataset(token: string, sessionId: string) {
+  return apiRequest<SessionDetails>(
+    `/sessions/${encodeURIComponent(sessionId)}/clone`,
+    { method: "POST", token, timeoutMs: 300_000 },
+  );
+}
+
+export function exportImageDataset(token: string, sessionId: string) {
+  return apiDownloadFile(
+    `/sessions/${encodeURIComponent(sessionId)}/image-export`,
+    { token, timeoutMs: 300_000 },
+  );
+}
+
+export function getSessionQuota(token: string, signal?: AbortSignal) {
+  return apiRequest<{
+    datasets_used: number; datasets_limit: number;
+    storage_bytes_used: number; storage_bytes_limit: number;
+    image_datasets: number; tabular_datasets: number;
+  }>("/sessions/quota", { token, signal });
+}
+
+export function getImageAutomlRecommendation(token: string, sessionId: string) {
+  return apiRequest<ImageAutomlRecommendation>(
+    `/sessions/${encodeURIComponent(sessionId)}/image-automl/recommendation`,
+    { token, timeoutMs: 60_000 },
+  );
+}
+
+export function createImageBenchmark(
+  token: string,
+  values: { session_id: string; max_candidates: number; epochs: number; image_size: number; confirm: boolean },
+) {
+  return apiRequest<ImageBenchmarkCreated, typeof values>("/image-automl/benchmark", {
+    method: "POST", token, body: values, timeoutMs: 120_000,
+  });
+}
+
+export function compareImageRuns(token: string, sessionId: string) {
+  return apiRequest<ImageRunComparison>(
+    `/image-automl/compare?session_id=${encodeURIComponent(sessionId)}`,
+    { token, timeoutMs: 60_000 },
+  );
+}
+
+export function adoptImageBenchmarkRun(token: string, benchmarkId: string, runId: string) {
+  return apiRequest<ImageRunComparison, { run_id: string }>(
+    `/image-automl/benchmark/${encodeURIComponent(benchmarkId)}/adopt`,
+    { method: "POST", token, body: { run_id: runId }, timeoutMs: 60_000 },
   );
 }

@@ -106,6 +106,13 @@ const DEFAULT_PREPROCESSING: PreprocessingDraft = {
   maxCategories: "",
 };
 
+const IMAGE_SUGGESTED_PROMPTS = [
+  "Inspect this image dataset and summarize class balance and quality.",
+  "Recommend an image classification training configuration.",
+  "Prepare an image training plan for my approval.",
+  "Compare the completed image runs for this dataset.",
+  "اشرح نتائج نموذج الصور وأضعف الفئات.",
+];
 const SUGGESTED_PROMPTS = [
   "Analyze my dataset and summarize its main characteristics.",
   "Identify a suitable target column for a prediction task.",
@@ -705,6 +712,34 @@ function AgentWorkspacePageContent() {
       return;
     }
     if (!message || !session || !accessToken || messagesState !== "ready" || isSubmitting || sendLock.current || runMonitor.blocksSubmission) return;
+    if (session.modality === "image") {
+      sendLock.current = true;
+      setIsSubmitting(true);
+      setRequestError("");
+      setRequestNotice("");
+      try {
+        const response = await sendAgentMessage(accessToken, session.id, { message, mode: "simple" });
+        if (selectedSessionRef.current === session.id) {
+          setMessages((current) => [...current, optimisticUserMessage(message)]);
+          setDraft("");
+        }
+        runMonitor.startRun(response.run_id, session.id);
+      } catch (error) {
+        const existingRunId = conflictRunId(error);
+        if (existingRunId) {
+          runMonitor.startRun(existingRunId, session.id);
+          setRequestNotice("A run is already active for this dataset. Its persisted status and events are shown below.");
+          void refreshMessages(session.id);
+        } else {
+          if (error instanceof ApiError && error.status === 401) logout();
+          setRequestError(safeErrorMessage(error, "chat"));
+        }
+      } finally {
+        sendLock.current = false;
+        setIsSubmitting(false);
+      }
+      return;
+    }
 
     const featureSelection: FeatureSelectionDraft = {
       enabled: featureSelectionEnabled,
@@ -1123,15 +1158,21 @@ function AgentWorkspacePageContent() {
                 ) : session ? (
                   <>
                     <div className="agent-context-stats">
-                      <div><strong>{metadataNumber(session, "n_rows")}</strong><span>Rows</span></div>
-                      <div><strong>{metadataNumber(session, "n_columns")}</strong><span>Columns</span></div>
+                      {session.modality === "image" ? (<>
+                        <div><strong>{metadataNumber(session, "total_images")}</strong><span>Images</span></div>
+                        <div><strong>{Array.isArray(session.dataset_meta.classes) ? session.dataset_meta.classes.length : "—"}</strong><span>Classes</span></div>
+                      </>) : (<>
+                        <div><strong>{metadataNumber(session, "n_rows")}</strong><span>Rows</span></div>
+                        <div><strong>{metadataNumber(session, "n_columns")}</strong><span>Columns</span></div>
+                      </>)}
                     </div>
                     <div className="agent-context-details">
                       <div><span>Session status</span><Badge tone="blue">{session.status.replaceAll("_", " ")}</Badge></div>
                       <div><span>Added</span><strong>{dateLabel(session.created_at)}</strong></div>
+                      {session.modality === "image" && <div><span>Modality</span><Badge tone="blue">Image classification</Badge></div>}
                       {session.target_column && <div><span>Saved target</span><strong className="agent-context-value">{session.target_column}</strong></div>}
                     </div>
-                    {columns.length > 0 && (
+                    {session.modality !== "image" && columns.length > 0 && (
                       <div className="agent-column-preview">
                         <span className="agent-subheading">Available columns</span>
                         <div>{columns.slice(0, 8).map((column) => <span key={column}>{column}</span>)}</div>
@@ -1168,7 +1209,14 @@ function AgentWorkspacePageContent() {
                 />
               )}
 
-              <AnalysisStudioSettings
+              {session?.modality === "image" ? (
+                <Card className="agent-context-card">
+                  <span className="section-overline">IMAGE CLASSIFICATION</span>
+                  <h2>Train and compare image models</h2>
+                  <p>Ask the Agent to inspect quality, recommend AutoML candidates, or prepare a training plan. Training starts only after you approve the exact plan in the run monitor.</p>
+                  <Link className="button button-outline" href="/workspace/datasets">Open dataset controls</Link>
+                </Card>
+              ) : <AnalysisStudioSettings
                 session={session}
                 accessToken={accessToken}
                 columns={columns}
@@ -1249,7 +1297,7 @@ function AgentWorkspacePageContent() {
                       : null,
                   );
                 }}
-              />
+              />}
 
               <div className="agent-context-note"><CheckCircle2 size={14} aria-hidden="true" /><span>Requests are sent securely through your authenticated workspace.</span></div>
             </aside>
@@ -1308,7 +1356,7 @@ function AgentWorkspacePageContent() {
                     <h2>What would you like to learn?</h2>
                     <p>Ask about the dataset, its quality, or how to prepare an analysis. The Agent will use the selected session.</p>
                     <div className="agent-suggestions" aria-label="Suggested prompts">
-                      {SUGGESTED_PROMPTS.map((prompt) => (
+                      {(session.modality === "image" ? IMAGE_SUGGESTED_PROMPTS : SUGGESTED_PROMPTS).map((prompt) => (
                         <button type="button" key={prompt} onClick={() => setDraft(prompt)}>{prompt}</button>
                       ))}
                     </div>

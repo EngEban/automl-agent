@@ -12,6 +12,7 @@ class DashboardActivityRead(BaseModel):
     title: str
     detail: str
     created_at: datetime
+    modality: Literal["tabular", "image"] = "tabular"
 
 
 class DashboardRunRead(BaseModel):
@@ -22,10 +23,12 @@ class DashboardRunRead(BaseModel):
     progress_percent: int
     created_at: datetime
     updated_at: datetime
+    modality: Literal["tabular", "image"] = "tabular"
 
 
 class DashboardSummaryRead(BaseModel):
     datasets_total: int
+    datasets_by_modality: dict[str, int] = {}
     runs_total: int
     runs_completed: int
     runs_failed: int

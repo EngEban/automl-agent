@@ -12,7 +12,14 @@ import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import {
+  adoptImageBenchmarkRun,
   cancelRun,
+  cloneImageDataset,
+  compareImageRuns,
+  createImageBenchmark,
+  exportImageDataset,
+  getImageAutomlRecommendation,
+  getImageProfile,
   downloadImagePreview,
   getImageSummary,
   getRunEvents,
@@ -22,6 +29,9 @@ import {
   predictImageBatch,
   predictImageSingle,
   startImageTraining,
+  type ImageAutomlRecommendation,
+  type ImageProfile,
+  type ImageRunComparison,
 } from "@/features/image/image-api";
 import {
   classDistribution,
@@ -31,6 +41,7 @@ import {
   formatPercent,
   imageQualityNotes,
   isTerminalRunStatus,
+  PRETRAINED_WEIGHTS,
   recommendedImageConfig,
   seriesPolyline,
   topConfusions,
@@ -196,12 +207,153 @@ export function ImageDatasetPanel({
           </div>
         </section>
       )}
+      <ImageParityPanel token={token} sessionId={sessionId} />
       <p className={styles.note}>
         Formats: {Object.entries(meta.format_counts).map(([name, count]) => `${name} ${count}`).join(", ") || "—"}
         {" · "}Duplicates: {meta.duplicate_image_count}
         {" · "}Cross-class duplicates: {meta.cross_class_duplicate_count}
       </p>
     </div>
+  );
+}
+
+
+export function ImageParityPanel({ token, sessionId }: { token: string; sessionId: string }) {
+  const [profile, setProfile] = useState<ImageProfile | null>(null);
+  const [recommendation, setRecommendation] = useState<ImageAutomlRecommendation | null>(null);
+  const [comparison, setComparison] = useState<ImageRunComparison | null>(null);
+  const [benchmarkId, setBenchmarkId] = useState<string | null>(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function run(action: string, fn: () => Promise<void>) {
+    setBusy(action);
+    setError("");
+    try {
+      await fn();
+    } catch (err) {
+      if (!isApiCancelled(err)) setError(errorMessage(err, "The action could not be completed."));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return (
+    <section aria-label="Image quality and AutoML" className={styles.panel}>
+      <h4>Quality, representation &amp; AutoML</h4>
+      <p className={styles.note}>
+        Profile checks quality and visual representation without training.
+        AutoML proposes a bounded candidate set; benchmark training only
+        starts after your explicit confirmation and runs sequentially on
+        identical splits.
+      </p>
+      <div className={styles.actions}>
+        <Button type="button" variant="outline" loading={busy === "profile"}
+          onClick={() => void run("profile", async () => setProfile(await getImageProfile(token, sessionId)))}>
+          Profile quality
+        </Button>
+        <Button type="button" variant="outline" loading={busy === "recommend"}
+          onClick={() => void run("recommend", async () => setRecommendation(await getImageAutomlRecommendation(token, sessionId)))}>
+          Recommend AutoML candidates
+        </Button>
+        <Button type="button" variant="outline" loading={busy === "compare"}
+          onClick={() => void run("compare", async () => setComparison(await compareImageRuns(token, sessionId)))}>
+          Compare runs
+        </Button>
+        <Button type="button" variant="ghost" loading={busy === "clone"}
+          onClick={() => void run("clone", async () => {
+            const clone = await cloneImageDataset(token, sessionId);
+            setNotice(`Cloned as “${clone.name}”. Refresh the dataset list to open it.`);
+          })}>
+          Clone dataset
+        </Button>
+        <Button type="button" variant="ghost" loading={busy === "export"}
+          onClick={() => void run("export", async () => {
+            const file = await exportImageDataset(token, sessionId);
+            const url = URL.createObjectURL(file.blob);
+            const anchor = document.createElement("a");
+            anchor.href = url;
+            anchor.download = file.filename || "image-dataset.zip";
+            anchor.click();
+            URL.revokeObjectURL(url);
+          })}>
+          Export ZIP
+        </Button>
+      </div>
+      {error && <Alert tone="error" title="Image parity">{error}</Alert>}
+      {notice && <Alert tone="success" title="Done">{notice}</Alert>}
+      {profile && (
+        <div className={styles.panel} aria-live="polite">
+          <div className={styles.grid}>
+            <div className={styles.metric}><span>Quality score</span><strong>{profile.quality_score.toFixed(0)}/100</strong></div>
+            <div className={styles.metric}><span>Sampled</span><strong>{profile.sampled_images}/{profile.total_images}</strong></div>
+            <div className={styles.metric}><span>Near-duplicates</span><strong>{profile.near_duplicate_pairs_sampled}</strong></div>
+            <div className={styles.metric}><span>Blurry</span><strong>{profile.blurry_sampled}</strong></div>
+          </div>
+          {profile.issues.map((issue) => (
+            <Alert key={issue.code} tone={issue.severity === "error" ? "error" : issue.severity === "warning" ? "warning" : "success"} title="Quality">
+              {issue.message}
+            </Alert>
+          ))}
+          <p className={styles.note}>
+            Representation PCA variance: {profile.representation.pca_explained_variance_ratio.map((v) => v.toFixed(2)).join(", ") || "—"}
+            {profile.representation.clustering ? ` · Clusters k=${profile.representation.clustering.k}, silhouette ${profile.representation.clustering.silhouette ?? "—"}` : ""}
+            {profile.representation.anomaly ? ` · Anomaly rate ${(profile.representation.anomaly.anomaly_rate * 100).toFixed(1)}%` : ""}
+          </p>
+        </div>
+      )}
+      {recommendation && (
+        <div className={styles.panel} aria-live="polite">
+          <h4>AutoML candidates</h4>
+          <ul>
+            {recommendation.candidates.map((candidate) => (
+              <li key={candidate.candidate_index}>{candidate.label}</li>
+            ))}
+          </ul>
+          <p className={styles.note}>{recommendation.note}</p>
+          <Button type="button" loading={busy === "benchmark"}
+            onClick={() => void run("benchmark", async () => {
+              const created = await createImageBenchmark(token, {
+                session_id: sessionId,
+                max_candidates: recommendation.candidates.length,
+                epochs: recommendation.budget.epochs_each,
+                image_size: recommendation.budget.image_size,
+                confirm: true,
+              });
+              setBenchmarkId(created.benchmark_id);
+              setNotice(`Benchmark queued with ${created.runs.length} candidates running sequentially.`);
+              setComparison(await compareImageRuns(token, sessionId));
+            })}>
+            Confirm &amp; start benchmark
+          </Button>
+        </div>
+      )}
+      {comparison && comparison.runs.length > 0 && (
+        <div className={styles.panel} aria-live="polite">
+          <h4>Run comparison ({comparison.completed}/{comparison.total} completed)</h4>
+          <ul>
+            {comparison.runs.map((row) => (
+              <li key={row.run_id}>
+                {row.label || row.config.architecture || row.run_id} · {row.status}
+                {row.metrics?.macro_f1 != null ? ` · macro F1 ${row.metrics.macro_f1.toFixed(3)}` : ""}
+                {row.metrics?.accuracy != null ? ` · accuracy ${row.metrics.accuracy.toFixed(3)}` : ""}
+                {row.adopted ? " · adopted" : ""}
+                {benchmarkId && row.status === "completed" && !row.adopted && (
+                  <Button type="button" variant="ghost"
+                    onClick={() => void run("adopt", async () => {
+                      await adoptImageBenchmarkRun(token, benchmarkId, row.run_id);
+                      setComparison(await compareImageRuns(token, sessionId));
+                    })}>
+                    Adopt
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -285,7 +437,10 @@ export function ImageTrainingPanel({
             { label: "MobileNetV3 Small", value: "mobilenet_v3_small" },
             { label: "EfficientNet B0", value: "efficientnet_b0" },
           ]}
-          onChange={(event) => update({ architecture: event.currentTarget.value as ImageTrainingConfig["architecture"] })}
+          onChange={(event) => {
+            const architecture = event.currentTarget.value as ImageTrainingConfig["architecture"];
+            update({ architecture, pretrained_weights: config.pretrained ? PRETRAINED_WEIGHTS[architecture] : null });
+          }}
         />
         <SelectField
           label="Training mode"
@@ -297,13 +452,13 @@ export function ImageTrainingPanel({
           ]}
           onChange={(event) => update({ training_mode: event.currentTarget.value as ImageTrainingConfig["training_mode"] })}
         />
-        <TextInput label="Epochs" type="number" min={1} max={50} value={config.epochs}
+        <TextInput label="Epochs" type="number" min={1} max={200} value={config.epochs}
           onChange={(event) => update({ epochs: Number(event.currentTarget.value) })} />
-        <TextInput label="Batch size" type="number" min={1} max={64} value={config.batch_size}
+        <TextInput label="Batch size" type="number" min={1} max={512} value={config.batch_size}
           onChange={(event) => update({ batch_size: Number(event.currentTarget.value) })} />
-        <TextInput label="Image size" type="number" min={32} max={384} step={32}
+        <TextInput label="Image size" type="number" min={32} max={512} step={32}
           value={config.preprocessing.image_size}
-          onChange={(event) => update({ preprocessing: { image_size: Number(event.currentTarget.value) } })} />
+          onChange={(event) => update({ preprocessing: { ...config.preprocessing, image_size: Number(event.currentTarget.value) } })} />
         <TextInput label="Learning rate" type="number" step="0.0001" min={0} value={config.learning_rate}
           onChange={(event) => update({ learning_rate: Number(event.currentTarget.value) })} />
         <SelectField
@@ -315,6 +470,36 @@ export function ImageTrainingPanel({
           ]}
           onChange={(event) => update({ class_weighting: event.currentTarget.value as ImageTrainingConfig["class_weighting"] })}
         />
+        <SelectField
+          label="Split strategy"
+          value={config.splits.strategy ?? "stratified"}
+          options={[
+            { label: "Stratified (seeded)", value: "stratified" },
+            { label: "Group (filename groups stay together)", value: "group" },
+            { label: "Time (filename dates, chronological)", value: "time" },
+            { label: "Source split (recorded train/val/test)", value: "source_split" },
+          ]}
+          onChange={(event) => update({
+            splits: {
+              ...config.splits,
+              strategy: event.currentTarget.value as NonNullable<ImageTrainingConfig["splits"]["strategy"]>,
+            },
+          })}
+        />
+        <SelectField label="Optimizer" value={config.optimizer} options={[{label:"AdamW",value:"adamw"},{label:"SGD + momentum",value:"sgd"}]} onChange={(event)=>update({optimizer:event.currentTarget.value as ImageTrainingConfig["optimizer"]})} />
+        <SelectField label="Loss" value={config.loss} options={[{label:"Cross entropy",value:"cross_entropy"},{label:"Focal",value:"focal"}]} onChange={(event)=>update({loss:event.currentTarget.value as ImageTrainingConfig["loss"]})} />
+        <TextInput label="Weight decay" type="number" step="0.0001" min={0} max={1} value={config.weight_decay} onChange={(event)=>update({weight_decay:Number(event.currentTarget.value)})} />
+        <TextInput label="Label smoothing" type="number" step="0.01" min={0} max={0.99} value={config.label_smoothing} onChange={(event)=>update({label_smoothing:Number(event.currentTarget.value)})} />
+        <TextInput label="Freeze backbone epochs" type="number" min={0} max={config.epochs} value={config.freeze_backbone_epochs} onChange={(event)=>update({freeze_backbone_epochs:Number(event.currentTarget.value)})} />
+        <TextInput label="Early stopping patience" type="number" min={1} max={100} value={config.early_stopping_patience ?? ""} onChange={(event)=>update({early_stopping_patience:event.currentTarget.value ? Number(event.currentTarget.value) : null})} />
+        <TextInput label="Seed" type="number" min={0} value={config.seed} onChange={(event)=>update({seed:Number(event.currentTarget.value),splits:{...config.splits,seed:Number(event.currentTarget.value)}})} />
+        <TextInput label="Train ratio" type="number" step="0.05" min={0.05} max={0.95} value={config.splits.train_ratio} onChange={(event)=>update({splits:{...config.splits,train_ratio:Number(event.currentTarget.value)}})} />
+        <TextInput label="Validation ratio" type="number" step="0.05" min={0} max={0.95} value={config.splits.val_ratio} onChange={(event)=>update({splits:{...config.splits,val_ratio:Number(event.currentTarget.value)}})} />
+        <TextInput label="Test ratio" type="number" step="0.05" min={0} max={0.95} value={config.splits.test_ratio} onChange={(event)=>update({splits:{...config.splits,test_ratio:Number(event.currentTarget.value)}})} />
+        <CheckboxField label="Stratify split by class" checked={config.splits.stratify ?? true} onChange={(event)=>update({splits:{...config.splits,stratify:event.currentTarget.checked}})} />
+        <SelectField label="Group split by" value={config.splits.group_by ?? "filename_prefix"} options={[{label:"Filename prefix",value:"filename_prefix"},{label:"Recorded source split",value:"source_split"},{label:"Exact duplicate",value:"duplicate"}]} onChange={(event)=>update({splits:{...config.splits,group_by:event.currentTarget.value as NonNullable<ImageTrainingConfig["splits"]["group_by"]>}})} />
+        <TextInput label="Horizontal flip probability" type="number" step="0.05" min={0} max={1} value={config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:Number(event.currentTarget.value),rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
+        <TextInput label="Rotation degrees" type="number" step="1" min={0} max={180} value={config.preprocessing.augmentation?.rotation_degrees ?? 15} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:Number(event.currentTarget.value),color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
         <SelectField
           label="Device"
           value={config.device}
@@ -330,14 +515,14 @@ export function ImageTrainingPanel({
           checked={config.pretrained}
           onChange={(event) => update({
             pretrained: event.currentTarget.checked,
-            pretrained_weights: event.currentTarget.checked ? config.pretrained_weights : null,
+            pretrained_weights: event.currentTarget.checked ? PRETRAINED_WEIGHTS[config.architecture] : null,
           })}
         />
         {config.pretrained && (
-          <TextInput
-            label="Pretrained weights identifier"
-            hint="Exact torchvision weights name, e.g. IMAGENET1K_V1"
-            value={config.pretrained_weights ?? ""}
+          <SelectField
+            label="Pretrained weights"
+            value={config.pretrained_weights ?? PRETRAINED_WEIGHTS[config.architecture]}
+            options={[{ label: PRETRAINED_WEIGHTS[config.architecture], value: PRETRAINED_WEIGHTS[config.architecture] }]}
             onChange={(event) => update({ pretrained_weights: event.currentTarget.value })}
           />
         )}
@@ -421,7 +606,16 @@ export function ImageEvaluationPanel({
         <div className={styles.metric}><span>ROC AUC</span><strong>{evaluation.roc_auc?.toFixed(3) ?? "—"}</strong></div>
         <div className={styles.metric}><span>PR AUC</span><strong>{evaluation.pr_auc?.toFixed(3) ?? "—"}</strong></div>
         <div className={styles.metric}><span>Samples</span><strong>{evaluation.sample_count}</strong></div>
+        <div className={styles.metric}><span>Balanced accuracy</span><strong>{evaluation.balanced_accuracy != null ? formatPercent(evaluation.balanced_accuracy) : "—"}</strong></div>
+        <div className={styles.metric}><span>Top-3 accuracy</span><strong>{evaluation.top_3_accuracy != null ? formatPercent(evaluation.top_3_accuracy) : "—"}</strong></div>
+        <div className={styles.metric}><span>MCC</span><strong>{evaluation.matthews_correlation?.toFixed(3) ?? "—"}</strong></div>
+        <div className={styles.metric}><span>Calibration error</span><strong>{evaluation.expected_calibration_error?.toFixed(3) ?? "—"}</strong></div>
       </div>
+      {evaluation.evaluation_is_selection_split && (
+        <Alert tone="warning" title="Selection split evaluation">
+          This evaluation uses the {evaluation.evaluated_on} split that also selected the best checkpoint, so it can be optimistic. Use a separate test split for an unbiased estimate.
+        </Alert>
+      )}
       <section aria-label="Per-class metrics">
         <h4>Per-class metrics</h4>
         <div className={styles.tableWrap}>
@@ -652,6 +846,8 @@ export function ImageResultsPanel({
 }) {
   const [evaluation, setEvaluation] = useState<ImageEvaluationSummary | null>(null);
   const [modelLabel, setModelLabel] = useState("");
+  const [candidates, setCandidates] = useState<Array<{id:string;label:string}>>([]);
+  const [selectedModelId, setSelectedModelId] = useState("");
   const [state, setState] = useState<"loading" | "ready" | "empty" | "error">("loading");
   const [error, setError] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
@@ -661,7 +857,7 @@ export function ImageResultsPanel({
     const controller = new AbortController();
     (async () => {
       try {
-        const page = await listImageRegistryModels(token, controller.signal);
+        const page = await listImageRegistryModels(token, controller.signal, sessionId, runId);
         const candidates = page.items.filter(
           (item) => item.session_id === sessionId && (!runId || item.run_id === runId),
         );
@@ -669,6 +865,11 @@ export function ImageResultsPanel({
           setState("empty");
           return;
         }
+        setCandidates(candidates.map((item) => ({
+          id: item.id,
+          label: `${item.model_name ?? item.image_architecture ?? "Image model"} v${item.version}`,
+        })));
+        setSelectedModelId(candidates[0].id);
         const detail = await getModelRegistryDetail(token, candidates[0].id, controller.signal);
         setModelLabel(
           `${detail.model_name ?? detail.image_architecture ?? "Image model"} v${detail.version}` +
@@ -685,6 +886,17 @@ export function ImageResultsPanel({
     })();
     return () => controller.abort();
   }, [token, sessionId, runId]);
+
+  async function selectModel(modelId: string) {
+    setSelectedModelId(modelId);
+    try {
+      const detail = await getModelRegistryDetail(token, modelId);
+      setModelLabel(`${detail.model_name ?? detail.image_architecture ?? "Image model"} v${detail.version}` + (detail.image_architecture ? ` · ${detail.image_architecture}` : ""));
+      setEvaluation(detail.image_evaluation);
+    } catch (err) {
+      if (!isApiCancelled(err)) setError(errorMessage(err, "Image model could not be loaded."));
+    }
+  }
 
   async function generateAndDownloadReport() {
     setReportBusy(true);
@@ -731,7 +943,9 @@ export function ImageResultsPanel({
   }
   return (
     <div className={styles.panel}>
-      <p className={styles.note}>{modelLabel}</p>
+      {candidates.length > 1 ? (
+        <SelectField label="Image model version" value={selectedModelId} options={candidates.map((item)=>({label:item.label,value:item.id}))} onChange={(event)=>void selectModel(event.currentTarget.value)} />
+      ) : <p className={styles.note}>{modelLabel}</p>}
       {evaluation ? (
         <ImageEvaluationPanel evaluation={evaluation} />
       ) : (

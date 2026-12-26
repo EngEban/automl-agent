@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class SessionCreateURL(BaseModel):
@@ -80,6 +80,47 @@ class UCIImportCreateRequest(BaseModel):
     notes: Optional[str] = Field(None, max_length=5000)
 
 
+class ImageImportURLRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    url: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageImportKaggleRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    kaggle_ref: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageImportUCIRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    reference: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageSampleRequest(BaseModel):
+    name: str = Field(default="Sample shapes", min_length=1, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageArchivePreviewRead(BaseModel):
+    total_images: int
+    classes: list[dict[str, Any]] = Field(default_factory=list)
+    source_splits: dict[str, int] = Field(default_factory=dict)
+    min_images_per_class: int
+    classes_below_minimum: dict[str, int] = Field(default_factory=dict)
+    importable: bool
+
+
+class SessionQuotaRead(BaseModel):
+    datasets_used: int
+    datasets_limit: int
+    storage_bytes_used: int
+    storage_bytes_limit: int
+    image_datasets: int = 0
+    tabular_datasets: int = 0
+
+
 class SessionRead(BaseModel):
     """Full session view."""
     id: str
@@ -90,12 +131,26 @@ class SessionRead(BaseModel):
     task_type: Optional[str] = None
     status: str
     dataset_meta: dict[str, Any] = Field(default_factory=dict)
+    source: Optional[dict[str, Any]] = None
     notes: Optional[str] = None
     archived_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _derive_source(self) -> "SessionRead":
+        if self.source is None and isinstance(self.dataset_meta, dict):
+            source = self.dataset_meta.get("source")
+            if isinstance(source, dict):
+                self.source = source
+            elif self.dataset_meta.get("original_filename"):
+                self.source = {
+                    "type": self.source_type,
+                    "original_filename": self.dataset_meta["original_filename"],
+                }
+        return self
 
 
 class SessionListItem(BaseModel):
@@ -121,6 +176,7 @@ class SessionCreateKaggle(BaseModel):
 
 class SessionRename(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
 
 
 class SessionDeleteResult(BaseModel):

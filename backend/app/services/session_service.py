@@ -686,7 +686,8 @@ def restore_owned_session(db: DBSession, *, session_id: str, user_id: str) -> Se
 
 
 def rename_owned_session(
-    db: DBSession, *, session_id: str, user_id: str, name: str
+    db: DBSession, *, session_id: str, user_id: str, name: str,
+    notes: str | None = None, update_notes: bool = False,
 ) -> SessionModel:
     canonical_id = _canonical_session_id(session_id)
     normalized_name = normalize_session_name(name)
@@ -701,6 +702,8 @@ def rename_owned_session(
     if session is None:
         raise SessionNotFound
     session.name = normalized_name
+    if update_notes:
+        session.notes = notes
     try:
         db.commit()
         db.refresh(session)

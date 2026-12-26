@@ -84,6 +84,8 @@ def list_sessions(
     offset: int = 0,
     search: str | None = None,
     archived_only: bool = False,
+    modality: str | None = None,
+    source_type: str | None = None,
 ) -> list[Session]:
     stmt = (
         select(Session)
@@ -98,6 +100,10 @@ def list_sessions(
         if archived_only
         else Session.archived_at.is_(None)
     )
+    if modality:
+        stmt = stmt.where(Session.modality == modality)
+    if source_type:
+        stmt = stmt.where(Session.source_type == source_type)
     if search:
         escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -109,6 +115,39 @@ def list_sessions(
             )
         )
     return list(db.scalars(stmt))
+
+
+def count_sessions(
+    db: DBSession,
+    user_id: str,
+    search: str | None = None,
+    archived_only: bool = False,
+    modality: str | None = None,
+    source_type: str | None = None,
+) -> int:
+    from sqlalchemy import func as _func
+
+    stmt = select(_func.count(Session.id)).where(Session.user_id == user_id)
+    stmt = stmt.where(
+        Session.archived_at.is_not(None)
+        if archived_only
+        else Session.archived_at.is_(None)
+    )
+    if modality:
+        stmt = stmt.where(Session.modality == modality)
+    if source_type:
+        stmt = stmt.where(Session.source_type == source_type)
+    if search:
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        stmt = stmt.where(
+            or_(
+                Session.name.ilike(pattern, escape="\\"),
+                Session.source_type.ilike(pattern, escape="\\"),
+                cast(Session.id, String).ilike(pattern, escape="\\"),
+            )
+        )
+    return int(db.scalar(stmt) or 0)
 
 
 def list_recommended_sessions(

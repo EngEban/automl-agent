@@ -6,9 +6,49 @@ from app.config.settings import settings
 from app.schemas.model_catalog import ModelCatalogEntryRead
 
 
+def _image_catalog_entries() -> list[ModelCatalogEntryRead]:
+    architectures = [
+        ("resnet18", "ResNet18", "Residual CNN; strong default for image classification.", "medium", 2),
+        ("mobilenet_v3_small", "MobileNetV3 Small", "Efficient CNN for small datasets and CPU training.", "low", 1),
+        ("efficientnet_b0", "EfficientNet-B0", "Compound-scaled CNN; best capacity per parameter.", "medium", 2),
+    ]
+    return [
+        ModelCatalogEntryRead(
+            id=arch, display_name=name, description=desc,
+            task_type="image_classification", family="convolutional_neural_network",
+            legacy_name=arch, aliases=[], requires_scaling=False,
+            supports_sparse_input=False, supports_dense_input=True,
+            supports_missing_values=False, requires_nonnegative_input=False,
+            requires_target=True,
+            supported_methods=["fit", "predict", "predict_proba"],
+            training_operations=["fit"], inference_operations=["predict", "predict_proba"],
+            new_row_operations=["predict", "predict_proba"],
+            fitted_dataset_outputs=[], output_semantics={"prediction": "class_label"},
+            raw_score_methods=["predict_proba"], raw_score_direction="higher_is_better",
+            raw_score_directions={"predict_proba": "higher_is_better"},
+            output_label_semantics={}, threshold_semantics=None,
+            threshold_source_attribute=None, capability_mode_parameter=None,
+            mode_capabilities={}, new_row_inference=True,
+            supports_probability=True, supports_multiclass=True,
+            resource_class=resource, resource_units=units,
+            max_training_iterations=None, is_fast=resource == "low",
+            max_training_rows=None, max_dense_features=None,
+            tuning_parameters=["learning_rate", "epochs", "batch_size",
+                               "augmentation", "freeze_backbone_epochs"],
+            optional_dependency="torch/torchvision (CPU build pinned)",
+            default_parameters={"epochs": 10, "batch_size": 32,
+                                "learning_rate": 0.001, "image_size": 224},
+            parameter_schemas=[],
+        )
+        for arch, name, desc, resource, units in architectures
+    ]
+
+
 def list_model_catalog(task_type: str | None = None) -> list[ModelCatalogEntryRead]:
     """Return metadata for implemented estimators without constructing them."""
-    return [
+    if task_type == "image_classification":
+        return _image_catalog_entries()
+    entries = [
         ModelCatalogEntryRead(
             id=entry.id,
             display_name=entry.display_name,
@@ -96,3 +136,6 @@ def list_model_catalog(task_type: str | None = None) -> list[ModelCatalogEntryRe
         )
         for entry in list_estimators(task_type)
     ]
+    if task_type is None:
+        entries.extend(_image_catalog_entries())
+    return entries

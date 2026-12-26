@@ -80,14 +80,14 @@ test("recommended config mirrors backend heuristics without pretrained", () => {
 
 test("config validation bounds and explicit pretrained", () => {
   const config = recommendedImageConfig(meta);
-  assert.ok(validateImageConfig({ ...config, epochs: 99 }).length > 0);
+  assert.ok(validateImageConfig({ ...config, epochs: 201 }).length > 0);
   assert.ok(validateImageConfig({ ...config, batch_size: 0 }).length > 0);
   assert.ok(
     validateImageConfig({ ...config, pretrained: true, pretrained_weights: null })
-      .some((message) => message.includes("exact weights")),
+      .some((message) => message.includes("match the selected architecture")),
   );
   assert.deepEqual(
-    validateImageConfig({ ...config, pretrained: true, pretrained_weights: "IMAGENET1K_V1" }),
+    validateImageConfig({ ...config, pretrained: true, pretrained_weights: "MobileNet_V3_Small_Weights.IMAGENET1K_V1" }),
     [],
   );
 });

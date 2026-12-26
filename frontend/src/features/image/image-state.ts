@@ -112,17 +112,23 @@ export function recommendedImageConfig(
   };
 }
 
+export const PRETRAINED_WEIGHTS: Record<ImageTrainingConfig["architecture"], string> = {
+  resnet18: "ResNet18_Weights.IMAGENET1K_V1",
+  mobilenet_v3_small: "MobileNet_V3_Small_Weights.IMAGENET1K_V1",
+  efficientnet_b0: "EfficientNet_B0_Weights.IMAGENET1K_V1",
+};
+
 export function validateImageConfig(config: ImageTrainingConfig): string[] {
   const errors: string[] = [];
-  if (config.epochs < 1 || config.epochs > 50) {
-    errors.push("Epochs must be between 1 and 50.");
+  if (config.epochs < 1 || config.epochs > 200) {
+    errors.push("Epochs must be between 1 and 200.");
   }
-  if (config.batch_size < 1 || config.batch_size > 64) {
-    errors.push("Batch size must be between 1 and 64.");
+  if (config.batch_size < 1 || config.batch_size > 512) {
+    errors.push("Batch size must be between 1 and 512.");
   }
   const size = config.preprocessing.image_size;
-  if (size < 32 || size > 384) {
-    errors.push("Image size must be between 32 and 384.");
+  if (size < 32 || size > 512) {
+    errors.push("Image size must be between 32 and 512.");
   }
   if (!(config.learning_rate > 0) || config.learning_rate > 1) {
     errors.push("Learning rate must be greater than 0 and at most 1.");
@@ -130,9 +136,9 @@ export function validateImageConfig(config: ImageTrainingConfig): string[] {
   if (config.freeze_backbone_epochs > config.epochs) {
     errors.push("Frozen-backbone epochs cannot exceed total epochs.");
   }
-  if (config.pretrained && !(config.pretrained_weights ?? "").trim()) {
+  if (config.pretrained && config.pretrained_weights !== PRETRAINED_WEIGHTS[config.architecture]) {
     errors.push(
-      "Pretrained weights must name the exact weights identifier; " +
+      "Pretrained weights must match the selected architecture; " +
         "nothing is downloaded silently.",
     );
   }

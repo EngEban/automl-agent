@@ -44,6 +44,9 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | `explain_image_results` | Explain the newest registered image model's recorded evaluation and top confusions. |
 | `list_image_models` / `image_prediction_help` | List registered image versions; explain Playground single/batch prediction (chat does not run inference). |
 | `generate_image_notebook` | Generate the portable notebook locally from a completed run's recorded config; no external upload. Colab/Kaggle handoff needs explicit user action. |
+| `profile_image_dataset` | Bounded image quality/representation profile (near-duplicates, blur/brightness, PCA/clustering/anomaly summary); read-only. |
+| `recommend_image_automl` | Recommend bounded image AutoML candidates; benchmark training still requires explicit confirmation outside chat. |
+| `compare_image_runs` | Compare recorded image run metrics/configs; does not train or adopt a model. |
 
 The same Agent serves both modalities: trusted planning reads the session's explicit `modality` and only enables that modality's tools (Arabic and English image requests are both recognized). Tabular tools refuse image sessions and image tools refuse tabular sessions. No Agent tool uploads data externally, registers/activates/archives/deletes a model, or deletes/relabels data.
 

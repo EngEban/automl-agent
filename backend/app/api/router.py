@@ -15,6 +15,7 @@ from app.api.routes import (
     dashboard,
     feature_selection,
     health,
+    image_parity,
     model_registry,
     notebook_handoff,
     predict,
@@ -36,6 +37,7 @@ router.include_router(health.router, prefix="/health", tags=["health"])
 # Protected routes (these require a valid token)
 router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
+router.include_router(image_parity.router, tags=["image-automl"])
 router.include_router(chat.router, prefix="/chat", tags=["chat"])
 router.include_router(artifacts.router, prefix="/artifacts", tags=["artifacts"])
 router.include_router(analysis.router, prefix="/analysis", tags=["analysis"])

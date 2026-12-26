@@ -17,6 +17,17 @@ class PendingCompositionPlan(BaseModel):
     plan_id: str
     configuration: TargetlessCompositionConfiguration
 
+
+class PendingImagePlan(BaseModel):
+    plan_id: str
+    architecture: str
+    epochs: int
+    batch_size: int
+    image_size: int
+    class_names: list[str] = Field(default_factory=list)
+    training_mode: str
+    augmentation: dict[str, Any] = Field(default_factory=dict)
+
 class AnalysisRunCreate(BaseModel):
     session_id: str
 
@@ -51,6 +62,7 @@ class AnalysisRunRead(BaseModel):
     composition_provenance: CompositionProvenance | None = None
     pending_dimensionality_reduction_plan: PendingDimensionalityReductionPlan | None = None
     pending_composition_plan: PendingCompositionPlan | None = None
+    pending_image_plan: PendingImagePlan | None = None
 
     model_config = {"from_attributes": True}
 
