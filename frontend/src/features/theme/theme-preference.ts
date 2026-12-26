@@ -1,5 +1,6 @@
 export const THEME_STORAGE_KEY = "automl-agent-theme";
-export const DEFAULT_THEME_PREFERENCE = "dark";
+// PUX-26: first visit follows the operating system instead of forcing dark.
+export const DEFAULT_THEME_PREFERENCE = "system";
 
 // Applied in the document head before hydration to avoid a theme flash.
 export const THEME_BOOTSTRAP_SCRIPT = `try{var p=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});document.documentElement.dataset.theme=p==='light'||p==='dark'||p==='system'?p:'${DEFAULT_THEME_PREFERENCE}'}catch(e){document.documentElement.dataset.theme='${DEFAULT_THEME_PREFERENCE}'}`;

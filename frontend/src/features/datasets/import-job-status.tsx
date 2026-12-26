@@ -22,6 +22,7 @@ import {
   isActiveImportJob,
 } from "@/features/datasets/dataset-lifecycle-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
+import { createPollLoop } from "@/lib/polling";
 import styles from "./dataset-versions-imports.module.css";
 
 export function ImportJobStatus({
@@ -40,38 +41,49 @@ export function ImportJobStatus({
 
   // Callers key this component by job id, so a new job remounts with
   // fresh state instead of syncing props through an effect.
+  // CR4-06: self-scheduling loop; unchanged progress or a transient
+  // error never stops polling (errors back off, bounded).
+  const jobId = current.id;
+  const jobActive = isActiveImportJob(current);
   useEffect(() => {
-    if (!isActiveImportJob(current)) {
-      if (notifiedTerminal.current !== current.id + current.status) {
-        notifiedTerminal.current = current.id + current.status;
-        onJobChange?.(current);
-      }
-      return;
-    }
+    if (!jobActive) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      getDatasetImportJob(token, current.id, controller.signal)
-        .then((next) => {
-          setCurrent(next);
-          onJobChange?.(next);
-        })
-        .catch((err: unknown) => {
-          if (!isApiCancelled(err)) {
-            setError(
-              err instanceof ApiError
-                ? err.message
-                : "Import status could not be refreshed.",
-            );
-          }
-        });
-    }, 4000);
+    const loop = createPollLoop({
+      intervalMs: 4000,
+      run: async () => {
+        const next = await getDatasetImportJob(token, jobId, controller.signal);
+        setCurrent(next);
+        setError("");
+        onJobChange?.(next);
+        return isActiveImportJob(next);
+      },
+      onError: (err) => {
+        if (!isApiCancelled(err)) {
+          setError(
+            err instanceof ApiError
+              ? err.message
+              : "Import status could not be refreshed.",
+          );
+        }
+      },
+    });
+    loop.start();
     return () => {
-      window.clearTimeout(timer);
+      loop.stop();
       controller.abort();
     };
-    // onJobChange is a parent callback; polling keys off job identity/status.
+    // onJobChange is a parent callback; polling keys off job identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, current.id, current.status, current.progress_percent]);
+  }, [token, jobId, jobActive]);
+
+  useEffect(() => {
+    if (!isActiveImportJob(current)
+      && notifiedTerminal.current !== current.id + current.status) {
+      notifiedTerminal.current = current.id + current.status;
+      onJobChange?.(current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
 
   async function act(action: "cancel" | "retry") {
     setBusy(action);

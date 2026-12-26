@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { TextInput } from "@/components/ui/form-controls";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { SessionListItem } from "@/types/api";
@@ -72,6 +73,7 @@ export function DatasetPicker({
   const [searchPageState, setSearchPageState] = useState<SearchPageState | null>(null);
   const [actionSessionId, setActionSessionId] = useState("");
   const [error, setError] = useState("");
+  const [dismissTarget, setDismissTarget] = useState<SessionListItem | null>(null);
   const [debouncedSearch, setDebouncedSearch] = useState("");
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
@@ -184,10 +186,6 @@ export function DatasetPicker({
 
   async function dismissSession(session: SessionListItem) {
     if (!accessToken || disabled || actionSessionId) return;
-    const confirmed = window.confirm(
-      `Remove “${session.name}” from recent dataset suggestions? The dataset session and its history will remain available.`,
-    );
-    if (!confirmed) return;
 
     setActionSessionId(session.id);
     setError("");
@@ -275,7 +273,7 @@ export function DatasetPicker({
                 >
                   <span className="dataset-picker-item-copy"><strong>{session.name}</strong><small>{sessionStatusLabel(session)}</small></span>
                 </Button>
-                {canDismiss && <Button type="button" variant="ghost" size="compact" disabled={disabled || Boolean(actionSessionId)} onClick={() => { void dismissSession(session); }}>Remove</Button>}
+                {canDismiss && <Button type="button" variant="ghost" size="compact" disabled={disabled || Boolean(actionSessionId)} onClick={() => setDismissTarget(session)}>Remove</Button>}
               </li>
             );
           })}
@@ -289,6 +287,21 @@ export function DatasetPicker({
       {selectedSession && selectedSession.id === value && !displayedSessions.some((session) => session.id === value) && (
         <p className="dataset-picker-current">Current session: {selectedSession.name}</p>
       )}
+      <ConfirmDialog
+        open={dismissTarget !== null}
+        title={dismissTarget ? `Remove “${dismissTarget.name}” from suggestions?` : ""}
+        confirmLabel="Remove suggestion"
+        busy={Boolean(actionSessionId)}
+        onClose={() => setDismissTarget(null)}
+        onConfirm={() => {
+          if (!dismissTarget) return;
+          const target = dismissTarget;
+          setDismissTarget(null);
+          void dismissSession(target);
+        }}
+      >
+        <p>Only the recent-suggestion entry is removed. The dataset session, its runs, and its history remain available.</p>
+      </ConfirmDialog>
     </div>
   );
 }

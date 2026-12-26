@@ -39,11 +39,13 @@ test("timeout, network, and cancellation errors have distinct names", () => {
   assert.equal(isApiCancelled(new ApiTimeoutError(12_000)), false);
 });
 
-test("auth refresh replays only safe requests or explicitly keyed actions", () => {
+test("CR4-01: auth refresh replays any request rejected before its handler", () => {
   assert.equal(canRetryAfterAuthRefresh("GET", new Headers()), true);
   assert.equal(canRetryAfterAuthRefresh("HEAD", new Headers()), true);
-  assert.equal(canRetryAfterAuthRefresh("POST", new Headers()), false);
-  assert.equal(canRetryAfterAuthRefresh("DELETE", new Headers()), false);
+  // Unkeyed writes replay too: a 401 from the auth layer means the
+  // handler never ran, so there is no side effect to duplicate.
+  assert.equal(canRetryAfterAuthRefresh("POST", new Headers()), true);
+  assert.equal(canRetryAfterAuthRefresh("DELETE", new Headers()), true);
 
   const keyed = new Headers({ "Idempotency-Key": "run-123" });
   assert.equal(canRetryAfterAuthRefresh("POST", keyed), true);

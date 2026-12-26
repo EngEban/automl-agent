@@ -42,7 +42,7 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
       const url = URL.createObjectURL(file.blob);
       const anchor = document.createElement("a");
       anchor.href = url; anchor.download = file.filename || "projection.csv"; anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (reason) { setError(reason instanceof ApiError ? reason.message : "Coordinate export failed."); }
   }
   async function downloadStage(artifactId: string) {
@@ -51,7 +51,7 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
       const url = URL.createObjectURL(file.blob);
       const anchor = document.createElement("a");
       anchor.href = url; anchor.download = file.filename || "stage-result"; anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (reason) { setError(reason instanceof ApiError ? reason.message : "Stage artifact download failed."); }
   }
   const playground = `/workspace/playground?composite_session_id=${encodeURIComponent(run.session_id)}&composite_run_id=${encodeURIComponent(run.id)}`;

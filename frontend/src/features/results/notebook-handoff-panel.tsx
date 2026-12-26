@@ -220,7 +220,7 @@ export function NotebookHandoffPanel({
     });
     try {
       const result = await openNotebookInProvider(accessToken, sessionId, runId, provider);
-      if (!isSafeNotebookHandoffUrl(result.url)) {
+      if (!isSafeNotebookHandoffUrl(result.url, provider)) {
         throw new Error("Notebook handoff returned an unusable URL.");
       }
       setOpenPhase("opening");
@@ -326,7 +326,7 @@ export function NotebookHandoffPanel({
         accessToken,
         returnTo,
       );
-      if (!isSafeNotebookHandoffUrl(authorizationUrl)) {
+      if (!isSafeNotebookHandoffUrl(authorizationUrl, "google-auth")) {
         throw new Error("Google authorization URL was not usable.");
       }
       redirecting = true;

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { UUID_PATTERN } from "../../lib/shared.ts";
 import Link from "next/link";
 import { ArrowLeft, Download, ExternalLink, RefreshCw, WandSparkles } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -16,7 +17,6 @@ import { featureSelectionDisplay, truncationNote } from "@/features/models/featu
 import styles from "./model-version-detail-page.module.css";
 import { ImageEvaluationPanel } from "@/features/image/image-panels";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface DetailResult {
   key: string;
@@ -236,7 +236,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
       anchor.href = url;
       anchor.download = file.filename ?? `model_${model.id}.pkl`;
       anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setDownloadState("idle");
     } catch (downloadFailure) {
       setDownloadState("error");
@@ -264,7 +264,6 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Models", href: "/workspace/models" }, { label: "Version details" }]}
       activeItem="Models"
       homeHref="/workspace"
-      statusLabel="Private workspace"
       actions={<div className="model-detail-actions"><Link className="button button-outline" href={`/workspace/playground?model_id=${encodeURIComponent(modelVersionId)}`}><WandSparkles size={14} aria-hidden="true" />Open in Playground</Link><Link className="button button-outline" href="/workspace/models"><ArrowLeft size={14} aria-hidden="true" />Back to models</Link></div>}
     >
       <div className={styles.page}>

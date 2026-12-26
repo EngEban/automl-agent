@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
 import type { ChangeEvent, FormEvent } from "react";
 import {
   ApiError,
@@ -127,7 +128,7 @@ export function UploadDatasetDialog({
     setFile(selected);
     setFileError("");
     setRequestError("");
-    if (selected && !nameEdited) setName(selected.name.replace(/\.[^.]+$/, "").slice(0, 255));
+    if (selected && !nameEdited) setName(selected.name.replace(/\.[^.]+$/, "").slice(0, DATASET_NAME_MAX_LENGTH));
   }
 
   function closeDialog() {
@@ -180,8 +181,16 @@ export function UploadDatasetDialog({
     }
 
     const selection = selectionFor(file, name, targetColumn);
-    if (asyncImport && !pendingOperation) {
+    if (asyncImport && pendingOperation) {
+      // CR4-12: never silently fall back to the synchronous path.
+      setRequestError("Background import is unavailable while a synchronous upload retry is pending. Retry or resolve that upload first.");
+      submitGate.current.release();
+      return;
+    }
+    if (asyncImport) {
       setSubmitting(true);
+      setStage("uploading");
+      setProgress(null);
       const controller = new AbortController();
       controllerRef.current = controller;
       try {
@@ -190,7 +199,11 @@ export function UploadDatasetDialog({
           name: selection.name,
           file,
           target_column: selection.targetColumn || undefined,
-        }, controller.signal);
+        }, controller.signal, (nextProgress) => {
+          if (!mounted.current || controller.signal.aborted) return;
+          setProgress(nextProgress);
+          setStage(uploadProgressStage(nextProgress.loaded, nextProgress.total));
+        });
         if (mounted.current) {
           setImportJob(job);
           onJobsChanged?.();
@@ -308,9 +321,9 @@ export function UploadDatasetDialog({
     : undefined;
 
   return (
-    <Modal open={open} onClose={closeDialog} title="Start a new analysis">
+    <Modal open={open} onClose={closeDialog} title="Upload tabular dataset">
       <div className="upload-dialog-content">
-        <p>Upload a dataset to create a session. Starting and monitoring an analysis will be available in the AI workspace.</p>
+        <p>Upload a CSV, TSV, JSON, JSONL, XLS, or XLSX file up to 200 MB. This creates a dataset session; training starts afterwards from the Agent Workspace with Standard AutoML (no AI key needed) or the Agent.</p>
         {pendingStateError && <Alert tone="error" title="Upload retry information unavailable">The previous upload result may be uncertain. Check your dataset list before clearing browser storage or starting another upload.</Alert>}
         {pendingOperation && stage !== "success" && (
           <Alert tone={pendingMatches ? "info" : "warning"} title="Saved upload retry">
@@ -336,6 +349,7 @@ export function UploadDatasetDialog({
               key={fileInputVersion}
               type="file"
               accept=".csv,.tsv,.json,.jsonl,.xlsx,.xls"
+              hint="CSV, TSV, JSON, JSONL, XLS, or XLSX · up to 200 MB"
               onChange={handleFileChange}
               error={fileError || undefined}
               required
@@ -344,7 +358,7 @@ export function UploadDatasetDialog({
             <TextInput
               label="Dataset name"
               value={name}
-              maxLength={255}
+              maxLength={DATASET_NAME_MAX_LENGTH}
               onChange={(event) => {
                 setName(event.target.value);
                 setNameEdited(true);
@@ -363,7 +377,7 @@ export function UploadDatasetDialog({
               disabled={submitting}
             />
             <CheckboxField
-              label="Run in background (asynchronous import job)"
+              label="Import in the background so I can keep working"
               checked={asyncImport}
               disabled={submitting || Boolean(pendingOperation)}
               onChange={(event) => { setAsyncImport(event.currentTarget.checked); setRequestError(""); }}

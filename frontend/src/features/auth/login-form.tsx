@@ -10,21 +10,34 @@ import { PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { useAuth } from "@/features/auth/auth-provider";
 import { AuthError } from "@/features/auth/auth-form-parts";
 import { authErrorMessage } from "@/features/auth/auth-utils";
-import { API_BASE_URL } from "@/lib/api/client";
+import { API_BASE_URL, apiRequest } from "@/lib/api/client";
+import {
+  PASSWORD_RESET_COMPLETE_PATH,
+  PASSWORD_RESET_REQUEST_PATH,
+  RESEND_VERIFICATION_PATH,
+  validateNewPassword,
+} from "@/features/auth/auth-recovery";
 import { buildGoogleLoginStartUrl, googleAuthErrorMessage } from "@/features/auth/google-auth";
+import { isValidEmail } from "@/lib/validation";
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 
 export function LoginForm({
   destination,
   registered,
   verified,
+  emailChanged = false,
+  deactivated = false,
+  resetToken = null,
   googleResult,
   googleErrorCode,
 }: {
   destination: string;
   registered: boolean;
   verified: boolean;
+  emailChanged?: boolean;
+  deactivated?: boolean;
+  resetToken?: string | null;
   googleResult?: string | null;
   googleErrorCode?: string | null;
 }) {
@@ -39,6 +52,13 @@ export function LoginForm({
   const [googleMessage, setGoogleMessage] = useState(() => (
     googleErrorCode ? googleAuthErrorMessage(googleErrorCode) : ""
   ));
+  const [recoveryMessage, setRecoveryMessage] = useState("");
+  const [recoveryBusy, setRecoveryBusy] = useState<"reset" | "resend" | null>(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [resetError, setResetError] = useState("");
+  const [resetDone, setResetDone] = useState(false);
+  const [resetSubmitting, setResetSubmitting] = useState(false);
   const submitLock = useRef(false);
   const googleSubmitLock = useRef(false);
   const googleRestoreStarted = useRef(false);
@@ -51,7 +71,7 @@ export function LoginForm({
     if (googleResult !== "success" || googleRestoreStarted.current) return;
     googleRestoreStarted.current = true;
     void verifySession().then((restored) => {
-      if (!restored) {
+      if (restored !== "verified") {
         setGoogleMessage("Google sign-in completed, but the application session could not be restored. Please try again.");
       }
       setGoogleRedirecting(false);
@@ -80,7 +100,7 @@ export function LoginForm({
     if (submitLock.current) return;
     const nextErrors: { email?: string; password?: string } = {};
     const normalizedEmail = email.trim();
-    if (!EMAIL_PATTERN.test(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
+    if (!isValidEmail(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
     if (!password) nextErrors.password = "Enter your password.";
     setFieldErrors(nextErrors);
     setRequestError("");
@@ -98,6 +118,95 @@ export function LoginForm({
     }
   }
 
+  async function requestRecovery(kind: "reset" | "resend") {
+    const normalizedEmail = email.trim();
+    setRecoveryMessage("");
+    setRequestError("");
+    if (!isValidEmail(normalizedEmail)) {
+      setFieldErrors((current) => ({
+        ...current,
+        email: "Enter your email address first, then request a new link.",
+      }));
+      return;
+    }
+    setRecoveryBusy(kind);
+    try {
+      const result = await apiRequest<{ message: string }, { email: string }>(
+        kind === "reset" ? PASSWORD_RESET_REQUEST_PATH : RESEND_VERIFICATION_PATH,
+        { method: "POST", body: { email: normalizedEmail } },
+      );
+      setRecoveryMessage(result.message);
+    } catch {
+      setRequestError("We could not send that email. Please try again shortly.");
+    } finally {
+      setRecoveryBusy(null);
+    }
+  }
+
+  async function handleResetSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!resetToken || resetSubmitting) return;
+    const validation = validateNewPassword(newPassword, confirmPassword);
+    setResetError(validation ?? "");
+    if (validation) return;
+    setResetSubmitting(true);
+    try {
+      await apiRequest<{ message: string }, { token: string; password: string }>(
+        PASSWORD_RESET_COMPLETE_PATH,
+        { method: "POST", body: { token: resetToken, password: newPassword } },
+      );
+      setResetDone(true);
+      // Drop the one-time token from the URL/history.
+      router.replace("/login");
+    } catch {
+      setResetError(
+        "This reset link is invalid or has expired. Request a new one below.",
+      );
+    } finally {
+      setResetSubmitting(false);
+    }
+  }
+
+  if (resetToken && !resetDone) {
+    return (
+      <div className="auth-form-content-inner">
+        <div className="auth-page-heading">
+          <span className="auth-form-eyebrow">ACCOUNT RECOVERY</span>
+          <h1>Set a new password</h1>
+          <p>Choose a new password for your Melyron account.</p>
+        </div>
+        {resetError && <AuthError message={resetError} />}
+        <form className="auth-form" onSubmit={handleResetSubmit} noValidate>
+          <PasswordInput
+            label="New password"
+            name="new-password"
+            autoComplete="new-password"
+            placeholder="At least 8 characters"
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+            required
+          />
+          <PasswordInput
+            label="Confirm new password"
+            name="confirm-password"
+            autoComplete="new-password"
+            placeholder="Repeat your new password"
+            value={confirmPassword}
+            onChange={(event) => setConfirmPassword(event.target.value)}
+            required
+          />
+          <Button className="auth-submit" type="submit" loading={resetSubmitting}>
+            Update password
+          </Button>
+        </form>
+        <p className="auth-switch-copy">
+          Link expired? <Link href="/login">Back to sign in</Link> and request a new one.
+        </p>
+      </div>
+    );
+  }
+
+
   return (
     <div className="auth-form-content-inner">
       <div className="auth-page-heading">
@@ -107,6 +216,10 @@ export function LoginForm({
       </div>
 
       {verified && <Alert tone="success" title="Email verified">Your account is active. You can sign in now.</Alert>}
+      {deactivated && <Alert tone="warning" title="Account deactivated">Your account has been deactivated and you have been signed out. Contact support if you need help restoring access.</Alert>}
+      {emailChanged && <Alert tone="success" title="Email updated">Your email address has been changed. Sign in with the new address.</Alert>}
+      {resetDone && <Alert tone="success" title="Password updated">Sign in with your new password.</Alert>}
+      {recoveryMessage && <Alert tone="info" title="Check your inbox">{recoveryMessage}</Alert>}
       {registered && <Alert tone="success" title="Account created">Email verification is required before sign-in. Check your inbox for the verification link.</Alert>}
       {googleResult === "success" && googleRedirecting && <Alert tone="info" title="Finishing Google sign-in">Restoring your secure application session…</Alert>}
       {googleMessage && <Alert tone="error" title="Google sign-in could not continue">{googleMessage}</Alert>}
@@ -158,6 +271,27 @@ export function LoginForm({
           Sign in
         </Button>
       </form>
+
+      <div className="auth-recovery-actions">
+        <Button
+          type="button"
+          variant="ghost"
+          loading={recoveryBusy === "reset"}
+          disabled={recoveryBusy !== null}
+          onClick={() => void requestRecovery("reset")}
+        >
+          Forgot password?
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          loading={recoveryBusy === "resend"}
+          disabled={recoveryBusy !== null}
+          onClick={() => void requestRecovery("resend")}
+        >
+          Resend verification email
+        </Button>
+      </div>
 
       <p className="auth-switch-copy">New to Melyron? <Link href={`/register?next=${encodeURIComponent(destination)}`}>Create an account</Link></p>
     </div>

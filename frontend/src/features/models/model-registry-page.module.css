@@ -93,7 +93,7 @@
 
 .page :global(.model-registry-experiment-heading code) {
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -127,7 +127,7 @@
   top: 0;
   background: color-mix(in srgb, var(--surface-muted) 84%, var(--surface));
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 650;
 }
 
@@ -160,7 +160,7 @@
 
 .page :global(.model-registry-subline) {
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -168,7 +168,7 @@
   display: inline-block;
   max-width: 190px;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -190,7 +190,7 @@
   min-height: 32px;
   padding-inline: 9px;
   border-radius: var(--radius-control-small);
-  font-size: 10px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -220,7 +220,7 @@
 .page :global(.model-registry-pagination .button) {
   min-height: 36px;
   padding-inline: 13px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.model-registry-error-row) {
@@ -267,7 +267,7 @@
 .page :global(.results-artifact-list > li small),
 .page :global(.results-artifact-list > li p) {
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -275,7 +275,7 @@
 .page :global(.results-artifact-list details) {
   min-width: 0;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.results-artifact-list details summary) {
@@ -305,7 +305,7 @@
 .page :global(.runs-history-row-actions .button) {
   min-height: 32px;
   padding-inline: 9px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 @media (max-width: 900px) {

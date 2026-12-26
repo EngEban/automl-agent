@@ -3,7 +3,6 @@ export interface UserRead {
   id: string;
   email: string;
   is_active: boolean;
-  push_subscription: Record<string, unknown> | null;
   created_at: string;
 }
 
@@ -21,6 +20,8 @@ export interface LoginRequest {
 export interface RegisterRequest {
   email: string;
   password: string;
+  terms_accepted: boolean;
+  invite_code?: string;
 }
 
 export interface RegisterResponse {
@@ -38,6 +39,11 @@ export interface SessionListItem {
   task_type: string | null;
   archived_at?: string | null;
   created_at: string;
+  updated_at?: string | null;
+  row_count?: number | null;
+  column_count?: number | null;
+  total_images?: number | null;
+  class_count?: number | null;
 }
 
 /** Fields needed from GET /api/sessions/{session_id}; source_path is deliberately omitted. */
@@ -115,7 +121,7 @@ export interface SessionRecentDismissalResult {
 
 /** A recent list item enriched when its full session metadata was fetched. */
 export interface DashboardSession extends SessionListItem {
-  updated_at?: string;
+  updated_at?: string | null;
   dataset_meta?: Record<string, unknown>;
 }
 
@@ -181,6 +187,7 @@ export interface PreprocessingConfig {
   categorical_unknown_handling?: "infrequent_if_exist" | "ignore";
   rare_threshold?: number;
   max_categories?: number;
+  keep_identifier_columns?: boolean;
 }
 
 /** Existing public config value (legacy name) or a stable catalog identifier. */
@@ -413,6 +420,7 @@ export interface FeatureSelectionBenchmarkMetricSummary {
   mean: number;
   std: number;
   fold_values: number[];
+  aggregation?: string;
 }
 
 export interface FeatureSelectionBenchmarkFoldResult {

@@ -1,4 +1,5 @@
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
+import { assertArray, assertRecord } from "@/lib/api/response-validation";
 import { availableReportFormats, hasHtmlSignature, hasPdfSignature } from "@/features/reports/report-state";
 import type { ReportFormat } from "@/features/reports/report-state";
 import type { SessionArtifact, SessionDetails, SessionListItem } from "@/types/api";
@@ -40,22 +41,10 @@ export interface ReportGenerationResult {
  * route resolves only the latest report for a session. Keep that same latest
  * report row as the one actionable item for each session.
  */
-export async function getLatestSessionReport(
-  token: string,
+function toReportRecord(
   session: SessionListItem | SessionDetails,
-  signal?: AbortSignal,
-  runId?: string | null,
-): Promise<ReportRecord | null> {
-  const artifacts = await apiRequest<SessionArtifact[]>(
-    `/artifacts/${encodeURIComponent(session.id)}`,
-    { token, signal },
-  );
-  const report = artifacts
-    .filter((artifact) => artifact.artifact_type === "report")
-    .filter((artifact) => !runId || artifact.run_id === runId)
-    .at(-1);
-  if (!report) return null;
-
+  report: SessionArtifact,
+): ReportRecord {
   return {
     artifactId: report.id,
     sessionId: session.id,
@@ -70,6 +59,52 @@ export async function getLatestSessionReport(
     runId: report.run_id ?? null,
     createdAt: report.created_at ?? null,
   };
+}
+
+export async function getLatestSessionReport(
+  token: string,
+  session: SessionListItem | SessionDetails,
+  signal?: AbortSignal,
+  runId?: string | null,
+): Promise<ReportRecord | null> {
+  const artifacts = await apiRequest<SessionArtifact[]>(
+    `/artifacts/${encodeURIComponent(session.id)}?artifact_type=report`,
+    { token, signal, validateResponse: (value) => assertArray(value) },
+  );
+  const report = artifacts
+    .filter((artifact) => artifact.artifact_type === "report")
+    .filter((artifact) => !runId || artifact.run_id === runId)
+    .at(-1);
+  return report ? toReportRecord(session, report) : null;
+}
+
+/**
+ * CR4-15: one aggregated request for a page of sessions instead of
+ * one artifacts request per session.
+ */
+export async function getLatestSessionReports(
+  token: string,
+  sessions: Array<SessionListItem | SessionDetails>,
+  signal?: AbortSignal,
+): Promise<ReportRecord[]> {
+  if (sessions.length === 0) return [];
+  const query = new URLSearchParams();
+  for (const session of sessions.slice(0, 20)) query.append("session_ids", session.id);
+  const response = await apiRequest<{
+    items: Array<{ session_id: string; report: SessionArtifact | null }>;
+  }>(`/artifacts/reports/latest?${query.toString()}`, {
+    token,
+    signal,
+    validateResponse: (value) => assertRecord(value),
+  });
+  if (!Array.isArray(response.items)) return [];
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const records: ReportRecord[] = [];
+  for (const item of response.items) {
+    const session = byId.get(item.session_id);
+    if (session && item.report) records.push(toReportRecord(session, item.report));
+  }
+  return records;
 }
 
 export function generateSessionReport(

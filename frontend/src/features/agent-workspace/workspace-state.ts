@@ -3,6 +3,7 @@ import type {
   FeatureSelectionDraft,
   PreprocessingDraft,
 } from "./analysis-studio-state";
+import { isRecord } from "../../lib/shared.ts";
 import type { CvScoring, ModelSelection } from "@/types/api";
 
 export interface WorkspaceStateSnapshot {
@@ -69,9 +70,6 @@ const unknownHandling = new Set<PreprocessingDraft["categoricalUnknownHandling"]
   "ignore",
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isString(value: unknown): value is string {
   return typeof value === "string";

@@ -276,7 +276,10 @@ export function useRunMonitor({
       }
       let current = runRef.current;
       if (current) {
-        for (const event of ordered) {
+        // CR4-16: apply only the newly arrived events, not the whole
+        // history, on every stream frame.
+        const fresh = [...incoming].sort((a, b) => a.sequence - b.sequence);
+        for (const event of fresh) {
           if (event.sequence > current.event_sequence) {
             current = applyRunEventToSnapshot(current, event);
           }
@@ -377,7 +380,18 @@ export function useRunMonitor({
           const response = await openRunEventStream(token, runId, lastEventIdRef.current, streamController.signal);
           if (stopped) return;
           updateMonitor({ streamState: "connected", monitorError: "" });
-          await consumeRunEventStream(response, streamController.signal, handleEventFrame);
+          // CR4-07: the reconnect budget is for consecutive failures.
+          // A connection that delivers at least one frame resets it,
+          // so scattered recovered drops over a long run never add
+          // up to a permanent disconnect.
+          await consumeRunEventStream(
+            response,
+            streamController.signal,
+            async (frame) => {
+              reconnects = 0;
+              await handleEventFrame(frame);
+            },
+          );
           if (stopped || lifecycle.signal.aborted) return;
           if (runRef.current && isTerminalRunStatus(runRef.current.status)) {
             updateMonitor({ streamState: "closed" });
@@ -558,16 +572,20 @@ export function useRunMonitor({
           updateMonitor({ streamState: "closed" });
         }
       }
-      updateMonitor({ cancelNotice: response.message });
+      // CR4-22: only write the notice if this run is still tracked.
+      if (runRef.current?.id === runId) {
+        updateMonitor({ cancelNotice: response.message });
+      }
     } catch (error) {
       if (isApiCancelled(error)) {
-        updateMonitor({ cancelNotice: "" });
+        if (runRef.current?.id === runId) updateMonitor({ cancelNotice: "" });
         return;
       }
       if (isUnauthorized(error)) onUnauthorized();
       if (error instanceof ApiError && error.status === 409 && token) {
         try {
           const latest = await getAgentRun(token, runId);
+          if (runRef.current?.id !== runId) return;
           runRef.current = latest;
           updateMonitor({ run: latest });
           if (isTerminalRunStatus(latest.status)) {
@@ -579,11 +597,15 @@ export function useRunMonitor({
           updateMonitor({ cancelNotice: "The run changed before cancellation was processed. Refresh its status and try again if it is still active." });
         }
       } else {
-        updateMonitor({ cancelNotice: safeMonitorError(error, "cancel") });
+        if (runRef.current?.id === runId) {
+          updateMonitor({ cancelNotice: safeMonitorError(error, "cancel") });
+        }
       }
     } finally {
       cancelLock.current = false;
-      updateMonitor({ isCancelling: false });
+      if (runRef.current?.id === runId || !runRef.current) {
+        updateMonitor({ isCancelling: false });
+      }
     }
   }, [onUnauthorized, token, updateMonitor]);
 

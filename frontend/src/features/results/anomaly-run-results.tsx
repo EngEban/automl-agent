@@ -96,7 +96,7 @@ export function AnomalyRunResults({
       anchor.href = url;
       anchor.download = file.filename || "anomaly_results.csv";
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (reason) {
       if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized?.();
       else setErrorState({ key: queryKey, message: reason instanceof ApiError ? reason.message : "The anomaly results CSV could not be downloaded." });

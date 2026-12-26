@@ -10,6 +10,7 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { getModelRegistryDetail, listModelRegistry } from "@/features/models/model-registry-api";
 import { predictCsvBatch, type BatchCsvPredictionResponse, type BatchCsvPredictionRow } from "@/features/models/batch-prediction-api";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
+import { buildBatchHistoryInput } from "@/features/models/prediction-history-state";
 import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
 import { buildBatchPredictionCsv, MAX_BATCH_CSV_ROWS, parseBatchCsvFile, type BatchCsvExportRow, type ParsedBatchCsv } from "@/features/models/batch-prediction-state";
 import {
@@ -365,28 +366,16 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
         throw new Error("The batch response did not match the selected file and model.");
       }
       const durationMs = Math.round(elapsedPredictionMilliseconds(requestStartedAt));
-      const batchStatus = response.failed_rows === 0
-        ? "success"
-        : response.successful_rows === 0
-          ? "failed"
-          : "partial";
       try {
-        await createPredictionHistory(accessToken, {
-          operation_type: "batch",
-          status: batchStatus,
-          duration_ms: durationMs,
-          batch_summary: {
+        await createPredictionHistory(accessToken, buildBatchHistoryInput(
+          modelId,
+          durationMs,
+          {
             total_rows: response.total_rows,
             successful_rows: response.successful_rows,
             failed_rows: response.failed_rows,
           },
-          models: [{
-            model_version_id: modelId,
-            status: response.successful_rows > 0 ? "success" : "failed",
-            duration_ms: durationMs,
-            ...(response.successful_rows === 0 ? { error_code: "batch_rows_failed" as const } : {}),
-          }],
-        });
+        ));
         onHistorySaveError("");
       } catch {
         onHistorySaveError("The batch completed, but its summary could not be saved to history.");
@@ -425,7 +414,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
     link.href = url;
     link.download = `${file?.name.replace(/\.csv$/i, "") || "batch-predictions"}-predictions.csv`;
     link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const options = useMemo(() => {
