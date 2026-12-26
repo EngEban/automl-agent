@@ -182,6 +182,15 @@ class KaggleConnector(DataSourceConnector):
                 "token by placing kaggle.json in ~/.kaggle or setting the "
                 "KAGGLE_USERNAME and KAGGLE_KEY environment variables."
             ) from exc
+        except AttributeError as exc:
+            # kaggle>=2.2 without credentials prints its auth guidance and
+            # then fails inside authenticate() with AttributeError
+            # ('NoneType' object has no attribute 'send') instead of the
+            # OSError/SystemExit older SDKs raised.  Surface it as the
+            # same clean configuration error, never a bare 500.
+            raise KaggleConfigurationError(
+                "Kaggle credentials are missing or could not be authenticated."
+            ) from exc
 
     def _configure_http_timeouts(self) -> None:
         """Bound calls made by the Kaggle SDK's requests-based HTTP client."""
