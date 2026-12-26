@@ -382,7 +382,9 @@ def test_execute_tool_passes_run_context_without_changing_tool_arguments(monkeyp
         return {"status": "trained"}
 
     monkeypatch.setitem(executor._DISPATCH, "train_models", fake_train)
-    db = object()
+    # crud no longer swallows programming errors (CR2-09); a stub DB
+    # must answer get() like a real session with no such row.
+    db = SimpleNamespace(get=lambda *_a: None, rollback=lambda: None)
     arguments = {"task_type": "classification"}
 
     result = executor.execute_tool(

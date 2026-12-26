@@ -9,5 +9,5 @@ export default async function WorkspaceReportsRoute({
   searchParams: Promise<SearchParams>;
 }) {
   const params = await searchParams;
-  redirect(resultsReportsHref(params));
+  redirect(resultsReportsHref({ ...params, tab: "reports" }));
 }

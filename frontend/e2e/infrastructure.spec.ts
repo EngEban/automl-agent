@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test("serves the real frontend and reaches the isolated FastAPI health endpoint", async ({ page }) => {
-  const response = await page.goto("/");
+  const response = await page.goto("/login");
   expect(response).not.toBeNull();
   expect(response?.status()).toBeLessThan(400);
   await expect(page).toHaveTitle(/Melyron/);
@@ -16,5 +16,6 @@ test("serves the real frontend and reaches the isolated FastAPI health endpoint"
     };
   });
   expect(apiHealth.status).toBe(200);
-  expect(apiHealth.body).toEqual({ status: "healthy" });
+  expect(apiHealth.body.status).toEqual("healthy");
+  expect(typeof apiHealth.body.version).toEqual("string");
 });

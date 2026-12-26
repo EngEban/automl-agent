@@ -23,13 +23,15 @@ import {
 } from "./account-api";
 import type { AccountProfile, AccountSession } from "./account-api";
 import styles from "./account-settings-page.module.css";
+import { validateEmailField } from "@/lib/validation";
+import { shortId } from "@/lib/shared";
+import { saveBlobAsDownload } from "@/lib/download";
+import { dateTimeLabel } from "../../lib/shared.ts";
+import { ApiError } from "@/lib/api/errors";
 
 type Notice = { tone: "success" | "error" | "warning" | "info"; title: string; message: string };
 
-function dateLabel(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Not available" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
+const dateLabel = dateTimeLabel;
 
 export function AccountSettingsPage() {
   const router = useRouter();
@@ -47,6 +49,7 @@ export function AccountSettingsPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [deactivationPassword, setDeactivationPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const reloadSessions = useCallback(async (token: string, signal?: AbortSignal) => {
     const result = await listAccountSessions(token, signal);
@@ -73,6 +76,11 @@ export function AccountSettingsPage() {
   async function submitProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!accessToken) return;
+    const emailError = validateEmailField(email);
+    if (emailError) {
+      setNotice({ tone: "error", title: "Check the email address", message: emailError });
+      return;
+    }
     setPending("profile");
     setNotice(null);
     try {
@@ -84,6 +92,7 @@ export function AccountSettingsPage() {
         ? { tone: "success", title: "Confirm your new email", message: `We sent a confirmation link to ${updated.pending_email}. Your current email stays active until you confirm.` }
         : { tone: "success", title: "Email updated", message: "Your account email was updated." });
     } catch (error) {
+      if (error instanceof ApiError) setFieldErrors(error.fieldErrorMap());
       setNotice({ tone: "error", title: "Could not update email", message: accountErrorMessage(error) });
     } finally {
       setPending(null);
@@ -108,6 +117,7 @@ export function AccountSettingsPage() {
       try { await reloadSessions(accessToken); } catch { /* The password update is already confirmed by the server. */ }
       setNotice({ tone: "success", title: "Password updated", message: result.message });
     } catch (error) {
+      if (error instanceof ApiError) setFieldErrors(error.fieldErrorMap());
       setNotice({ tone: "error", title: "Could not update password", message: accountErrorMessage(error) });
     } finally {
       setPending(null);
@@ -150,12 +160,7 @@ export function AccountSettingsPage() {
     setNotice(null);
     try {
       const blob = await downloadAccountExport(accessToken);
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = "automl-account-data.json";
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      saveBlobAsDownload(blob, "automl-account-data.json");
       setNotice({ tone: "success", title: "Export downloaded", message: "The JSON includes account, dataset, run, model, artifact, and provider-profile metadata. It does not contain dataset or artifact file contents." });
     } catch (error) {
       setNotice({ tone: "error", title: "Could not export account data", message: accountErrorMessage(error) });
@@ -205,9 +210,9 @@ export function AccountSettingsPage() {
           <CardHeader><CardTitle>Profile</CardTitle><CardDescription>Only the email address is editable in the current account model.</CardDescription></CardHeader>
           {profile ? (
             <>
-              <p className="account-meta">Account ID <code>{profile.id}</code> · Created {dateLabel(profile.created_at)}</p>
+              <p className="account-meta">Account reference <code title={profile.id}>{shortId(profile.id)}</code> · Created {dateLabel(profile.created_at)}</p>
               <form className="account-form" onSubmit={submitProfile}>
-                <TextInput label="Email address" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+                <TextInput label="Email address" type="email" autoComplete="email" required value={email} error={fieldErrors.email ?? fieldErrors.new_email} onChange={(event) => setEmail(event.target.value)} />
                 <PasswordInput label="Current password" autoComplete="current-password" required value={profilePassword} onChange={(event) => setProfilePassword(event.target.value)} hint="Required to confirm an email change. Google-linked email addresses cannot be changed here; Google-only accounts cannot re-authenticate with a password." />
                 <Button type="submit" loading={pending === "profile"} disabled={!accessToken || Boolean(pending)}>Save email</Button>
               </form>
@@ -225,7 +230,7 @@ export function AccountSettingsPage() {
           <CardHeader><CardTitle>Password</CardTitle><CardDescription>Changing your password signs out every other active session. This session remains active.</CardDescription></CardHeader>
           <form className="account-form" onSubmit={submitPassword}>
             <PasswordInput label="Current password" autoComplete="current-password" required value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
-            <PasswordInput label="New password" autoComplete="new-password" minLength={8} required value={newPassword} onChange={(event) => setNewPassword(event.target.value)} hint="At least 8 characters and at most 72 UTF-8 bytes." />
+            <PasswordInput label="New password" autoComplete="new-password" minLength={8} required value={newPassword} error={fieldErrors.new_password} onChange={(event) => setNewPassword(event.target.value)} hint="At least 8 characters and at most 72 UTF-8 bytes." />
             <PasswordInput label="Confirm new password" autoComplete="new-password" required value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} />
             <Button type="submit" loading={pending === "password"} disabled={!accessToken || Boolean(pending)}>Update password</Button>
           </form>

@@ -59,7 +59,10 @@ export function Modal({
       </div>
       <div className="modal-content">
         {description && <p className="modal-description" id={descriptionId}>{description}</p>}
-        {children}
+        {/* CR4-25: children mount only while open, so closed dialogs
+            run no effects and keep no fields in the DOM. Form state
+            that must survive closing lives in the parent component. */}
+        {open ? children : null}
       </div>
     </dialog>
   );

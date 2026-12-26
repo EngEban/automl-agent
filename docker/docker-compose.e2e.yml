@@ -154,6 +154,7 @@ services:
         "app.worker.worker:celery_app",
         "worker",
         "--loglevel=info",
+        "--queues=training,imports,agent,light",
         "--concurrency=1",
         "--hostname=e2e-worker@%h",
       ]

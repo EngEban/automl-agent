@@ -53,6 +53,8 @@ def _call(name: str, arguments=None, call_id: str = "call_1"):
 
 def _run_immediate(coroutine):
     """Resolve mocked Agent turns without creating a Windows socket event loop."""
+    if not hasattr(coroutine, "send"):
+        return coroutine
     try:
         coroutine.send(None)
     except StopIteration as completed:
@@ -761,9 +763,14 @@ def test_ambiguous_target_returns_needs_input_and_never_trains(monkeypatch):
 
 def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     from app.api.routes import chat as chat_route
+    from app.services import session_service
 
     db = SimpleNamespace(commit=Mock())
     account_lock = Mock()
+    # H-04 storage quota gate runs before dispatch; the db double has
+    # no query surface, so stub the gate and assert it was consulted.
+    storage_gate = Mock(return_value=0)
+    monkeypatch.setattr(session_service, "assert_storage_headroom", storage_gate)
     run = SimpleNamespace(id="run-1", task_id=None)
     monkeypatch.setattr(chat_route, "lock_active_user", account_lock)
     monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
@@ -799,6 +806,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     )
 
     account_lock.assert_called_once_with(db, "user-1")
+    storage_gate.assert_called_once_with(db, "user-1")
     queued.assert_called_once_with(
         args=[
             "run-1",
@@ -1002,8 +1010,11 @@ def test_executor_passes_only_saved_standard_report_mode_to_report_tool(monkeypa
         return {"status": "success", "artifact_registered": True}
 
     monkeypatch.setitem(executor._DISPATCH, "generate_report", fake_report)
+    # A stub session whose lookups find nothing; crud no longer
+    # swallows programming errors from a non-DB object (CR2-09).
+    stub_db = SimpleNamespace(get=lambda *_a: None, rollback=lambda: None)
     result = executor.execute_tool(
-        "session-1", "generate_report", {}, object(), report_mode="standard"
+        "session-1", "generate_report", {}, stub_db, report_mode="standard"
     )
 
     assert result["ok"] is True

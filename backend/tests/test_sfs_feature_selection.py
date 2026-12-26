@@ -393,7 +393,7 @@ def test_sfs_retry_uses_only_converged_candidate_scores(monkeypatch):
     def warn_once(estimator, X, y, *args, **kwargs):
         state["calls"] += 1
         if state["calls"] == 1:
-            warnings.warn("simulated convergence issue", ConvergenceWarning)
+            warnings.warn("simulated convergence issue", ConvergenceWarning, stacklevel=2)
         return original_fit(estimator, X, y, *args, **kwargs)
 
     monkeypatch.setattr(feature_selection.LogisticRegression, "fit", warn_once)
@@ -411,7 +411,7 @@ def test_sfs_fails_after_retry_without_using_unconverged_scores(monkeypatch):
     original_fit = feature_selection.LogisticRegression.fit
 
     def always_warn(estimator, X, y, *args, **kwargs):
-        warnings.warn("simulated convergence issue", ConvergenceWarning)
+        warnings.warn("simulated convergence issue", ConvergenceWarning, stacklevel=2)
         return original_fit(estimator, X, y, *args, **kwargs)
 
     monkeypatch.setattr(feature_selection.LogisticRegression, "fit", always_warn)

@@ -719,7 +719,7 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
 
     assert result["task_type"] is None
     assert result["task_type_status"] == "pending_training_inference"
-    assert (blueprint, tmp_path / "preprocessor.pkl") in saved
+    assert any(item is blueprint and path.parent == tmp_path for item, path in saved)
     assert not (tmp_path / "processed.pkl").exists()
     exported = pd.read_csv(tmp_path / "cleaned_data.csv")
     assert pd.isna(exported.loc[1, "feature"])
@@ -733,7 +733,7 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
     ]
     run_paths = [Path(result["cleaned_data_path"]) for result in run_results]
     assert run_paths[0] != run_paths[1]
-    for run_id, path in zip(("run-one", "run-two"), run_paths):
+    for run_id, path in zip(("run-one", "run-two"), run_paths, strict=False):
         assert path == tmp_path / "training_runs" / hashlib.sha256(run_id.encode()).hexdigest() / "cleaned_data.csv"
         assert pd.isna(pd.read_csv(path).loc[1, "feature"])
     assert artifact_metadata[1]["run_id"] == "run-one"

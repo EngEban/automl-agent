@@ -5,12 +5,10 @@ import type {
   ExecutionPlanResponse,
   StandardRunRequest,
 } from "@/types/api";
+import { isRecord } from "../../lib/shared.ts";
 
 export const EXECUTION_PLAN_ENDPOINT = "/runs/standard/plan";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function executionPlanErrorMessage(detail: unknown): string | null {
   if (typeof detail === "string" && detail.trim()) return detail.trim().slice(0, 500);

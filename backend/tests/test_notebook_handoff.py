@@ -91,6 +91,11 @@ class FakeProviders:
                 "user": {"displayName": "Hint User",
                          "emailAddress": "hint@example.com"},
             })
+        if url.startswith("https://www.googleapis.com/drive/v3/files/"):
+            if self.drive_patch_status == 404:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json={
+                "modifiedTime": "2020-01-01T00:00:00.000Z"})
         if url.startswith("https://www.googleapis.com/upload/drive/v3/files"):
             assert request.headers["authorization"] == f"Bearer {GOOGLE_ACCESS}"
             if request.method == "POST":
@@ -347,7 +352,7 @@ def test_google_callback_success_replay_and_encryption(
     assert status["google_drive"] == {
         "configured": True,
         "connected": True,
-        "account_hint": "hint@example.com",
+        "account_hint": "h***@example.com",
     }
     assert GOOGLE_REFRESH not in json.dumps(status)
 
@@ -469,11 +474,10 @@ def test_open_colab_success_and_idempotent_reuse(
 
     first = client.post(_open_url(session, run, "colab"))
     assert first.status_code == 200
-    assert first.json() == {
-        "url": f"https://colab.research.google.com/drive/{DRIVE_FILE_ID}",
-        "provider": "colab",
-        "reused": False,
-    }
+    body = first.json()
+    assert body["url"] == f"https://colab.research.google.com/drive/{DRIVE_FILE_ID}"
+    assert body["provider"] == "colab" and body["reused"] is False
+    assert body["copied_due_to_user_edits"] is False
     assert GOOGLE_REFRESH not in first.text
     assert GOOGLE_ACCESS not in first.text
     assert fake.drive_creates == 1
@@ -516,12 +520,12 @@ def test_open_kaggle_success_and_idempotent_slug(
 
     first = client.post(_open_url(session, run, "kaggle"))
     assert first.status_code == 200
-    slug = f"kaggleuser/melyron-{str(run.id)[:8]}"
-    assert first.json() == {
-        "url": f"https://www.kaggle.com/code/{slug}",
-        "provider": "kaggle",
-        "reused": False,
-    }
+    import hashlib as _hl
+    slug = f"kaggleuser/melyron-{_hl.sha256(str(run.id).encode()).hexdigest()[:16]}"
+    body = first.json()
+    assert body["url"] == f"https://www.kaggle.com/code/{slug}"
+    assert body["provider"] == "kaggle" and body["reused"] is False
+    assert body["internet_enabled"] is True
     assert KAGGLE_TOKEN not in first.text
 
     second = client.post(_open_url(session, run, "kaggle"))
@@ -532,7 +536,7 @@ def test_open_kaggle_success_and_idempotent_slug(
     for payload in fake.kaggle_pushes:
         assert payload["slug"] == slug
         assert payload["isPrivate"] is True
-        assert payload["enableInternet"] is False
+        assert payload["enableInternet"] is True
         assert payload["enableGpu"] is False
         assert payload["kernelType"] == "notebook"
         assert payload["datasetDataSources"] == []
@@ -631,7 +635,7 @@ def test_google_refresh_token_rotation_is_stored(
     row = db_session.scalars(select(NotebookProviderConnection)).one()
     assert "1//rotated-refresh-token" not in row.secret_ciphertext
     assert (
-        handoff._decrypt_secret(row.secret_ciphertext, row.secret_key_version)
+        handoff._decrypt_secret(row.secret_ciphertext, row.secret_key_version, context=f"{row.user_id}:{handoff.GOOGLE_PROVIDER}")
         == "1//rotated-refresh-token"
     )
 
@@ -666,3 +670,39 @@ def test_google_callback_returns_to_results_and_rejects_open_redirect(
     )
     assert "evil.example" not in callback.headers["location"]
     assert callback.headers["location"].startswith("http://localhost:3000")
+
+
+def test_google_callback_requires_connecting_browser_cookie(
+    client, configured, fake
+):
+    """CR3-02: a callback in a different browser must not link accounts."""
+    connect = client.post("/api/notebook-handoff/google/connect")
+    assert connect.status_code == 200
+    assert "automl_notebook_oauth=" in connect.headers["set-cookie"]
+    state = parse_qs(urlsplit(connect.json()["authorization_url"]).query)[
+        "state"
+    ][0]
+    binding = client.cookies.get("automl_notebook_oauth")
+    assert binding
+
+    # Victim browser: no binding cookie -> rejected, state not consumed.
+    client.cookies.clear()
+    foreign = client.get(
+        "/api/notebook-handoff/google/callback",
+        params={"code": "good-code", "state": state},
+    )
+    assert "notebook_handoff=google_error" in foreign.headers["location"]
+    assert client.get("/api/notebook-handoff/status").json()[
+        "google_drive"
+    ]["connected"] is False
+
+    # The connecting browser can still complete exactly once.
+    client.cookies.set(
+        "automl_notebook_oauth", binding,
+        path="/api/notebook-handoff/google/callback",
+    )
+    own = client.get(
+        "/api/notebook-handoff/google/callback",
+        params={"code": "good-code", "state": state},
+    )
+    assert "notebook_handoff=google_connected" in own.headers["location"]

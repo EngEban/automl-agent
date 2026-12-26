@@ -243,6 +243,10 @@ export function AnalysisStudioSettings({
     nonce: number;
   } | null>(null);
   const [operation, setOperation] = useState<Workflow>("supervised");
+  // PUX-14: Simple is the default — target, task, train. Everything
+  // else (workflows, preprocessing, tuning, AI planning) is Advanced.
+  const [mode, setMode] = useState<"simple" | "advanced">("simple");
+  const effectiveOperation: Workflow = mode === "simple" ? "supervised" : operation;
   const [compositionFeatures, setCompositionFeatures] = useState<Record<string, string[]>>({});
   const [compositionMetricRows, setCompositionMetricRows] = useState("2000");
   const [clusterModelId, setClusterModelId] = useState("");
@@ -472,11 +476,22 @@ export function AnalysisStudioSettings({
       <div className="analysis-studio-heading">
         <div>
           <span className="section-overline">ANALYSIS STUDIO</span>
-          <h2>Configure your analysis</h2>
-          <p>Choose the dataset and prediction task. Optional settings below let you refine data preparation, model selection, and evaluation.</p>
+          <h2>{mode === "simple" ? "Train a model" : "Configure your analysis (Advanced)"}</h2>
+          <p>{mode === "simple"
+            ? "Pick what to predict, then train. Standard AutoML is free and needs no AI key; sensible defaults handle the rest."
+            : "Choose the workflow and refine data preparation, model selection, and evaluation."}</p>
+          <div className="studio-mode-toggle" role="radiogroup" aria-label="Analysis mode">
+            {(["simple", "advanced"] as const).map((value) => (
+              <button key={value} type="button" role="radio" aria-checked={mode === value}
+                onClick={() => setMode(value)}>
+                {value === "simple" ? "Simple" : "Advanced"}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
+      {mode === "advanced" && (
       <SelectField
         label="Workflow"
         hint="Choose the operation explicitly. An empty target never switches to an unsupervised workflow automatically."
@@ -485,8 +500,9 @@ export function AnalysisStudioSettings({
         options={[{ label: "Supervised learning", value: "supervised" }, { label: "Unsupervised learning · Clustering", value: "clustering" }, { label: "Unsupervised learning · Anomaly Detection", value: "anomaly_detection" }, { label: "Unsupervised learning · Dimensionality Reduction", value: "dimensionality_reduction" }, { label: "Composite · DR + Clustering", value: "composition" }]}
         onChange={(event) => setOperation(event.currentTarget.value as Workflow)}
       />
+      )}
 
-      {operation === "composition" ? (
+      {effectiveOperation === "composition" ? (
         <div className="analysis-studio-clustering">
           <p className="analysis-studio-note">Dataset → Preprocessing → Dimensionality Reduction → Clustering</p>
           <Section title="Shared dataset and preprocessing" description="Both stages use the selected rows and one fitted preprocessing pipeline." icon={<Database size={15} aria-hidden="true" />} open>
@@ -554,7 +570,7 @@ export function AnalysisStudioSettings({
           <Button type="button" disabled={!compositionRequest || Boolean(preprocessingError) || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError}
             onClick={() => compositionRequest && onStartTargetless(compositionRequest)}>Start composite workflow</Button>
         </div>
-      ) : operation === "clustering" ? (
+      ) : effectiveOperation === "clustering" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Clustering has no prediction target. Choose the columns used to group the fitted rows." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. The selected feature order is preserved in the run configuration.</p>
@@ -576,7 +592,7 @@ export function AnalysisStudioSettings({
             {!modelCatalogLoading && !modelCatalogError && selectedClusterModel && <>
               <SelectField label="Algorithm" value={selectedClusterModel.id} disabled={isSubmitting} options={clusteringModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setClusterModelId(event.currentTarget.value)} />
               <p className="analysis-studio-note">{selectedClusterModel.description}</p>
-              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · {selectedClusterModel.resource_units} resource units · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
+              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · compute cost {selectedClusterModel.resource_units} · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
               <fieldset className="analysis-studio-fields">
                 <legend>Supported parameters</legend>
                 {selectedClusterModel.parameter_schemas.map((parameter) => {
@@ -598,7 +614,7 @@ export function AnalysisStudioSettings({
           {clusterParameterError && <p className="analysis-studio-inline-error" role="alert">Enter valid values for all required parameters within the ranges shown.</p>}
           <div className="analysis-studio-actions"><Button type="button" disabled={!session || !clusterFeatures.length || !selectedClusterModel || clusterParameterError || clusterSelectionConfig === undefined || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitClustering}>{isSubmitting ? "Starting clustering…" : "Start Clustering"}</Button></div>
         </div>
-      ) : operation === "anomaly_detection" ? (
+      ) : effectiveOperation === "anomaly_detection" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Anomaly Detection fits selected feature columns only; no target column is required." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
@@ -656,7 +672,7 @@ export function AnalysisStudioSettings({
           {anomalyParameterError && anomalyFeatures.length > 0 && <p className="analysis-studio-inline-error" role="alert">Enter valid catalog parameters and an explicit anomaly-label mapping, or remove the optional evaluation label.</p>}
           <div className="analysis-studio-actions"><Button type="button" disabled={!session || !anomalyFeatures.length || !selectedAnomalyModel || !anomalyRequest || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitAnomalyDetection}>{isSubmitting ? "Starting anomaly detection…" : "Start Anomaly Detection"}</Button></div>
         </div>
-      ) : operation === "dimensionality_reduction" ? (
+      ) : effectiveOperation === "dimensionality_reduction" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Dimensionality Reduction uses selected features only and never requires or infers a target." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order and source-row order are preserved.</p>
@@ -731,13 +747,13 @@ export function AnalysisStudioSettings({
         </div>
         <div className="analysis-studio-actions">
           <Button type="button" disabled={!session || isSubmitting || isRunActive} onClick={onStartStandard}>
-            Start Standard AutoML
+            Train without an AI key
           </Button>
           <Button type="button" variant="outline" disabled={!session || isSubmitting || isRunActive} onClick={onStart}>
-            Start with Agent
+            Start with Agent (needs AI provider)
           </Button>
         </div>
-        <section className="execution-planning" aria-label="AI-assisted execution planning">
+        {mode === "advanced" && (<section className="execution-planning" aria-label="AI-assisted execution planning">
           <div>
             <h3>Plan with AI (optional)</h3>
             <p className="analysis-studio-note">The assigned Pipeline Agent receives your request and dataset column names and types. Planning does not start training.</p>
@@ -794,7 +810,7 @@ export function AnalysisStudioSettings({
                   <div><dt>Preprocessing</dt><dd>{executionPlan.validated_configuration.preprocessing ? JSON.stringify(executionPlan.validated_configuration.preprocessing) : "Automatic defaults"}</dd></div>
                   <div><dt>Feature selection</dt><dd>{executionPlan.validated_configuration.feature_selection ? JSON.stringify(executionPlan.validated_configuration.feature_selection) : "Disabled"}</dd></div>
                   <div><dt>Candidate models</dt><dd>{executionPlan.validated_configuration.effective_training.model_candidates.join(", ")}</dd></div>
-                  <div><dt>Evaluation</dt><dd>{executionPlan.validated_configuration.effective_training.cv_folds} folds · {executionPlan.validated_configuration.effective_training.cv_scoring} · {Math.round(executionPlan.validated_configuration.effective_training.test_size * 100)}% holdout</dd></div>
+                  <div><dt>Evaluation</dt><dd>{executionPlan.validated_configuration.effective_training.cv_folds} folds · {executionPlan.validated_configuration.effective_training.cv_scoring} · {Math.round(executionPlan.validated_configuration.effective_training.test_size * 100)}% held-out test set</dd></div>
                   <div><dt>Hyperparameter tuning</dt><dd>{executionPlan.validated_configuration.effective_training.tuning_enabled ? `Enabled · ${executionPlan.validated_configuration.effective_training.tuning_trials} trials` : "Disabled"}</dd></div>
                   <div><dt>Report</dt><dd>Standard report</dd></div>
                 </dl>
@@ -808,10 +824,10 @@ export function AnalysisStudioSettings({
               </Button>
             </div>
           )}
-        </section>
+        </section>)}
       </Section>
 
-      <>
+      {mode === "advanced" && (<>
           <Section title="Data preprocessing" description="Adjust missing-value handling and feature preparation when the automatic choices do not fit your data." icon={<Layers3 size={15} aria-hidden="true" />}>
             <div className="analysis-studio-preprocessing-section">
               <div className="analysis-studio-subheading">Missing values</div>
@@ -879,7 +895,7 @@ export function AnalysisStudioSettings({
           <Section title="Feature selection" description="Optionally keep useful input columns; selection is fitted only on training folds." icon={<SlidersHorizontal size={15} aria-hidden="true" />}>
             <Toggle
               label="Use feature selection"
-              description="The selector is fitted again inside each training fold and never on final holdout rows."
+              description="The selector is fitted again inside each training fold and never on final held-out test rows."
               checked={featureSelection.enabled}
               onCheckedChange={(checked) => onFeatureSelectionChange({ enabled: checked })}
               disabled={!session || isSubmitting}
@@ -893,7 +909,7 @@ export function AnalysisStudioSettings({
                 includeMethodSelect
                 sfsNote={sfsCost ? (
                   <p className={sfsCost.overBudget ? "analysis-studio-inline-error" : "analysis-studio-note"} role={sfsCost.nearBudget ? "alert" : undefined}>
-                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} fits.
+                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} model trainings with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} trainings.
                     {sfsCost.overBudget ? " This exceeds the budget and cannot be submitted." : sfsCost.nearBudget ? " This is close to the fit budget." : ""}
                   </p>
                 ) : (
@@ -916,7 +932,7 @@ export function AnalysisStudioSettings({
                 disabled={!session || isSubmitting}
               />
             )}
-            <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the holdout isolated.` : featureSelection.autoOptOut ? "Automatic feature selection is off: no selector will be added, and the run records that you opted out." : "No manual selector is configured. In Simple mode Melyron may still apply an automatic selector and will record the method, reason, and fallback; in Advanced or Standard runs no selector is added unless you configure one above."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
+            <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the held-out test set isolated.` : featureSelection.autoOptOut ? "Automatic feature selection is off: no selector will be added, and the run records that you opted out." : "No manual selector is configured. In Simple mode Melyron may still apply an automatic selector and will record the method, reason, and fallback; in Advanced or Standard runs no selector is added unless you configure one above."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
             <FeatureSelectionBenchmarkPanel
               key={`benchmark-${session?.id ?? "no-session"}`}
               sessionId={session?.id ?? null}
@@ -1007,7 +1023,7 @@ export function AnalysisStudioSettings({
             <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
           </Section>
 
-          <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final holdout stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final held-out test set stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
             <div className="analysis-studio-fields">
               <SelectField
                 label="Cross-validation folds"
@@ -1060,7 +1076,7 @@ export function AnalysisStudioSettings({
             {trainingControls.splitStrategy
               ? <p className="analysis-studio-note">Leakage-safe split: cross-validation follows the same strategy, and SFS is refused with group/time splitting.</p>
               : <p className="analysis-studio-note">If the same entity repeats across rows or the data is time-ordered, a random split can leak and overstate performance — consider group or time splitting.</p>}
-            <p className="analysis-studio-note">The independent holdout is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
+            <p className="analysis-studio-note">The independent held-out test set is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
           <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>
             <SelectField
@@ -1080,7 +1096,7 @@ export function AnalysisStudioSettings({
             />
             {trainingControls.tuningEnabled === true && <TextInput label="Tuning trials" hint="More trials can improve parameter search but take longer. Limit: 1–10." type="number" min={1} max={10} step={1} value={trainingControls.tuningTrials} disabled={!session || isSubmitting} onChange={(event) => onTrainingControlsChange({ tuningTrials: event.currentTarget.value })} />}
           </Section>
-      </>
+      </>)}
       </>
       )}
     </Card>

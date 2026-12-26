@@ -2,15 +2,19 @@ from app.services.rate_limit import check_rate_limit, limit_for_path
 
 
 class FakeRedis:
+    """Sorted-set fake for the sliding-window Lua contract (L-02)."""
+
     def __init__(self):
-        self.counts = {}
+        self.buckets = {}
 
-    def incr(self, key):
-        self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
-
-    def expire(self, key, seconds):
-        return True
+    def eval(self, _script, _numkeys, key, now, window, limit, _member):
+        bucket = [t for t in self.buckets.get(key, []) if t > now - window]
+        if len(bucket) >= limit:
+            self.buckets[key] = bucket
+            return [0, max(1, int(bucket[0] + window - now) + 1)]
+        bucket.append(now)
+        self.buckets[key] = bucket
+        return [1, 0]
 
 
 def test_auth_and_expensive_paths_are_limited():
@@ -38,7 +42,7 @@ def test_remote_import_and_provider_test_paths_are_limited():
     assert limit_for_path("/api/sessions/abc/archive", "POST") is None
 
 
-def test_fixed_window_blocks_after_limit(monkeypatch):
+def test_sliding_window_blocks_after_limit(monkeypatch):
     from app.config.settings import settings
 
     monkeypatch.setattr(settings, "RATE_LIMIT_AUTH_PER_MINUTE", 2)

@@ -1,8 +1,7 @@
-import { ProtectedRoute } from "@/features/auth/protected-route";
 import { ModelPlaygroundPage } from "@/features/models/model-playground-page";
+import { UUID_PATTERN } from "../../../lib/shared.ts";
 
 type SearchParams = Record<string, string | string[] | undefined>;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export default async function WorkspacePlaygroundRoute({
   searchParams,
@@ -27,7 +26,7 @@ export default async function WorkspacePlaygroundRoute({
       ? "The dimensionality reduction link is missing a valid model or dataset identifier."
       : rawCompositeRun && !compositeValid ? "The composite link needs valid run and dataset identifiers." : "";
   return (
-    <ProtectedRoute>
+    <>
       <ModelPlaygroundPage
         initialModelId={validModelId}
         initialDrModelId={validDrModelId}
@@ -37,6 +36,6 @@ export default async function WorkspacePlaygroundRoute({
         initialCompositeSessionId={compositeValid ? rawCompositeSession : ""}
         selectionError={selectionError}
       />
-    </ProtectedRoute>
+    </>
   );
 }

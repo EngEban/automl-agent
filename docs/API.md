@@ -29,8 +29,13 @@ Unauthenticated or invalid access normally returns `401`; inactive/deactivated a
 
 | Method and path | Access | Main request | Response and important errors |
 | --- | --- | --- | --- |
-| `POST /api/auth/register` | Public | JSON `{email, password}`; password minimum is eight characters. | Message confirming registration and verification email attempt. `400` if the email already exists; `422` for invalid input. New accounts start inactive. |
+| `GET /api/auth/registration` | Public | — | `{mode, terms_required}` for the Beta gate (`open`/`invite`/`closed`, from `REGISTRATION_MODE`). |
+| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Message confirming registration and verification email attempt. `400` if the email already exists or terms were not accepted; `403` when registration is closed or the invite code is invalid; `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open. |
 | `GET /api/auth/verify-email` | Public | Query `token`. | Redirects to the frontend login page after verification. `400` for invalid/expired token, `403` for deactivated account, `404` if the account is missing. |
+| `POST /api/auth/resend-verification` | Public | JSON `{email}`. | Generic message whether or not an unverified account exists; sends a fresh verification email when one does. |
+| `POST /api/auth/password-reset/request` | Public | JSON `{email}`. | Generic message whether or not an account exists; sends a reset email linking to the frontend login page with `reset_token` when one does. |
+| `POST /api/auth/password-reset/complete` | Public | JSON `{token, password}`; password at least eight characters, at most 72 UTF-8 bytes. | `message`; revokes all refresh sessions. `400` for an invalid/expired token. |
+| `GET /api/auth/verify-email-change` | Public | Query `token`. | Redirects to the frontend login page with `email_changed=true`. `400` for an invalid/expired token. |
 | `POST /api/auth/login` | Public | JSON `{email, password}`. | `access_token`, `token_type`, and `user`; also sets the server-tracked browser session cookies. `401` for bad credentials, `403` for unverified or deactivated accounts. |
 | `GET /api/auth/google/start` | Public | Optional `next` relative frontend destination. | Redirect to Google; validates and stores state/PKCE/nonce context server-side. Configuration or provider errors redirect to the frontend with an error result. |
 | `GET or POST /api/auth/google/callback` | Public callback | Google callback fields; uses the configured redirect flow and one-time state cookie. | Redirect to the frontend and establishes the normal application session on success. Invalid state, OAuth, or token verification redirects with a safe error code. |
@@ -112,7 +117,7 @@ All routes below require access.
 | Method and path | Main request/query | Response and important errors |
 | --- | --- | --- |
 | `POST /api/chat/{session_id}` | JSON `message`, `mode` (`simple` or `advanced`), optional `analysis_options`, optional `report_mode` (`standard` only); optional `Idempotency-Key` header. Analysis options require Advanced mode. | `202` with `run_id`, `status`, and `status_url`. `404` if session not owned, `409` if archived or another run is active, `422` invalid request or unsupported report mode, `503` queue unavailable. |
-| `GET /api/chat/{session_id}/messages` | Query `limit` (default 200). | Owned session's persisted messages: ID, role, content, and timestamp. |
+| `GET /api/chat/{session_id}/messages` | Query `limit` 1–200 (default 200), optional `before` message UUID. | The **newest** `limit` owned-session messages in chronological order (ID, role, content, timestamp); `before` pages to older messages. |
 
 ## Advanced Feature Selection recommendation lifecycle
 
@@ -169,7 +174,8 @@ All routes require access to the owned run.
 | `GET /api/runs` | Query `page` (default 1), `page_size` (1–100, default 25), optional `status`, `date_from`, `date_to`, `search`, `sort_by` (`created_at`/`updated_at`), and `sort_order`. | Paged run items with dataset name, status/progress, operation kind, task/estimator identity, target, timestamps, error summary, rerun eligibility, Agent response, and provider attribution. `422` invalid filters. |
 | `POST /api/runs/{run_id}/rerun` | Required `Idempotency-Key` header (1–255 chars); no JSON body. | `202` and a new run ID/status URL for a replayable prior Agent request. `409` if not rerunnable, archived, active, non-replayable, or key reused for a different request; `503` dispatch unavailable. |
 | `POST /api/runs/{run_id}/retry` | No body. | Re-dispatches the same still-queued Agent, Standard AutoML, or targetless run only before a worker claims it and only when the Redis lease is absent. Returns run ID/status/dispatch retry number. The dispatch retry limit is three. `409` if ineligible; `503` if execution state or dispatch is unavailable. |
-| `POST /api/runs/{run_id}/approve` | JSON `{plan_id}`. | Queues the approved Agent plan and returns run ID/status. `404` plan/run unavailable; `409` run not awaiting approval or plan not pending; `503` dispatch failed. |
+| `POST /api/runs/{run_id}/approve` | JSON `{plan_id}`. | Atomically approves and queues the Agent plan (concurrent approvals: one succeeds, one `409`). On dispatch failure the plan returns to `pending` and the run to `awaiting_approval` (`503`), so approval can be retried. `404` plan/run unavailable. |
+| `POST /api/runs/{run_id}/input` | JSON `{message}` (1–20000 chars). | Answers a run in `awaiting_input` and re-queues it (`202`); exactly one reply resumes it (`409` otherwise). Dispatch failure returns it to `awaiting_input` (`503`). Unanswered runs expire after `AWAITING_INPUT_TIMEOUT_SECONDS` (default 7 days) when read. |
 | `POST /api/runs/{run_id}/cancel` | No body. | `202` with run ID/status/event sequence/cancellation flag/message. Cancellation is cooperative at worker checkpoints; terminal runs are reported as already terminal. |
 | `GET /api/runs/{run_id}/events/history` | Query `limit` (1–200, default 50), optional UUID `cursor`. | `items`, `next_cursor`, and `has_more`; events are persisted and ordered. `400` invalid cursor. |
 | `GET /api/runs/{run_id}/events` | Optional `Last-Event-ID` header. | Server-Sent Events with event IDs, event types, and JSON payloads; reconnect from a valid event ID. `400` invalid cursor. |
@@ -283,7 +289,9 @@ The current provider schemas still recognize a `report_agent` assignment role. T
 
 ## Retained legacy analysis task routes
 
-These authenticated routes use a task-ID submission/status flow. New UI workflows use dataset sessions and AnalysisRuns.
+These authenticated routes use a task-ID submission/status flow. New UI workflows use dataset sessions and AnalysisRuns. They are retained deliberately for API clients (CR4-17): the web UI has no consumer for them, and removing them is a breaking API decision, not a cleanup. The `/api/health/*` routes are likewise operational/status surfaces with no UI consumer.
+
+`POST /api/auth/push-subscription` stores a bounded Web Push subscription, but there is currently no VAPID key configuration or push sender in the backend, so the web UI does not register a service worker or request notification permission yet. Wiring it needs a product/deployment decision (VAPID keys, sender, notification policy) before any UI is added.
 
 | Method and path | Main request | Response and important errors |
 | --- | --- | --- |
@@ -292,6 +300,10 @@ These authenticated routes use a task-ID submission/status flow. New UI workflow
 | `GET /api/analysis/status/{task_id}` | Task ID. | Owner-checked status, event sequence, step/progress, safe result summary or error; `503` if task state is unavailable. |
 | `GET /api/analysis/download/report/{task_id}` | Task ID. | Owned task's PDF report; `404` unavailable artifact/task. |
 | `GET /api/analysis/download/model/{task_id}` | Task ID. | Owned task's model artifact; `404` unavailable artifact/task. |
+
+## Aggregated latest reports
+
+`GET /api/artifacts/reports/latest?session_ids=<id>&session_ids=<id>` (at most 20) returns `{items: [{session_id, report}]}` with the latest report artifact per owned session (or `null`), replacing per-session artifact fan-out in list views. Sessions the caller does not own report `null`.
 
 ## Dimensionality reduction history and registry
 
@@ -315,3 +327,35 @@ Route registration is in `backend/app/api/router.py` and route handlers are in `
 - `POST /api/sessions/import-jobs`, `POST /api/sessions/import-jobs/upload`, `GET /api/sessions/import-jobs[/{job_id}]`, and cancel/retry endpoints provide the asynchronous import lifecycle. Supported async sources: image URL/Kaggle/UCI/sample/upload and tabular URL/Kaggle/upload (tabular UCI/sample stay synchronous). The frontend creates these jobs from the existing import/upload dialogs with status, progress, cancel, and retry; synchronous import APIs remain available. Dataset versions and import jobs are shown in dataset details for both tabular and image datasets.
 - `POST /api/image-automl/adaptive-search` requires `confirm=true`; cancel is available per search. Deterministic benchmark remains available. The Optuna objective is validation macro-F1 only; the test split is a final report and never steers trials.
 - `GET /api/image-automl/runs/{run_id}/errors`, `POST /api/image-automl/models/{model_version_id}/gradcam`, `POST /api/image-automl/runs/{run_id}/resume`, ONNX export/download, and deployment readiness are owner-scoped.
+
+## Route index (completeness-checked)
+
+Every registered `/api` route is listed in this document;
+`backend/scripts/check_api_docs.py` verifies coverage against the
+live OpenAPI schema and fails CI when a route is added without
+documentation (DOC-03). The following routes are summarized here
+explicitly (all require access and are owner-scoped unless noted):
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/artifacts/reports/latest` | Latest report per owned session (max 20 `session_ids`). |
+| `GET /api/artifacts/{session_id}/composite/{run_id}` | Composite (DR + clustering) model description for a run. |
+| `POST /api/artifacts/{session_id}/composite/{run_id}/predict` | Predict through a composite model. |
+| `GET /api/auth/account/export/archive` | Full data export archive: metadata plus dataset/artifact files. |
+| `POST /api/auth/account/delete` | Schedule full account deletion after the retention window. |
+| `GET /api/image-automl/models/{model_version_id}/deployment` | Image model deployment readiness. |
+| `POST /api/image-automl/models/{model_version_id}/onnx` | Export an image model to ONNX. |
+| `GET /api/image-automl/models/{model_version_id}/onnx/download` | Download the exported ONNX model. |
+| `POST /api/image-automl/adaptive-search/{search_id}/cancel` | Cancel an adaptive image search. |
+| `POST /api/models/{model_version_id}/activate` | Promote a registered model version to production. |
+| `POST /api/models/{model_version_id}/deactivate` | Demote a registered model version from production. |
+| `POST /api/sessions/image-kaggle` | Import an image dataset from Kaggle. |
+| `POST /api/sessions/image-uci` | Import a UCI image dataset with an official ZIP archive. |
+| `POST /api/sessions/image-sample` | Create the built-in synthetic image sample dataset. |
+| `GET /api/sessions/import-jobs` | List asynchronous dataset import jobs. |
+| `GET /api/sessions/import-jobs/{job_id}` | One import job's status/progress. |
+| `POST /api/sessions/import-jobs/{job_id}/cancel` | Cancel a queued/running import job. |
+| `POST /api/sessions/import-jobs/{job_id}/retry` | Retry a failed/cancelled import job. |
+| `GET /api/sessions/{session_id}/versions` | List immutable dataset versions (`limit`/`offset`). |
+| `POST /api/sessions/{session_id}/versions` | Snapshot the current dataset as a new version. |
+| `GET /api/visualizations/{session_id}/composite` | Composite projection visualization points. |

@@ -65,9 +65,10 @@ def test_training_target_encoder_maps_string_classes_in_sorted_order() -> None:
         }
     )
 
-    _X, encoded_target, _operations, encoder = prepare_xy_with_target_encoder(
-        frame, "target"
-    )
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        _X, encoded_target, _operations, encoder = prepare_xy_with_target_encoder(
+            frame, "target"
+        )
 
     assert encoder is not None
     assert list(encoder.classes_) == ["High", "Low", "Medium"]
@@ -113,9 +114,10 @@ def test_fitted_sklearn_pipeline_round_trips_with_original_labels(
             "target": ["Low", "Low", "Medium", "High"],
         }
     )
-    X, y, _operations, target_encoder = prepare_xy_with_target_encoder(
-        frame, "target"
-    )
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        X, y, _operations, target_encoder = prepare_xy_with_target_encoder(
+            frame, "target"
+        )
     pipeline = Pipeline([("model", DummyClassifier(strategy="prior"))])
     pipeline.fit(X, y)
     _persist_artifact(
@@ -142,9 +144,10 @@ def test_regression_bundle_without_encoder_preserves_numeric_predictions(
     monkeypatch, tmp_path
 ) -> None:
     frame = pd.DataFrame({"feature": [0.0, 1.0, 2.0], "target": [2.5, 4.0, 7.5]})
-    X, y, _operations, target_encoder = prepare_xy_with_target_encoder(
-        frame, "target"
-    )
+    with pytest.warns(DeprecationWarning, match="prepare_xy_with_target_encoder"):
+        X, y, _operations, target_encoder = prepare_xy_with_target_encoder(
+            frame, "target"
+        )
     pipeline = Pipeline([("model", DummyRegressor(strategy="constant", constant=12.5))])
     pipeline.fit(X, y)
     _persist_artifact(
@@ -262,7 +265,7 @@ def test_prediction_batches_preserve_order_labels_and_transform_once_per_batch(
     records = [
         {"number": 12.0, "group": "north"},
         {"number": 13.0, "group": "unseen"},
-        {"number": 14.0},
+        {"number": 14.0, "group": None},  # explicit null, not a missing key (CR2-10)
         {"number": 15.0, "group": "south"},
         {"number": 16.0, "group": "north"},
     ]

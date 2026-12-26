@@ -33,6 +33,17 @@ def isolated_settings(tmp_path, **overrides) -> Settings:
         "APP_BASE_URL": "https://api.example.org",
         "FRONTEND_URL": "https://app.example.org",
         "CORS_ORIGINS": ["https://app.example.org"],
+        # Remote deployments require mail for verification/reset (CR2-20).
+        "RESEND_API_KEY": "re_test_key",
+        # Phase 8 remote requirements: independent handoff key,
+        # per-purpose JWT keys, authenticated TLS Redis.
+        "NOTEBOOK_HANDOFF_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
+        "JWT_ACCESS_KEY": "1" * 48,
+        "JWT_REFRESH_KEY": "2" * 48,
+        "JWT_EMAIL_KEY": "3" * 48,
+        "CELERY_BROKER_URL": "rediss://:pw@redis.example.org:6379/0",
+        "CELERY_RESULT_BACKEND": "rediss://:pw@redis.example.org:6379/1",
+        "REDIS_STATE_URL": "rediss://:pw@redis.example.org:6379/2",
         "UPLOAD_DIR": tmp_path / "uploads",
         "REPORT_DIR": tmp_path / "reports",
         "FIGURE_DIR": tmp_path / "figures",
