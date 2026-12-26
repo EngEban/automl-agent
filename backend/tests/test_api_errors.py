@@ -130,8 +130,13 @@ def test_unsafe_http_4xx_detail_is_replaced_without_changing_status_or_envelope(
     response = client.get("/unsafe-4xx")
 
     assert response.status_code == 400
+    # CR2-18: the safe machine code reaches the client; the unsafe
+    # free-text message is replaced by the fixed server message.
     assert response.json() == {
-        "detail": "The request could not be processed.",
+        "detail": {
+            "code": "validation_failed",
+            "message": "The request could not be processed.",
+        },
         "error": {
             "code": "bad_request",
             "message": "The request could not be processed.",
@@ -199,3 +204,35 @@ def test_local_endpoint_disabled_detail_is_preserved():
         },
     )
     assert detail["code"] == "local_endpoint_disabled"
+
+
+def test_legacy_auth_details_carry_stable_error_codes():
+    """CR4-26: clients branch on error.code, not server message text."""
+    app = FastAPI()
+    install_error_handlers(app)
+
+    @app.get("/duplicate")
+    def duplicate():
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    @app.get("/deactivated")
+    def deactivated():
+        raise HTTPException(
+            status_code=403, detail="This account has been deactivated"
+        )
+
+    @app.get("/unverified")
+    def unverified():
+        raise HTTPException(
+            status_code=403, detail="Please verify your email first"
+        )
+
+    client = TestClient(app, raise_server_exceptions=False)
+    duplicate_response = client.get("/duplicate")
+    assert duplicate_response.json()["detail"] == "Email already registered"
+    assert duplicate_response.json()["error"]["code"] == "email_already_registered"
+    assert client.get("/deactivated").json()["error"]["code"] == "account_deactivated"
+    assert (
+        client.get("/unverified").json()["error"]["code"]
+        == "email_verification_required"
+    )

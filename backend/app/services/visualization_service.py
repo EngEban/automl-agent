@@ -177,7 +177,7 @@ def _histogram(
         if bin_count > 80:
             raise ValueError("The selected bin width would create more than 80 bins. Increase the bin width.")
         edge_values = [index * bin_width for index in range(start_index, end_index + 1)]
-        if any(not math.isfinite(edge) for edge in edge_values) or any(right <= left for left, right in zip(edge_values, edge_values[1:])):
+        if any(not math.isfinite(edge) for edge in edge_values) or any(right <= left for left, right in zip(edge_values, edge_values[1:], strict=False)):
             raise ValueError("The selected bin width cannot be represented at this value range.")
         edges = np.asarray(edge_values, dtype=float)
     else:

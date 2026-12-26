@@ -17,7 +17,13 @@ from app.core.run_lifecycle import (
     InvalidRunTransition,
     transition_run_status,
 )
-from app.db.models import AnalysisRun, RunEvent, Session as SessionModel
+from app.config.settings import settings
+from app.db.models import (
+    AnalysisPlan,
+    AnalysisRun,
+    RunEvent,
+    Session as SessionModel,
+)
 from app.db.session import SessionLocal
 from app.services.agent_response import build_cancelled_agent_user_response
 from app.services.run_lease import inspect_execution_lease
@@ -452,6 +458,64 @@ def schedule_queued_dispatch_retry(
         raise
 
 
+def revert_queued_to_waiting(
+    db: DBSession,
+    run_id: str,
+    task_id: str,
+    *,
+    waiting_status: str,
+    plan_id: str | None = None,
+) -> bool:
+    """Roll a just-queued run back to waiting after a dispatch failure.
+
+    CR2-06/CR2-03: approval (or an input reply) commits run+plan before
+    dispatch; if the broker rejects the task the plan must not stay
+    approved and the run must not die. Only the exact task_id that
+    failed is reverted, under the run (and plan) row locks, so a worker
+    that somehow claimed it wins and no rollback happens.
+    """
+    if waiting_status not in {"awaiting_input", "awaiting_approval"}:
+        raise ValueError(f"Unsupported waiting status: {waiting_status}")
+    try:
+        run = _lock_run(db, run_id)
+        if run is None or run.status != "queued" or run.task_id != task_id:
+            db.rollback()
+            return False
+        config = dict(run.config_json or {})
+        if config.get("_execution_attempt_id"):
+            db.rollback()
+            return False
+        if plan_id is not None:
+            plan = db.scalars(
+                select(AnalysisPlan)
+                .where(AnalysisPlan.id == plan_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            if plan is not None and str(plan.run_id) == str(run_id):
+                plan.approval_status = "pending"
+                plan.approved_by = None
+                plan.approved_at = None
+        _append_locked(
+            db,
+            run,
+            f"run.{waiting_status}",
+            step="dispatch",
+            progress=int(run.progress_percent or 0),
+            message=(
+                "The run could not be queued; it is waiting again so "
+                "you can retry."
+            ),
+            payload={"error_code": "task_dispatch_failed", "reverted": True},
+        )
+        _sync_session_status_for_run(db, run)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+
+
 def request_cancellation(
     db: DBSession,
     run_id: str,
@@ -627,8 +691,43 @@ def reconcile_run_task_state(
             minimum_age_seconds=minimum_age_seconds,
         ):
             return candidate
-        if candidate.status in {"awaiting_input", "awaiting_approval"}:
+        if candidate.status == "awaiting_approval":
             return candidate
+        if candidate.status == "awaiting_input":
+            # CR2-03: a reply resumes the run (POST /runs/{id}/input);
+            # without one it expires after the configured window so it
+            # cannot hold the session/quota forever.
+            if not _is_older_than_recovery_window(
+                candidate,
+                now=current_time,
+                minimum_age_seconds=settings.AWAITING_INPUT_TIMEOUT_SECONDS,
+            ):
+                return candidate
+            run = _lock_run(db, run_id)
+            if run is None or run.status != "awaiting_input":
+                return run
+            if not _is_older_than_recovery_window(
+                run,
+                now=current_time,
+                minimum_age_seconds=settings.AWAITING_INPUT_TIMEOUT_SECONDS,
+            ):
+                return run
+            _append_locked(
+                db,
+                run,
+                "run.failed",
+                step="needs_input",
+                progress=int(run.progress_percent or 0),
+                message=(
+                    "The run expired while waiting for additional input. "
+                    "Start a new analysis to continue."
+                ),
+                payload={"error_code": "input_timeout"},
+            )
+            _sync_session_status_for_run(db, run)
+            db.commit()
+            db.refresh(run)
+            return run
 
         candidate_task_id = candidate.task_id
         if candidate.status == "queued" and not candidate_task_id:

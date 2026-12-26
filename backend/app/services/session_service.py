@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit
 from typing import Any, Iterator
 
 import numpy as np
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session as DBSession
 
 from app.core.artifact_signing import sign_artifact
@@ -223,7 +223,7 @@ def _restore_session_deletion_moves(moves: list[tuple[Path, Path]]) -> bool:
 
 def _cleanup_session_deletion_moves(moves: list[tuple[Path, Path]]) -> bool:
     pending = False
-    for tombstone, original in moves:
+    for tombstone, _original in moves:
         try:
             if tombstone.is_dir() and not _is_link_like(tombstone):
                 shutil.rmtree(tombstone)
@@ -378,35 +378,99 @@ def _session_directory_files(session_dir: Path | None) -> tuple[list[Path], list
     return files, unsafe
 
 
-def _path_reference_set(db: DBSession, session_id: str) -> set[Path]:
+def _path_reference_set(
+    db: DBSession, session_id: str, candidates: set[Path]
+) -> set[Path]:
+    """Which of ``candidates`` are referenced by *other* sessions (P-03).
+
+    The old implementation materialized every session/artifact/model
+    path on the platform for each deletion preview. This queries only
+    for the candidate paths of the session being previewed: exact
+    matches (indexed columns) plus a basename-suffix fallback so a
+    stored non-normalized absolute variant of the same file is still
+    caught after resolution. Artifact meta paths are matched by a
+    basename containment filter on the JSON text, then verified
+    exactly in Python. Work is bounded by this session's file count,
+    never by total platform size.
+    """
     referenced: set[Path] = set()
-    for (value,) in db.execute(
-        select(SessionModel.source_path).where(SessionModel.id != session_id)
-    ):
-        try:
-            path = Path(value)
-            if path.is_absolute():
-                referenced.add(path.resolve(strict=False))
-        except (OSError, RuntimeError, TypeError, ValueError):
-            continue
-    for artifact in db.scalars(select(Artifact).where(Artifact.session_id != session_id)):
-        for value in _artifact_path_values(artifact):
-            try:
-                if Path(value).is_absolute():
-                    referenced.add(Path(value).resolve(strict=False))
-            except (OSError, RuntimeError, TypeError, ValueError):
-                continue
-    model_rows = db.execute(
-        select(ModelVersion.artifact_uri)
-        .join(Experiment, Experiment.id == ModelVersion.experiment_id)
-        .where(Experiment.session_id != session_id)
-    )
-    for (value,) in model_rows:
+    if not candidates:
+        return referenced
+    candidate_strings = sorted({str(path) for path in candidates})
+    basenames = sorted({path.name for path in candidates if path.name})
+
+    # The basename fallback is a safety net for non-normalized stored
+    # variants; with thousands of distinct names (large image
+    # session) the exact indexed IN match is the bounded path.
+    use_basename_fallback = len(basenames) <= 200
+
+    def _suffix_conditions(column):
+        if not use_basename_fallback:
+            return []
+        conditions = []
+        for name in basenames:
+            escaped = (
+                name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            conditions.append(column.like(f"%/{escaped}", escape="\\"))
+        return conditions
+
+    def _record(value) -> None:
         try:
             if isinstance(value, str) and Path(value).is_absolute():
-                referenced.add(Path(value).resolve(strict=False))
+                resolved = Path(value).resolve(strict=False)
+                if resolved in candidates:
+                    referenced.add(resolved)
         except (OSError, RuntimeError, TypeError, ValueError):
-            continue
+            return
+
+    # Chunk IN lists so a large image session cannot build one
+    # unbounded SQL statement.
+    for start in range(0, len(candidate_strings), 500):
+        chunk = candidate_strings[start:start + 500]
+        for (value,) in db.execute(
+            select(SessionModel.source_path).where(
+                SessionModel.id != session_id,
+                or_(
+                    SessionModel.source_path.in_(chunk),
+                    *_suffix_conditions(SessionModel.source_path),
+                ),
+            )
+        ):
+            _record(value)
+        for (value,) in db.execute(
+            select(ModelVersion.artifact_uri)
+            .join(Experiment, Experiment.id == ModelVersion.experiment_id)
+            .where(
+                Experiment.session_id != session_id,
+                or_(
+                    ModelVersion.artifact_uri.in_(chunk),
+                    *_suffix_conditions(ModelVersion.artifact_uri),
+                ),
+            )
+        ):
+            _record(value)
+        meta_conditions = [
+            cast(Artifact.meta, String).like(
+                "%" + name.replace("%", "\\%").replace("_", "\\_") + "%",
+                escape="\\",
+            )
+            for name in (basenames if use_basename_fallback else [])
+        ]
+        for artifact in db.scalars(
+            select(Artifact).where(
+                Artifact.session_id != session_id,
+                or_(
+                    Artifact.file_path.in_(chunk),
+                    *_suffix_conditions(Artifact.file_path),
+                    *meta_conditions,
+                ),
+            )
+        ):
+            for value in _artifact_path_values(artifact):
+                _record(value)
+        if referenced == candidates:
+            break
     return referenced
 
 
@@ -447,7 +511,6 @@ def _build_session_deletion_preview(db: DBSession, session: SessionModel) -> dic
         select(Artifact).where(Artifact.session_id == session.id)
         .order_by(Artifact.created_at.desc(), Artifact.id.asc())
     ))
-    other_references = _path_reference_set(db, session.id)
 
     model_paths: list[Path] = []
     model_preview: list[dict[str, Any]] = []
@@ -471,6 +534,7 @@ def _build_session_deletion_preview(db: DBSession, session: SessionModel) -> dic
 
     external_paths: dict[Path, set[str]] = {}
     artifact_preview: list[dict[str, Any]] = []
+    artifact_resolved_paths: list[list[Path]] = []
     for artifact in artifacts:
         resolved_paths: list[Path] = []
         primary_path: Path | None = None
@@ -492,7 +556,7 @@ def _build_session_deletion_preview(db: DBSession, session: SessionModel) -> dic
             if session_dir is None or not _path_inside(path, session_dir):
                 external_paths.setdefault(path, set()).add(artifact.id)
         primary_path = primary_path or (resolved_paths[0] if resolved_paths else None)
-        shared = any(path in other_references for path in resolved_paths)
+        artifact_resolved_paths.append(resolved_paths)
         size = None
         if primary_path is not None and primary_path.is_file():
             try:
@@ -506,9 +570,28 @@ def _build_session_deletion_preview(db: DBSession, session: SessionModel) -> dic
             "name": primary_path.relative_to(storage_root).as_posix() if primary_path else Path(artifact.file_path).name,
             "run_id": meta.get("run_id") if isinstance(meta.get("run_id"), str) else None,
             "size_bytes": size,
-            "shared_with_other_sessions": shared,
+            "shared_with_other_sessions": False,  # filled below (P-03)
         })
 
+    # Candidate-scoped cross-reference check (P-03): only this
+    # session's own files can be shared or block deletion.
+    candidates: set[Path] = set(session_files)
+    candidates.update(model_paths)
+    candidates.update(external_paths)
+    for resolved_paths in artifact_resolved_paths:
+        candidates.update(resolved_paths)
+    if upload_source is not None:
+        try:
+            candidates.add(upload_source.resolve(strict=False))
+        except (OSError, RuntimeError):
+            pass
+    other_references = _path_reference_set(db, session.id, candidates)
+    for preview_row, resolved_paths in zip(
+        artifact_preview, artifact_resolved_paths, strict=False
+    ):
+        preview_row["shared_with_other_sessions"] = any(
+            path in other_references for path in resolved_paths
+        )
     for path in other_references:
         if session_dir is not None and _path_inside(path, session_dir):
             unsafe.append("A file inside this session directory is also referenced by another session")
@@ -1326,7 +1409,8 @@ def reconcile_abandoned_uploads(
                 by_id = db.get(SessionModel, manifest["session_id"])
                 by_key = db.scalars(
                     select(SessionModel).where(
-                        SessionModel.upload_idempotency_key == manifest["idempotency_key"]
+                        SessionModel.user_id == manifest["user_id"],
+                        SessionModel.upload_idempotency_key == manifest["idempotency_key"],
                     )
                 ).first()
                 by_source = db.scalars(
@@ -1382,7 +1466,8 @@ def _existing_upload_for_key(
 ) -> SessionModel | None:
     existing = db.scalars(
         select(SessionModel).where(
-            SessionModel.upload_idempotency_key == idempotency_key
+            SessionModel.user_id == user_id,
+            SessionModel.upload_idempotency_key == idempotency_key,
         )
     ).first()
     if existing is None:
@@ -1431,6 +1516,8 @@ def create_session_from_url(
 ) -> SessionModel:
     """Create from a validated preview when supplied, otherwise load the URL."""
     name = normalize_session_name(name)
+    # Quota headroom before downloading/analysing (CR2-12).
+    assert_storage_headroom(db, user_id)
     if preview_id is not None:
         preview = consume_url_preview(
             user_id=user_id,
@@ -1786,7 +1873,44 @@ def _is_within(path: Path, roots: tuple[Path, ...]) -> bool:
     return False
 
 
-def user_storage_usage_bytes(db: DBSession, user_id: str) -> int:
+# TTL cache for the storage walk (CR2-12): quota checks and the quota
+# endpoint used to walk every file the user owns on every call, under
+# the user-row lock. The walk now runs at most once per TTL per user;
+# writes through _finish_create adjust the cached value, and the
+# exact incoming-bytes check still runs under the lock.
+_storage_usage_cache: dict[str, tuple[float, int]] = {}
+_storage_usage_lock = threading.Lock()
+
+
+def invalidate_storage_usage(user_id: str) -> None:
+    with _storage_usage_lock:
+        _storage_usage_cache.pop(str(user_id), None)
+
+
+def _adjust_storage_usage(user_id: str, delta: int) -> None:
+    with _storage_usage_lock:
+        entry = _storage_usage_cache.get(str(user_id))
+        if entry is not None:
+            _storage_usage_cache[str(user_id)] = (
+                entry[0], max(0, entry[1] + delta)
+            )
+
+
+def assert_storage_headroom(db: DBSession, user_id: str) -> int:
+    """Reject before downloading when the user is already full."""
+    used = user_storage_usage_bytes(db, user_id)
+    if used >= settings.MAX_STORAGE_BYTES_PER_USER:
+        raise DatasetQuotaExceeded(
+            "Storage quota reached "
+            f"({used} of {settings.MAX_STORAGE_BYTES_PER_USER} bytes used). "
+            "Delete an existing dataset before importing another."
+        )
+    return used
+
+
+def user_storage_usage_bytes(
+    db: DBSession, user_id: str, *, force: bool = False
+) -> int:
     """Bytes currently stored for one user, as enforced by the quota.
 
     Counted (deduplicated by resolved path, symlinks never followed):
@@ -1800,6 +1924,12 @@ def user_storage_usage_bytes(db: DBSession, user_id: str) -> int:
     storage roots, and artifacts a run creates *after* import (those
     are caught by the next import's check; see EXECUTION_STATUS).
     """
+    ttl = settings.STORAGE_USAGE_CACHE_SECONDS
+    if ttl > 0 and not force:
+        with _storage_usage_lock:
+            entry = _storage_usage_cache.get(str(user_id))
+        if entry is not None and time.monotonic() - entry[0] < ttl:
+            return entry[1]
     seen: set[str] = set()
     total = 0
     roots = (Path(settings.STORAGE_DIR), Path(settings.UPLOAD_DIR), Path(SESSIONS_DIR))
@@ -1824,6 +1954,9 @@ def user_storage_usage_bytes(db: DBSession, user_id: str) -> int:
             candidate = Path(file_path)
             if _is_within(candidate, roots):
                 total += _counted_file_bytes(candidate, seen)
+    if ttl > 0:
+        with _storage_usage_lock:
+            _storage_usage_cache[str(user_id)] = (time.monotonic(), total)
     return total
 
 
@@ -1917,6 +2050,7 @@ def _finish_create(
             upload_request_hash=upload_request_hash,
         )
         logger.info("Session created: %s by user %s (%d rows)", session_id, user_id, len(df))
+        _adjust_storage_usage(user_id, incoming_bytes)
         return obj
     except Exception:
         if cleanup_on_db_error:
@@ -1949,6 +2083,30 @@ def persist_legacy_analysis_dataset(
     db.commit()
     db.refresh(session)
     return session
+def assert_kaggle_shared_quota(db: DBSession, user_id: str) -> None:
+    """Per-user daily cap on the shared operator Kaggle account (M-09).
+
+    Import uses server credentials, so one user must not be able to
+    exhaust or get the operator account banned. Notebook handoff
+    already uses the user's own token and is not capped here.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    since = datetime.now(timezone.utc) - timedelta(days=1)
+    count = int(db.scalar(
+        select(func.count(SessionModel.id)).where(
+            SessionModel.user_id == user_id,
+            SessionModel.source_type.in_(("kaggle", "image_kaggle")),
+            SessionModel.created_at >= since,
+        )
+    ) or 0)
+    if count >= settings.KAGGLE_SHARED_MAX_PER_USER_PER_DAY:
+        raise DatasetQuotaExceeded(
+            "Daily Kaggle import limit reached for the shared account. "
+            "Try again tomorrow or upload the dataset file directly."
+        )
+
+
 def create_session_from_kaggle(
     db: DBSession, *, user_id: str, name: str, kaggle_ref: str,
     target_column: str | None = None, notes: str | None = None,
@@ -1956,14 +2114,21 @@ def create_session_from_kaggle(
     """Create a session by downloading a dataset from Kaggle."""
     name = normalize_session_name(name)
     normalized_reference = normalize_kaggle_reference(kaggle_ref)
+    # Reject a full account before downloading, and cap the transfer
+    # at the remaining quota (CR2-12).
+    assert_kaggle_shared_quota(db, user_id)
+    used = assert_storage_headroom(db, user_id)
+    remaining = settings.MAX_STORAGE_BYTES_PER_USER - used
     session_id = str(uuid.uuid4())
     dest_dir = _session_dir(session_id) / "kaggle_download"
-    
+
     try:
         connector = KaggleConnector()
         provenance = connector.download_to_staging(
             normalized_reference, dest_dir,
-            max_bytes=settings.KAGGLE_MAX_DOWNLOAD_MB * 1024 * 1024,
+            max_bytes=min(
+                settings.KAGGLE_MAX_DOWNLOAD_MB * 1024 * 1024, remaining
+            ),
         )
         file_path = Path(provenance["file_path"])
         

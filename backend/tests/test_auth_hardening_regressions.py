@@ -46,14 +46,14 @@ def test_push_subscription_is_bounded():
     from app.schemas.user import PushSubscription
 
     ok = PushSubscription(
-        endpoint="https://push.example.com/abc",
+        endpoint="https://fcm.googleapis.com/fcm/send/abc",
         keys={"p256dh": "k" * 88, "auth": "a" * 22},
     )
     assert ok.endpoint.startswith("https://")
     with pytest.raises(ValidationError):
         PushSubscription(
-            endpoint="https://push.example.com/" + "x" * 3000,
+            endpoint="https://fcm.googleapis.com/" + "x" * 3000,
             keys={"p256dh": "k", "auth": "a"},
         )
     with pytest.raises(ValidationError):
-        PushSubscription(endpoint="https://x", keys={"p256dh": "k" * 600, "auth": "a"})
+        PushSubscription(endpoint="https://fcm.googleapis.com/x", keys={"p256dh": "k" * 600, "auth": "a"})

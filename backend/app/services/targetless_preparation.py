@@ -260,6 +260,11 @@ def _original_feature_for(
         if name.startswith(prefix):
             name = name[len(prefix):]
             break
+    recorded = getattr(preprocessor, "expanded_feature_sources_", None)
+    if isinstance(recorded, dict) and name in recorded:
+        return str(recorded[name])
+    if name in columns:
+        return name
     # Date expansion names encode the kept-column position.
     marker = "__automl_date_"
     if marker in name:

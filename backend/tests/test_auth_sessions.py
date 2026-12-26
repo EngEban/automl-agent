@@ -778,6 +778,8 @@ def test_all_protected_mutation_routes_share_cookie_auth_dependency() -> None:
     ]
     assert mutations
     for route in mutations:
-        if route.path in explicitly_cookie_protected or route.path in public_auth_flows:
+        # /api/v1 is an alias mount of the same router (M-10).
+        normalized = route.path.replace("/api/v1/", "/api/", 1)
+        if normalized in explicitly_cookie_protected or normalized in public_auth_flows:
             continue
         assert get_current_user in set(dependency_calls(route.dependant)), route.path

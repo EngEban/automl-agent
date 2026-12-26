@@ -223,6 +223,8 @@ def test_standard_report_generation_is_owner_scoped(monkeypatch, security_store)
 
 def _run_immediate(coroutine):
     """Drive test coroutines that only await immediate in-memory operations."""
+    if not hasattr(coroutine, "send"):
+        return coroutine
     while True:
         try:
             yielded = coroutine.send(None)
@@ -236,6 +238,7 @@ class _MemoryUpload:
     def __init__(self, filename: str, content: bytes) -> None:
         self.filename = filename
         self._content = io.BytesIO(content)
+        self.file = self._content
 
     async def read(self, size: int) -> bytes:
         return self._content.read(size)
@@ -808,7 +811,7 @@ def test_notebook_download_is_run_scoped_owner_checked_and_file_backed(
             str(runs[1].id),
         }
 
-        for run, expected_path in zip(runs[:2], paths):
+        for run, expected_path in zip(runs[:2], paths, strict=False):
             response = artifact_routes.download_notebook(
                 security_store.owner_session_id,
                 db,
@@ -1269,3 +1272,84 @@ def test_worker_refuses_task_without_persisted_ownership(security_store, monkeyp
     monkeypatch.setattr(analyze_task, "SessionLocal", security_store.factory)
     with pytest.raises(RuntimeError, match="ownership record"):
         analyze_task._claim_legacy_analysis(str(uuid.uuid4()))
+
+
+def test_legacy_url_enforces_active_run_quota(security_store, monkeypatch) -> None:
+    """CR2-01: legacy path obeys MAX_ACTIVE_RUNS_PER_USER like chat."""
+    monkeypatch.setattr(settings, "MAX_ACTIVE_RUNS_PER_USER", 1)
+    _add_run(security_store)  # one queued (active) run already
+    enqueue = Mock()
+    monkeypatch.setattr(analysis_routes.analyze_dataset, "apply_async", enqueue)
+    db = security_store.factory()
+    try:
+        with pytest.raises(HTTPException) as error:
+            _run_immediate(
+                analysis_routes.analyze_url(
+                    SimpleNamespace(
+                        url="https://example.test/synthetic.csv",
+                        target_column="target",
+                        report_mode="standard",
+                    ),
+                    db,
+                    _user(security_store.owner_id),
+                )
+            )
+        assert error.value.status_code == 429
+        enqueue.assert_not_called()
+    finally:
+        db.close()
+
+
+def test_legacy_upload_enforces_dataset_quota_before_writing(
+    security_store, storage_roots, monkeypatch
+) -> None:
+    """CR2-01: dataset cap rejects before any file is written."""
+    monkeypatch.setattr(settings, "MAX_DATASETS_PER_USER", 1)
+    enqueue = Mock()
+    monkeypatch.setattr(analysis_routes.analyze_dataset, "apply_async", enqueue)
+    db = security_store.factory()
+    try:
+        with pytest.raises(HTTPException) as error:
+            _run_immediate(
+                analysis_routes.analyze_upload(
+                    db,
+                    _user(security_store.owner_id),
+                    _MemoryUpload("dataset.csv", b"x,y\n1,2\n"),
+                    None,
+                    "standard",
+                )
+            )
+        assert error.value.status_code == 429
+        enqueue.assert_not_called()
+        assert list(storage_roots.uploads.iterdir()) == []
+    finally:
+        db.close()
+
+
+def test_legacy_url_idempotency_key_replays_original_task(
+    security_store, monkeypatch
+) -> None:
+    """CR2-01: same Idempotency-Key returns the original task, queued once."""
+    enqueue = Mock()
+    monkeypatch.setattr(analysis_routes.analyze_dataset, "apply_async", enqueue)
+    db = security_store.factory()
+    try:
+        request = SimpleNamespace(
+            url="https://example.test/synthetic.csv",
+            target_column="target",
+            report_mode="standard",
+        )
+        first = _run_immediate(
+            analysis_routes.analyze_url(
+                request, db, _user(security_store.owner_id), "legacy-key-1"
+            )
+        )
+        second = _run_immediate(
+            analysis_routes.analyze_url(
+                request, db, _user(security_store.owner_id), "legacy-key-1"
+            )
+        )
+        assert second.task_id == first.task_id
+        enqueue.assert_called_once()
+    finally:
+        db.close()

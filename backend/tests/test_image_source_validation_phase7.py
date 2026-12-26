@@ -79,9 +79,9 @@ def test_all_image_sources_with_controlled_fixtures(store, monkeypatch):
     monkeypatch.setattr(kaggle_module, "KaggleConnector", FakeKaggle)
     assert _run_job(store, "image", "kaggle", {"name": "kaggle", "kaggle_ref": "owner/pets"})["status"] == "succeeded"
 
-    monkeypatch.setattr(uci_import, "fetch_uci_dataset", lambda ref: SimpleNamespace(
-        uci_id=123, name="Pets", repository_url="https://archive.ics.uci.edu/dataset/123",
-        metadata={"data_url": "https://archive.ics.uci.edu/static/public/123/pets.zip"}))
+    monkeypatch.setattr(uci_import, "fetch_uci_metadata", lambda ref: {
+        "uci_id": 123, "name": "Pets",
+        "data_url": "https://archive.ics.uci.edu/static/public/123/pets.zip"})
     assert _run_job(store, "image", "uci", {"name": "uci", "reference": "123"})["status"] == "succeeded"
     assert _run_job(store, "image", "sample", {"name": "sample"})["status"] == "succeeded"
 

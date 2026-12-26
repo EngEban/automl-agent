@@ -71,10 +71,10 @@ def _call_route(upload: UploadFile, *, model_id="model-version-1", user_id="owne
 
 def _valid_csv() -> bytes:
     return (
-        "amount,segment,active,event_date,notes\n"
-        "1.5,north,true,2024-01-01,keep this extra value\n"
-        "2.0,south,false,2024-01-02,keep this too\n"
-    ).encode()
+        b"amount,segment,active,event_date,notes\n"
+        b"1.5,north,true,2024-01-01,keep this extra value\n"
+        b"2.0,south,false,2024-01-02,keep this too\n"
+    )
 
 
 def test_valid_batch_csv_uses_one_batch_call_and_preserves_row_order_and_extras(monkeypatch):
@@ -105,13 +105,13 @@ def test_valid_batch_csv_uses_one_batch_call_and_preserves_row_order_and_extras(
 def test_invalid_numeric_and_date_rows_are_isolated_from_valid_batch_rows(monkeypatch):
     model, _ = _route_model()
     predict_call = _configure_route(monkeypatch, model)
-    upload = _upload((
-        "amount,segment,active,event_date,notes\n"
-        "not-a-number,north,true,2024-01-01,bad numeric\n"
-        "2.0,south,false,2024-01-02,good\n"
-        "3.0,east,true,not-a-date,bad date\n"
-        "4.0,west,false,2024-01-04,good too\n"
-    ).encode())
+    upload = _upload(
+        b"amount,segment,active,event_date,notes\n"
+        b"not-a-number,north,true,2024-01-01,bad numeric\n"
+        b"2.0,south,false,2024-01-02,good\n"
+        b"3.0,east,true,not-a-date,bad date\n"
+        b"4.0,west,false,2024-01-04,good too\n"
+    )
 
     response = _call_route(upload)
 
@@ -146,12 +146,12 @@ def test_missing_columns_reject_file_and_report_missing_and_unexpected_names(mon
 def test_ragged_csv_row_is_reported_without_dropping_valid_rows(monkeypatch):
     model, _ = _route_model()
     predict_call = _configure_route(monkeypatch, model)
-    upload = _upload((
-        "amount,segment,active,event_date\n"
-        "1.0,north,true,2024-01-01\n"
-        "2.0,south,false\n"
-        "3.0,east,true,2024-01-03\n"
-    ).encode())
+    upload = _upload(
+        b"amount,segment,active,event_date\n"
+        b"1.0,north,true,2024-01-01\n"
+        b"2.0,south,false\n"
+        b"3.0,east,true,2024-01-03\n"
+    )
 
     response = _call_route(upload)
 
@@ -209,12 +209,12 @@ def test_row_count_limit_is_enforced_before_inference(monkeypatch):
     model, _ = _route_model()
     predict_call = _configure_route(monkeypatch, model)
     monkeypatch.setattr(predict_routes, "_MAX_PREDICT_RECORDS", 2)
-    upload = _upload((
-        "amount,segment,active,event_date\n"
-        "1,north,true,2024-01-01\n"
-        "2,south,false,2024-01-02\n"
-        "3,east,true,2024-01-03\n"
-    ).encode())
+    upload = _upload(
+        b"amount,segment,active,event_date\n"
+        b"1,north,true,2024-01-01\n"
+        b"2,south,false,2024-01-02\n"
+        b"3,east,true,2024-01-03\n"
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         _call_route(upload)

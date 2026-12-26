@@ -1,7 +1,6 @@
 """Phase 2: secure image ZIP ingestion."""
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import stat
@@ -286,11 +285,9 @@ def test_upload_and_summary_routes(store):
     )
     user = SimpleNamespace(id=store.owner_id)
     with store.factory() as db:
-        created = asyncio.run(
-            session_routes.create_image_dataset_from_upload(
-                db=db, current_user=user, name="route pets", file=upload,
-                notes=None, idempotency_key=None,
-            )
+        created = session_routes.create_image_dataset_from_upload(
+            db=db, current_user=user, name="route pets", file=upload,
+            notes=None, idempotency_key=None,
         )
     assert created.modality == "image"
     assert created.dataset_meta["image"]["total_images"] == 6
@@ -303,11 +300,9 @@ def test_upload_and_summary_routes(store):
     bad = UploadFile(filename="pets.csv", file=io.BytesIO(b"a,b\n1,2\n"))
     with store.factory() as db:
         with pytest.raises(Exception) as excinfo:
-            asyncio.run(
-                session_routes.create_image_dataset_from_upload(
-                    db=db, current_user=user, name="bad", file=bad,
-                    notes=None, idempotency_key=None,
-                )
+            session_routes.create_image_dataset_from_upload(
+                db=db, current_user=user, name="bad", file=bad,
+                notes=None, idempotency_key=None,
             )
     assert getattr(excinfo.value, "status_code", None) == 422
     # Manifest on disk is valid JSON with hashes.

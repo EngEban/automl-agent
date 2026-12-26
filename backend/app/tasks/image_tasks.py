@@ -118,13 +118,24 @@ def _finalize(
     )
     session = crud.get_session(db, session_id)
     if session is not None and str(session.user_id) == owner_id:
-        session.status = {
-            "succeeded": "completed",
-            "partially_completed": "completed",
-            "cancelled": "cancelled",
-            "failed": "failed",
-        }[status]
-        db.commit()
+        # A benchmark candidate must not overwrite the session status
+        # while sibling runs are still queued/running (CR3-17).
+        from app.db.models import AnalysisRun as _Run
+        from sqlalchemy import select as _sel
+
+        others_active = db.scalars(_sel(_Run).where(
+            _Run.session_id == session_id,
+            _Run.id != run_id,
+            _Run.status.in_(("queued", "running", "cancelling")),
+        )).first()
+        if others_active is None:
+            session.status = {
+                "succeeded": "completed",
+                "partially_completed": "completed",
+                "cancelled": "cancelled",
+                "failed": "failed",
+            }[status]
+            db.commit()
     try:
         from app.services.image_automl_service import advance_adaptive_search
         advanced = advance_adaptive_search(
@@ -180,8 +191,26 @@ def _dispatch_next_benchmark_candidate(db, finished_run) -> None:
             candidate_config = candidate.config_json if isinstance(candidate.config_json, dict) else {}
             candidate_benchmark = candidate_config.get("image_benchmark") or {}
             if candidate_benchmark.get("benchmark_id") == benchmark_id:
-                run_image_training_task.apply_async(args=[str(candidate.id)])
-                return
+                try:
+                    run_image_training_task.apply_async(
+                        args=[str(candidate.id)], task_id=str(candidate.id)
+                    )
+                    return
+                except Exception:
+                    # A failed dispatch must not leave the benchmark
+                    # queued forever (CR3-17): fail this candidate
+                    # visibly and try the next one.
+                    logger.exception(
+                        "Benchmark candidate dispatch failed (run_id=%s)",
+                        candidate.id)
+                    candidate.status = "failed"
+                    db.commit()
+                    emit_event(
+                        db, str(candidate.id), "run.failed", step="failed",
+                        progress=int(candidate.progress_percent or 0),
+                        message="Benchmark candidate could not be dispatched.",
+                        payload={"error_code": "dispatch_failed"})
+                    continue
     except Exception:
         logger.warning("Could not dispatch next benchmark candidate", exc_info=True)
 
@@ -211,6 +240,26 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
         run = crud.get_run(db, run_id)
         if run is None:
             raise RuntimeError("Image training run was not found.")
+        owner_id = str(run.requested_by)
+        session_id = str(run.session_id)
+        if run.status != "queued":
+            return {"status": run.status, "run_id": run_id}
+        # Claim + lease BEFORE parsing config/manifest (CR3-17 deep):
+        # deterministic pre-claim errors (bad config, fingerprint
+        # drift, unreadable manifest) then finalize the run as failed
+        # instead of leaving it queued with no dispatcher.
+        attempt_id = uuid.uuid4().hex
+        lease = RunExecutionLease(run_id, run.task_id or run.id, attempt_id)
+        if not lease.acquire():
+            return {"status": "already_running", "run_id": run_id}
+        run, claimed = claim_run(db, run_id, execution_attempt_id=attempt_id)
+        if run is None or not claimed:
+            lease.close()
+            return {
+                "status": getattr(run, "status", "already_running"),
+                "run_id": run_id,
+            }
+        lease.start_heartbeat()
         config_json = run.config_json if isinstance(run.config_json, dict) else {}
         if config_json.get("execution_kind") != EXECUTION_KIND:
             raise ValueError("The run is not an image classification execution.")
@@ -219,11 +268,6 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
             raise PermissionError("Image training run ownership is invalid.")
         if getattr(session, "modality", "tabular") != "image":
             raise ValueError("Image training requires an image dataset session.")
-        owner_id = str(run.requested_by)
-        session_id = str(run.session_id)
-        if run.status != "queued":
-            return {"status": run.status, "run_id": run_id}
-
         config = parse_run_config(config_json)
         meta = parse_dataset_meta(session.dataset_meta)
         # The snapshot pins dataset identity; refuse to train on drift.
@@ -240,18 +284,6 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
             raise ImageTrainingError("Dataset manifest does not match its metadata.")
         items = manifest_images(manifest)
 
-        attempt_id = uuid.uuid4().hex
-        lease = RunExecutionLease(run_id, run.task_id or run.id, attempt_id)
-        if not lease.acquire():
-            return {"status": "already_running", "run_id": run_id}
-        run, claimed = claim_run(db, run_id, execution_attempt_id=attempt_id)
-        if run is None or not claimed:
-            lease.close()
-            return {
-                "status": getattr(run, "status", "already_running"),
-                "run_id": run_id,
-            }
-        lease.start_heartbeat()
         session = crud.get_session(db, session_id)
         if session is None or str(session.user_id) != owner_id:
             raise PermissionError("Image training session ownership changed.")
@@ -324,6 +356,7 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
             checkpoint_path=checkpoint_path_for(run_id),
             device=device,
             effective_batch_size=device_info.effective_batch_size,
+            num_workers=settings.IMAGE_TRAIN_MAX_DATALOADER_WORKERS,
             device_info=device_info.as_dict(),
             on_epoch=on_epoch,
             should_cancel=lambda: is_cancellation_requested(run_id),
@@ -346,7 +379,7 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
         evaluation = None
         selection_evaluation = None
         evaluation_error = None
-        error_examples = []
+        error_analysis = {"examples": []}
         try:
             # Selection vs final reporting are separate evaluations:
             # benchmark ranking / adaptive search may only ever see the
@@ -381,10 +414,11 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                     batch_size=device_info.effective_batch_size or config.batch_size,
                     shuffle=False,
                     seed=config.seed,
-                    num_workers=0,
+                    num_workers=settings.IMAGE_TRAIN_MAX_DATALOADER_WORKERS,
                 )
                 y_true, y_prob = collect_predictions(
-                    eval_model, loader, device=device
+                    eval_model, loader, device=device,
+                    should_cancel=lambda: is_cancellation_requested(run_id),
                 )
                 summary = evaluate_predictions(
                     y_true,
@@ -408,17 +442,28 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                 )
                 eval_split = "val"
             result.evaluation_split = eval_split
-            from app.services.image_error_analysis import build_error_examples
-            error_examples = build_error_examples(
+            from app.services.image_error_analysis import build_error_analysis
+            error_analysis = build_error_analysis(
                 split_result.splits[eval_split], y_true, y_prob,
                 class_names=config.class_names, split=eval_split, run_id=run_id,
             )
+        except TrainingCancelled:
+            raise  # cancel during evaluation: no registration (CR3-17)
         except Exception as exc:  # training succeeded; evaluation is partial
             evaluation_error = f"{type(exc).__name__}: {exc}"[:500]
             logger.warning(
                 "Image evaluation failed (run_id=%s error_type=%s)",
                 run_id, type(exc).__name__,
             )
+        if is_cancellation_requested(run_id):
+            status = _finalize_claimed(
+                lease, db, run_id=run_id, session_id=session_id,
+                owner_id=owner_id, status="cancelled", trained=False,
+                summary="Image training was cancelled; no model was registered.",
+            )
+            return {"status": status, "run_id": run_id}
+        if not lease.renew_once():
+            raise RuntimeError("The image training execution lease was lost.")
         version = register_image_model(
             db, run=run, session=session, config=config, result=result,
             evaluation=evaluation,
@@ -434,9 +479,9 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
                 architecture=config.architecture,
                 model_version_id=str(version.id),
             )
-            for example in error_examples:
+            for example in error_analysis["examples"]:
                 example["model_version_id"] = str(version.id)
-            report_payload["error_analysis"] = {"examples": error_examples}
+            report_payload["error_analysis"] = error_analysis
             report_payload["selection_evaluation"] = (
                 selection_evaluation.model_dump(mode="json")
                 if selection_evaluation is not None else None
@@ -583,6 +628,22 @@ def run_image_training_task(run_id: str) -> dict[str, Any]:
             return {"status": status, "run_id": run_id}
         return {"status": "cancelled", "run_id": run_id}
     except SoftTimeLimitExceeded:
+        # Finalize instead of leaving a claimed run running forever;
+        # the resume checkpoint (if any) remains for queue_resume_run.
+        if claimed and owner_id is not None and session_id is not None and lease is not None:
+            try:
+                status = _finalize_claimed(
+                    lease, db, run_id=run_id, session_id=session_id,
+                    owner_id=owner_id, status="failed", trained=False,
+                    summary="Image training exceeded its time limit.",
+                    error_code="image_training_time_limit",
+                )
+                return {"status": status, "run_id": run_id}
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Timed-out image run could not be finalized (run_id=%s)",
+                    run_id)
         raise
     except Exception:
         logger.exception("Image training execution failed (run_id=%s)", run_id)

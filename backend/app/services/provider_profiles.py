@@ -6,10 +6,11 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
+from app.config.settings import settings
 from app.db.models import AIProviderProfile, User, UserAgentProviderAssignment
 from app.services.provider_credentials import encrypt_provider_credential
 from app.services.provider_endpoint_security import validate_endpoint_syntax
@@ -202,11 +203,14 @@ def _invalidate_connection_test(profile: AIProviderProfile) -> None:
     profile.capability_status_json = {name: "unknown" for name in CAPABILITIES}
 
 
-def list_profiles(db: DBSession, user_id: str) -> list[AIProviderProfile]:
+def list_profiles(
+    db: DBSession, user_id: str, *, limit: int = 100
+) -> list[AIProviderProfile]:
     return list(db.scalars(
         select(AIProviderProfile)
         .where(AIProviderProfile.user_id == user_id)
         .order_by(AIProviderProfile.created_at.desc(), AIProviderProfile.id)
+        .limit(max(1, min(limit, 500)))
     ))
 
 
@@ -244,6 +248,22 @@ def create_profile(
         credential_key_version=key_version,
     )
     _lock_owner(db, user_id)
+    # Per-user profile cap (CR2-16), checked under the owner lock.
+    existing = int(
+        db.scalar(
+            select(func.count(AIProviderProfile.id)).where(
+                AIProviderProfile.user_id == user_id
+            )
+        )
+        or 0
+    )
+    if existing >= settings.PROVIDER_PROFILE_MAX_PER_USER:
+        db.rollback()
+        raise ProviderManagementError(
+            "provider_profile_limit",
+            "Provider profile limit reached. Delete a profile before adding another.",
+            429,
+        )
     db.add(profile)
     try:
         db.flush()

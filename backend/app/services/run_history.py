@@ -1,7 +1,7 @@
 """Owner-scoped, paginated reads for persisted analysis runs."""
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import math
 from typing import Any, Literal
 
@@ -175,6 +175,7 @@ def list_run_history(
     session_id: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    tz_offset_minutes: int = 0,
     search: str | None = None,
     sort_by: RunHistorySort = "created_at",
     sort_order: RunHistoryOrder = "desc",
@@ -190,6 +191,11 @@ def list_run_history(
         raise ValueError("Invalid task type")
     if date_from is not None and date_to is not None and date_from > date_to:
         raise ValueError("Invalid date range")
+    if not -14 * 60 <= tz_offset_minutes <= 14 * 60:
+        raise ValueError("Invalid timezone offset")
+    # CR4-28: date bounds are the caller's local calendar days. The
+    # client sends its UTC offset so "today" is not silently UTC.
+    local_tz = timezone(timedelta(minutes=tz_offset_minutes))
     if sort_by not in {"created_at", "updated_at"} or sort_order not in {"asc", "desc"}:
         raise ValueError("Invalid sort option")
     if search is not None and len(search) > _MAX_SEARCH_LENGTH:
@@ -226,12 +232,12 @@ def list_run_history(
     if date_from is not None:
         filters.append(
             AnalysisRun.created_at
-            >= datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+            >= datetime.combine(date_from, time.min, tzinfo=local_tz).astimezone(timezone.utc)
         )
     if date_to is not None:
         filters.append(
             AnalysisRun.created_at
-            <= datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+            <= datetime.combine(date_to, time.max, tzinfo=local_tz).astimezone(timezone.utc)
         )
     normalized_search = search.strip() if search is not None else ""
     if normalized_search:

@@ -502,7 +502,7 @@ def run_standard_automl_task(run_id: str) -> dict[str, Any]:
     except OperationCancelled:
         if claimed and owner_id is not None and session_id is not None:
             if lease is None:
-                raise RuntimeError("The Standard AutoML execution lease is unavailable.")
+                raise RuntimeError("The Standard AutoML execution lease is unavailable.") from None
             status = _finalize_claimed(
                 lease,
                 db, run_id=run_id, session_id=session_id, owner_id=owner_id,
