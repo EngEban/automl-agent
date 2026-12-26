@@ -7,13 +7,15 @@ import { Archive, ArrowUpRight, Database, FileSearch, MoreHorizontal, Pencil, Pl
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { SelectField, TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   archiveDatasetSession,
+  createDatasetImportJob,
+  createDatasetImportUploadJob,
   deleteDatasetSession,
   previewDatasetSessionDeletion,
   renameDatasetSession,
@@ -34,6 +36,10 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
+import { DatasetVersionsImportsPanel } from "@/features/datasets/dataset-versions-imports-panel";
+import type { DatasetImportJobInfo } from "@/features/datasets/dataset-api";
+import { buildAsyncImportRequest } from "@/features/datasets/dataset-lifecycle-state";
+import { ImportJobStatus } from "@/features/datasets/import-job-status";
 import {
   ImageDatasetPanel,
   ImageTrainingPanel,
@@ -241,6 +247,13 @@ function DatasetDetails({
           onUnauthorized={onUnauthorized}
         />
       )}
+
+      <DatasetVersionsImportsPanel
+        key={`versions-${session.id}`}
+        token={token}
+        sessionId={session.id}
+        modality={isImage ? "image" : "tabular"}
+      />
     </div>
   );
 }
@@ -271,6 +284,8 @@ function DatasetsPageContent() {
   const [imageReference, setImageReference] = useState("");
   const [imageNotes, setImageNotes] = useState("");
   const [imagePreview, setImagePreview] = useState<ImageArchivePreview | null>(null);
+  const [imageAsyncImport, setImageAsyncImport] = useState(false);
+  const [imageImportJob, setImageImportJob] = useState<DatasetImportJobInfo | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -395,6 +410,29 @@ function DatasetsPageContent() {
     try {
       const name = imageName.trim();
       const notes = imageNotes.trim() || undefined;
+      if (imageAsyncImport) {
+        const job = imageSource === "upload"
+          ? await createDatasetImportUploadJob(accessToken, {
+              modality: "image", name, file: imageFile as File, notes,
+            })
+          : await (async () => {
+              const built = buildAsyncImportRequest({
+                modality: "image",
+                sourceKind: imageSource,
+                name,
+                reference: imageReference,
+                notes,
+              });
+              if ("error" in built) throw new Error(built.error);
+              return createDatasetImportJob(accessToken, {
+                modality: "image", source_kind: imageSource, request: built.request,
+              });
+            })();
+        setImageImportJob(job);
+        setModalityFilter("image");
+        requestPage(0);
+        return;
+      }
       const created =
         imageSource === "upload"
           ? await uploadImageDataset(accessToken, { name, file: imageFile as File, notes })
@@ -663,7 +701,7 @@ function DatasetsPageContent() {
         actions={(
           <>
             <Button variant="outline" onClick={() => { setUploadNotice(""); setImageUploadError(""); setImageUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-              Add image dataset
+              {imageAsyncImport ? "Start background import" : "Add image dataset"}
             </Button>
             <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
               Import dataset
@@ -875,6 +913,7 @@ function DatasetsPageContent() {
           onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
           onCreated={handleSessionCreated}
           onUnauthorized={logout}
+          onJobsChanged={() => requestPage(0)}
         />
       )}
 
@@ -884,6 +923,7 @@ function DatasetsPageContent() {
           token={accessToken}
           onClose={() => setUploadOpen(false)}
           onCreated={handleSessionCreated}
+          onJobsChanged={() => requestPage(0)}
         />
       )}
 
@@ -975,6 +1015,29 @@ function DatasetsPageContent() {
               {imagePreview.importable ? "" : " · some classes are below the minimum per class"}
             </Alert>
           )}
+          <CheckboxField
+            label="Run in background (asynchronous import job)"
+            checked={imageAsyncImport}
+            disabled={imageUploadBusy}
+            onChange={(event) => { setImageAsyncImport(event.currentTarget.checked); setImageUploadError(""); }}
+          />
+          {imageAsyncImport && (
+            <p>
+              Creates an import job you can track, cancel, or retry here and in
+              dataset details. You may close this dialog while it runs.
+            </p>
+          )}
+          {imageImportJob && accessToken && (
+            <ImportJobStatus
+              key={imageImportJob.id}
+              token={accessToken}
+              job={imageImportJob}
+              onJobChange={(job) => {
+                setImageImportJob(job);
+                if (job.status === "succeeded") requestPage(0);
+              }}
+            />
+          )}
           {imageUploadError && <Alert tone="error" title="Import failed">{imageUploadError}</Alert>}
           <div className="dataset-management-actions">
             <Button type="button" variant="ghost" disabled={imageUploadBusy} onClick={() => setImageUploadOpen(false)}>Cancel</Button>
@@ -986,7 +1049,7 @@ function DatasetsPageContent() {
             )}
             <Button type="submit" loading={imageUploadBusy}
               disabled={imageUploadBusy || !imageName.trim() || (imageSource === "upload" && !imageFile) || (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim())}>
-              Add image dataset
+              {imageAsyncImport ? "Start background import" : "Add image dataset"}
             </Button>
           </div>
         </form>

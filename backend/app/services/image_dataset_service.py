@@ -841,6 +841,9 @@ def create_image_session_from_zip(
             upload_request_hash=request_hash,
         )
         db.add(session)
+        db.flush()
+        from app.services.dataset_version_service import ensure_current_version
+        ensure_current_version(db, session)
         if dataset_source:
             db.add(DatasetSource(
                 session_id=session_id,
@@ -1027,6 +1030,10 @@ def clone_image_session(
             dataset_meta=meta, notes=session.notes,
         )
         db.add(clone)
+        db.flush()
+        from app.services.dataset_version_service import ensure_current_version
+        parent = ensure_current_version(db, session)
+        ensure_current_version(db, clone, parent_version_id=parent.id)
         db.commit()
         db.refresh(clone)
         return clone

@@ -8,8 +8,8 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import DB, CurrentUser
 from app.schemas.image_classification import ImageSplitConfig
-from app.services import image_automl_service, image_dataset_service
-from app.services.image_run_service import ImageRunError
+from app.services import image_automl_service, image_dataset_service, image_error_analysis, image_onnx_service
+from app.services.image_run_service import ImageRunError, queue_resume_run
 from app.tasks.image_tasks import run_image_training_task
 
 router = APIRouter()
@@ -28,6 +28,17 @@ class ImageBenchmarkRequest(BaseModel):
 
 class ImageBenchmarkAdoptRequest(BaseModel):
     run_id: str = Field(min_length=1, max_length=64)
+
+
+class ImageAdaptiveSearchRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    max_trials: int = Field(default=4, ge=2, le=12)
+    epochs: int = Field(default=6, ge=1, le=12)
+    image_size: int = Field(default=128, ge=32, le=384)
+    seed: int = Field(default=42, ge=0, le=2**31 - 1)
+    time_budget_minutes: int = Field(default=60, ge=5, le=1440)
+    splits: Optional[ImageSplitConfig] = None
+    confirm: bool = False
 
 
 def _owned_session(db, session_id: str, user_id: str):
@@ -112,3 +123,124 @@ def adopt_image_benchmark_run(
         )
     except ImageRunError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.post("/image-automl/adaptive-search", status_code=202)
+def create_image_adaptive_search(payload: ImageAdaptiveSearchRequest, db: DB, current_user: CurrentUser):
+    if not payload.confirm:
+        raise HTTPException(422, "Adaptive search training requires explicit confirmation (confirm=true).")
+    session = _owned_session(db, payload.session_id, str(current_user.id))
+    try:
+        return image_automl_service.create_adaptive_search(
+            db, session=session, user_id=str(current_user.id),
+            max_trials=payload.max_trials, epochs=payload.epochs,
+            image_size=payload.image_size, seed=payload.seed,
+            time_budget_minutes=payload.time_budget_minutes, splits=payload.splits,
+            dispatch=lambda run_id: run_image_training_task.apply_async(args=[run_id], task_id=run_id),
+        )
+    except ImageRunError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.post("/image-automl/adaptive-search/{search_id}/cancel")
+def cancel_image_adaptive_search(search_id: str, db: DB, current_user: CurrentUser):
+    try:
+        return image_automl_service.cancel_adaptive_search(
+            db, user_id=str(current_user.id), search_id=search_id)
+    except ImageRunError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+
+class ImageGradCAMRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    relative_path: str = Field(min_length=1, max_length=1024)
+    target_class: int | None = Field(default=None, ge=0, le=10000)
+
+
+@router.get("/image-automl/runs/{run_id}/errors")
+def image_run_errors(run_id: str, db: DB, current_user: CurrentUser,
+                     true_class: str | None = Query(default=None, max_length=255),
+                     predicted_class: str | None = Query(default=None, max_length=255),
+                     min_confidence: float = Query(default=0.0, ge=0, le=1),
+                     max_confidence: float = Query(default=1.0, ge=0, le=1),
+                     only_errors: bool = Query(default=True),
+                     limit: int = Query(default=100, ge=1, le=200),
+                     offset: int = Query(default=0, ge=0)):
+    try:
+        return image_error_analysis.get_run_error_analysis(
+            db, user_id=str(current_user.id), run_id=run_id, true_class=true_class,
+            predicted_class=predicted_class, min_confidence=min_confidence,
+            max_confidence=max_confidence, only_errors=only_errors,
+            limit=limit, offset=offset)
+    except image_error_analysis.ImageExplanationError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+
+
+@router.post("/image-automl/models/{model_version_id}/gradcam")
+def image_model_gradcam(model_version_id: str, payload: ImageGradCAMRequest,
+                        db: DB, current_user: CurrentUser):
+    session = _owned_session(db, payload.session_id, str(current_user.id))
+    try:
+        return image_error_analysis.explain_model_image(
+            db, user_id=str(current_user.id), model_version_id=model_version_id,
+            session=session, relative_path=payload.relative_path,
+            target_class=payload.target_class)
+    except image_error_analysis.ImageExplanationError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+
+@router.post("/image-automl/runs/{run_id}/resume", status_code=202)
+def resume_image_run(run_id: str, db: DB, current_user: CurrentUser):
+    from app.db.models import AnalysisRun
+    original = db.get(AnalysisRun, run_id)
+    if original is None or str(original.requested_by) != str(current_user.id):
+        raise HTTPException(404, "Run not found")
+    session = _owned_session(db, str(original.session_id), str(current_user.id))
+    try:
+        run = queue_resume_run(
+            db, original_run=original, session=session, user_id=str(current_user.id),
+            dispatch=lambda rid: run_image_training_task.apply_async(args=[rid], task_id=rid),
+        )
+    except ImageRunError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    return {"run_id": str(run.id), "resumed_from_run_id": run_id, "status": run.status}
+
+
+
+@router.post("/image-automl/models/{model_version_id}/onnx")
+def export_image_model_onnx(model_version_id: str, db: DB, current_user: CurrentUser):
+    try:
+        return image_onnx_service.export_registered_model(
+            db, user_id=str(current_user.id), model_version_id=model_version_id)
+    except image_onnx_service.ImageExportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+
+
+@router.get("/image-automl/models/{model_version_id}/deployment")
+def image_model_deployment(model_version_id: str, db: DB, current_user: CurrentUser):
+    try:
+        return image_onnx_service.deployment_readiness(
+            db, user_id=str(current_user.id), model_version_id=model_version_id)
+    except image_onnx_service.ImageExportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+
+
+@router.get("/image-automl/models/{model_version_id}/onnx/download")
+def download_image_model_onnx(model_version_id: str, db: DB, current_user: CurrentUser):
+    from fastapi.responses import FileResponse
+    try:
+        readiness = image_onnx_service.deployment_readiness(
+            db, user_id=str(current_user.id), model_version_id=model_version_id)
+    except image_onnx_service.ImageExportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    # Resolve through the owned model record again inside export service path rules.
+    from app.services.image_model_registry import get_image_model_record
+    record = get_image_model_record(db, str(current_user.id), model_version_id, require_active=False)
+    path = image_onnx_service.export_path_for(str(record.run.id))
+    if not readiness["onnx_exported"] or not path.is_file():
+        raise HTTPException(404, "ONNX export has not been created yet.")
+    return FileResponse(path, media_type="application/octet-stream", filename="model.onnx")

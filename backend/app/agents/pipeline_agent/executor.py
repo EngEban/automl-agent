@@ -1747,6 +1747,16 @@ def _image_session(session_id: str, db: DBSession, user_id: str | None):
     return session
 
 
+def _owned_session(session_id: str, db: DBSession, user_id: str | None):
+    """Owned session of either modality (shared versions/imports tools)."""
+    session = get_session(db, session_id)
+    if session is None or (
+        user_id is not None and str(session.user_id) != str(user_id)
+    ):
+        raise PermissionError("Session is not available to the authenticated user.")
+    return session
+
+
 def _tool_inspect_image_dataset(session_id, args, db, *, user_id=None):
     from app.services.image_agent_service import inspect_image_dataset
 
@@ -1876,6 +1886,66 @@ def _tool_compare_image_runs(session_id, args, db, *, user_id=None):
     )
 
 
+def _tool_inspect_dataset_versions(session_id, args, db, *, user_id=None):
+    from app.services.dataset_version_service import ensure_current_version, list_versions, version_payload
+    session = _owned_session(session_id, db, user_id)
+    ensure_current_version(db, session)
+    db.commit()
+    return {"versions": [version_payload(v) for v in list_versions(
+        db, session_id=str(session.id), user_id=str(user_id or session.user_id))]}
+
+
+def _tool_get_dataset_import_status(session_id, args, db, *, user_id=None):
+    from sqlalchemy import select
+    from app.db.models import DatasetImportJob
+    from app.services.dataset_import_service import job_payload
+    session = _owned_session(session_id, db, user_id)
+    rows = db.scalars(select(DatasetImportJob).where(
+        DatasetImportJob.user_id == str(user_id or session.user_id)
+    ).order_by(DatasetImportJob.created_at.desc()).limit(20)).all()
+    return {"import_jobs": [job_payload(row) for row in rows]}
+
+
+def _tool_analyze_image_errors(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import latest_image_run
+    from app.services.image_error_analysis import get_run_error_analysis
+    session = _image_session(session_id, db, user_id)
+    run = latest_image_run(db, str(session.id))
+    if run is None:
+        return {"available": False, "reason": "No image run exists yet."}
+    try:
+        return get_run_error_analysis(
+            db, user_id=str(user_id or session.user_id), run_id=str(run.id), limit=20)
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)}
+
+
+def _tool_image_resume_guidance(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import latest_image_run
+    from app.services.image_run_service import resume_checkpoint_path_for
+    session = _image_session(session_id, db, user_id)
+    run = latest_image_run(db, str(session.id))
+    if run is None:
+        return {"resumable": False, "reason": "No image run exists yet."}
+    available = resume_checkpoint_path_for(str(run.id)).is_file()
+    return {"run_id": str(run.id), "status": run.status,
+            "resumable": bool(available and run.status in {"failed", "cancelled", "partially_completed"}),
+            "requires_explicit_user_approval": True,
+            "note": "Resume starts training and is never started from chat without explicit approval."}
+
+
+def _tool_image_export_readiness(session_id, args, db, *, user_id=None):
+    from app.services.image_agent_service import list_registered_image_models
+    from app.services.image_onnx_service import deployment_readiness
+    session = _image_session(session_id, db, user_id)
+    models = list_registered_image_models(db, session, str(user_id or session.user_id))
+    items = models.get("models") or models.get("items") or []
+    if not items:
+        return {"available": False, "reason": "No registered image model exists yet."}
+    model_id = items[0].get("id") or items[0].get("model_version_id")
+    return deployment_readiness(db, user_id=str(user_id or session.user_id), model_version_id=str(model_id))
+
+
 def _tool_generate_image_notebook(session_id, args, db, *, user_id=None):
     from app.services.image_agent_service import generate_image_notebook_info
 
@@ -1888,6 +1958,13 @@ _IMAGE_TOOLS = frozenset({
     "get_image_training_status", "explain_image_results",
     "list_image_models", "image_prediction_help", "generate_image_notebook",
     "profile_image_dataset", "recommend_image_automl", "compare_image_runs",
+    "analyze_image_errors", "image_resume_guidance", "image_export_readiness",
+})
+
+# Shared tabular+image read-only tools; dispatched with ownership like
+# the image tools, but never gated on image modality.
+_SHARED_TOOLS = frozenset({
+    "inspect_dataset_versions", "get_dataset_import_status",
 })
 
 
@@ -1923,6 +2000,11 @@ _DISPATCH = {
     "profile_image_dataset": _tool_profile_image_dataset,
     "recommend_image_automl": _tool_recommend_image_automl,
     "compare_image_runs": _tool_compare_image_runs,
+    "inspect_dataset_versions": _tool_inspect_dataset_versions,
+    "get_dataset_import_status": _tool_get_dataset_import_status,
+    "analyze_image_errors": _tool_analyze_image_errors,
+    "image_resume_guidance": _tool_image_resume_guidance,
+    "image_export_readiness": _tool_image_export_readiness,
 }
 
 
@@ -1976,7 +2058,7 @@ def execute_tool(
                 "This is an image classification dataset; tabular tools "
                 "do not apply. Use the image tools instead."
             )
-        if tool_name in _IMAGE_TOOLS:
+        if tool_name in _IMAGE_TOOLS or tool_name in _SHARED_TOOLS:
             if tool_name in {"propose_image_training_plan", "start_image_training"}:
                 result = function(
                     session_id, arguments, db, run_id=run_id, user_id=user_id,

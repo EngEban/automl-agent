@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
+from app.core.source_url import sanitize_source_path
 from app.core.upload_validation import (
     safe_upload_name as _safe_upload_name,
     validate_upload_content as _validate_upload_content,
@@ -83,7 +84,9 @@ def _create_task_owner(
         user_id=user_id,
         name=name[:255],
         source_type=source_type,
-        source_path=source_path,
+        # Signed/credentialed URLs are never persisted; the queued
+        # task still receives the original URL as its argument.
+        source_path=sanitize_source_path(source_path),
         status="queued",
         dataset_meta=(
             {"original_filename": original_filename}

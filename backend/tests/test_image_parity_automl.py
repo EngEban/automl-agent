@@ -169,7 +169,12 @@ def test_benchmark_compare_and_adopt(store):
                 step="image_evaluation", progress_percent=100,
                 message="evaluated",
                 payload={"accuracy": macro_f1, "macro_f1": macro_f1,
-                         "evaluated_on": "test", "sample_count": 4},
+                         "evaluated_on": "test", "sample_count": 4,
+                         "selection_split": "val",
+                         "selection": {"evaluated_on": "val",
+                                       "accuracy": macro_f1,
+                                       "macro_f1": macro_f1,
+                                       "sample_count": 4}},
             ))
         db.commit()
         comparison = image_automl_service.compare_runs(

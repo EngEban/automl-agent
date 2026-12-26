@@ -35,6 +35,7 @@ from app.core.data_loader import (
     preview_from_url,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
+from app.core.source_url import safe_source_url, sanitize_source_path
 from app.db.crud import create_session
 from app.db.models import (
     AnalysisRun,
@@ -1457,7 +1458,10 @@ def create_session_from_url(
         )
     original_filename = Path(unquote(urlsplit(url).path)).name or name or "data.csv"
     return _finish_create(
-        db, user_id=user_id, name=name, source_type="url", source_path=url,
+        db, user_id=user_id, name=name, source_type="url",
+        # Never persist credentials/signed query strings; the dataset
+        # itself is cached locally, provenance keeps host/path only.
+        source_path=safe_source_url(url),
         df=df, target_column=target_column, notes=notes,
         original_filename=original_filename,
     )
@@ -1835,6 +1839,7 @@ def _finish_create(
     commit: bool = True,
 ) -> SessionModel:
     """Common finishing logic: cache pickle + create DB row."""
+    source_path = sanitize_source_path(source_path)
     # Serialize successful dataset persistence with account deactivation. A
     # long-running import may finish parsing after deactivation, but it cannot
     # create new owned data once the account is inactive.
@@ -1956,7 +1961,10 @@ def create_session_from_kaggle(
     
     try:
         connector = KaggleConnector()
-        provenance = connector.download_to_staging(normalized_reference, dest_dir)
+        provenance = connector.download_to_staging(
+            normalized_reference, dest_dir,
+            max_bytes=settings.KAGGLE_MAX_DOWNLOAD_MB * 1024 * 1024,
+        )
         file_path = Path(provenance["file_path"])
         
         # Read the downloaded file

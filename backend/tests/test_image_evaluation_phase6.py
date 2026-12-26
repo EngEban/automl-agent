@@ -228,6 +228,12 @@ def test_run_persists_evaluation_metrics_artifact_and_event(store, monkeypatch):
             evaluation["sample_count"]
         )
         assert version.metrics_json["accuracy"] == evaluation["accuracy"]
+        # Selection metrics come from validation only; test stays final.
+        selection = version.metrics_json["image_selection"]
+        assert selection["evaluated_on"] == "val"
+        assert selection["selection_split"] == "val"
+        assert evaluation["selection_split"] == "val"
+        assert evaluation["evaluation_is_selection_split"] is False
         assert set(evaluation["per_class"]) == {"cats", "dogs"}
         artifact = db.scalars(select(Artifact)).one()
         assert artifact.artifact_type == "image_evaluation"
@@ -247,6 +253,9 @@ def test_run_persists_evaluation_metrics_artifact_and_event(store, monkeypatch):
             evaluation["confusion_matrix"]
         )
         assert eval_event.payload["training_curves"]["val_loss"]
+        assert eval_event.payload["selection_split"] == "val"
+        assert eval_event.payload["selection"]["evaluated_on"] == "val"
+        assert eval_event.payload["selection"]["macro_f1"] == selection["macro_f1"]
         assert types[-1] == "run.succeeded"
         final_payload = events[-1].payload
         assert final_payload["evaluation"]["accuracy"] == evaluation["accuracy"]

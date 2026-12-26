@@ -92,3 +92,7 @@ The proposal uses the existing run plan and approval workflow. Execution compare
 - Cancellation is observed between operations; run events are persisted before they are streamed.
 - A proposal ID, copied selector settings, or an Agent conversation response cannot authorize Advanced Feature Selection. Training checks the durable owner-scoped approval, freshness, policy and request context, then consumes it once for the claimed run.
 - Standard AutoML can execute without an LLM provider. AI planning is optional and requires explicit user approval before execution.
+
+## Advanced image gap tools
+
+The unified optional Agent can inspect dataset versions, asynchronous import status, recorded image errors, resume eligibility, and ONNX/deployment readiness. These tools are read-only: adaptive training, cancellation, resume, model activation, export, and external operations require explicit user action/approval outside chat.

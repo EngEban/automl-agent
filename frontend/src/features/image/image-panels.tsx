@@ -13,7 +13,14 @@ import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-cont
 import { Badge, Card } from "@/components/ui/surfaces";
 import {
   adoptImageBenchmarkRun,
+  cancelAdaptiveImageSearch,
   cancelRun,
+  createAdaptiveImageSearch,
+  downloadImageModelOnnx,
+  exportImageModelOnnx,
+  getImageGradCam,
+  getImageRunErrors,
+  resumeImageRun,
   cloneImageDataset,
   compareImageRuns,
   createImageBenchmark,
@@ -31,10 +38,16 @@ import {
   startImageTraining,
   type ImageAutomlRecommendation,
   type ImageProfile,
+  type ImageErrorAnalysis,
+  type ImageGradCamResult,
   type ImageRunComparison,
 } from "@/features/image/image-api";
 import {
   classDistribution,
+  defaultOnnxModelId,
+  gradCamModelVersionId,
+  imageModelIdentityLabel,
+  runSelectionSummary,
   confusionCells,
   curvePolyline,
   epochHistoryFromEvents,
@@ -62,6 +75,7 @@ import type {
   ImageModelOption,
   ImagePredictionResponse,
   ImageTrainingConfig,
+  ModelRegistryItem,
 } from "@/types/api";
 import styles from "./image-panels.module.css";
 
@@ -208,6 +222,7 @@ export function ImageDatasetPanel({
         </section>
       )}
       <ImageParityPanel token={token} sessionId={sessionId} />
+      <ImageGapsPanel token={token} sessionId={sessionId} />
       <p className={styles.note}>
         Formats: {Object.entries(meta.format_counts).map(([name, count]) => `${name} ${count}`).join(", ") || "—"}
         {" · "}Duplicates: {meta.duplicate_image_count}
@@ -332,12 +347,20 @@ export function ImageParityPanel({ token, sessionId }: { token: string; sessionI
       {comparison && comparison.runs.length > 0 && (
         <div className={styles.panel} aria-live="polite">
           <h4>Run comparison ({comparison.completed}/{comparison.total} completed)</h4>
+          {(comparison.selection_note || comparison.selection_metric) && (
+            <p className={styles.note}>
+              {comparison.selection_note
+                || `Ranking uses ${comparison.selection_metric} on the ${comparison.selection_split ?? "validation"} selection split.`}
+            </p>
+          )}
           <ul>
             {comparison.runs.map((row) => (
               <li key={row.run_id}>
                 {row.label || row.config.architecture || row.run_id} · {row.status}
                 {row.metrics?.macro_f1 != null ? ` · macro F1 ${row.metrics.macro_f1.toFixed(3)}` : ""}
                 {row.metrics?.accuracy != null ? ` · accuracy ${row.metrics.accuracy.toFixed(3)}` : ""}
+                {runSelectionSummary(row.metrics) ? ` · ${runSelectionSummary(row.metrics)}` : ""}
+                {row.metrics?.evaluated_on ? ` · evaluated on ${row.metrics.evaluated_on}` : ""}
                 {row.adopted ? " · adopted" : ""}
                 {benchmarkId && row.status === "completed" && !row.adopted && (
                   <Button type="button" variant="ghost"
@@ -356,6 +379,206 @@ export function ImageParityPanel({ token, sessionId }: { token: string; sessionI
     </section>
   );
 }
+
+export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId: string }) {
+  const [errors, setErrors] = useState<ImageErrorAnalysis | null>(null);
+  const [gradcam, setGradcam] = useState<ImageGradCamResult | null>(null);
+  const [models, setModels] = useState<ModelRegistryItem[]>([]);
+  const [onnxModelId, setOnnxModelId] = useState("");
+  const [searchId, setSearchId] = useState<string | null>(null);
+  const [confirmAdaptive, setConfirmAdaptive] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function run(action: string, fn: () => Promise<void>) {
+    setBusy(action); setError("");
+    try { await fn(); } catch (err) {
+      if (!isApiCancelled(err)) setError(errorMessage(err, "The action could not be completed."));
+    } finally { setBusy(""); }
+  }
+
+  // Load registered models up front so the exact ONNX export target is
+  // visible (name, version, architecture, lifecycle, id) before export,
+  // instead of silently exporting whichever model is newest.
+  useEffect(() => {
+    const controller = new AbortController();
+    listImageRegistryModels(token, controller.signal, sessionId)
+      .then((page) => {
+        const items = page.items.filter((item) => item.session_id === sessionId);
+        setModels(items);
+        setOnnxModelId((current) => current || defaultOnnxModelId(items));
+      })
+      .catch((err: unknown) => {
+        if (!isApiCancelled(err)) {
+          setError(errorMessage(err, "Registered image models could not be loaded."));
+        }
+      });
+    return () => controller.abort();
+  }, [token, sessionId]);
+
+  const onnxModel = models.find((model) => model.id === onnxModelId) ?? null;
+  const errorModelId = gradCamModelVersionId(errors);
+
+  return (
+    <section aria-label="Advanced image tools" className={styles.panel}>
+      <h4>Advanced image tools</h4>
+      <p className={styles.note}>
+        Bounded Optuna search, error inspection, Grad-CAM for the exact
+        model that produced those errors, resume, and validated ONNX
+        export of the model you select below. Dataset versions and
+        import jobs are in the shared Versions &amp; import jobs section.
+        Expensive training only starts after explicit confirmation.
+      </p>
+      <div className={styles.actions}>
+        <Button type="button" variant="outline" loading={busy === "errors"}
+          onClick={() => void run("errors", async () => {
+            const comparison = await compareImageRuns(token, sessionId);
+            const best = comparison.best_run_id || comparison.runs.find((r) => r.status === "completed")?.run_id;
+            if (!best) throw new Error("No completed image run is available for error analysis.");
+            setGradcam(null);
+            setErrors(await getImageRunErrors(token, best));
+          })}>
+          Inspect errors
+        </Button>
+        <Button type="button" variant="outline" loading={busy === "gradcam"}
+          disabled={!errors || !errorModelId || errors.examples.length === 0}
+          onClick={() => void run("gradcam", async () => {
+            const example = errors?.examples[0];
+            if (!errorModelId || !example) {
+              throw new Error(
+                "Load error analysis first; Grad-CAM uses the model_version_id recorded with those errors.",
+              );
+            }
+            const result = await getImageGradCam(token, errorModelId, sessionId, example.relative_path);
+            if (result.model_version_id !== errorModelId) {
+              throw new Error("Grad-CAM response model did not match the error analysis model.");
+            }
+            setGradcam(result);
+          })}>
+          Grad-CAM first error
+        </Button>
+        <Button type="button" variant="ghost" loading={busy === "resume"}
+          onClick={() => void run("resume", async () => {
+            const comparison = await compareImageRuns(token, sessionId);
+            const interrupted = comparison.runs.find((r) => ["failed", "cancelled"].includes(r.status));
+            if (!interrupted) throw new Error("No interrupted run is available to resume.");
+            const resumed = await resumeImageRun(token, interrupted.run_id);
+            setNotice(`Resume queued as run ${resumed.run_id}.`);
+          })}>
+          Resume interrupted run
+        </Button>
+      </div>
+      {models.length > 0 ? (
+        <div className={styles.panel}>
+          <SelectField
+            label="ONNX export model"
+            value={onnxModelId}
+            options={models.map((model) => ({
+              label: imageModelIdentityLabel(model),
+              value: model.id,
+            }))}
+            onChange={(event) => setOnnxModelId(event.currentTarget.value)}
+          />
+          {onnxModel && (
+            <p className={styles.note} aria-live="polite">
+              Export target: {imageModelIdentityLabel(onnxModel)}
+              {onnxModel.lifecycle_status === "archived"
+                ? " — this model version is archived; export only if that is intentional."
+                : ""}
+            </p>
+          )}
+          <div className={styles.actions}>
+            <Button type="button" variant="outline" loading={busy === "onnx"}
+              disabled={!onnxModel}
+              onClick={() => void run("onnx", async () => {
+                if (!onnxModel) throw new Error("Select a registered image model first.");
+                const exported = await exportImageModelOnnx(token, onnxModel.id);
+                const file = await downloadImageModelOnnx(token, onnxModel.id);
+                const url = URL.createObjectURL(file.blob);
+                const anchor = document.createElement("a");
+                anchor.href = url; anchor.download = file.filename || "model.onnx"; anchor.click();
+                URL.revokeObjectURL(url);
+                setNotice(
+                  `ONNX exported for ${imageModelIdentityLabel(onnxModel)} ` +
+                  `(validated, max diff ${exported.max_abs_diff}).`,
+                );
+              })}>
+              Export ONNX
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className={styles.note}>
+          No registered image model is available for ONNX export yet.
+        </p>
+      )}
+      <CheckboxField label="I confirm bounded adaptive Optuna training (4 trials × 6 epochs)"
+        checked={confirmAdaptive} onChange={(event) => setConfirmAdaptive(event.target.checked)} />
+      <div className={styles.actions}>
+        <Button type="button" disabled={!confirmAdaptive} loading={busy === "adaptive"}
+          onClick={() => void run("adaptive", async () => {
+            const created = await createAdaptiveImageSearch(token, sessionId);
+            setSearchId(created.search_id);
+            setNotice("Adaptive search queued; trials run sequentially.");
+          })}>
+          Start adaptive search
+        </Button>
+        {searchId && (
+          <Button type="button" variant="ghost" loading={busy === "cancel-search"}
+            onClick={() => void run("cancel-search", async () => {
+              await cancelAdaptiveImageSearch(token, searchId);
+              setNotice("Adaptive search cancellation requested.");
+            })}>
+            Cancel adaptive search
+          </Button>
+        )}
+      </div>
+      {error && <Alert tone="error" title="Advanced image tools">{error}</Alert>}
+      {notice && <Alert tone="success" title="Done">{notice}</Alert>}
+      {errors && (
+        <div className={styles.panel} aria-live="polite">
+          <h4>Errors ({errors.filtered_total} shown, {errors.total_errors} total)</h4>
+          <p className={styles.note}>
+            Run <code>{errors.run_id}</code>
+            {errorModelId
+              ? <> · model version <code>{errorModelId}</code> (Grad-CAM uses this exact model)</>
+              : " · no model version was recorded with these errors, so Grad-CAM is unavailable"}
+          </p>
+          <ul>{errors.examples.slice(0, 20).map((example) => (
+            <li key={example.relative_path}>
+              {example.relative_path}: {example.true_class} → {example.predicted_class}
+              {" "}({formatPercent(example.confidence)})
+            </li>
+          ))}</ul>
+          {Object.keys(errors.per_class).length > 0 && (
+            <ul aria-label="Per-class errors">
+              {Object.entries(errors.per_class).map(([name, row]) => (
+                <li key={name}>
+                  {name}: FP {row.false_positives} · FN {row.false_negatives}
+                  {" "}· errors {row.errors}/{row.support}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {gradcam && (
+        <figure className={styles.preview}>
+          {/* Base64 overlay returned by the authenticated Grad-CAM endpoint. */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={`data:image/png;base64,${gradcam.overlay_png_base64}`}
+            alt={`Grad-CAM overlay for ${gradcam.relative_path}`} />
+          <figcaption>
+            {gradcam.predicted_class} · {formatPercent(gradcam.confidence)}
+            {" "}· model <code>{gradcam.model_version_id}</code>
+          </figcaption>
+        </figure>
+      )}
+    </section>
+  );
+}
+
 
 export function ImageTrainingPanel({
   token,

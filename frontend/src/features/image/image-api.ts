@@ -213,13 +213,27 @@ export interface ImageRunComparison {
   best_run_id: string | null;
   completed: number;
   total: number;
+  selection_split?: string | null;
+  selection_metric?: string | null;
+  selection_note?: string | null;
   runs: Array<{
     run_id: string;
     status: string;
     label: string | null;
     adopted: boolean;
     config: { architecture?: string; learning_rate?: number; epochs?: number };
-    metrics: { accuracy?: number; macro_f1?: number; loss?: number } | null;
+    metrics: {
+      accuracy?: number | null;
+      macro_f1?: number | null;
+      loss?: number | null;
+      evaluated_on?: string | null;
+      sample_count?: number | null;
+      model_version_id?: string | null;
+      selection_split?: string | null;
+      selection_macro_f1?: number | null;
+      selection_accuracy?: number | null;
+      selection_sample_count?: number | null;
+    } | null;
   }>;
 }
 
@@ -313,3 +327,59 @@ export function adoptImageBenchmarkRun(token: string, benchmarkId: string, runId
     { method: "POST", token, body: { run_id: runId }, timeoutMs: 60_000 },
   );
 }
+
+export interface ImageErrorAnalysis {
+  run_id: string; model_version_id: string | null; total_errors: number;
+  filtered_total: number;
+  examples: Array<{ relative_path: string; true_class: string; predicted_class: string; confidence: number }>;
+  per_class: Record<string, { false_positives: number; false_negatives: number; support: number; errors: number }>;
+}
+export interface ImageGradCamResult {
+  model_version_id: string; relative_path: string; predicted_class: string;
+  target_class: string; confidence: number; overlay_png_base64: string;
+}
+
+export function createAdaptiveImageSearch(token: string, sessionId: string) {
+  const values = { session_id: sessionId, max_trials: 4, epochs: 6, image_size: 128, confirm: true };
+  return apiRequest<{ search_id: string; runs: Array<{ run_id: string }> }, typeof values>(
+    "/image-automl/adaptive-search", { method: "POST", token, body: values, timeoutMs: 120_000 });
+}
+export function cancelAdaptiveImageSearch(token: string, searchId: string) {
+  return apiRequest(`/image-automl/adaptive-search/${encodeURIComponent(searchId)}/cancel`, { method: "POST", token });
+}
+export function getImageRunErrors(token: string, runId: string) {
+  return apiRequest<ImageErrorAnalysis>(`/image-automl/runs/${encodeURIComponent(runId)}/errors?limit=50`, { token });
+}
+export function getImageGradCam(token: string, modelVersionId: string, sessionId: string, relativePath: string) {
+  const values = { session_id: sessionId, relative_path: relativePath };
+  return apiRequest<ImageGradCamResult, typeof values>(
+    `/image-automl/models/${encodeURIComponent(modelVersionId)}/gradcam`,
+    { method: "POST", token, body: values, timeoutMs: 120_000 });
+}
+export function resumeImageRun(token: string, runId: string) {
+  return apiRequest<{ run_id: string; status: string }>(
+    `/image-automl/runs/${encodeURIComponent(runId)}/resume`, { method: "POST", token });
+}
+export function exportImageModelOnnx(token: string, modelVersionId: string) {
+  return apiRequest<{ status: string; sha256: string; max_abs_diff: number }>(
+    `/image-automl/models/${encodeURIComponent(modelVersionId)}/onnx`,
+    { method: "POST", token, timeoutMs: 300_000 });
+}
+export function downloadImageModelOnnx(token: string, modelVersionId: string) {
+  return apiDownloadFile(`/image-automl/models/${encodeURIComponent(modelVersionId)}/onnx/download`,
+    { token, timeoutMs: 300_000 });
+}
+
+/** Shared tabular+image versions/imports live in the datasets feature. */
+export {
+  cancelDatasetImportJob,
+  createDatasetImportJob,
+  createDatasetImportUploadJob,
+  createDatasetVersion,
+  getDatasetImportJob,
+  listDatasetImportJobs,
+  listDatasetVersions,
+  retryDatasetImportJob,
+  type DatasetImportJobInfo,
+  type DatasetVersionInfo,
+} from "@/features/datasets/dataset-api";

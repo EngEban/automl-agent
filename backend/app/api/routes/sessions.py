@@ -69,7 +69,7 @@ from app.schemas.session import (
 )
 from app.schemas.feature_analysis import FeatureAnalysisRead, FeatureAnalysisRequest
 from app.schemas.image_classification import ImageDatasetMeta
-from app.services import image_dataset_service, image_import_service, image_profile_service, session_service
+from app.services import dataset_import_service, dataset_version_service, image_dataset_service, image_import_service, image_profile_service, session_service
 from app.services.account_service import AccountServiceError
 from app.services.uci_import_service import (
     URLPreviewNotFound,
@@ -831,6 +831,154 @@ def dismiss_session_recent(
     if dismissed is None:
         raise HTTPException(404, "Session not found")
     return SessionRecentDismissalResult(dismissed=dismissed)
+
+
+def _dispatch_import(job_id: str) -> None:
+    from app.tasks.dataset_import_tasks import run_dataset_import_task
+    run_dataset_import_task.apply_async(args=[job_id])
+
+
+@router.post("/import-jobs", status_code=202)
+def create_import_job(payload: dict, db: DB, current_user: CurrentUser,
+                      idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    try:
+        job = dataset_import_service.create_import_job(
+            db, user_id=current_user.id,
+            modality=str(payload.get("modality") or ""),
+            source_kind=str(payload.get("source_kind") or ""),
+            request=dict(payload.get("request") or {}),
+            idempotency_key=idempotency_key, dispatch=_dispatch_import,
+        )
+    except dataset_import_service.DatasetImportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    return dataset_import_service.job_payload(job)
+
+
+@router.post("/import-jobs/upload", status_code=202)
+async def create_import_upload_job(
+    db: DB, current_user: CurrentUser,
+    modality: str = Form(...), name: str = Form(..., min_length=1, max_length=255),
+    file: UploadFile = File(...), notes: Optional[str] = Form(None, max_length=5000),
+    target_column: Optional[str] = Form(None, max_length=255),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+):
+    if modality not in {"tabular", "image"}:
+        raise HTTPException(422, "modality must be tabular or image")
+    # Enqueue bounds/quota are checked before staging any bytes; the
+    # service re-checks under the user-row lock at job creation.
+    try:
+        dataset_import_service.assert_import_capacity(
+            db, str(current_user.id), staged_upload=True
+        )
+    except dataset_import_service.DatasetImportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    max_mb = settings.IMAGE_MAX_ARCHIVE_SIZE_MB if modality == "image" else settings.MAX_FILE_SIZE_MB
+    max_bytes = max_mb * 1024 * 1024
+    staging_root = settings.UPLOAD_DIR / "imports" / str(uuid.uuid4())
+    staging_root.mkdir(parents=True, exist_ok=False)
+    staged = staging_root / "archive.part"
+    try:
+        total = 0
+        with staged.open("wb") as handle:
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, f"File exceeds {max_mb} MB.")
+                handle.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "The uploaded dataset is empty")
+        job = dataset_import_service.create_import_job(
+            db, user_id=current_user.id, modality=modality, source_kind="upload",
+            request={"name": name, "notes": notes, "target_column": target_column,
+                     "original_filename": Path(file.filename or "dataset").name},
+            idempotency_key=idempotency_key, staged_path=str(staged),
+            dispatch=_dispatch_import,
+        )
+        return dataset_import_service.job_payload(job)
+    except dataset_import_service.DatasetImportError as exc:
+        staged.unlink(missing_ok=True)
+        try:
+            staging_root.rmdir()
+        except OSError:
+            pass
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except HTTPException:
+        staged.unlink(missing_ok=True)
+        try:
+            staging_root.rmdir()
+        except OSError:
+            pass
+        raise
+    finally:
+        await file.close()
+
+
+@router.get("/import-jobs")
+def list_import_jobs(db: DB, current_user: CurrentUser):
+    # Bounded recovery sweep for this user's orphaned jobs.
+    dataset_import_service.recover_stale_import_jobs(
+        db, user_id=str(current_user.id), dispatch=_dispatch_import
+    )
+    from sqlalchemy import select as _select
+    from app.db.models import DatasetImportJob as _Job
+    rows = db.scalars(_select(_Job).where(_Job.user_id == current_user.id)
+                      .order_by(_Job.created_at.desc()).limit(100)).all()
+    return [dataset_import_service.job_payload(row) for row in rows]
+
+
+@router.get("/import-jobs/{job_id}")
+def get_import_job(job_id: str, db: DB, current_user: CurrentUser):
+    job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
+    if job is None:
+        raise HTTPException(404, "Import job not found")
+    return dataset_import_service.job_payload(job)
+
+
+@router.post("/import-jobs/{job_id}/cancel")
+def cancel_import_job(job_id: str, db: DB, current_user: CurrentUser):
+    job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
+    if job is None:
+        raise HTTPException(404, "Import job not found")
+    return dataset_import_service.job_payload(dataset_import_service.cancel_import_job(db, job))
+
+
+@router.post("/import-jobs/{job_id}/retry", status_code=202)
+def retry_import_job(job_id: str, db: DB, current_user: CurrentUser):
+    job = dataset_import_service.get_owned_job(db, job_id=job_id, user_id=current_user.id)
+    if job is None:
+        raise HTTPException(404, "Import job not found")
+    try:
+        job = dataset_import_service.retry_import_job(db, job, dispatch=_dispatch_import)
+    except dataset_import_service.DatasetImportError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    return dataset_import_service.job_payload(job)
+
+
+@router.get("/{session_id}/versions")
+def list_dataset_versions(session_id: str, db: DB, current_user: CurrentUser):
+    obj = crud.get_session(db, session_id)
+    if obj is None or obj.user_id != current_user.id:
+        raise HTTPException(404, "Session not found")
+    dataset_version_service.ensure_current_version(db, obj)
+    db.commit()
+    return [dataset_version_service.version_payload(v) for v in dataset_version_service.list_versions(db, session_id=session_id, user_id=current_user.id)]
+
+
+@router.post("/{session_id}/versions", status_code=201)
+def create_dataset_version(session_id: str, db: DB, current_user: CurrentUser):
+    obj = crud.get_session(db, session_id)
+    if obj is None or obj.user_id != current_user.id:
+        raise HTTPException(404, "Session not found")
+    version = dataset_version_service.create_version(db, obj, metadata={"created_via": "api_snapshot"})
+    return dataset_version_service.version_payload(version)
+
+
+@router.get("/{session_id}/versions/{version_id}")
+def get_dataset_version(session_id: str, version_id: str, db: DB, current_user: CurrentUser):
+    version = dataset_version_service.get_owned_version(db, session_id=session_id, version_id=version_id, user_id=current_user.id)
+    if version is None:
+        raise HTTPException(404, "Dataset version not found")
+    return dataset_version_service.version_payload(version)
 
 
 @router.get("/{session_id}", response_model=SessionRead)

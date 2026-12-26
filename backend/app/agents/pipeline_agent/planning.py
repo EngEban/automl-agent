@@ -162,6 +162,54 @@ _COMPARE_RESULTS = re.compile(
     r"|(?:قارن|مقارنة|اعرض|أظهر|شوف)\s+.{0,50}(?:النتائج|نتائج|المقاييس|metrics|scores)",
     re.IGNORECASE,
 )
+# --- Read-only dataset lifecycle / image guidance intents -------------
+# These tools never mutate, train, export, cancel, or retry anything;
+# wiring them here only makes the documented read-only tools reachable
+# from chat.  Versions/imports are shared by tabular and image data.
+_DATASET_VERSIONS = re.compile(
+    r"\b(?:dataset\s+versions?|version\s+(?:history|lineage)|"
+    r"versions?\s+of\s+(?:the\s+|this\s+)?dataset|dataset\s+(?:snapshots?|lineage))\b"
+    r"|(?:إصدارات|اصدارات|نسخ)\s+(?:البيانات|الداتا|الداتاسيت|المجموعة)"
+    r"|(?:سجل|تاريخ|تسلسل)\s+(?:الإصدارات|الاصدارات|النسخ)"
+    r"|(?:اللقطات|لقطات)\s+(?:البيانات|الداتا|الداتاسيت)",
+    re.IGNORECASE,
+)
+_IMPORT_STATUS = re.compile(
+    r"\b(?:import\s+(?:jobs?|status|progress)|"
+    r"(?:status|progress)\s+of\s+(?:the\s+|my\s+)?(?:dataset\s+)?imports?|"
+    r"asynchronous\s+imports?|async\s+imports?)\b"
+    r"|(?:حالة|تقدم|تقدّم|مهام|وظائف)\s+(?:الاستيراد|استيراد\s+(?:البيانات|الداتا))"
+    r"|استيراد\s+(?:غير\s+متزامن|بالخلفية|في\s+الخلفية)",
+    re.IGNORECASE,
+)
+_IMAGE_ERRORS = re.compile(
+    r"\b(?:(?:analy[sz]e|inspect|show|explain|review)\b.{0,50}\b"
+    r"(?:image\s+)?(?:errors?|mistakes?|misclassif\w*|false\s+(?:positives?|negatives?))"
+    r"|(?:image\s+)?error\s+analysis|misclassified\s+images?|"
+    r"per[- ]class\s+(?:errors?|false\s+(?:positives?|negatives?)))\b"
+    r"|(?:حلل|حلّل|تحليل|افحص|اعرض|اشرح)\s+.{0,40}"
+    r"(?:أخطاء|اخطاء|الأخطاء|الصور\s+الخاطئة|سوء\s+التصنيف)"
+    r"|(?:أخطاء|اخطاء)\s+(?:الصور|التصنيف|النموذج|الموديل)",
+    re.IGNORECASE,
+)
+_IMAGE_RESUME = re.compile(
+    r"\b(?:(?:can|could|how\s+do)\s+i\s+resume|resume\s+(?:the\s+)?"
+    r"(?:interrupted\s+|failed\s+|cancelled\s+)?(?:image\s+)?(?:training|run)|"
+    r"resum(?:e|able|ing)\b.{0,40}\b(?:training|run|checkpoint)|"
+    r"continue\s+(?:the\s+)?interrupted\s+(?:training|run))\b"
+    r"|(?:استئناف|استكمال|أستأنف|استأنف|اكمل|أكمل)\s+.{0,40}"
+    r"(?:التدريب|تدريب|التشغيل|النموذج|الموديل)"
+    r"|(?:هل\s+)?(?:يمكن|أقدر|اقدر)\s+(?:استئناف|استكمال)",
+    re.IGNORECASE,
+)
+_IMAGE_EXPORT_READINESS = re.compile(
+    r"\b(?:onnx\b.{0,40}\b(?:readiness|ready|export)|"
+    r"(?:export|deployment|deploy)\s+readiness|"
+    r"ready\s+to\s+(?:export|deploy)|can\s+i\s+export\b.{0,40}\bonnx)\b"
+    r"|(?:جاهزية|جاهز)\s+.{0,40}(?:التصدير|تصدير|النشر|onnx)"
+    r"|(?:تصدير|نشر)\s+(?:النموذج|الموديل)\s+.{0,20}(?:onnx|جاهز)",
+    re.IGNORECASE,
+)
 
 # --- Explicit denial / quotation guard -------------------------------------
 # Costly tools are authorized by trusted backend intent detection, never by
@@ -183,6 +231,11 @@ _ACTION_STEMS = {
     "profile": r"(?:profile|eda|explore|inspect|استكشف|استكشاف)",
     "plan": r"(?:plan|planning|خطة|خطط)",
     "feature_selection": r"(?:feature\s+selection|اختيار\s+(?:ال)?(?:ميزات|خصائص))",
+    "dataset_versions": r"(?:dataset\s+versions?|version\s+history|إصدارات\s+البيانات|سجل\s+الإصدارات)",
+    "import_status": r"(?:import\s+(?:jobs?|status|progress)|حالة\s+الاستيراد|مهام\s+الاستيراد)",
+    "image_errors": r"(?:error\s+analysis|image\s+errors?|تحليل\s+الأخطاء|أخطاء\s+الصور)",
+    "image_resume": r"(?:resume|resumable|استئناف|استكمال\s+التدريب)",
+    "image_export": r"(?:onnx|export\s+readiness|جاهزية\s+التصدير|تصدير\s+النموذج)",
 }
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'|«[^»]*»|“[^”]*”")
 
@@ -291,6 +344,13 @@ IMAGE_READ_TOOLS = frozenset({
     "get_session_status", "inspect_image_dataset",
     "get_image_training_status", "explain_image_results", "list_image_models",
     "profile_image_dataset", "compare_image_runs",
+    "inspect_dataset_versions", "get_dataset_import_status",
+    "analyze_image_errors", "image_resume_guidance",
+    "image_export_readiness",
+})
+# Shared by tabular and image sessions (not image-only tools).
+SHARED_READ_TOOLS = frozenset({
+    "inspect_dataset_versions", "get_dataset_import_status",
 })
 _IMAGE_BENCHMARK = re.compile(
     r"\b(?:benchmark|automl|compare\s+(?:models?|runs?|candidates?)|"
@@ -349,6 +409,31 @@ class RequestPlan:
         return result
 
 
+def _read_only_guidance_intent(
+    intent_text: str, denied: frozenset[str], *, modality: str
+) -> tuple[str, str] | None:
+    """Map lifecycle/guidance questions to their single read-only tool.
+
+    Checked before training/import execution intents so e.g. "status of
+    my Kaggle import job" or "can I resume training?" can never be read
+    as a command to import or train.  Explicit denial wins.
+    """
+    candidates = [
+        ("dataset_versions", _DATASET_VERSIONS, "inspect_dataset_versions"),
+        ("import_status", _IMPORT_STATUS, "get_dataset_import_status"),
+    ]
+    if modality == "image":
+        candidates += [
+            ("image_errors", _IMAGE_ERRORS, "analyze_image_errors"),
+            ("image_resume", _IMAGE_RESUME, "image_resume_guidance"),
+            ("image_export", _IMAGE_EXPORT_READINESS, "image_export_readiness"),
+        ]
+    for category, pattern, tool in candidates:
+        if category not in denied and pattern.search(intent_text):
+            return category, tool
+    return None
+
+
 def _image_request_plan(
     *,
     session_id: str,
@@ -389,6 +474,18 @@ def _image_request_plan(
             ("inspect_image_dataset", "start_image_training"),
             expensive=True,
         )
+    guidance = _read_only_guidance_intent(intent_text, denied, modality="image")
+    if guidance is not None:
+        intent, tool = guidance
+        missing = ()
+        if tool in {"image_resume_guidance", "image_export_readiness"}:
+            # Guidance only: resuming/exporting stays an explicit user
+            # action outside chat, exactly as before this wiring.
+            missing = (
+                "explicit user action outside chat before resuming "
+                "training or exporting the model",
+            )
+        return plan(intent, {tool}, (tool,), missing=missing)
     # "Recommend an architecture for image classification" mentions the
     # task, not a command to train; an explicit train verb still wins.
     recommend_requested = bool(_IMAGE_RECOMMEND.search(intent_text)) and not re.search(
@@ -654,7 +751,13 @@ def prepare_request_plan(
         explicit_anomaly = False
         train_requested = False
 
-    if explicit_feature_selection_recommendation:
+    guidance = _read_only_guidance_intent(intent_text, denied, modality="tabular")
+    if guidance is not None:
+        intent, tool = guidance
+        allowed = {tool}
+        order = (tool,)
+        expensive = False
+    elif explicit_feature_selection_recommendation:
         intent = "recommend_feature_selection"
         allowed = set(BASE_TOOLS | {"recommend_feature_selection"})
         order = ("inspect_dataset", "recommend_feature_selection")

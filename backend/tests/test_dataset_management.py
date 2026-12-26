@@ -234,7 +234,7 @@ def test_kaggle_import_normalizes_url_and_commits_session_with_provenance_atomic
     observed_references = []
 
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             observed_references.append(reference)
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
@@ -267,7 +267,7 @@ def test_kaggle_database_failure_rolls_back_session_and_provenance_together(
     dataset_store, monkeypatch
 ):
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
             csv_path.write_text("feature\n1\n2\n", encoding="utf-8")
@@ -297,7 +297,7 @@ def test_kaggle_import_keeps_files_when_commit_succeeded_but_acknowledgement_was
     dataset_store, monkeypatch
 ):
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
             csv_path.write_text("feature\n1\n2\n", encoding="utf-8")

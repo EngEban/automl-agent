@@ -12,9 +12,14 @@ import type { UploadProgress } from "@/lib/api/upload-transport";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/feedback";
 import { Modal } from "@/components/ui/modal";
-import { TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, TextInput } from "@/components/ui/form-controls";
 import { useAuth } from "@/features/auth/auth-provider";
 import { uploadDatasetSession } from "@/features/dashboard/dashboard-api";
+import {
+  createDatasetImportUploadJob,
+  type DatasetImportJobInfo,
+} from "@/features/datasets/dataset-api";
+import { ImportJobStatus } from "@/features/datasets/import-job-status";
 import {
   clearPendingUpload,
   ensurePendingUpload,
@@ -60,11 +65,13 @@ export function UploadDatasetDialog({
   token,
   onClose,
   onCreated,
+  onJobsChanged,
 }: {
   open: boolean;
   token: string;
   onClose: () => void;
   onCreated: (session: SessionDetails) => void;
+  onJobsChanged?: () => void;
 }) {
   const { logout, user } = useAuth();
   const [file, setFile] = useState<File | null>(null);
@@ -81,6 +88,8 @@ export function UploadDatasetDialog({
   const [stage, setStage] = useState<UploadStage>("idle");
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [fileInputVersion, setFileInputVersion] = useState(0);
+  const [asyncImport, setAsyncImport] = useState(false);
+  const [importJob, setImportJob] = useState<DatasetImportJobInfo | null>(null);
   const submitGate = useRef(new UploadSubmissionGate());
   const controllerRef = useRef<AbortController | null>(null);
   const mounted = useRef(false);
@@ -171,6 +180,35 @@ export function UploadDatasetDialog({
     }
 
     const selection = selectionFor(file, name, targetColumn);
+    if (asyncImport && !pendingOperation) {
+      setSubmitting(true);
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      try {
+        const job = await createDatasetImportUploadJob(token, {
+          modality: "tabular",
+          name: selection.name,
+          file,
+          target_column: selection.targetColumn || undefined,
+        }, controller.signal);
+        if (mounted.current) {
+          setImportJob(job);
+          onJobsChanged?.();
+        }
+      } catch (error) {
+        if (mounted.current && !isApiCancelled(error)) {
+          setRequestError(error instanceof ApiError
+            ? error.message
+            : "The background import could not be started. Check import jobs in dataset details before retrying.");
+          if (error instanceof ApiError && error.status === 401) void logout();
+        }
+      } finally {
+        if (controllerRef.current === controller) controllerRef.current = null;
+        submitGate.current.release();
+        if (mounted.current) setSubmitting(false);
+      }
+      return;
+    }
     let operation: PendingUploadOperation;
     try {
       operation = ensurePendingUpload(window.localStorage, user.id, selection, newIdempotencyKey);
@@ -324,6 +362,33 @@ export function UploadDatasetDialog({
               placeholder="e.g. churned"
               disabled={submitting}
             />
+            <CheckboxField
+              label="Run in background (asynchronous import job)"
+              checked={asyncImport}
+              disabled={submitting || Boolean(pendingOperation)}
+              onChange={(event) => { setAsyncImport(event.currentTarget.checked); setRequestError(""); }}
+            />
+            {pendingOperation && (
+              <p>Background import is unavailable while a synchronous upload retry is pending.</p>
+            )}
+            {asyncImport && !pendingOperation && (
+              <p>
+                The file is staged and imported by a background job you can track,
+                cancel, or retry below and in dataset details. You may close this
+                dialog while it runs.
+              </p>
+            )}
+            {importJob && (
+              <ImportJobStatus
+                key={importJob.id}
+                token={token}
+                job={importJob}
+                onJobChange={(job) => {
+                  setImportJob(job);
+                  if (job.status === "succeeded") onJobsChanged?.();
+                }}
+              />
+            )}
             <div className="upload-dialog-actions">
               {submitting ? (
                 <Button type="button" variant="ghost" onClick={() => controllerRef.current?.abort()}>
@@ -337,7 +402,9 @@ export function UploadDatasetDialog({
                 loading={submitting}
                 disabled={pendingStateError || conflictCanReset || Boolean(pendingOperation && !pendingMatches)}
               >
-                {pendingOperation ? "Retry dataset upload" : "Create dataset session"}
+                {pendingOperation
+                  ? "Retry dataset upload"
+                  : asyncImport ? "Start background import" : "Create dataset session"}
               </Button>
             </div>
           </form>

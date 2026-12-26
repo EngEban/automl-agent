@@ -175,6 +175,132 @@ export function restoreDatasetSession(
   });
 }
 
+/** Shared tabular+image dataset versions and asynchronous imports. */
+export interface DatasetVersionInfo {
+  id: string;
+  session_id: string;
+  version_number: number;
+  parent_version_id: string | null;
+  modality: string;
+  source_type: string;
+  fingerprint: string;
+  metadata: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface DatasetImportJobInfo {
+  id: string;
+  modality: string;
+  source_kind: string;
+  status: string;
+  progress_percent: number;
+  message: string | null;
+  name: string | null;
+  session_id: string | null;
+  attempt_count: number;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+}
+
+export type AsyncImportModality = "tabular" | "image";
+export type AsyncImportSourceKind = "url" | "kaggle" | "uci" | "sample" | "upload";
+
+export interface AsyncImportRequest {
+  name: string;
+  notes?: string;
+  target_column?: string;
+  url?: string;
+  kaggle_ref?: string;
+  reference?: string;
+}
+
+export function listDatasetVersions(token: string, sessionId: string, signal?: AbortSignal) {
+  return apiRequest<DatasetVersionInfo[]>(
+    `/sessions/${encodeURIComponent(sessionId)}/versions`,
+    { token, signal },
+  );
+}
+
+export function createDatasetVersion(token: string, sessionId: string) {
+  return apiRequest<DatasetVersionInfo>(
+    `/sessions/${encodeURIComponent(sessionId)}/versions`,
+    { method: "POST", token },
+  );
+}
+
+export function listDatasetImportJobs(token: string, signal?: AbortSignal) {
+  return apiRequest<DatasetImportJobInfo[]>("/sessions/import-jobs", { token, signal });
+}
+
+export function getDatasetImportJob(token: string, jobId: string, signal?: AbortSignal) {
+  return apiRequest<DatasetImportJobInfo>(
+    `/sessions/import-jobs/${encodeURIComponent(jobId)}`,
+    { token, signal },
+  );
+}
+
+export function createDatasetImportJob(
+  token: string,
+  values: {
+    modality: AsyncImportModality;
+    source_kind: Exclude<AsyncImportSourceKind, "upload">;
+    request: AsyncImportRequest;
+  },
+  signal?: AbortSignal,
+) {
+  return apiRequest<DatasetImportJobInfo, typeof values>("/sessions/import-jobs", {
+    method: "POST",
+    token,
+    body: values,
+    signal,
+    headers: { "Idempotency-Key": crypto.randomUUID() },
+  });
+}
+
+export function createDatasetImportUploadJob(
+  token: string,
+  values: {
+    modality: AsyncImportModality;
+    name: string;
+    file: File;
+    notes?: string;
+    target_column?: string;
+  },
+  signal?: AbortSignal,
+) {
+  const form = new FormData();
+  form.append("modality", values.modality);
+  form.append("name", values.name);
+  form.append("file", values.file);
+  if (values.notes) form.append("notes", values.notes);
+  if (values.target_column) form.append("target_column", values.target_column);
+  return apiRequest<DatasetImportJobInfo>("/sessions/import-jobs/upload", {
+    method: "POST",
+    token,
+    body: form,
+    signal,
+    timeoutMs: 600_000,
+    headers: { "Idempotency-Key": crypto.randomUUID() },
+  });
+}
+
+export function cancelDatasetImportJob(token: string, jobId: string) {
+  return apiRequest<DatasetImportJobInfo>(
+    `/sessions/import-jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: "POST", token },
+  );
+}
+
+export function retryDatasetImportJob(token: string, jobId: string) {
+  return apiRequest<DatasetImportJobInfo>(
+    `/sessions/import-jobs/${encodeURIComponent(jobId)}/retry`,
+    { method: "POST", token },
+  );
+}
+
 export function previewDatasetSessionDeletion(
   token: string,
   sessionId: string,

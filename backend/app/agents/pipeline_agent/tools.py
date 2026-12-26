@@ -860,6 +860,31 @@ TOOL_SCHEMAS = (*TOOL_SCHEMAS,
         "parameters": copy.deepcopy(_NO_ARGS),
     }},
     {"type": "function", "function": {
+        "name": "inspect_dataset_versions",
+        "description": "List immutable dataset versions and lineage for this dataset. Read-only.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "get_dataset_import_status",
+        "description": "Show recent asynchronous dataset import jobs for the owner. Read-only; never cancels or retries.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "analyze_image_errors",
+        "description": "Inspect recorded image errors and per-class FP/FN for the latest completed run. Read-only.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_resume_guidance",
+        "description": "Explain whether an interrupted image run can resume and what approval is required. Does not resume training.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_export_readiness",
+        "description": "Report ONNX/deployment readiness for the latest registered image model. Read-only; does not export.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
         "name": "generate_image_notebook",
         "description": (
             "Generate the portable notebook locally from a completed "
