@@ -47,7 +47,15 @@ def _safe_token_counter(*args, **kwargs):
     # Ollama supplies prompt_eval_count/eval_count itself, so token accounting
     # must never be allowed to fail the actual completion request.
     if has_tool_calls:
-        return 0
+        # Estimate instead of zero so cost accounting stays meaningful
+        # (CR3-28): ~4 chars/token over serialized messages.
+        try:
+            import json as _json
+
+            text = _json.dumps(messages, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(messages)
+        return max(1, len(text) // 4)
 
     # LiteLLM 1.55.x's token_counter concatenates function arguments directly
     # and has provider-specific signature issues. A zero fallback is safe for
@@ -154,9 +162,16 @@ def normalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]] | None:
 
     normalized = [
         normalize_tool_call(tool_call, index=index)
-        for index, tool_call in enumerate(tool_calls)
+        for index, tool_call in enumerate(tool_calls[:32])
         if tool_call is not None
     ]
+    ids = [call["id"] for call in normalized if call["id"]]
+    if len(ids) != len(set(ids)):
+        return None  # duplicate tool-call IDs are malformed
+    for call in normalized:
+        arguments = call["function"].get("arguments") or ""
+        if len(arguments) > 100_000:
+            return None  # oversized arguments rejected before parse/persist
     return normalized or None
 
 
@@ -214,7 +229,13 @@ async def chat(
                 timeout=settings.AGENT_LLM_TIMEOUT_SECONDS,
             )
         except ProviderRuntimeError as exc:
-            if exc.retryable and attempt < attempts:
+            # A timeout may already have billed/completed server-side;
+            # retrying can double provider cost (CR3-28).
+            if (
+                exc.retryable
+                and exc.code != "provider_timeout"
+                and attempt < attempts
+            ):
                 await asyncio.sleep(0.5)
                 continue
             logger.warning(
@@ -243,6 +264,8 @@ def extract_message(response: Any) -> dict[str, Any]:
         raise MalformedAgentResponse("The model response did not contain a message.")
 
     raw_content = _value(message, "content", "")
+    if isinstance(raw_content, str) and len(raw_content) > 200_000:
+        raise MalformedAgentResponse("The model response content is too large.")
 
     if raw_content is None:
         content = ""

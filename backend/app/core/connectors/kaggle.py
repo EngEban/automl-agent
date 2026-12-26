@@ -91,11 +91,16 @@ def normalize_kaggle_reference(reference: str) -> str:
     return f"{normalized}/{version}" if version else normalized
 
 
-def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
+def _safe_extract_zip(zip_path: Path, destination: Path, max_extracted_bytes: int | None = None) -> None:
     """Extract a zip with path-traversal and zip-bomb protections."""
     dest_root = destination.resolve()
     total_bytes = 0
     file_count = 0
+    extracted_limit = _MAX_EXTRACTED_BYTES
+    if max_extracted_bytes and max_extracted_bytes > 0:
+        extracted_limit = min(_MAX_EXTRACTED_BYTES, int(max_extracted_bytes))
+    seen_paths: set[str] = set()
+    seen_files: set[str] = set()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         # Pre-check: aggregate uncompressed size vs. compressed size ratio.
@@ -106,7 +111,7 @@ def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
             )
         declared_total = sum(max(0, info.file_size) for info in infos)
         declared_compressed = sum(max(0, info.compress_size) for info in infos)
-        if declared_total > _MAX_EXTRACTED_BYTES:
+        if declared_total > extracted_limit:
             raise KaggleDownloadError(
                 f"Dataset would expand to {declared_total / (1024**3):.1f} GiB, "
                 f"exceeding the {_MAX_EXTRACTED_BYTES / (1024**3):.0f} GiB limit."
@@ -125,11 +130,24 @@ def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
             except ValueError:
                 raise KaggleDownloadError("Dataset contains an unsafe file path.") from None
 
+            normalized = info.filename.replace("\\", "/").strip("/").casefold()
+            parts = normalized.split("/")
+            if normalized in seen_paths:
+                raise KaggleDownloadError(
+                    "Dataset archive contains duplicate or case-colliding paths.")
+            if any("/".join(parts[:i]) in seen_files for i in range(1, len(parts))):
+                raise KaggleDownloadError(
+                    "Dataset archive contains a file/directory path conflict.")
+            seen_paths.add(normalized)
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
-
-            target.parent.mkdir(parents=True, exist_ok=True)
+            seen_files.add(normalized)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except (FileExistsError, NotADirectoryError) as exc:
+                raise KaggleDownloadError(
+                    "Dataset archive contains a file/directory path conflict.") from exc
             file_count += 1
 
             # Stream the member so we can enforce the size cap even if the
@@ -140,7 +158,7 @@ def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
                     if not chunk:
                         break
                     total_bytes += len(chunk)
-                    if total_bytes > _MAX_EXTRACTED_BYTES:
+                    if total_bytes > extracted_limit:
                         raise KaggleDownloadError(
                             f"Extraction exceeded the {_MAX_EXTRACTED_BYTES / (1024**3):.0f} GiB limit."
                         )
@@ -245,6 +263,31 @@ class KaggleConnector(DataSourceConnector):
                             "The Kaggle dataset exceeds the maximum "
                             f"download size of {cap // (1024 * 1024)} MB."
                         )
+                # Count bytes as they stream (chunked responses have
+                # no Content-Length) and bound total time (CR3-09).
+                import time as _time
+
+                deadline = _time.monotonic() + 1800
+                if cap and response is not None and hasattr(response, "iter_content"):
+                    original_iter = response.iter_content
+                    counted = {"bytes": 0}
+
+                    def counting_iter(chunk_size=8192, **kw):
+                        for chunk in original_iter(chunk_size, **kw):
+                            if _time.monotonic() > deadline:
+                                raise KaggleSourceTimeout(
+                                    "The Kaggle download exceeded its time limit.")
+                            counted["bytes"] += len(chunk or b"")
+                            if counted["bytes"] > cap:
+                                raise KaggleDownloadError(
+                                    "The Kaggle dataset exceeds the maximum "
+                                    f"download size of {cap // (1024 * 1024)} MB.")
+                            yield chunk
+
+                    try:
+                        response.iter_content = counting_iter
+                    except Exception:
+                        pass
                 result = download_file(*args, **kwargs)
                 outfile = args[1] if len(args) > 1 else kwargs.get("outfile")
                 if cap and outfile and Path(outfile).is_file():
@@ -285,6 +328,16 @@ class KaggleConnector(DataSourceConnector):
             return
         try:
             response = list_files(reference)
+        except requests.Timeout as exc:
+            raise KaggleSourceTimeout(
+                "The Kaggle dataset request timed out.") from exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in {401, 403}:
+                raise KaggleAuthenticationError(
+                    "Kaggle rejected the configured credentials or dataset access."
+                ) from exc
+            return
         except Exception:
             return
         files = None
@@ -346,7 +399,11 @@ class KaggleConnector(DataSourceConnector):
             ) from exc
         finally:
             self._download_cap_bytes = None
-        zip_path = next(destination.glob("*.zip"), None)
+        zip_candidates = sorted(destination.glob("*.zip"))
+        if len(zip_candidates) > 1:
+            raise KaggleDownloadError(
+                "Kaggle returned multiple archives; refusing to guess.")
+        zip_path = zip_candidates[0] if zip_candidates else None
         if zip_path is None:
             raise KaggleDownloadError("Kaggle did not return a zip archive.")
         if zip_path.stat().st_size > cap:
@@ -367,20 +424,29 @@ class KaggleConnector(DataSourceConnector):
             reference, destination, self._resolve_cap(max_bytes)
         )
 
+        cap = self._resolve_cap(max_bytes)
         try:
-            _safe_extract_zip(zip_path, destination)
+            _safe_extract_zip(zip_path, destination,
+                              max_extracted_bytes=min(_MAX_EXTRACTED_BYTES, cap * 4))
         finally:
             zip_path.unlink(missing_ok=True)
 
-        csv_files = sorted(destination.glob("*.csv"))
+        csv_files = sorted(destination.rglob("*.csv"))
         if not csv_files:
             raise ValueError("No CSV file found in the Kaggle dataset.")
+        if len(csv_files) > 1:
+            names = ", ".join(
+                str(p.relative_to(destination)) for p in csv_files[:10])
+            raise ValueError(
+                f"Kaggle dataset contains multiple CSV files ({names}); "
+                "refusing to guess which one to import.")
 
         return {
             "provider": "kaggle",
             "source_id": reference,
             "license": "Kaggle API (See dataset page)",
             "file_path": str(csv_files[0]),
+            "csv_candidates": [str(p.relative_to(destination)) for p in csv_files],
         }
 
 

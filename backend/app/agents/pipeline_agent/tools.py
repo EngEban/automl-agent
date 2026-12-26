@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -620,6 +621,7 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "kaggle_ref": {
                         "type": "string",
                         "minLength": 3,
+                        "maxLength": 200,
                         "description": "Kaggle dataset reference in owner/dataset-name format.",
                     },
                 },
@@ -912,6 +914,107 @@ def get_tool_schemas(allowed_names: set[str] | None = None) -> list[dict[str, An
     ]
 
 
+def _validate_value(name: str, value: Any, definition: dict[str, Any],
+                    tool_name: str, depth: int = 0) -> None:
+    """Recursive JSON-schema subset: types, enum, numeric/string/array
+    bounds, nested objects, anyOf (CR3-22)."""
+    if depth > 8:
+        raise ToolValidationError(f"Argument '{name}' for '{tool_name}' is too deeply nested.")
+    if isinstance(definition.get("anyOf"), list):
+        errors = []
+        for candidate in definition["anyOf"]:
+            if not isinstance(candidate, dict):
+                continue
+            try:
+                _validate_value(name, value, candidate, tool_name, depth + 1)
+                return
+            except ToolValidationError as exc:
+                errors.append(str(exc))
+        raise ToolValidationError(
+            f"Argument '{name}' for '{tool_name}' is invalid: "
+            + ("; ".join(errors) or "no alternative matched"))
+    if "enum" in definition and value not in definition["enum"]:
+        choices = ", ".join(str(c) for c in definition["enum"])
+        raise ToolValidationError(
+            f"Argument '{name}' for '{tool_name}' must be one of: {choices}.")
+    expected = definition.get("type")
+    checkers = {
+        "string": lambda v: isinstance(v, str),
+        "boolean": lambda v: isinstance(v, bool),
+        "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number": lambda v: (isinstance(v, (int, float))
+                             and not isinstance(v, bool)
+                             and math.isfinite(float(v))),
+        "object": lambda v: isinstance(v, Mapping),
+        "array": lambda v: isinstance(v, list),
+        "null": lambda v: v is None,
+    }
+    if expected is not None:
+        checker = checkers.get(expected)
+        if checker is None or not checker(value):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be {expected}.")
+    if isinstance(value, str):
+        if len(value) < int(definition.get("minLength", 0)):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' cannot be empty.")
+        # Hard cap even where a schema forgot maxLength.
+        max_length = definition.get("maxLength", 10000)
+        if max_length is not None and len(value) > int(max_length):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' exceeds {max_length} characters.")
+        pattern = definition.get("pattern")
+        if pattern and not re.search(pattern, value):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' has an invalid format.")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in definition and value < definition["minimum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be >= {definition['minimum']}.")
+        if "maximum" in definition and value > definition["maximum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be <= {definition['maximum']}.")
+        if "exclusiveMinimum" in definition and value <= definition["exclusiveMinimum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be > {definition['exclusiveMinimum']}.")
+        if "exclusiveMaximum" in definition and value >= definition["exclusiveMaximum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be < {definition['exclusiveMaximum']}.")
+    if isinstance(value, list):
+        if len(value) < int(definition.get("minItems", 0)):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' has too few items.")
+        max_items = definition.get("maxItems")
+        if max_items is not None and len(value) > int(max_items):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' exceeds {max_items} items.")
+        if definition.get("uniqueItems"):
+            seen = [json.dumps(v, sort_keys=True, default=str) for v in value]
+            if len(seen) != len(set(seen)):
+                raise ToolValidationError(
+                    f"Argument '{name}' for '{tool_name}' must contain unique items.")
+        item_def = definition.get("items")
+        if isinstance(item_def, dict):
+            for item in value:
+                _validate_value(name, item, item_def, tool_name, depth + 1)
+    if isinstance(value, Mapping):
+        properties = definition.get("properties") or {}
+        if properties or definition.get("additionalProperties") is False:
+            extra = set(value) - set(properties)
+            if extra and definition.get("additionalProperties") is False \
+                    and not name.endswith("estimator_parameters"):
+                # estimator_parameters keys are validated against the
+                # selected catalog estimator below, with its message.
+                raise ToolValidationError(
+                    f"Unsupported argument '{name}' for '{tool_name}': unsupported "
+                    f"field(s): {', '.join(sorted(str(k) for k in extra))}.")
+            for required in definition.get("required", []):
+                if required not in value:
+                    raise ToolValidationError(
+                        f"Missing required argument '{required}' for '{tool_name}'.")
+            for key, item in value.items():
+                if key in properties:
+                    _validate_value(f"{name}.{key}", item, properties[key],
+                                    tool_name, depth + 1)
+
+
 def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
     """Validate a decoded argument object against the allowlisted JSON schema."""
     tool = _TOOLS_BY_NAME.get(tool_name)
@@ -919,77 +1022,8 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
         raise UnknownToolError(f"Unknown tool '{tool_name}'.")
     if not isinstance(arguments, Mapping):
         raise ToolValidationError("Tool arguments must be a JSON object.")
-
     schema = tool["function"]["parameters"]
-    properties = schema.get("properties", {})
-    required = schema.get("required", [])
-    extra = set(arguments) - set(properties)
-    if extra:
-        names = ", ".join(sorted(str(key) for key in extra))
-        raise ToolValidationError(f"Unsupported argument(s) for '{tool_name}': {names}.")
-    missing = [name for name in required if name not in arguments]
-    if missing:
-        raise ToolValidationError(
-            f"Missing required argument(s) for '{tool_name}': {', '.join(missing)}."
-        )
-
-    for name, value in arguments.items():
-        if not isinstance(name, str) or name not in properties:
-            raise ToolValidationError("Tool argument names must match the registered schema.")
-        definition = properties[name]
-        expected = definition.get("type")
-        valid_type = {
-            "string": lambda item: isinstance(item, str),
-            "boolean": lambda item: isinstance(item, bool),
-            "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
-            "number": lambda item: (
-                isinstance(item, (int, float))
-                and not isinstance(item, bool)
-                and math.isfinite(float(item))
-            ),
-            "object": lambda item: isinstance(item, Mapping),
-            "array": lambda item: isinstance(item, list),
-        }.get(expected)
-        if valid_type is None and isinstance(definition.get("anyOf"), list):
-            alternatives = definition["anyOf"]
-
-            def matches_any_of(item: Any, candidate: dict[str, Any]) -> bool:
-                if isinstance(candidate.get("anyOf"), list):
-                    return any(matches_any_of(item, nested) for nested in candidate["anyOf"])
-                candidate_type = candidate.get("type")
-                checker = {
-                    "string": lambda value: isinstance(value, str),
-                    "boolean": lambda value: isinstance(value, bool),
-                    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
-                    "number": lambda value: (
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        and math.isfinite(float(value))
-                    ),
-                    "null": lambda value: value is None,
-                }.get(candidate_type)
-                if checker is None or not checker(item):
-                    return False
-                return "enum" not in candidate or item in candidate["enum"]
-
-            def valid_type(item: Any) -> bool:
-                return any(
-                    matches_any_of(item, candidate)
-                    for candidate in alternatives
-                    if isinstance(candidate, dict)
-                )
-        if valid_type is None or not valid_type(value):
-            raise ToolValidationError(
-                f"Argument '{name}' for '{tool_name}' must be {expected or 'valid'}."
-            )
-        if expected == "string" and len(value) < int(definition.get("minLength", 0)):
-            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' cannot be empty.")
-        if "enum" in definition and value not in definition["enum"]:
-            choices = ", ".join(definition["enum"])
-            raise ToolValidationError(
-                f"Argument '{name}' for '{tool_name}' must be one of: {choices}."
-            )
-
+    _validate_value(tool_name, dict(arguments), schema, tool_name)
     if tool_name in {
         "run_clustering",
         "run_anomaly_detection",
@@ -997,8 +1031,6 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
         "propose_dimensionality_reduction_plan",
         "propose_composition_plan",
     } and "feature_selection" in arguments:
-        # Strict contract: only the two label-free methods, no extra keys,
-        # no bool-as-number, method-specific threshold bounds.
         try:
             TargetlessFeatureSelectionConfig.model_validate(
                 arguments["feature_selection"]

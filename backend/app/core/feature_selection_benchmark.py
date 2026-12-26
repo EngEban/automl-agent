@@ -29,7 +29,13 @@ from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, TimeSeriesSplit
+from sklearn.model_selection import (
+    GroupKFold,
+    KFold,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+    TimeSeriesSplit,
+)
 
 from app.core import trainer as trainer_mod
 from app.core.feature_selection import METHODS, FeatureSelectionError
@@ -123,7 +129,14 @@ def build_cv_folds(
     if split_strategy == "group":
         if groups is None:
             raise ValueError("Group benchmark folds require groups.")
-        splitter = GroupKFold(n_splits=int(cv_folds))
+        splitter = (
+            StratifiedGroupKFold(
+                n_splits=int(cv_folds), shuffle=True,
+                random_state=int(random_state),
+            )
+            if task_type == "classification"
+            else GroupKFold(n_splits=int(cv_folds))
+        )
     elif split_strategy == "time":
         splitter = TimeSeriesSplit(n_splits=int(cv_folds))
     elif task_type == "classification":
@@ -137,10 +150,22 @@ def build_cv_folds(
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
     positions = np.arange(len(y_train))
-    return [
+    folds = [
         (np.asarray(train_idx), np.asarray(validation_idx))
         for train_idx, validation_idx in splitter.split(positions, y_train, groups=groups)
     ]
+    if split_strategy == "group" and task_type == "classification":
+        # CR21: a fold training side must contain every class.
+        labels = pd.Series(y_train).reset_index(drop=True)
+        all_classes = set(labels.unique())
+        for fold, (train_idx, _val_idx) in enumerate(folds, start=1):
+            if set(labels.iloc[train_idx].unique()) != all_classes:
+                raise ValueError(
+                    f"Group cross-validation fold {fold} leaves a class out "
+                    "of its training partition; add examples of that class "
+                    "across groups or use fewer folds."
+                )
+    return folds
 
 
 def _selected_feature_names(pipeline: Any, method: str) -> list[str]:
@@ -164,12 +189,14 @@ def _selected_feature_names(pipeline: Any, method: str) -> list[str]:
             "The fitted preprocessor feature names do not match the "
             "selector input dimensions."
         )
-    return [name for name, keep in zip(names, selector.support_) if keep]
+    return [name for name, keep in zip(names, selector.support_, strict=False) if keep]
 
 
 def _safe_error(exc: BaseException) -> tuple[str, str]:
     """Stable error code + bounded message without dataset values."""
-    if isinstance(exc, FeatureSelectionError):
+    if "non-finite" in str(exc):
+        code = "non_finite_metric"
+    elif isinstance(exc, FeatureSelectionError):
         code = "selector_failed"
     elif isinstance(exc, (ValueError, TypeError)):
         code = "candidate_configuration_invalid"
@@ -177,8 +204,15 @@ def _safe_error(exc: BaseException) -> tuple[str, str]:
         code = "candidate_memory_exceeded"
     else:
         code = "candidate_failed"
-    message = str(exc).strip() or type(exc).__name__
-    return code, message[:500]
+    # CR30: category-only message; raw exception text can embed data values.
+    message = {
+        "non_finite_metric": "Candidate produced a non-finite metric in a cross-validation fold.",
+        "selector_failed": "Feature selector failed in a cross-validation fold; details withheld.",
+        "candidate_configuration_invalid": "Candidate configuration is invalid for this data; details withheld.",
+        "candidate_memory_exceeded": "Candidate exceeded available memory; details withheld.",
+        "candidate_failed": "Candidate failed in a cross-validation fold; details withheld.",
+    }[code]
+    return code, message
 
 
 def _mean_std(values: list[float]) -> tuple[float, float]:
@@ -234,7 +268,9 @@ def rank_candidates(
     completed = [
         outcome
         for outcome in outcomes
-        if outcome.status == "completed" and outcome.primary_metric_mean is not None
+        if outcome.status == "completed"
+        and outcome.primary_metric_mean is not None
+        and math.isfinite(float(outcome.primary_metric_mean))
     ]
     direction = 1.0 if primary_metric in _LOWER_IS_BETTER else -1.0
 
@@ -367,7 +403,27 @@ def run_benchmark(
                     metrics = trainer_mod._calculate_metrics(
                         y_train.iloc[validation_idx], predictions, task_type
                     )
+                    # CR3: a non-finite metric (NaN predictions, inf
+                    # target) fails the candidate; it must never be
+                    # averaged into a winning 0.0 for RMSE/MAE.
+                    if any(
+                        not math.isfinite(float(value))
+                        for value in metrics.values()
+                    ):
+                        raise ValueError(
+                            "Candidate produced a non-finite metric in a "
+                            "cross-validation fold."
+                        )
                     selected = _selected_feature_names(pipeline, spec.method)
+                    # CR17: count in transformed-feature units for every
+                    # candidate (SFS names are source columns).
+                    if spec.method == "sfs":
+                        selected_count = len(
+                            pipeline.named_steps["feature_selection"]
+                            .sfs_transformed_feature_names_
+                        )
+                    else:
+                        selected_count = len(selected)
                 except trainer_mod.TrainingCancelled:
                     raise BenchmarkCancelled(
                         "Benchmark stopped at a safe cancellation checkpoint."
@@ -398,13 +454,27 @@ def run_benchmark(
                     validation_row_count=int(len(validation_idx)),
                     metrics={name: float(value) for name, value in metrics.items()},
                     selected_features=selected[:MAX_STORED_SELECTED_FEATURES],
-                    selected_feature_count=len(selected),
+                    selected_feature_count=int(selected_count),
                     runtime_seconds=time.perf_counter() - fold_started,
                 )
                 fold_outcomes.append(fold_outcome)
                 selected_sets.append(set(selected))
                 if on_fold_outcome is not None:
                     on_fold_outcome(spec, fold_outcome)
+                # CR17: deadline is also checked after a fold, so one long
+                # fold cannot silently overrun the whole budget.
+                if (
+                    deadline_monotonic is not None
+                    and time.monotonic() >= deadline_monotonic
+                    and fold_index < len(folds)
+                ):
+                    status = "failed"
+                    error_code = "time_budget_exceeded"
+                    error_message = (
+                        "The benchmark time budget was exhausted before this "
+                        "candidate finished; remaining candidates were not run."
+                    )
+                    break
         except (BenchmarkCancelled, BenchmarkLeaseLost) as exc:
             outcome = BenchmarkCandidateOutcome(
                 position=spec.position,
@@ -437,15 +507,23 @@ def run_benchmark(
         if status == "completed" and completed_folds:
             metric_names = list(completed_folds[0].metrics or {})
             outcome.metrics = {}
+            # CR8: size-weighted aggregation across unequal folds.
+            fold_weights = np.asarray(
+                [fold.validation_row_count for fold in completed_folds], dtype=float
+            )
+            fold_weights = fold_weights / fold_weights.sum()
             for name in metric_names:
                 values = [float((fold.metrics or {})[name]) for fold in completed_folds]
-                mean, std = _mean_std(values)
-                if not math.isfinite(mean):
-                    mean = 0.0
+                _, std = _mean_std(values)
+                if name == "RMSE":
+                    mean = float(np.sqrt(np.sum(fold_weights * np.asarray(values) ** 2)))
+                else:
+                    mean = float(np.sum(fold_weights * np.asarray(values)))
                 outcome.metrics[name] = {
                     "mean": mean,
                     "std": std,
                     "fold_values": values,
+                    "aggregation": "validation_size_weighted",
                 }
             primary = outcome.metrics.get(primary_metric)
             if primary is not None:

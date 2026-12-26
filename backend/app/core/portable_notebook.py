@@ -50,26 +50,50 @@ class PortableNotebookError(ValueError):
 
 
 def sanitize_recorded(value: Any, *, depth: int = 0) -> Any:
-    """Drop secret-looking keys and bound sizes before embedding in a notebook."""
+    """Drop secret-looking keys, scrub secret values, refuse truncation.
+
+    Silently truncating recorded configuration would train a
+    different config in the notebook (CR3-27), so oversized values
+    fail the export explicitly.  Signed URLs/secrets inside strings
+    are scrubbed even under innocent keys.
+    """
     if depth > 8:
-        return None
+        raise PortableNotebookError(
+            "Recorded configuration is nested too deeply to export faithfully.")
     if isinstance(value, dict):
+        if len(value) > _MAX_ITEMS:
+            raise PortableNotebookError(
+                "Recorded configuration has too many entries to export faithfully.")
         cleaned: dict[str, Any] = {}
-        for key, item in list(value.items())[:_MAX_ITEMS]:
+        for key, item in value.items():
             key_text = str(key)
             if _SECRET_KEY.search(key_text):
                 continue
             cleaned[key_text] = sanitize_recorded(item, depth=depth + 1)
         return cleaned
     if isinstance(value, (list, tuple)):
-        return [sanitize_recorded(item, depth=depth + 1) for item in list(value)[:_MAX_ITEMS]]
+        if len(value) > _MAX_ITEMS:
+            raise PortableNotebookError(
+                "Recorded configuration list is too long to export faithfully.")
+        return [sanitize_recorded(item, depth=depth + 1) for item in value]
     if isinstance(value, str):
-        return value[:_MAX_STRING]
+        if len(value) > _MAX_STRING:
+            raise PortableNotebookError(
+                "Recorded configuration string is too long to export faithfully.")
+        from app.core.source_url import scrub_sensitive
+
+        return scrub_sensitive(value)
     if isinstance(value, bool) or value is None or isinstance(value, int):
         return value
     if isinstance(value, float):
         return value if value == value and value not in (float("inf"), float("-inf")) else None
-    return str(value)[:_MAX_STRING]
+    text = str(value)
+    if len(text) > _MAX_STRING:
+        raise PortableNotebookError(
+            "Recorded configuration value is too long to export faithfully.")
+    from app.core.source_url import scrub_sensitive
+
+    return scrub_sensitive(text)
 
 
 def _validate_recorded(recorded: dict[str, Any]) -> dict[str, Any]:
@@ -88,6 +112,12 @@ def _validate_recorded(recorded: dict[str, Any]) -> dict[str, Any]:
         if not str(recorded.get("target_column") or "").strip():
             raise PortableNotebookError(
                 "The recorded target column was not saved with this run.",
+                code="missing_reproducibility_metadata",
+            )
+        if not recorded.get("feature_columns"):
+            raise PortableNotebookError(
+                "The recorded feature columns were not saved with this "
+                "run; using every non-target column could leak.",
                 code="missing_reproducibility_metadata",
             )
         split = recorded.get("split") or {}
@@ -121,11 +151,27 @@ def _validate_model(model: Any) -> None:
         )
     module = str(model.get("module") or "")
     class_name = str(model.get("class") or "")
-    if not module.startswith("sklearn.") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", class_name):
+    allowed = {
+        "sklearn.ensemble", "sklearn.linear_model", "sklearn.svm",
+        "sklearn.neighbors", "sklearn.tree", "sklearn.naive_bayes",
+        "sklearn.cluster", "sklearn.decomposition", "sklearn.manifold",
+        "sklearn.neural_network", "sklearn.discriminant_analysis",
+        "sklearn.gaussian_process", "sklearn.mixture",
+        "sklearn.covariance", "sklearn.isotonic", "sklearn.kernel_ridge",
+        "sklearn.cross_decomposition", "sklearn.random_projection",
+    }
+    if module not in allowed or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", class_name):
         raise PortableNotebookError(
             f"Recorded estimator {module}.{class_name} is not a supported "
             "scikit-learn estimator for portable notebooks."
         )
+
+
+def _md_escape(value: Any) -> str:
+    text = str(value).replace("\\", "\\\\")
+    for char in "`*_[]<>()#|":
+        text = text.replace(char, f"\\{char}")
+    return text.replace("\r", " ").replace("\n", " ")
 
 
 def _md(source: str) -> dict[str, Any]:
@@ -180,7 +226,7 @@ from scipy import sparse
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler, OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, LabelEncoder, MaxAbsScaler, MinMaxScaler, OneHotEncoder, StandardScaler
 
 RECORDED = json.loads(__RECORDED_JSON__)
 EXPECTED_DATASET_FILENAME = __DATASET_FILENAME__
@@ -250,20 +296,38 @@ def load_dataset():
     return _read_dataset(local), local
 
 
-def build_preprocessor(frame, config):
+_TREE_MODELS = {
+    "RandomForestClassifier", "RandomForestRegressor",
+    "ExtraTreesClassifier", "ExtraTreesRegressor",
+    "GradientBoostingClassifier", "GradientBoostingRegressor",
+    "HistGradientBoostingClassifier", "HistGradientBoostingRegressor",
+    "DecisionTreeClassifier", "DecisionTreeRegressor",
+}
+_NONNEGATIVE_MODELS = {"ComplementNB"}
+
+
+def build_preprocessor(frame, config, model_class=None):
     config = config or {}
     numeric = [c for c in frame.columns if pd.api.types.is_numeric_dtype(frame[c]) and not pd.api.types.is_bool_dtype(frame[c])]
     categorical = [c for c in frame.columns if c not in numeric]
     scaling = config.get("scaling", "automatic")
-    if config.get("nonnegative_transform") == "minmax":
+    # CR5: "automatic" mirrors production: MinMax for non-negative-input
+    # models (ComplementNB), no scaling for trees, Standard otherwise.
+    # Chi2 selection also forces non-negative numeric output.
+    fs_method = (RECORDED.get("feature_selection_config") or {}).get("method")
+    if config.get("nonnegative_transform") == "minmax" or model_class in _NONNEGATIVE_MODELS or fs_method == "chi2":
         scaler = MinMaxScaler(clip=True)
-    elif scaling == "none":
+    elif scaling == "none" or (scaling == "automatic" and model_class in _TREE_MODELS):
         scaler = "passthrough"
     else:
         scaler = StandardScaler()
     transformers = []
     if numeric:
         transformers.append(("num", Pipeline([
+            ("replace_infinity", FunctionTransformer(
+                lambda values: np.where(np.isfinite(np.asarray(values, dtype=float)), np.asarray(values, dtype=float), np.nan),
+                feature_names_out="one-to-one", validate=False,
+            )),
             ("imputer", SimpleImputer(
                 strategy=config.get("numeric_imputation", "median"),
                 fill_value=config.get("numeric_fill_value") if config.get("numeric_imputation") == "constant" else None,
@@ -293,10 +357,21 @@ def build_preprocessor(frame, config):
 
 
 def drop_constant_and_duplicate(frame):
+    import re as _re
+
     kept, seen = [], []
     for column in frame.columns:
         values = frame[column]
         if values.nunique(dropna=False) <= 1:
+            continue
+        # CR5/CR6: mirror production identifier dropping.
+        tokens = set(_re.findall(r"[a-z0-9]+", str(column).casefold()))
+        unique_count = int(values.nunique(dropna=True))
+        if tokens & {"id", "uuid", "guid", "key", "index", "identifier"} and (
+            unique_count > 50
+            or (len(values) >= 20 and unique_count / max(1, len(values)) >= 0.9)
+        ):
+            print(f"Dropping identifier-like column: {column}")
             continue
         if any(values.equals(prior) for prior in seen):
             continue
@@ -333,17 +408,30 @@ def select_features(matrix, names, y, config, expected_names, task_type):
     dense = _dense(matrix).astype(float)
     scores = None
     if method == "variance_filter":
-        scores = np.nanvar(dense, axis=0)
+        # Scale-free ranking score, mirroring production (CR19).
+        _means = np.nanmean(dense, axis=0)
+        _vars = np.nanvar(dense, axis=0)
+        scores = np.divide(_vars, _vars + _means ** 2, out=np.zeros_like(_vars), where=(_vars + _means ** 2) > 0)
         threshold = float(config.get("threshold") or 0.0)
         keep = [i for i, s in enumerate(scores) if s > threshold]
     elif method == "correlation_filter":
         threshold = float(config.get("threshold") or 0.95)
         corr = np.nan_to_num(np.corrcoef(dense, rowvar=False))
+        # Rank by |correlation with target| like production, not column order.
+        if y is not None and np.asarray(y).dtype.kind in "biuf":
+            yv = np.asarray(y, dtype=float)
+            yc = yv - yv.mean()
+            denom = np.sqrt(np.sum((dense - dense.mean(axis=0)) ** 2, axis=0) * np.sum(yc ** 2))
+            scores = np.abs(np.divide((dense - dense.mean(axis=0)).T @ yc, denom, out=np.zeros(dense.shape[1]), where=denom > 0))
+        else:
+            _means = dense.mean(axis=0)
+            _vars = dense.var(axis=0)
+            scores = np.divide(_vars, _vars + _means ** 2, out=np.zeros_like(_vars), where=(_vars + _means ** 2) > 0)
         keep = []
-        for i in range(dense.shape[1]):
+        for i in sorted(range(dense.shape[1]), key=lambda j: (-scores[j], j)):
             if all(abs(corr[i, j]) < threshold for j in keep):
                 keep.append(i)
-        scores = np.ones(dense.shape[1])
+        keep.sort()
     elif method in {"mutual_information", "univariate_test", "chi2", "extra_trees", "l1_model", "rfe", "sfs"}:
         if y is None:
             raise ValueError(f"Selector {method} needs a target and cannot run targetless.")
@@ -354,7 +442,10 @@ def select_features(matrix, names, y, config, expected_names, task_type):
         k = int(top_k or min_features)
         if method == "mutual_information":
             fn = mutual_info_classif if task_type == "classification" else mutual_info_regression
-            selector = SelectKBest(lambda X, yy: fn(X, yy, random_state=RECORDED.get("seed", 42)), k=k)
+            discrete = np.array([
+                len(np.unique(dense[:, j])) <= 20 for j in range(dense.shape[1])
+            ])
+            selector = SelectKBest(lambda X, yy: fn(X, yy, discrete_features=discrete, random_state=RECORDED.get("seed", 42)), k=k)
         elif method == "univariate_test":
             selector = SelectKBest(f_classif if task_type == "classification" else f_regression, k=k)
         elif method == "chi2":
@@ -362,7 +453,11 @@ def select_features(matrix, names, y, config, expected_names, task_type):
         elif method == "extra_trees":
             from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
             est_cls = ExtraTreesClassifier if task_type == "classification" else ExtraTreesRegressor
-            est = est_cls(n_estimators=int(config.get("n_estimators") or 50), random_state=RECORDED.get("seed", 42), n_jobs=-1)
+            est = est_cls(
+                n_estimators=int(config.get("n_estimators") or 50), max_depth=12,
+                random_state=RECORDED.get("seed", 42), n_jobs=1,
+                **({"class_weight": "balanced"} if task_type == "classification" else {}),
+            )
             est.fit(dense, y)
             scores = np.asarray(est.feature_importances_, dtype=float)
             keep = list(np.argsort(scores)[::-1][:k])
@@ -370,13 +465,19 @@ def select_features(matrix, names, y, config, expected_names, task_type):
             print(f"Feature selection ({method}): kept {[names[i] for i in keep]}")
             return matrix[:, keep], [names[i] for i in keep]
         elif method == "l1_model":
+            # Mirror production L1: MaxAbs scaling, liblinear, defaults
+            # C=1.0 / alpha=0.01, standardized regression target.
+            scaled = MaxAbsScaler().fit_transform(dense)
             if task_type == "classification":
                 from sklearn.linear_model import LogisticRegression
-                est = LogisticRegression(penalty="l1", solver="saga", C=float(config.get("C") or 1.0), max_iter=int(config.get("max_iter") or 1000), random_state=RECORDED.get("seed", 42))
+                est = LogisticRegression(penalty="l1", solver="liblinear", C=float(config.get("C") or 1.0), max_iter=int(config.get("max_iter") or 1000), random_state=RECORDED.get("seed", 42))
+                est.fit(scaled, y)
             else:
                 from sklearn.linear_model import Lasso
-                est = Lasso(alpha=float(config.get("alpha") or 0.1), max_iter=int(config.get("max_iter") or 1000), random_state=RECORDED.get("seed", 42))
-            est.fit(dense, y)
+                yv = np.asarray(y, dtype=float)
+                standardized = (yv - yv.mean()) / (yv.std() or 1.0)
+                est = Lasso(alpha=float(config.get("alpha") or 0.01), max_iter=int(config.get("max_iter") or 5000))
+                est.fit(scaled, standardized)
             coef = np.asarray(est.coef_, dtype=float)
             scores = np.max(np.abs(coef), axis=0) if coef.ndim > 1 else np.abs(coef)
             keep = list(np.argsort(scores)[::-1][:k])
@@ -384,9 +485,18 @@ def select_features(matrix, names, y, config, expected_names, task_type):
             print(f"Feature selection ({method}): kept {[names[i] for i in keep]}")
             return matrix[:, keep], [names[i] for i in keep]
         elif method in {"rfe", "sfs"}:
-            from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-            est_cls = RandomForestClassifier if task_type == "classification" else RandomForestRegressor
-            est = est_cls(n_estimators=100, random_state=RECORDED.get("seed", 42), n_jobs=-1)
+            # Mirror production linear internal estimators (not forests).
+            from sklearn.linear_model import LogisticRegression, Ridge
+            if task_type == "classification":
+                est = LogisticRegression(
+                    penalty="l2",
+                    solver="liblinear" if method == "rfe" else "lbfgs",
+                    C=1.0, max_iter=1000,
+                    random_state=RECORDED.get("seed", 42),
+                )
+            else:
+                est = Ridge(alpha=1.0, solver="auto" if method == "rfe" else "lsqr", max_iter=1000)
+            dense = MaxAbsScaler().fit_transform(dense)
             if method == "rfe":
                 step = config.get("step") or 1
                 selector = RFE(est, n_features_to_select=k, step=int(step) if float(step) >= 1 else float(step))
@@ -409,13 +519,27 @@ def select_features(matrix, names, y, config, expected_names, task_type):
 
 
 def make_estimator(model_record):
+    allowed_modules = {
+        "sklearn.ensemble", "sklearn.linear_model", "sklearn.svm",
+        "sklearn.neighbors", "sklearn.tree", "sklearn.naive_bayes",
+        "sklearn.cluster", "sklearn.decomposition", "sklearn.manifold",
+        "sklearn.neural_network", "sklearn.discriminant_analysis",
+        "sklearn.gaussian_process", "sklearn.mixture",
+        "sklearn.covariance", "sklearn.isotonic", "sklearn.kernel_ridge",
+        "sklearn.cross_decomposition", "sklearn.random_projection",
+    }
+    if model_record["module"] not in allowed_modules:
+        raise ValueError(
+            f"Recorded estimator module is not allowlisted: {model_record['module']}")
     module = importlib.import_module(model_record["module"])
     cls = getattr(module, model_record["class"])
     params = dict(model_record.get("params") or {})
     accepted = set(inspect.signature(cls.__init__).parameters)
     dropped = [k for k in params if k not in accepted]
     if dropped:
-        print(f"Warning: parameters not accepted by this library version were dropped: {dropped}")
+        raise ValueError(
+            f"Parameters not accepted by this library version: {dropped}; "
+            "refusing to train a different configuration.")
     return cls(**{k: v for k, v in params.items() if k in accepted})
 
 
@@ -423,7 +547,8 @@ def prepare_features(frame, fit_frame=None):
     """Fit preprocessing on fit_frame (training rows) and transform frame."""
     config = RECORDED.get("preprocessing_config") or {}
     base = drop_constant_and_duplicate(fit_frame if fit_frame is not None else frame)
-    preprocessor = build_preprocessor(base, config)
+    model_class = (RECORDED.get("model") or {}).get("class")
+    preprocessor = build_preprocessor(base, config, model_class=model_class)
     preprocessor.fit(base)
     names = [str(n) for n in preprocessor.get_feature_names_out()]
     # ColumnTransformer prefixes names with num__/cat__; strip for readability
@@ -445,8 +570,11 @@ from sklearn.metrics import accuracy_score, f1_score, mean_squared_error, r2_sco
 from sklearn.model_selection import train_test_split
 
 target = RECORDED["target_column"]
-work = df.dropna(subset=[target]).drop_duplicates().reset_index(drop=True)
-feature_columns = RECORDED.get("feature_columns") or [c for c in work.columns if c != target]
+# No silent global dedupe (CR3-27).
+work = df.dropna(subset=[target]).reset_index(drop=True)
+feature_columns = RECORDED.get("feature_columns")
+if not feature_columns:
+    raise KeyError("Recorded feature columns are missing; refusing to use every non-target column.")
 missing = [c for c in feature_columns if c not in work.columns]
 if missing:
     raise KeyError(f"Recorded feature columns are missing from the dataset: {missing}")
@@ -454,12 +582,16 @@ X = work[feature_columns]
 y = work[target]
 split = RECORDED["split"]
 stratify = y if RECORDED["task_type"] == "classification" and y.value_counts().min() >= 2 else None
+import math as _math
+
+_test_rows = split.get("test_rows")
+_test_count = int(_test_rows) if _test_rows else max(2, _math.ceil(len(X) * float(split["test_size"])))
 X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=float(split["test_size"]),
+    X, y, test_size=_test_count,
     random_state=int(split["random_state"]), stratify=stratify,
 )
 if RECORDED["task_type"] == "classification" and not pd.api.types.is_numeric_dtype(y):
-    encoder = LabelEncoder().fit(y_train)
+    encoder = LabelEncoder().fit(y)  # all recorded labels; test-only class must not crash
     y_train = pd.Series(encoder.transform(y_train), index=y_train.index)
     y_test = pd.Series(encoder.transform(y_test), index=y_test.index)
 
@@ -570,6 +702,20 @@ def build_portable_notebook(
     if environment not in ENVIRONMENTS:
         raise PortableNotebookError(f"Unsupported notebook environment: {environment!r}.")
     clean = _validate_recorded(recorded)
+    # CR5: group/time holdouts cannot be recreated by this approximate
+    # notebook; refuse explicitly instead of silently splitting randomly
+    # and leaking the split column as a predictor.
+    _split = clean.get("split") or {}
+    _controls = clean.get("training_controls") or {}
+    _strategy = _controls.get("split_strategy") or _split.get("strategy")
+    _method = str(_split.get("method") or "")
+    if _strategy in {"group", "time"} or _method in {"group_holdout", "time_holdout"}:
+        raise PortableNotebookError(
+            "This run used a group/time holdout split, which the portable "
+            "notebook cannot recreate faithfully; use the backend "
+            "reproduction notebook instead of an approximate random split.",
+            code="unsupported_split_strategy",
+        )
     clean.setdefault("run_id", str(run_id))
     expected_filename = _portable_filename(dataset_filename)
     task_type = clean["task_type"]
@@ -628,18 +774,55 @@ def build_portable_notebook(
         .replace("__ENVIRONMENT__", json.dumps(environment))
     )
 
+    # CR5: known differences for this run, stated up front.
+    _fs_method = (clean.get("feature_selection_config") or {}).get("method")
+    _model_class = (clean.get("model") or {}).get("class")
+    differences = [
+        "Preprocessing is simplified: date expansion, numeric-string "
+        "detection, column-name cleaning, and load-time row sampling from "
+        "the backend are not recreated; identifier dropping, infinity "
+        "handling, imputation, one-hot encoding, and model-aware scaling "
+        "are mirrored.",
+        "The holdout is recreated from the recorded seed and test size "
+        "(recorded test row count when available); the backend's "
+        "task-inference probe partition is not recreated, so exact "
+        "holdout rows can differ.",
+    ]
+    if _fs_method in {"rfe", "sfs", "l1_model", "extra_trees", "mutual_information", "correlation_filter"}:
+        differences.append(
+            f"The {_fs_method} selector mirrors the production estimator "
+            "family and defaults, but convergence retries, budgets, and "
+            "fold-internal refits are not recreated; selected features "
+            "can differ (recorded selected names are applied when saved)."
+        )
+    if _model_class == "ComplementNB":
+        differences.append(
+            "ComplementNB uses MinMax(clip) numeric scaling here, as in "
+            "production automatic scaling."
+        )
+    differences_md = (
+        "## Approximate retraining — known differences\n\n"
+        "This portable notebook is an **approximate retraining** from the "
+        "recorded configuration, not an exact reproduction. Metrics and "
+        "selections can differ from the recorded run for these known "
+        "reasons:\n\n"
+        + "\n".join(f"- {item}" for item in differences)
+    )
+
     cells = [
         _md(
-            f"# Melyron run reproduction — {env_title}\n\n"
-            f"- Run ID: `{run_id}`\n"
-            f"- Task: `{task_type}`\n"
-            f"- Original dataset file: `{expected_filename}`\n\n"
-            "This notebook reproduces the recorded training run from its "
-            "saved configuration only. It does not contain your dataset, "
+            f"# Melyron approximate retraining — {env_title}\n\n"
+            f"- Run ID: `{_md_escape(run_id)}`\n"
+            f"- Task: `{_md_escape(task_type)}`\n"
+            f"- Original dataset file: `{_md_escape(expected_filename)}`\n\n"
+            "This notebook approximately retrains the recorded run from "
+            "its saved configuration only (see known differences below). "
+            "It does not contain your dataset, "
             "credentials, or any Melyron server access, and it does not "
             "need the Melyron backend.\n\n"
             f"{handoff}"
         ),
+        _md(differences_md),
         _md(
             "## Run information\n\n"
             "The next cells load the recorded configuration, validate the "
@@ -679,17 +862,19 @@ def build_portable_notebook(
         _md("\n".join(fs_lines)),
         _md(
             "## Preprocessing, model configuration, training and evaluation\n\n"
-            "Preprocessing follows the recorded configuration (imputation, "
-            "encoding, scaling). The estimator class and parameters are the "
+            "Preprocessing approximates the recorded configuration "
+            "(imputation, encoding, model-aware scaling; see known "
+            "differences). The estimator class and parameters are the "
             "recorded ones; parameters unknown to your library version are "
             "reported and dropped, never silently replaced with another model."
         ),
         _code(_training_cell(task_type)),
         _md(
             "## Results and reproducibility metadata\n\n"
-            "Compare the metrics above with the Melyron run. Small "
-            "differences can come from library versions; a large difference "
-            "usually means a different dataset file was provided."
+            "Compare the metrics above with the Melyron run. Differences "
+            "can come from the known approximations listed at the top and "
+            "from library versions; a very large difference usually means "
+            "a different dataset file was provided."
         ),
         _code(
             "import platform\n"
@@ -815,6 +1000,44 @@ def _class_dirs(root):
     )
 
 
+def _extract_zip_safely(candidate):
+    import tempfile
+
+    extracted = Path(tempfile.mkdtemp(prefix="melyron-dataset-"))
+    max_entries, max_total, max_ratio = 50000, 2 * 1024**3, 200
+    with zipfile.ZipFile(candidate) as bundle:
+        infos = bundle.infolist()
+        if len(infos) > max_entries:
+            raise ValueError("Dataset ZIP has too many entries.")
+        total = sum(info.file_size for info in infos)
+        compressed = sum(info.compress_size for info in infos) or 1
+        if total > max_total or total / compressed > max_ratio:
+            raise ValueError("Dataset ZIP exceeds extraction limits.")
+        written = 0
+        for info in infos:
+            target = (extracted / info.filename).resolve()
+            if extracted.resolve() not in target.parents and target != extracted.resolve():
+                raise ValueError(f"Unsafe ZIP entry: {info.filename!r}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Stream with a running total so a lying header cannot
+            # exceed the cap during extraction (L-06).
+            with bundle.open(info) as source, target.open("wb") as sink:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_total:
+                        raise ValueError(
+                            "Dataset ZIP exceeds extraction limits."
+                        )
+                    sink.write(chunk)
+    return extracted
+
+
 def _find_dataset_root():
     candidates = []
     if DATASET_PATH:
@@ -826,55 +1049,77 @@ def _find_dataset_root():
             candidates += sorted(p for p in kaggle_input.iterdir() if p.is_dir())
     for candidate in candidates:
         if candidate.is_file() and candidate.suffix.casefold() == ".zip":
-            extracted = Path("dataset_extracted")
-            extracted.mkdir(exist_ok=True)
-            with zipfile.ZipFile(candidate) as bundle:
-                for member in bundle.namelist():
-                    target = (extracted / member).resolve()
-                    if extracted.resolve() not in target.parents and target != extracted.resolve():
-                        raise ValueError(f"Unsafe ZIP entry: {member!r}")
-                bundle.extractall(extracted)
-            candidate = extracted
+            candidate = _extract_zip_safely(candidate)
         if not candidate.is_dir():
             continue
-        dirs = _class_dirs(candidate)
-        names = [p.name for p in dirs]
-        if set(names) == set(CLASS_NAMES):
-            return candidate
-        if len(dirs) == 1:  # single wrapper folder, as in Melyron ingestion
-            inner = _class_dirs(dirs[0])
-            if set(p.name for p in inner) == set(CLASS_NAMES):
-                return dirs[0]
+        # Accept class folders, split/class folders, a wrapper, or a
+        # labels manifest anywhere at the top two levels (CR3-08).
+        roots = [candidate] + _class_dirs(candidate)
+        for root in roots:
+            names = {p.name for p in _class_dirs(root)}
+            if names & set(CLASS_NAMES) or names & {"train", "val", "test", "valid", "validation"}:
+                return root
+            if (root / "labels.csv").is_file() or (root / "labels.tsv").is_file():
+                return root
     raise FileNotFoundError(
         "Dataset not found. Set DATASET_PATH (or the "
         "MELYRON_IMAGE_DATASET_ROOT environment variable) to the folder "
-        f"containing one subfolder per class: {CLASS_NAMES}. "
-        "In Colab upload the original ZIP/folder first; on Kaggle use "
-        "Add Input and point DATASET_PATH at /kaggle/input/<dataset>."
+        f"containing one subfolder per class: {CLASS_NAMES}, split "
+        "folders, or a labels.csv manifest. In Colab upload the "
+        "original ZIP/folder first; on Kaggle use Add Input and point "
+        "DATASET_PATH at /kaggle/input/<dataset>."
     )
 
 
 def discover_dataset():
     root = _find_dataset_root()
     items = []
-    for class_name in CLASS_NAMES:
-        seen_hashes = set()
-        class_dir = root / class_name
-        for path in sorted(class_dir.iterdir(), key=lambda p: p.name):
+    split_tokens = {"train": "train", "training": "train", "val": "val",
+                    "valid": "val", "validation": "val", "test": "test"}
+    manifest = next((root / n for n in ("labels.csv", "labels.tsv")
+                     if (root / n).is_file()), None)
+    entries = []  # (path, class_name, source_split)
+    if manifest is not None:
+        import csv as _csv
+
+        delimiter = "\t" if manifest.suffix == ".tsv" else ","
+        with manifest.open(newline="", encoding="utf-8-sig") as handle:
+            for row in _csv.DictReader(handle, delimiter=delimiter):
+                lowered = {str(k).casefold(): v for k, v in row.items() if k}
+                rel = lowered.get("path") or lowered.get("filename") or lowered.get("file")
+                label = lowered.get("label") or lowered.get("class") or lowered.get("class_name")
+                if not rel or label not in CLASS_NAMES:
+                    continue
+                entries.append((root / rel, label,
+                                split_tokens.get(str(lowered.get("split", "")).casefold())))
+    else:
+        for path in sorted(root.rglob("*"), key=lambda p: str(p)):
             if not path.is_file() or path.suffix.casefold() not in IMAGE_EXTENSIONS:
                 continue
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest in seen_hashes:
-                continue  # within-class duplicates stored once, as recorded
-            seen_hashes.add(digest)
-            items.append(
-                {
-                    "relative_path": f"{class_name}/{path.name}",
-                    "class_name": class_name,
-                    "sha256": digest,
-                    "path": str(path),
-                }
-            )
+            parts = path.relative_to(root).parts[:-1]
+            class_name = next((p for p in reversed(parts) if p in CLASS_NAMES), None)
+            if class_name is None:
+                continue
+            source_split = next(
+                (split_tokens[p.casefold()] for p in parts
+                 if p.casefold() in split_tokens), None)
+            entries.append((path, class_name, source_split))
+    seen = {}
+    for path, class_name, source_split in entries:
+        if not path.is_file():
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        key = (class_name, digest)
+        if key in seen:
+            continue  # within-class duplicates stored once, as recorded
+        seen[key] = True
+        items.append({
+            "relative_path": str(path.relative_to(root)),
+            "class_name": class_name,
+            "sha256": digest,
+            "path": str(path),
+            "source_split": source_split,
+        })
     if not items:
         raise ValueError(f"No images found under {root} for classes {CLASS_NAMES}.")
     fingerprint = hashlib.sha256(
@@ -887,12 +1132,16 @@ def discover_dataset():
     print(f"Dataset root: {root}")
     print(f"Images: {len(items)}  per class: {counts}")
     print(f"Dataset fingerprint: {fingerprint}")
-    if EXPECTED_FINGERPRINT and fingerprint != EXPECTED_FINGERPRINT:
-        print(
-            "WARNING: fingerprint differs from the recorded run "
-            f"({EXPECTED_FINGERPRINT}); this is not the exact recorded "
-            "dataset, so metrics will differ."
-        )
+    expected = (RECORDED.get("dataset") or {}).get("content_fingerprint") or EXPECTED_FINGERPRINT
+    if expected and fingerprint != expected:
+        import os as _os
+
+        if _os.environ.get("MELYRON_ALLOW_FINGERPRINT_MISMATCH") != "1":
+            raise ValueError(
+                "Dataset fingerprint differs from the recorded run "
+                f"({expected}); this is not the exact recorded dataset. "
+                "Set MELYRON_ALLOW_FINGERPRINT_MISMATCH=1 to train anyway.")
+        print("WARNING: fingerprint mismatch explicitly allowed.")
     return items, fingerprint
 
 
@@ -939,29 +1188,69 @@ def split_images(items):
         from datetime import datetime, timezone
 
         def filename_time(item):
-            match = re.search(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)", Path(item["relative_path"]).name)
-            if not match:
-                return None
-            return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)), tzinfo=timezone.utc).timestamp()
+            name = Path(item["relative_path"]).name
+            match = re.search(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)", name)
+            if match:
+                return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)), tzinfo=timezone.utc).timestamp()
+            epoch = re.search(r"(?<!\d)(1[0-9]{9})(?:\d{3})?(?!\d)", name)
+            return float(epoch.group(1)) if epoch else None
 
-        timed = [(filename_time(item), item) for item in items]
-        known = [(t, i) for t, i in timed if t is not None]
-        if len(known) < max(6, int(len(items) * 0.8)):
-            raise ValueError("Time split needs YYYYMMDD dates in at least 80% of filenames.")
+        # Duplicate components move together at their earliest time;
+        # undated items join their duplicate component or train only
+        # when no dated duplicate exists (CR3-08).
+        parent = list(range(len(items)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        by_hash = {}
+        for index, item in enumerate(items):
+            if item["sha256"] in by_hash:
+                parent[find(index)] = find(by_hash[item["sha256"]])
+            else:
+                by_hash[item["sha256"]] = index
+        components = {}
+        for index, item in enumerate(items):
+            components.setdefault(find(index), []).append(item)
+        timed_components = []
+        undated = []
+        for component in components.values():
+            times = [t for t in (filename_time(i) for i in component) if t is not None]
+            if times:
+                timed_components.append((min(times), component))
+            else:
+                undated.extend(component)
+        known_count = sum(len(c) for _t, c in timed_components)
+        if known_count < max(6, int(len(items) * 0.8)):
+            raise ValueError("Time split needs dates in at least 80% of filenames.")
         splits = {name: [] for name in SPLIT_NAMES}
-        for class_name in CLASS_NAMES:
-            class_items = sorted([(t, i) for t, i in known if i["class_name"] == class_name], key=lambda pair: (pair[0], pair[1]["relative_path"]))
-            targets = _class_targets(len(class_items), ratios)
-            cursor = 0
-            for split in SPLIT_NAMES:
-                splits[split].extend(i for _t, i in class_items[cursor:cursor + targets[split]])
-                cursor += targets[split]
-        splits["train"].extend(i for t, i in timed if t is None)
+        total_targets = _class_targets(known_count, ratios)
+        ordered = sorted(timed_components, key=lambda pair: (pair[0], pair[1][0]["relative_path"]))
+        cursor = 0
+        for split in SPLIT_NAMES:
+            while cursor < len(ordered) and len(splits[split]) < total_targets[split]:
+                splits[split].extend(ordered[cursor][1])
+                cursor += 1
+        while cursor < len(ordered):
+            splits["train"].extend(ordered[cursor][1])
+            cursor += 1
+        splits["train"].extend(undated)
         for split in SPLIT_NAMES:
             splits[split].sort(key=lambda i: i["relative_path"])
         return splits
     if strategy == "source_split":
-        raise ValueError("Recorded source_split folders are not present in a class-folder notebook dataset; provide the original split folders and set strategy to stratified, or rerun in Melyron.")
+        splits = {name: [] for name in SPLIT_NAMES}
+        for item in items:
+            target = item.get("source_split")
+            if target not in splits:
+                raise ValueError(
+                    "source_split requires train/val/test folders or a "
+                    "labels manifest with a split column.")
+            splits[target].append(item)
+        return splits
     class_counts = {name: 0 for name in CLASS_NAMES}
     for item in items:
         class_counts[item["class_name"]] += 1
@@ -974,14 +1263,38 @@ def split_images(items):
     remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
     global_remaining = None if stratify else _class_targets(len(items), ratios)
     groups = {}
-    for item in items:
-        if strategy == "group":
+    if strategy == "group":
+        # Union-find over prefix groups AND duplicate hashes, so a
+        # duplicate under two prefixes cannot leak (CR3-08).
+        parent = list(range(len(items)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            parent[find(a)] = find(b)
+
+        seen_prefix, seen_hash = {}, {}
+        for index, item in enumerate(items):
             stem = Path(item["relative_path"]).stem
-            prefix = stem.replace("-", "_").split("_", 1)[0]
-            key = f"{item['class_name']}:{prefix}"
-        else:
+            prefix = f"{item['class_name']}:{stem.replace('-', '_').split('_', 1)[0]}"
+            if prefix in seen_prefix:
+                union(index, seen_prefix[prefix])
+            else:
+                seen_prefix[prefix] = index
+            if item["sha256"] in seen_hash:
+                union(index, seen_hash[item["sha256"]])
+            else:
+                seen_hash[item["sha256"]] = index
+        for index, item in enumerate(items):
+            groups.setdefault(find(index), []).append(item)
+    else:
+        for item in items:
             key = item["sha256"] if split_config.get("group_duplicates", True) else item["relative_path"]
-        groups.setdefault(key, []).append(item)
+            groups.setdefault(key, []).append(item)
 
     def seeded_order(key):
         return hashlib.sha256(f"{split_config['seed']}\0{key}".encode("utf-8")).hexdigest()
@@ -1505,10 +1818,10 @@ def build_image_portable_notebook(
     cells = [
         _md(
             f"# Melyron image classification reproduction — {env_title}\n\n"
-            f"- Run ID: `{run_id}`\n"
+            f"- Run ID: `{_md_escape(run_id)}`\n"
             f"- Task: `image_classification`\n"
-            f"- Architecture: `{clean['config'].get('architecture')}`\n"
-            f"- Classes (recorded order): `{class_names}`\n\n"
+            f"- Architecture: `{_md_escape(clean['config'].get('architecture'))}`\n"
+            f"- Classes (recorded order): `{_md_escape(class_names)}`\n\n"
             "This notebook reproduces the recorded training run from its "
             "saved configuration only: architecture, preprocessing, "
             "augmentation, splits, seed, optimizer, and checkpointing. "
@@ -1519,7 +1832,7 @@ def build_image_portable_notebook(
         _md(
             "## Dataset expectations\n\n"
             "Provide the **original** dataset: one folder per class "
-            f"({', '.join(f'`{name}`' for name in class_names)}), images "
+            f"({', '.join(f'`{_md_escape(name)}`' for name in class_names)}), images "
             "directly inside each class folder (jpg/jpeg/png/webp/bmp), "
             "optionally wrapped in a single parent folder or supplied as "
             "the original ZIP. The loader verifies the class set, hashes "

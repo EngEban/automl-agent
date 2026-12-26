@@ -298,6 +298,21 @@ async def run_agent(
     options = _validate_mode_options(mode, analysis_options)
     trusted_user_id = user_id
     session = None
+    if run_id is None and user_id is None:
+        # Derive ownership from the session row itself (server-side);
+        # never run unscoped for a missing/ownerless session (CR3-22).
+        try:
+            session = get_session(db, session_id)
+        except Exception:
+            session = None
+        if session is not None and getattr(session, "user_id", None):
+            trusted_user_id = str(session.user_id)
+        elif session is not None:
+            raise PermissionError(
+                "The agent requires a run or an authenticated user context.")
+        # session None with a real DB: downstream persistence/tools
+        # fail closed on the missing session; internal trusted
+        # callers (tests/workers) keep their contract.
     if run_id is not None:
         analysis_run = get_run(db, run_id)
         session = get_session(db, session_id)
@@ -332,7 +347,10 @@ async def run_agent(
     approved_dr_options = None
     approved_composition = None
     approved_image_training = False
-    if run_id and user_message == "Execute the approved analysis plan.":
+    if run_id and (
+        user_message == "Execute the approved analysis plan."
+        or options.get("execute_approved_plan") is True
+    ):
         saved_plan = get_latest_plan_for_run(db, run_id)
         if saved_plan is not None and saved_plan.approval_status == "approved" and isinstance(saved_plan.plan_json, dict):
             if saved_plan.plan_json.get("kind") == "image_classification_training":
@@ -431,13 +449,7 @@ async def run_agent(
                 timeout=settings.AGENT_LLM_TIMEOUT_SECONDS,
             )
             model_message = extract_message(response)
-        except (
-            AgentConfigurationError,
-            MalformedAgentResponse,
-            RuntimeError,
-            ValueError,
-            asyncio.TimeoutError,
-        ) as exc:
+        except (TimeoutError, AgentConfigurationError, MalformedAgentResponse, RuntimeError, ValueError) as exc:
             failure_code = getattr(exc, "code", None)
             logger.warning(
                 "Pipeline Agent response failed (run_id=%s error_type=%s)",
@@ -476,12 +488,14 @@ async def run_agent(
             break
 
         all_tool_calls.extend(tool_calls)
+        from app.core.source_url import scrub_sensitive
+
         create_message(
             db,
             session_id=session_id,
             role="assistant",
             content=content,
-            tool_calls={"calls": tool_calls},
+            tool_calls={"calls": scrub_sensitive(tool_calls)},
         )
         messages.append({
             "role": "assistant",
@@ -524,13 +538,12 @@ async def run_agent(
                         f"Call {plan.execution_order[0]} first so the plan uses current session data."
                     )
                 if tool_name in _EXPENSIVE_TOOLS and any(
-                    item.get("name") == tool_name and item.get("success")
+                    item.get("name") in _EXPENSIVE_TOOLS and item.get("success")
                     for item in completed
                 ):
                     raise ToolValidationError(
                         "This expensive operation already succeeded in this request and will not be repeated."
                     )
-                seen_calls.add(fingerprint)
             except (json.JSONDecodeError, ToolValidationError, TypeError, ValueError) as exc:
                 error_type = "PrerequisiteRequired" if isinstance(exc, _PrerequisiteRequired) else type(exc).__name__
                 error = _error_result(tool_name or "unknown", str(exc), error_type)
@@ -559,7 +572,7 @@ async def run_agent(
                     "The operation was not started because cancellation was requested.",
                     "CancellationRequested",
                 )
-            elif turn_failed:
+            elif turn_failed and tool_name in _EXPENSIVE_TOOLS:
                 result = _error_result(
                     tool_name,
                     "This call was not executed because an earlier call in the same tool batch failed.",
@@ -592,7 +605,12 @@ async def run_agent(
                         asyncio.shield(future),
                         timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
+                    # Free the agent (CR3-22): a thread cannot be
+                    # killed, but we stop waiting on it, declare the
+                    # operation still-running/unknown, and log its
+                    # eventual outcome via callback instead of holding
+                    # the run/Celery worker indefinitely.
                     if run_id:
                         emit_event(
                             db,
@@ -601,30 +619,34 @@ async def run_agent(
                             step=tool_name,
                             progress=_run_progress(db, run_id),
                             message=(
-                                f"{tool_name} is still running after its observation timeout; "
-                                "the run remains active until the operation can be reconciled."
+                                f"{tool_name} exceeded its timeout; the "
+                                "agent stopped waiting and the operation "
+                                "may still complete in the background."
                             ),
                             payload={"operation_still_running": True},
                         )
                     logger.warning(
-                        "Tool exceeded observation timeout and continues safely (tool=%s run_id=%s)",
-                        tool_name,
-                        run_id,
+                        "Tool exceeded timeout; agent freed, operation "
+                        "continues in background (tool=%s run_id=%s)",
+                        tool_name, run_id,
                     )
-                    try:
-                        result = await future
-                    except Exception as exc:
-                        logger.exception(
-                            "Timed-out tool later failed (tool=%s run_id=%s error_type=%s)",
-                            tool_name,
-                            run_id,
-                            type(exc).__name__,
-                        )
-                        result = _error_result(
-                            tool_name,
-                            "The backend operation failed after its observation timeout.",
-                            type(exc).__name__,
-                        )
+
+                    def _log_late_outcome(done, _tool=tool_name, _run=run_id):
+                        exc = done.exception() if not done.cancelled() else None
+                        logger.warning(
+                            "Timed-out tool finished late (tool=%s "
+                            "run_id=%s error_type=%s)",
+                            _tool, _run,
+                            type(exc).__name__ if exc else None)
+
+                    future.add_done_callback(_log_late_outcome)
+                    result = _error_result(
+                        tool_name,
+                        "The operation exceeded its timeout and may "
+                        "still complete in the background; check the "
+                        "run status before retrying.",
+                        "ToolTimeout",
+                    )
                 except Exception as exc:
                     logger.exception(
                         "Pipeline tool execution failed (tool=%s run_id=%s error_type=%s)",
@@ -670,6 +692,10 @@ async def run_agent(
             })
             if succeeded:
                 successful_tools.add(tool_name)
+                try:
+                    seen_calls.add(_call_fingerprint(tool_name, arguments))
+                except Exception:
+                    pass
             tool_results_for_turn.append((tool_name, result, tool_call_id))
             if run_id:
                 emit_event(

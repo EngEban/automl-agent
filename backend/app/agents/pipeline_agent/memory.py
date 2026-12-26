@@ -89,10 +89,17 @@ def _message_to_llm(msg: Message) -> list[dict[str, Any]]:
             content = json.dumps(
                 _strip_raw_rows(parsed_content), ensure_ascii=False, default=str
             )
+        if len(content) > _MAX_TOOL_RESULT_CHARS:
+            # Keep valid JSON: wrap a truncated preview instead of
+            # cutting mid-structure (CR3-28).
+            content = json.dumps({
+                "truncated": True,
+                "preview": content[:_MAX_TOOL_RESULT_CHARS - 100],
+            }, ensure_ascii=False)
         return [{
             "role": "tool",
             "tool_call_id": str(tool_call_id),
-            "content": _truncate(content),
+            "content": content,
         }]
 
     return [{"role": role, "content": _truncate(content, _MAX_MESSAGE_CHARS)}]
@@ -100,7 +107,11 @@ def _message_to_llm(msg: Message) -> list[dict[str, Any]]:
 
 def load_history(db: DBSession, session_id: str) -> list[dict[str, Any]]:
     """Return recent messages in the exact structure accepted by LiteLLM."""
-    rows = list_messages(db, session_id)[-_MAX_HISTORY_MESSAGES:]
+    try:
+        rows = list_messages(db, session_id, limit=_MAX_HISTORY_MESSAGES * 3)
+    except TypeError:
+        rows = list_messages(db, session_id)
+    rows = rows[-_MAX_HISTORY_MESSAGES:]
     converted: list[dict[str, Any]] = []
     for row in rows:
         converted.extend(_message_to_llm(row))
@@ -139,16 +150,29 @@ def load_history(db: DBSession, session_id: str) -> list[dict[str, Any]]:
     return history
 
 
+_STRIP_KEYS = {
+    "sample_rows", "include_sample_rows", "raw_rows", "rows",
+    "relative_path", "file_path", "path", "original_filename",
+    "filename", "filenames",
+}
+
+
 def _strip_raw_rows(value: Any) -> Any:
-    """Remove legacy raw-row payloads before persistence or provider replay."""
+    """Remove raw rows and file/path identifiers before provider replay.
+
+    Class/column names remain (the agent needs them to talk about the
+    dataset); filesystem paths and per-file names do not (CR3-28).
+    """
     if isinstance(value, dict):
         return {
             key: _strip_raw_rows(item)
             for key, item in value.items()
-            if key not in {"sample_rows", "include_sample_rows"}
+            if key not in _STRIP_KEYS
         }
     if isinstance(value, list):
-        return [_strip_raw_rows(item) for item in value]
+        return [_strip_raw_rows(item) for item in value[:200]]
+    if isinstance(value, str) and len(value) > 2000:
+        return value[:2000] + "…[truncated]"
     return value
 
 

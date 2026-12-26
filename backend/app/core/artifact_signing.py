@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +90,9 @@ def sign_artifact(
         "hmac_sha256": _mac(path, sha256, kind, canonical),
     }
     sidecar = signature_path(path)
-    temporary = sidecar.with_name(sidecar.name + ".tmp")
+    temporary = sidecar.with_name(
+        f".{sidecar.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    )
     temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     os.replace(temporary, sidecar)
     return sidecar
@@ -145,3 +148,60 @@ def verify_artifact(
     if not hmac.compare_digest(str(record.get("hmac_sha256") or ""), expected_mac):
         raise ArtifactTrustError("Artifact signature verification failed.")
     return True
+
+
+def read_verified_artifact_bytes(
+    path: Path,
+    *,
+    kind: str,
+    expected_metadata: dict[str, Any] | None = None,
+) -> bytes:
+    """Read + verify an artifact from a single open handle (L-04).
+
+    The bytes returned are exactly the bytes whose hash was checked,
+    closing the verify-then-reopen TOCTOU window. Unsigned legacy
+    artifacts follow the same local-only rule as ``verify_artifact``.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise ArtifactTrustError("Artifact is not a regular file.")
+    max_bytes = int(settings.MAX_ARTIFACT_SIZE_MB) * 1024 * 1024
+    with path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        if stat.st_size > max_bytes:
+            raise ArtifactTrustError(
+                "Artifact exceeds the configured maximum size."
+            )
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ArtifactTrustError("Artifact exceeds the configured maximum size.")
+    sidecar = signature_path(path)
+    if not sidecar.is_file() or sidecar.is_symlink():
+        if is_remote_deployment(settings) or settings.REQUIRE_SIGNED_ARTIFACTS:
+            raise ArtifactTrustError(
+                "Unsigned legacy artifact rejected. Retrain or re-export it "
+                "with a supported Melyron release."
+            )
+        logger.warning("Loading unsigned legacy artifact in local mode.")
+        return data
+    try:
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ArtifactTrustError("Artifact signature is unreadable.") from exc
+    if not isinstance(record, dict) or record.get("version") != _SIGNATURE_VERSION:
+        raise ArtifactTrustError("Artifact signature version is unsupported.")
+    if record.get("kind") != kind:
+        raise ArtifactTrustError("Artifact signature kind does not match.")
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ArtifactTrustError("Artifact signature metadata is malformed.")
+    for key, value in _canonical_metadata(expected_metadata).items():
+        if metadata.get(key) != value:
+            raise ArtifactTrustError("Artifact signature metadata does not match.")
+    sha256 = hashlib.sha256(data).hexdigest()
+    if record.get("sha256") != sha256:
+        raise ArtifactTrustError("Artifact content does not match its signature.")
+    expected_mac = _mac(path, sha256, kind, metadata)
+    if not hmac.compare_digest(str(record.get("hmac_sha256") or ""), expected_mac):
+        raise ArtifactTrustError("Artifact signature verification failed.")
+    return data

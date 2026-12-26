@@ -51,18 +51,6 @@ def _notebook_estimator_spec(task_type: str, model_name: str) -> EstimatorSpec:
         ) from exc
 
 
-def _model_code(task_type: str, best_model_name: str, tuning_params: dict | None = None) -> str:
-    """Generate the Python code for the winning catalog model with tuned params."""
-    spec = _notebook_estimator_spec(task_type, best_model_name)
-    base_model = spec.estimator_class
-    params = dict(spec.notebook_parameters)
-
-    if tuning_params:
-        params.update(tuning_params)
-
-    param_str = ", ".join(f"{k}={v!r}" for k, v in params.items())
-    return f"{base_model}({param_str})"
-
 
 def _recorded_selector_config(
     feature_selection: dict | None,
@@ -307,6 +295,28 @@ def generate_notebook(
         )
     split_method = evaluation_record.get("split_method") or "holdout"
     controls = training_controls if isinstance(training_controls, dict) else {}
+    # CR1: group/time runs must reproduce their leakage-safe holdout,
+    # never fall back to a random split with the split column as a
+    # predictor. The column comes from evaluation metadata, falling
+    # back to the recorded training controls.
+    split_strategy = (
+        evaluation_record.get("split_strategy")
+        or controls.get("split_strategy")
+        or ("group" if split_method == "group_holdout"
+            else "time" if split_method == "time_holdout" else "random")
+    )
+    split_column = (
+        evaluation_record.get("group_column")
+        or evaluation_record.get("time_column")
+        or controls.get("group_column")
+        or controls.get("time_column")
+    )
+    if split_strategy in {"group", "time"} and not split_column:
+        raise ValueError(
+            f"The recorded {split_strategy} holdout split column was not "
+            "saved with this run, so a reproduction notebook cannot "
+            "recreate its split without leaking."
+        )
     summary = feature_selection if isinstance(feature_selection, dict) else {}
     recorded = {
         "target_column": str(target_column),
@@ -318,6 +328,8 @@ def generate_notebook(
         "feature_selection_config": selector_config,
         "split": {
             "method": split_method,
+            "strategy": split_strategy,
+            "split_column": split_column,
             "test_size": float(test_size),
             "random_state": int(random_state),
             "test_rows": evaluation_record.get("test_rows"),
@@ -376,6 +388,7 @@ from app.core.data_loader import load_from_bytes
 from app.core.model_catalog import get_estimator_spec
 from app.core.model_selector import is_categorical_target_schema
 from app.core.preprocessing import build_preprocessor, prepare_xy_for_training
+from app.core.split_strategy import holdout_indices, validate_split_column
 from app.core.trainer import (
     apply_training_class_weights,
     build_training_pipeline,
@@ -408,7 +421,28 @@ display(df.head())
 # and preprocessing are fitted on the training partition only.
 X, y, target_operations = prepare_xy_for_training(df, target_col)
 split = RECORDED["split"]
-if split["method"] == "training_inference_probe_holdout":
+if split.get("strategy") in {"group", "time"}:
+    # Reproduce the recorded leakage-safe holdout exactly; the split
+    # column is identity/time, never a predictor.
+    split_column = split["split_column"]
+    if split_column not in X.columns:
+        raise KeyError(
+            f"Split column {split_column!r} not found in the dataset."
+        )
+    validate_split_column(
+        X, strategy=split["strategy"], split_column=split_column,
+        target_column=target_col,
+    )
+    train_idx, test_idx, _split_metadata = holdout_indices(
+        X, y, strategy=split["strategy"], split_column=split_column,
+        task_type=RECORDED["task_type"],
+        test_size=float(split["test_size"]),
+        random_state=int(split["random_state"]),
+    )
+    X = X.drop(columns=[split_column])
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+elif split["method"] == "training_inference_probe_holdout":
     # The original run inferred the task type from a training probe before
     # drawing the holdout; reproduce that exact split and verify the
     # recorded split settings still match this backend's configuration.

@@ -498,6 +498,28 @@ def _image_request_plan(
         and "train" not in denied
         and bool(_IMAGE_TRAIN.search(intent_text) or _TRAIN.search(intent_text))
     )
+    report_requested = (
+        explicit_report
+        and bool(re.search(r"\b(?:report|pdf)\b|(?:تقرير|ريبورت)",
+                           intent_text, re.IGNORECASE))
+        and "report" not in denied
+    )
+    if train_requested and report_requested:
+        # Multi-intent: plan both, declared — never silently drop the
+        # report (CR3-21).  Training still needs plan approval first.
+        return plan(
+            "propose_image_training_and_report",
+            {"inspect_image_dataset", "recommend_image_config",
+             "propose_image_training_plan", "generate_report",
+             "get_session_status"},
+            ("inspect_image_dataset", "propose_image_training_plan",
+             "generate_report"),
+            missing=(
+                "explicit user approval of the proposed image training "
+                "plan before training starts; the report is generated "
+                "after training completes",
+            ),
+        )
     if train_requested:
         return plan(
             "propose_image_training",
@@ -524,7 +546,14 @@ def _image_request_plan(
             {"profile_image_dataset"},
             ("profile_image_dataset",),
         )
-    if _IMAGE_NOTEBOOK.search(intent_text) and "report" not in denied:
+    if (
+        _IMAGE_NOTEBOOK.search(intent_text)
+        and "report" not in denied
+        and re.search(
+            r"\b(?:generate|create|export|open|download|make|get)\b"
+            r"|(?:اعمل|أنشئ|انشئ|صدّر|صدر|افتح|نزّل|نزل|جهز|جهّز|ولّد|ولد|أنشئ|إنشاء|توليد)",
+            intent_text, re.IGNORECASE)
+    ):
         return plan(
             "generate_image_notebook",
             {"get_image_training_status", "generate_image_notebook"},
@@ -581,9 +610,33 @@ def _image_request_plan(
             {"inspect_image_dataset"},
             ("inspect_image_dataset",),
         )
+    if asks_for_explanation and (
+        "train" in denied
+        or not re.search(
+            r"\b(?:train|fit|start|run|generate|create|export)\b"
+            r"|(?:درب|درّب|شغل|شغّل|نفذ|نفّذ|اعمل|أنشئ|انشئ|صدّر|صدر)",
+            intent_text, re.IGNORECASE,
+        )
+    ):
+        # Pure explanation (e.g. "what is gradcam?", "explain what a
+        # notebook is"): answer with at most the results/status read
+        # tools, never the full read set or execution (CR3-21).
+        if re.search(r"grad[- ]?cam|heatmap|explainab|تفسير|خرائط\s+الحرارة",
+                     intent_text, re.IGNORECASE):
+            return plan(
+                "explain_image_results",
+                {"explain_image_results"},
+                ("explain_image_results",),
+            )
+        return plan(
+            "answer_image_question",
+            {"inspect_image_dataset", "get_image_training_status"},
+            ("inspect_image_dataset",),
+        )
     return plan(
         "answer_or_retrieve_image",
-        set(IMAGE_READ_TOOLS),
+        {"inspect_image_dataset", "get_image_training_status",
+         "explain_image_results", "list_image_models"},
         ("inspect_image_dataset",),
     )
 
@@ -620,10 +673,13 @@ def prepare_request_plan(
         if _command_starts and min(_command_starts) < _explanation_match.start():
             asks_for_explanation = False
     explicit_target_change = bool(_TARGET_CHANGE.search(intent_text))
-    explicit_profile = bool(_PROFILE.search(intent_text))
-    explicit_report = bool(_REPORT.search(intent_text))
-    explicit_kaggle = bool(_KAGGLE.search(intent_text))
-    explicit_plan = bool(_PLAN.search(intent_text))
+    # A pure explanation question ("explain what a notebook is") must
+    # not enable execution tools merely for mentioning the noun
+    # (CR3-21); explicit commands were already un-flagged above.
+    explicit_profile = not asks_for_explanation and bool(_PROFILE.search(intent_text))
+    explicit_report = not asks_for_explanation and bool(_REPORT.search(intent_text))
+    explicit_kaggle = not asks_for_explanation and bool(_KAGGLE.search(intent_text))
+    explicit_plan = not asks_for_explanation and bool(_PLAN.search(intent_text))
     explicit_clustering = not asks_for_explanation and bool(_CLUSTERING_REQUEST.search(intent_text))
     explicit_anomaly = not asks_for_explanation and bool(_ANOMALY_REQUEST.search(intent_text))
     explicit_dr = not asks_for_explanation and any(
@@ -632,10 +688,21 @@ def prepare_request_plan(
     )
     explicit_target = None
     for pattern in _TARGET_VALUE_PATTERNS:
-        match = pattern.search(text)
+        match = pattern.search(intent_text)
         if match:
             explicit_target = match.group(1).strip().strip(" .,:;'\"")
             break
+    if not explicit_target and re.search(
+            r"\b(?:target|label|outcome)\b|الهدف|التارجت", intent_text,
+            re.IGNORECASE):
+        # Keyword is outside quotes but the value itself may be quoted
+        # ('target column is "churn"'): read the value from the
+        # original text (CR3-21 without losing quoted values).
+        for pattern in _TARGET_VALUE_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                explicit_target = match.group(1).strip().strip(" .,:;'\"")
+                break
     if explicit_target:
         for separator in (
             " for training", " for the model", " so the model", " before training",

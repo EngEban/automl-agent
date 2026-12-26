@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import logging
 import uuid
-from datetime import date, datetime, timezone
-from typing import Any, Literal
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import (
@@ -69,6 +70,7 @@ from app.services.run_service import (
     reconcile_run_task_state,
     request_cancellation,
     provider_attributions_from_config,
+    revert_queued_to_waiting,
     schedule_queued_dispatch_retry,
 )
 from app.schemas.image_classification import ImageTrainingConfig
@@ -82,7 +84,62 @@ from app.tasks.targetless_tasks import run_targetless_task
 logger = logging.getLogger(__name__)
 router = APIRouter()
 _EVENT_PAGE_SIZE = 100
-_SSE_POLL_SECONDS = 0.75
+
+
+def _sse_poll_delay(idle_polls: int) -> float:
+    """Idle SSE backoff (P-08): fast right after activity, doubling
+    to the configured ceiling while no events arrive."""
+    initial = float(settings.SSE_POLL_INITIAL_SECONDS)
+    ceiling = max(initial, float(settings.SSE_POLL_MAX_SECONDS))
+    return min(ceiling, initial * (2 ** min(idle_polls, 16)))
+# Per-user SSE stream registry (M-05): bounds concurrent polling
+# streams in this process; each stream also has a max duration and
+# periodically re-validates the server session.
+_sse_lock = threading.Lock()
+_sse_streams: dict[str, int] = {}
+
+
+def _sse_acquire(user_id: str) -> bool:
+    with _sse_lock:
+        count = _sse_streams.get(user_id, 0)
+        if count >= settings.SSE_MAX_STREAMS_PER_USER:
+            return False
+        _sse_streams[user_id] = count + 1
+        return True
+
+
+def _sse_release(user_id: str) -> None:
+    with _sse_lock:
+        count = _sse_streams.get(user_id, 0) - 1
+        if count <= 0:
+            _sse_streams.pop(user_id, None)
+        else:
+            _sse_streams[user_id] = count
+
+
+def _session_still_valid(user_id: str, session_id: str | None) -> bool:
+    if not session_id:
+        return True
+    from app.db.models import RefreshSession, User
+
+    db = SessionLocal()
+    try:
+        user = db.get(User, user_id)
+        if user is None or not user.is_active or user.deactivated_at is not None:
+            return False
+        row = db.get(RefreshSession, session_id)
+        if row is None or row.revoked_at is not None:
+            return False
+        expires = row.expires_at
+        if expires.tzinfo is None:
+            from datetime import timezone as _tz
+
+            expires = expires.replace(tzinfo=_tz.utc)
+        from datetime import datetime, timezone
+
+        return expires > datetime.now(timezone.utc)
+    finally:
+        db.close()
 _MAX_QUEUED_DISPATCH_RETRIES = 3
 
 
@@ -95,7 +152,7 @@ class PlanApprovalRequest(BaseModel):
         try:
             return str(uuid.UUID(value))
         except (ValueError, TypeError):
-            raise ValueError("plan_id must be a valid UUID")
+            raise ValueError("plan_id must be a valid UUID") from None
 
 
 class RerunAcceptedResponse(BaseModel):
@@ -231,6 +288,17 @@ def _uuid_cursor(value: str | None) -> str | None:
 
 
 def _enforce_active_run_quota(db, user_id: str) -> None:
+    # Storage quota is checked before a run starts, not only at the
+    # next import (H-04): run artifacts count toward the same ceiling.
+    from app.services.session_service import (
+        DatasetQuotaExceeded,
+        assert_storage_headroom,
+    )
+
+    try:
+        assert_storage_headroom(db, user_id)
+    except DatasetQuotaExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
     if crud.count_active_runs_for_user(db, user_id) >= settings.MAX_ACTIVE_RUNS_PER_USER:
         raise HTTPException(
             status_code=429,
@@ -243,21 +311,41 @@ def plan_standard_execution(
     db: DB,
     current_user: CurrentUser,
 ) -> ExecutionPlanResponse:
-    """Generate and validate a Standard AutoML proposal without creating a run."""
-    try:
-        lock_active_user(db, str(current_user.id))
-    except AccountServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    """Generate and validate a Standard AutoML proposal without creating a run.
 
-    # Keep planning behind the same owner/archive serialization guard as execution.
-    from app.api.routes.chat import lock_active_session_for_new_analysis
+    CR2-02: planning is read-only, so it must not hold user/session row
+    locks (or a pooled connection) across dataset loading and the LLM
+    call. Ownership/archive/active checks are plain reads; the actual
+    run creation re-checks under lock, so a race here can only produce
+    a proposal for a just-archived dataset, never an execution.
+    """
+    from types import SimpleNamespace
 
-    session = lock_active_session_for_new_analysis(
-        db, payload.session_id, str(current_user.id)
+    from app.db.models import User
+
+    user = db.get(User, str(current_user.id))
+    if user is None or not user.is_active or user.deactivated_at is not None:
+        raise HTTPException(status_code=403, detail="This account is not active.")
+    session_row = crud.get_session(db, payload.session_id)
+    if session_row is None or str(session_row.user_id) != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session_row.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before starting a new analysis.",
+        )
+    _require_tabular_session(session_row, "Standard AutoML planning")
+    session = SimpleNamespace(
+        id=str(session_row.id),
+        target_column=session_row.target_column,
+        task_type=session_row.task_type,
+        modality=getattr(session_row, "modality", "tabular"),
     )
-    _require_tabular_session(session, "Standard AutoML planning")
+    # End the read transaction before heavy work.
+    db.rollback()
     try:
         frame = load_dataset(db, session.id)
+        db.rollback()
     except Exception as exc:
         logger.warning(
             "Execution planning dataset could not be loaded (error_type=%s)",
@@ -778,16 +866,13 @@ def get_run_history(
     session_id: uuid.UUID | None = None,
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
+    tz_offset_minutes: Annotated[int, Query(ge=-840, le=840)] = 0,
     search: str | None = Query(default=None, max_length=100),
     sort_by: Literal["created_at", "updated_at"] = Query(default="created_at"),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
 ) -> RunHistoryPageRead:
     """List persisted runs for the current owner using bounded SQL pagination."""
-    crud.sweep_stale_queued_runs(
-        db,
-        requested_by=str(current_user.id),
-        older_than_seconds=settings.STALE_QUEUED_RUN_SECONDS,
-    )
+    # Read-only: stale queued runs are swept by scheduled maintenance.
     if status is not None and status not in ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES:
         raise HTTPException(status_code=422, detail="Run history filters are invalid.")
     try:
@@ -803,6 +888,7 @@ def get_run_history(
             session_id=str(session_id) if session_id is not None else None,
             date_from=date_from,
             date_to=date_to,
+            tz_offset_minutes=tz_offset_minutes,
             search=search,
             sort_by=sort_by,
             sort_order=sort_order,
@@ -816,6 +902,7 @@ def get_run_history(
 def get_run_status(run_id: str, db: DB, current_user: CurrentUser):
     run = _owned_run(run_id, db, current_user)
     run = reconcile_run_task_state(db, run.id) or run
+    _maybe_recover_undispatched_run(db, run, current_user)
     db.refresh(run)
     config = run.config_json if isinstance(run.config_json, dict) else {}
     experiment_ids = [
@@ -1076,22 +1163,9 @@ def rerun_run(
     )
 
 
-@router.post("/{run_id}/retry")
-def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
-    """Redeliver a queued run only before any worker execution attempt claimed it."""
-    run = _owned_run(run_id, db, current_user)
-    task_id = run.task_id
+def _queued_dispatch_target(run, session):
+    """Resolve (task, args) to redeliver a queued run from its snapshot."""
     config = run.config_json if isinstance(run.config_json, dict) else {}
-    if run.status != "queued" or not task_id or config.get("_execution_attempt_id"):
-        raise HTTPException(
-            status_code=409,
-            detail="Only a queued run with no claimed execution attempt can be retried.",
-        )
-
-    session = crud.get_session(db, run.session_id)
-    if session is None or str(session.user_id) != str(current_user.id):
-        raise HTTPException(status_code=404, detail="Run not found")
-
     if config.get("execution_kind") == "standard_automl":
         canonical_config = config.get("execution_configuration")
         if not isinstance(canonical_config, dict):
@@ -1176,6 +1250,68 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
             config.get("report_mode", "standard"),
         ]
 
+    return task, task_args
+
+
+def _redispatch_queued_run(db, run, session) -> int:
+    """Redeliver a queued, unclaimed run; return the retry number.
+
+    CR2-05: the bounded retry counter is recorded only after the
+    broker accepts the task, so a broker outage never consumes the
+    user's retries. Duplicate delivery is safe: the worker claim
+    (queued -> running under the run row lock) admits one execution.
+    """
+    task_id = run.task_id
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    retry_count = config.get("_dispatch_retry_count", 0)
+    if type(retry_count) is not int or retry_count < 0 or retry_count >= _MAX_QUEUED_DISPATCH_RETRIES:
+        raise HTTPException(
+            status_code=409,
+            detail="The queued run is no longer eligible for dispatch retry.",
+        )
+    benchmark = config.get("image_benchmark")
+    if isinstance(benchmark, dict) and benchmark.get("benchmark_id"):
+        # Sequential benchmark candidates are intentionally
+        # undispatched while an earlier candidate is active; only
+        # recover one whose predecessors all finished (the
+        # dispatch-next step must have failed).
+        from app.db.models import AnalysisRun
+
+        candidate_index = benchmark.get("candidate_index")
+        siblings = db.scalars(
+            select(AnalysisRun).where(
+                AnalysisRun.session_id == run.session_id,
+                AnalysisRun.requested_by == run.requested_by,
+                AnalysisRun.status.in_(("queued", "running", "cancelling")),
+            )
+        ).all()
+        for sibling in siblings:
+            if str(sibling.id) == str(run.id):
+                continue
+            sibling_config = (
+                sibling.config_json
+                if isinstance(sibling.config_json, dict)
+                else {}
+            )
+            sibling_benchmark = sibling_config.get("image_benchmark") or {}
+            if sibling_benchmark.get("benchmark_id") != benchmark.get(
+                "benchmark_id"
+            ):
+                continue
+            sibling_index = sibling_benchmark.get("candidate_index")
+            if (
+                isinstance(candidate_index, int)
+                and isinstance(sibling_index, int)
+                and sibling_index < candidate_index
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "An earlier benchmark candidate is still active; "
+                        "this candidate dispatches sequentially."
+                    ),
+                )
+    task, task_args = _queued_dispatch_target(run, session)
     try:
         lease_status = inspect_execution_lease(run.id, task_id)
     except LeaseStoreUnavailable:
@@ -1188,19 +1324,8 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
             status_code=409,
             detail="The run may already have an execution attempt; retry was not scheduled.",
         )
-
-    retry_number = schedule_queued_dispatch_retry(
-        db,
-        run.id,
-        task_id,
-        max_retries=_MAX_QUEUED_DISPATCH_RETRIES,
-    )
-    if retry_number is None:
-        raise HTTPException(
-            status_code=409,
-            detail="The queued run is no longer eligible for dispatch retry.",
-        )
-
+    # End the read transaction before the broker call.
+    db.rollback()
     try:
         task.apply_async(args=task_args, task_id=task_id)
     except Exception:
@@ -1209,20 +1334,212 @@ def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
             status_code=503,
             detail="The queued run could not be dispatched. It remains queued for a bounded retry.",
         ) from None
+    retry_number = schedule_queued_dispatch_retry(
+        db,
+        run.id,
+        task_id,
+        max_retries=_MAX_QUEUED_DISPATCH_RETRIES,
+    )
+    # None here means a worker claimed the run (or a concurrent retry
+    # recorded first) after a successful dispatch: still a success.
+    return retry_number if retry_number is not None else retry_count + 1
 
+
+def _maybe_recover_undispatched_run(db, run, current_user) -> None:
+    """CR2-05: auto-redeliver a stale queued run that never dispatched.
+
+    Runs are created with task_id set before apply_async, so a broker
+    failure at creation leaves queued+task_id with Celery PENDING and
+    no lease. On read, after the recovery grace window, redeliver the
+    same task_id (bounded by the shared dispatch-retry counter).
+    A legitimately broker-queued run may receive a duplicate delivery;
+    the worker claim admits exactly one execution.
+    """
+    try:
+        if run is None or run.status != "queued" or not run.task_id:
+            return
+        config = run.config_json if isinstance(run.config_json, dict) else {}
+        if config.get("_execution_attempt_id"):
+            return
+        retry_count = config.get("_dispatch_retry_count", 0)
+        if type(retry_count) is not int or retry_count >= _MAX_QUEUED_DISPATCH_RETRIES:
+            return
+        updated_at = run.updated_at or run.created_at
+        if updated_at is None:
+            return
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        from app.services.run_service import RUN_TASK_RECOVERY_MIN_AGE_SECONDS
+
+        if datetime.now(timezone.utc) - updated_at < timedelta(
+            seconds=RUN_TASK_RECOVERY_MIN_AGE_SECONDS
+        ):
+            return
+        session = crud.get_session(db, run.session_id)
+        if session is None or str(session.user_id) != str(current_user.id):
+            return
+        _redispatch_queued_run(db, run, session)
+    except HTTPException:
+        db.rollback()
+    except Exception:
+        db.rollback()
+        logger.warning(
+            "Undispatched queued run recovery deferred (run_id=%s)",
+            getattr(run, "id", None),
+            exc_info=True,
+        )
+
+
+@router.post("/{run_id}/retry", response_model=dict)
+def retry_queued_run_dispatch(run_id: str, db: DB, current_user: CurrentUser):
+    """Redeliver a queued run only before any worker execution attempt claimed it."""
+    run = _owned_run(run_id, db, current_user)
+    config = run.config_json if isinstance(run.config_json, dict) else {}
+    if run.status != "queued" or not run.task_id or config.get("_execution_attempt_id"):
+        raise HTTPException(
+            status_code=409,
+            detail="Only a queued run with no claimed execution attempt can be retried.",
+        )
+    session = crud.get_session(db, run.session_id)
+    if session is None or str(session.user_id) != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    retry_number = _redispatch_queued_run(db, run, session)
     return {"run_id": run.id, "status": "queued", "dispatch_retry": retry_number}
 
 
-@router.post("/{run_id}/approve")
+class RunInputRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: StrictStr = Field(min_length=1, max_length=20_000)
+
+    @field_validator("message")
+    @classmethod
+    def message_must_contain_non_whitespace(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Message cannot be blank.")
+        return value.strip()
+
+
+@router.post("/{run_id}/input", status_code=status.HTTP_202_ACCEPTED, response_model=dict)
+def reply_to_awaiting_input_run(
+    run_id: str, payload: RunInputRequest, db: DB, current_user: CurrentUser
+):
+    """CR2-03: answer a run waiting for input and resume it.
+
+    The reply becomes the Agent's next user message (the original
+    request and the Agent's question are already in chat history).
+    Run row lock serializes concurrent replies: exactly one resumes.
+    A dispatch failure rolls the run back to awaiting_input so the
+    reply can be sent again instead of dying queued.
+    """
+    from app.db.models import AnalysisRun
+
+    run = db.scalars(
+        select(AnalysisRun)
+        .where(AnalysisRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+    if run is None or str(run.requested_by) != str(current_user.id):
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Run not found")
+    if run.status != "awaiting_input":
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Run is not waiting for input")
+    session = crud.get_session(db, run.session_id)
+    if session is None or str(session.user_id) != str(current_user.id):
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Run not found")
+    if session.archived_at is not None:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before continuing the analysis.",
+        )
+    config = dict(run.config_json or {})
+    if config.get("execution_kind") not in (None, "agent"):
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Only an Agent run can be resumed with input.",
+        )
+    options = config.get("analysis_options", {})
+    options = options if isinstance(options, dict) else {}
+    mode = config.get("mode", "simple")
+    session_id = run.session_id
+    task_id = str(uuid.uuid4())
+    config["message"] = payload.message
+    config.pop("_execution_attempt_id", None)
+    config["_input_reply_count"] = int(config.get("_input_reply_count") or 0) + 1
+    run.config_json = config
+    session.status = "queued"
+    # emit_event commits run+session+event in the same transaction,
+    # still under the run row lock taken above.
+    emit_event(
+        db,
+        run_id,
+        "run.queued",
+        step="input_reply",
+        progress=int(run.progress_percent or 0),
+        message="Input received; the run is queued to continue.",
+        payload={"input_reply": config["_input_reply_count"]},
+        run_updates={"task_id": task_id},
+    )
+    try:
+        run_agent_task.apply_async(
+            args=[
+                run_id, session_id, payload.message, mode, options,
+                config.get("report_mode", "standard"),
+            ],
+            task_id=task_id,
+        )
+    except Exception:
+        logger.exception("Input reply could not be queued (run_id=%s)", run_id)
+        revert_queued_to_waiting(
+            db, run_id, task_id, waiting_status="awaiting_input"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The reply could not be queued. The run is still waiting for input; try again.",
+        ) from None
+    return {"run_id": run_id, "status": "queued", "status_url": f"/api/runs/{run_id}"}
+
+
+@router.post("/{run_id}/approve", response_model=dict)
 def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user: CurrentUser):
-    run = _owned_run(run_id, db, current_user)
+    """Approve a pending plan exactly once (CR2-06).
+
+    Run+plan rows are locked in one transaction and the approval and
+    queued transition commit together, so concurrent approvals yield
+    one success and one 409. If dispatch then fails, the plan returns
+    to pending and the run to awaiting_approval for a safe retry.
+    """
+    from app.db.models import AnalysisPlan, AnalysisRun
+
+    run = db.scalars(
+        select(AnalysisRun)
+        .where(AnalysisRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+    if run is None or str(run.requested_by) != str(current_user.id):
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Run not found")
     if run.status != "awaiting_approval":
+        db.rollback()
         raise HTTPException(status_code=409, detail="Run is not waiting for approval")
 
-    plan = crud.get_plan(db, payload.plan_id)
+    plan = db.scalars(
+        select(AnalysisPlan)
+        .where(AnalysisPlan.id == payload.plan_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
     if plan is None or str(plan.run_id) != str(run_id):
+        db.rollback()
         raise HTTPException(status_code=404, detail="Plan not found for this run")
     if plan.approval_status != "pending":
+        db.rollback()
         raise HTTPException(status_code=409, detail="Plan is not pending approval")
 
     config = run.config_json if isinstance(run.config_json, dict) else {}
@@ -1232,18 +1549,23 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
     session_id = run.session_id
     task_id = str(uuid.uuid4())
 
-    crud.update_plan(db, plan.id, approval_status="approved", approved_by=current_user.id)
+    plan.approval_status = "approved"
+    plan.approved_by = current_user.id
+    plan.approved_at = datetime.now(timezone.utc)
+    session = crud.get_session(db, session_id)
+    if session is not None and str(session.user_id) == str(current_user.id):
+        session.status = "queued"
+    emit_event(
+        db,
+        run_id,
+        "run.queued",
+        step="queued",
+        progress=int(run.progress_percent or 0),
+        message="Approved plan queued for execution.",
+        payload={"plan_id": plan.id, "approval_task_id": task_id},
+        run_updates={"task_id": task_id},
+    )
     try:
-        emit_event(
-            db,
-            run_id,
-            "run.queued",
-            step="queued",
-            progress=int(run.progress_percent or 0),
-            message="Approved plan queued for execution.",
-            payload={"plan_id": plan.id},
-            run_updates={"task_id": task_id},
-        )
         run_agent_task.apply_async(
             args=[
                 run_id, session_id, "Execute the approved analysis plan.", mode, options,
@@ -1253,27 +1575,22 @@ def approve_plan(run_id: str, payload: PlanApprovalRequest, db: DB, current_user
         )
     except Exception:
         logger.exception("Approved run could not be queued (run_id=%s)", run_id)
-        latest = crud.get_run(db, run_id)
-        if latest is not None and latest.status in {"queued", "awaiting_approval"}:
-            emit_event(
-                db,
-                run_id,
-                "run.failed",
-                step="dispatch",
-                progress=int(latest.progress_percent or 0),
-                message="The approved run could not be queued. Retry from the session.",
-                payload={"error_code": "task_dispatch_failed"},
-            )
-            session = crud.get_session(db, latest.session_id)
-            if session is not None and str(session.user_id) == str(current_user.id):
-                session.status = "failed"
-                db.commit()
-        raise HTTPException(status_code=503, detail="The approved run could not be queued") from None
+        revert_queued_to_waiting(
+            db,
+            run_id,
+            task_id,
+            waiting_status="awaiting_approval",
+            plan_id=plan.id,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The approved run could not be queued. The plan is still pending approval; try again.",
+        ) from None
 
     return {"run_id": run_id, "status": "queued"}
 
 
-@router.post("/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED, response_model=dict)
 def cancel_run(run_id: str, db: DB, current_user: CurrentUser):
     _owned_run(run_id, db, current_user)
     try:
@@ -1297,7 +1614,7 @@ def cancel_run(run_id: str, db: DB, current_user: CurrentUser):
     }
 
 
-@router.get("/{run_id}/events/history")
+@router.get("/{run_id}/events/history", response_model=dict)
 def get_run_event_history(
     run_id: str,
     db: DB,
@@ -1360,18 +1677,54 @@ async def stream_run_events(
     current_user: CurrentUser,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ):
-    _owned_run(run_id, db, current_user)
-    cursor = _uuid_cursor(last_event_id)
-    if cursor is not None and crud.get_event_for_run(db, run_id, cursor) is None:
-        raise HTTPException(status_code=400, detail="Invalid event cursor")
-    # FastAPI may keep yield-dependency sessions alive through streaming.
-    # Release this request session before returning the long-lived response.
+    # Ownership/cursor DB checks run off the event loop (P-01).
+    def _validate_stream():
+        _owned_run(run_id, db, current_user)
+        parsed = _uuid_cursor(last_event_id)
+        if parsed is not None and crud.get_event_for_run(db, run_id, parsed) is None:
+            raise HTTPException(status_code=400, detail="Invalid event cursor")
+        return parsed
+
+    cursor = await asyncio.to_thread(_validate_stream)
+    user_id = str(current_user.id)
+    # Capture the server-session id for periodic revalidation (M-05).
+    from app.api.csrf import ACCESS_COOKIE
+    from app.services.auth_service import decode_token as _decode
+
+    _cookies = getattr(request, "cookies", {}) or {}
+    _headers = getattr(request, "headers", {}) or {}
+    _token = _cookies.get(ACCESS_COOKIE)
+    _auth = _headers.get("authorization") or ""
+    if not _token and _auth.lower().startswith("bearer "):
+        _token = _auth[7:].strip()
+    _payload = _decode(_token) if _token else None
+    session_id = _payload.get("sid") if _payload else None
+    if not _sse_acquire(user_id):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many live event streams. Close another tab and retry.",
+        )
     db.close()
 
     async def event_generator():
         nonlocal cursor
+        import time as _time
+
+        started = _time.monotonic()
+        last_revalidate = started
+        idle_polls = 0
         try:
             while not await request.is_disconnected():
+                now = _time.monotonic()
+                if now - started > settings.SSE_MAX_DURATION_SECONDS:
+                    return
+                if now - last_revalidate >= settings.SSE_REVALIDATE_SECONDS:
+                    last_revalidate = now
+                    valid = await asyncio.to_thread(
+                        _session_still_valid, user_id, session_id
+                    )
+                    if not valid:
+                        return
                 events, run_status = await asyncio.to_thread(
                     _read_stream_batch, run_id, cursor
                 )
@@ -1382,10 +1735,15 @@ async def stream_run_events(
                     yield event
                 if run_status in TERMINAL_RUN_STATUSES and not events:
                     return
-                if not events:
-                    await asyncio.sleep(_SSE_POLL_SECONDS)
+                if events:
+                    idle_polls = 0
+                else:
+                    await asyncio.sleep(_sse_poll_delay(idle_polls))
+                    idle_polls += 1
         except asyncio.CancelledError:
             logger.debug("Run event stream disconnected (run_id=%s)", run_id)
             raise
+        finally:
+            _sse_release(user_id)
 
     return EventSourceResponse(event_generator(), ping=15)
