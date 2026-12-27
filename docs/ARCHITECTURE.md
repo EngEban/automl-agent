@@ -25,7 +25,7 @@ flowchart LR
 
 The application entry point is `backend/app/main.py`. FastAPI mounts the route aggregator at `/api` (with a `/api/v1` alias mount of the same router). The API processes and the worker processes share PostgreSQL and storage. Redis is split by purpose: broker, result backend, and state (attempt-scoped run leases + rate limiting) on separate logical DBs, authenticated in compose. Alembic owns schema changes; importing the application does not call SQLAlchemy `create_all()` or migrate the database.
 
-Melyron has two first-class modalities with lifecycle parity: **tabular** (upload/URL/Kaggle/UCI import, Standard AutoML, targetless clustering/anomaly/dimensionality reduction, Agent orchestration) and **image classification** (ZIP/URL/Kaggle/UCI/sample import, profiling and integrity checks, ResNet18/MobileNetV3/EfficientNet-B0 training, comparison and adaptive search, Grad-CAM/error analysis, ONNX export, prediction). Image regression and Vision Transformers are explicitly outside V1. Both modalities share sessions, runs, events, registry, reports, notebooks, and ownership rules; `sessions.modality` and `model_versions.modality` discriminate them without JSON scans.
+Melyron has two first-class modalities with supported workflow parity for the capabilities each modality implements: **tabular** (upload/URL/Kaggle/UCI import, Standard AutoML, targetless clustering/anomaly/dimensionality reduction, Agent orchestration) and **image classification** (ZIP/URL/Kaggle/UCI/sample import, profiling and integrity checks, ResNet18/MobileNetV3/EfficientNet-B0 training, comparison and adaptive search, Grad-CAM/error analysis, ONNX export, prediction). Image regression and Vision Transformers are explicitly outside V1. Both modalities share sessions, runs, events, registry, reports, notebooks, and ownership rules; `sessions.modality` and `model_versions.modality` discriminate them without JSON scans.
 
 Celery work is queue-isolated (P-02): `training` (Standard/targetless/image/benchmark/legacy analysis), `imports` (async dataset imports), `agent` (Pipeline Agent turns), and `light` (maintenance, email outbox, backup, PDF rendering). Compose runs a training worker and a light worker (`imports,agent,light`) with separate concurrency/memory limits, one beat scheduler, and a slim API image without Chromium (`REPORT_RENDER_MODE=worker` dispatches PDF rendering to the light queue). Scaling limits and sizing formulas are in [operations/SCALING.md](operations/SCALING.md).
 
@@ -142,6 +142,24 @@ The retained legacy `/api/analysis` task-ID routes share the worker, session, ru
 - The frontend holds access tokens in memory. The backend also supports its access cookie for browser session restoration; refresh and logout use server-tracked refresh sessions and CSRF checks.
 - Provider credentials are stored encrypted using the backend-only `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`. Provider profiles return a configured flag, not the stored secret.
 - Optional planning sends request text and bounded dataset metadata to the assigned provider. Standard manual execution makes no provider request. Pipeline Agent prompts and tool calls use the configured provider; dataset sample values are excluded from profiling unless explicitly requested through the tool.
+
+## Verification and brand
+
+The product brand is **Melyron** ("From Data to Intelligence").
+User-visible defaults (app name, API title, email sender/subjects,
+Pipeline Agent prompt, account-data download) use the Melyron name;
+remaining `automl` strings are the generic AutoML term (for example
+Standard AutoML), the repository name `automl-agent`, or legacy
+internal identifiers (cookie/storage keys, `image-automl` API routes,
+`standard_automl` execution kind, database name) kept for
+session/data/API compatibility.
+
+GitHub Actions CI runs five jobs — backend (with PostgreSQL/Redis
+services and coverage), frontend, Docker image builds, security
+(gitleaks, pip-audit, npm audit), and Playwright E2E against the
+isolated e2e Compose stack. The verified green baseline and the
+remaining optional gates are recorded in
+[operations/CI_MANUAL_CHANGES.md](operations/CI_MANUAL_CHANGES.md).
 
 ## PostgreSQL models and Alembic history
 

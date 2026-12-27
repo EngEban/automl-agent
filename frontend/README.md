@@ -35,7 +35,7 @@ Frontend tests use Node.js's built-in test runner through the `test` npm script.
 npm test
 ~~~
 
-Playwright e2e (`e2e/infrastructure.spec.ts`, `e2e/accessibility.spec.ts` with desktop + mobile projects) runs against the isolated e2e compose stack; see `docs/operations/CI_MANUAL_CHANGES.md` for the pending CI wiring.
+Playwright e2e (`e2e/infrastructure.spec.ts`, `e2e/accessibility.spec.ts` with desktop + mobile projects) runs against the isolated e2e compose stack; the same suite runs in the CI `e2e` job; see `docs/operations/CI_MANUAL_CHANGES.md` for the verified CI state.
 
 Available npm checks and build commands are:
 

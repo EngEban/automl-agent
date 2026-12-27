@@ -16,20 +16,24 @@
   Colab/Kaggle account testing, staging smoke tests, merge/launch decision).
 
 Recommendation: **close to private-Beta ready, but do not invite Beta users yet**
-until the PostgreSQL CI tests and Colab/Kaggle branches are pushed/reviewed,
-a disposable staging deployment passes smoke tests, and the merge into `main`
-is explicitly approved. The full stacked series (Hardening Phases 0–10, Final
-Review, Professionalization Wave 1, Feature Selection P0–P6, E2E
-stabilization) is merged into `feature/p2-2-recommendation-lifecycle`
-(PRs #1–#15) with GitHub Actions CI green on the final code (backend,
-frontend, Docker, security). `main` is untouched pending an explicit decision.
+until real Colab/Kaggle account testing and a disposable staging
+deployment pass smoke tests, backup activation is in place, and the
+merge into `main` is explicitly approved. The stacked series
+(Hardening Phases 0–10, Professionalization Wave 1, Feature Selection
+P0–P6, E2E stabilization, Colab/Kaggle direct transfer, PostgreSQL CI,
+deferred improvements, Image Classification with parity/gaps, and the
+206-finding repair program) is merged into
+`feature/p2-2-recommendation-lifecycle` (PRs #1–#25) with GitHub
+Actions CI 100% green (5/5, including E2E) on `7233537`. `main` is
+untouched pending an explicit decision.
 
 ## Completed evidence
-- Stacked PRs #1–#15 pushed, reviewed, CI-green, and merged bottom-up into
-  P2.2; the merged tree matches the final PR head exactly, including
-  `.github/workflows/ci.yml`.
-- Backend 1711 passed/7 skipped locally after Colab/Kaggle; frontend 289/289
-  + lint/typecheck/build.
+- Stacked PRs #1–#25 pushed, reviewed, CI-green, and merged bottom-up into
+  P2.2, including `.github/workflows/ci.yml` with backend, frontend,
+  Docker, security, and E2E jobs.
+- Repair-program verification: backend 2140 passed/7 skipped, frontend
+  361 passed, Ruff/lint/typecheck/build clean; live verification on real
+  PostgreSQL/Redis-Celery/Chromium-PDF and local staging backup-restore.
 - Security: pip-audit clean except Pillow CVE-2026-137940 (no fixed release
   yet, documented ignore in CI); npm audit and gitleaks green in CI.
 - Per-user storage-byte quota (5 GiB, HTTP 429), active-run quota, and
@@ -42,12 +46,14 @@ frontend, Docker, security). `main` is untouched pending an explicit decision.
   tests pass, and a `pg_dump`/`pg_restore` round-trip reproduces the
   migrated schema (23 tables, same revision).
 - Feature Selection P0–P6 with shadow mode, auto policies, benchmark/compare,
-  report/notebook reproducibility; Colab/Kaggle notebook export implemented
-  locally (branch `feature/colab-kaggle-notebooks`, not yet pushed).
+  report/notebook reproducibility; Colab/Kaggle direct notebook transfer
+  merged (one-time Drive link for Colab, guided token for Kaggle);
+  real-account Colab/Kaggle testing is still outstanding.
 
 ## Remaining blockers / known risks
-1. Push/review the Colab/Kaggle and PostgreSQL-CI branches (user approval
-   cards required); confirm CI stays green with PostgreSQL tests enabled.
+1. Real-account Colab/Kaggle testing (Google OAuth/Drive setup and
+   disconnect/repeat-press behaviour) and retesting live URL/UCI/Kaggle
+   imports from direct egress.
 2. Disposable staging deployment smoke tests (`/ready`, worker, SSE,
    upload/train/predict) — needs a staging environment and credentials
    decision from the owner; no production data or secrets.
@@ -61,9 +67,9 @@ frontend, Docker, security). `main` is untouched pending an explicit decision.
 
 ## Beta gate checklist
 - [x] Push/review/merge stacked PRs in dependency order (P2.2 first).
-- [x] CI green: backend, frontend, Docker, secret/dependency scans.
+- [x] CI green 5/5: backend, frontend, Docker, security, E2E (run 52160924399 @ `7233537`).
 - [x] Disposable PostgreSQL migration upgrade and restore exercise recorded.
-- [ ] PostgreSQL tests enabled in CI and green after push.
+- [x] PostgreSQL tests enabled in CI (backend job service) and green in the 5/5 run.
 - [ ] Staging `/ready`, worker, SSE, upload/train/predict smoke tests.
 - [x] Quota/load/failure-simulation evidence.
 - [ ] Private registration only; no public launch.
