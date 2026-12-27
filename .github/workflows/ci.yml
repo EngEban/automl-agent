@@ -92,7 +92,26 @@ jobs:
             echo "MELYRON_E2E_ARTIFACT_DIR=$RUNNER_TEMP/melyron-e2e-artifacts"
           } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/melyron-e2e-artifacts"
-      - run: docker compose -f docker/docker-compose.e2e.yml up -d --build --wait --wait-timeout 600
+          # The API/worker containers run as uid 10001 and must create
+          # subdirectories inside this bind-mounted runner directory.
+          chmod 777 "$RUNNER_TEMP/melyron-e2e-artifacts"
+      - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
+      - name: Wait for E2E API and worker readiness
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18100/ready; then
+              break
+            fi
+            sleep 5
+          done
+          curl -fsS http://127.0.0.1:18100/ready
+          for i in $(seq 1 30); do
+            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
+              break
+            fi
+            sleep 5
+          done
+          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -105,7 +124,9 @@ jobs:
       - run: npm run e2e
         working-directory: frontend
       - if: failure()
-        run: docker compose -f docker/docker-compose.e2e.yml logs
+        run: |
+          docker compose -f docker/docker-compose.e2e.yml ps -a
+          docker compose -f docker/docker-compose.e2e.yml logs
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
