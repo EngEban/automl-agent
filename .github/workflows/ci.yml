@@ -101,10 +101,23 @@ jobs:
           compose="docker compose -f docker/docker-compose.e2e.yml"
           $compose ps -a
           ready=""
-          for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18100/ready; then
-              ready=1
-              break
+          last_ready="no response yet"
+          for i in $(seq 1 96); do
+            # Capture status+body (not just -f) so a 503 names the
+            # failing dependency check, and bound each attempt so a
+            # hung check cannot eat the whole wait. 96x5s = 8 minutes:
+            # first boot imports the full ML stack on a cold runner.
+            last_ready="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/ready 2>&1 || true)"
+            case "$last_ready" in
+              *'"status":"ready"'*'[http:200]'*)
+                echo "$last_ready"
+                ready=1
+                break
+                ;;
+            esac
+            if [ $((i % 12)) -eq 0 ]; then
+              echo "waiting for /ready ($i): $last_ready"
+              $compose ps -a --format '{{.Service}} {{.State}} {{.Status}}'
             fi
             # Fail fast with diagnostics if a required long-running
             # container died instead of waiting five minutes blindly.
@@ -126,7 +139,11 @@ jobs:
             sleep 5
           done
           if [ -z "$ready" ]; then
-            echo "::error::E2E API did not become ready on http://127.0.0.1:18100/ready"
+            health="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/health 2>&1 || true)"
+            states="$($compose ps -a --format '{{.Service}}={{.State}}' | tr '\n' ' ')"
+            # Put the diagnosis in the annotation itself: job logs need
+            # admin rights, annotations are readable without them.
+            echo "::error::E2E API not ready. health: $health | ready: $last_ready | containers: $states"
             $compose ps -a
             $compose logs --tail=200
             exit 1
