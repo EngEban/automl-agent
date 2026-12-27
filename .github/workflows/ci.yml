@@ -179,8 +179,26 @@ jobs:
         working-directory: frontend
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
-      - run: npm run e2e
+      - name: Run Playwright E2E
         working-directory: frontend
+        run: |
+          set +e
+          npm run e2e 2>&1 | tee "$RUNNER_TEMP/playwright-e2e.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Job logs need admin rights; annotations are readable
+            # without them, so surface the failing tests + errors in
+            # a flattened one-line annotation (raw newlines truncate).
+            tail -c 3500 "$RUNNER_TEMP/playwright-e2e.log" | tr '\n' '~' | tr -s ' ' > "$RUNNER_TEMP/playwright-e2e.flat"
+            echo "::error::Playwright E2E failed (exit $status): $(cat "$RUNNER_TEMP/playwright-e2e.flat")"
+          fi
+          exit "$status"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: frontend/test-results/e2e
+          if-no-files-found: ignore
       - if: failure()
         run: |
           docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml ps -a
