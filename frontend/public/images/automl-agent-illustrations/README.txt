@@ -1,4 +1,4 @@
-AutoML Agent - Generated illustration set
+Melyron - Generated illustration set
 
 This package contains five individual crops from one coherent generated illustration sheet.
 All files use a light blue/purple 3D illustration style and a pale background (not transparent).

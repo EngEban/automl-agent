@@ -143,7 +143,7 @@ def export_data(db: DB, current_user: CurrentUser):
         _raise_account_error(exc)
     return JSONResponse(
         content=jsonable_encoder(content),
-        headers={"Content-Disposition": 'attachment; filename="automl-account-data.json"'},
+        headers={"Content-Disposition": 'attachment; filename="melyron-account-data.json"'},
     )
 
 

@@ -90,7 +90,7 @@ async def lifespan(app: FastAPI):
 
 _docs_enabled = settings.ENABLE_API_DOCS or not is_remote_deployment(settings)
 app = FastAPI(
-    title="AutoML Agent API",
+    title="Melyron API",
     description="Automated data analysis with an AI agent + English PDF reports",
     version=__version__,
     lifespan=lifespan,
@@ -222,7 +222,7 @@ app.include_router(router, prefix="/api/v1", include_in_schema=False)
 async def root() -> dict:
     """Root endpoint."""
     return {
-        "name": "AutoML Agent",
+        "name": "Melyron",
         "version": __version__,
         "status": "ok",
         **({"docs": "/docs"} if _docs_enabled else {}),

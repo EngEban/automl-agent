@@ -160,7 +160,7 @@ export function AccountSettingsPage() {
     setNotice(null);
     try {
       const blob = await downloadAccountExport(accessToken);
-      saveBlobAsDownload(blob, "automl-account-data.json");
+      saveBlobAsDownload(blob, "melyron-account-data.json");
       setNotice({ tone: "success", title: "Export downloaded", message: "The JSON includes account, dataset, run, model, artifact, and provider-profile metadata. It does not contain dataset or artifact file contents." });
     } catch (error) {
       setNotice({ tone: "error", title: "Could not export account data", message: accountErrorMessage(error) });

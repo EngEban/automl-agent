@@ -171,7 +171,7 @@ export function DesignSystemPreview() {
           </div>
         </section>
 
-        <footer className="preview-footer"><span>AutoML Agent</span><span>Intelligent Data Science Workspace</span><span>Foundation · 01</span></footer>
+        <footer className="preview-footer"><span>Melyron</span><span>Intelligent Data Science Workspace</span><span>Foundation · 01</span></footer>
       </div>
 
       <Modal open={dialogOpen} onClose={() => setDialogOpen(false)} title="About this preview">

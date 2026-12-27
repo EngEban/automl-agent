@@ -302,7 +302,7 @@ class Settings(BaseSettings):
     LLM_MAX_TOKENS: int = Field(default=4096, gt=0, le=131_072)
 
     # ---------- App Settings ----------
-    APP_NAME: str = "AutoML Agent"
+    APP_NAME: str = "Melyron"
     ENVIRONMENT: str = "development"
     APP_BASE_URL: str = "http://localhost:8100"
     FRONTEND_URL: str = "http://localhost:3000"
@@ -362,8 +362,8 @@ class Settings(BaseSettings):
     # ---------- Email (Resend) ----------
     RESEND_API_KEY: str = ""
     EMAIL_FROM: str = "onboarding@resend.dev"
-    EMAIL_FROM_NAME: str = "AutoML Support"
-    EMAIL_VERIFY_SUBJECT: str = "Verify your Account"
+    EMAIL_FROM_NAME: str = "Melyron Support"
+    EMAIL_VERIFY_SUBJECT: str = "Verify your Melyron Account"
 
     @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES")
     @classmethod

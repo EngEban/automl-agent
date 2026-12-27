@@ -114,7 +114,7 @@ def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
         _send_resend_email({
             "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM}>",
             "to": email,
-            "subject": f"Your AutoML Analysis is Ready (Session: {session_id[:8]})",
+            "subject": f"Your Melyron Analysis is Ready (Session: {session_id[:8]})",
             "html": html_content
         })
         return _record_sent("completion")

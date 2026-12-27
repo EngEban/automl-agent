@@ -1,5 +1,20 @@
 # Controlled private Beta readiness
 
+## Current update — 2026-12-27
+
+- GitHub Actions CI is **100% green (5/5)** on
+  `feature/p2-2-recommendation-lifecycle` @ `7233537`, including the E2E job:
+  https://github.com/EngEban/automl-agent/actions/runs/52160924399
+  (backend, frontend, Docker, security, and E2E all passed).
+- Brand-name audit: user-visible defaults now say **Melyron** (app name, API
+  title, email sender/subjects, Pipeline Agent prompt, account-data download).
+  Remaining `automl` strings are the generic AutoML term (e.g. Standard
+  AutoML), the repository name `automl-agent`, or legacy internal identifiers
+  (cookie/storage keys, `image-automl` API routes, `standard_automl`
+  execution kind, database name) kept for session/data/API compatibility.
+- This does not by itself clear the remaining Beta gates below (real
+  Colab/Kaggle account testing, staging smoke tests, merge/launch decision).
+
 Recommendation: **close to private-Beta ready, but do not invite Beta users yet**
 until the PostgreSQL CI tests and Colab/Kaggle branches are pushed/reviewed,
 a disposable staging deployment passes smoke tests, and the merge into `main`

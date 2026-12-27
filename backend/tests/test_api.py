@@ -26,7 +26,7 @@ def _api_routes() -> list:
 
 
 def test_main_application_imports_successfully() -> None:
-    assert app.title == "AutoML Agent API"
+    assert app.title == "Melyron API"
 
 
 def test_expected_api_routes_are_registered() -> None:
