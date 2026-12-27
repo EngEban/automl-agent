@@ -139,11 +139,18 @@ jobs:
             sleep 5
           done
           if [ -z "$ready" ]; then
-            health="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/health 2>&1 || true)"
-            states="$($compose ps -a --format '{{.Service}}={{.State}}' | tr '\n' ' ')"
-            # Put the diagnosis in the annotation itself: job logs need
-            # admin rights, annotations are readable without them.
-            echo "::error::E2E API not ready. health: $health | ready: $last_ready | containers: $states"
+            # Flatten everything to ONE line: a raw newline inside an
+            # ::error:: annotation truncates it at the first line, which
+            # hid the container states on the previous run. Job logs
+            # need admin rights; annotations are readable without them,
+            # so the diagnosis (incl. API log tail + in-container
+            # process/socket/DNS state) must live in the annotation.
+            flat() { tr '\n' '~' | tr -s ' ' | cut -c1-3500; }
+            health="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/health 2>&1 | flat || true)"
+            states="$($compose ps -a --format '{{.Service}}={{.State}}' | flat)"
+            api_logs="$($compose logs --no-color --tail=40 e2e-api 2>&1 | flat)"
+            inside="$($compose exec -T e2e-api sh -c 'ps aux; echo ---; cat /proc/net/tcp; echo ---; getent hosts e2e-postgres e2e-redis; echo ---; curl -sS --max-time 3 http://127.0.0.1:8000/health' 2>&1 | flat || true)"
+            echo "::error::E2E API not ready. health: $health | ready: $(echo "$last_ready" | flat) | containers: $states | api_logs: $api_logs | inside_api: $inside"
             $compose ps -a
             $compose logs --tail=200
             exit 1
