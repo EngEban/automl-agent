@@ -91,14 +91,22 @@ jobs:
             echo "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
             echo "MELYRON_E2E_ARTIFACT_DIR=$RUNNER_TEMP/melyron-e2e-artifacts"
           } >> "$GITHUB_ENV"
+          # docker-compose.e2e.yml puts every service on an
+          # internal:true network. On Linux Docker silently does not
+          # publish ports for containers whose only network is
+          # internal, so 127.0.0.1:18100 refused connections while
+          # the API was healthy inside its container (Docker Desktop
+          # on Windows publishes anyway, which hid this locally).
+          # CI-only override: same stack, non-internal default net.
+          printf 'networks:\n  default:\n    internal: false\n' > docker/docker-compose.e2e.ci.yml
           mkdir -p "$RUNNER_TEMP/melyron-e2e-artifacts"
           # The API/worker containers run as uid 10001 and must create
           # subdirectories inside this bind-mounted runner directory.
           chmod 777 "$RUNNER_TEMP/melyron-e2e-artifacts"
-      - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
+      - run: docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml up -d --build
       - name: Wait for E2E API and worker readiness
         run: |
-          compose="docker compose -f docker/docker-compose.e2e.yml"
+          compose="docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml"
           $compose ps -a
           ready=""
           last_ready="no response yet"
@@ -156,12 +164,12 @@ jobs:
             exit 1
           fi
           for i in $(seq 1 30); do
-            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
+            if docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
               break
             fi
             sleep 5
           done
-          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -175,8 +183,8 @@ jobs:
         working-directory: frontend
       - if: failure()
         run: |
-          docker compose -f docker/docker-compose.e2e.yml ps -a
-          docker compose -f docker/docker-compose.e2e.yml logs
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml ps -a
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml logs
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
