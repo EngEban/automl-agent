@@ -12,7 +12,7 @@ export function AuthLayout({ children, preview = false }: { children: ReactNode;
   return (
     <div className={cn(styles.layout, preview && styles.preview)}>
       <section className={styles.formPanel} aria-label="Authentication form layout">
-        <Link className={styles.brand} href="/" aria-label="Melyron home"><BrandMark /></Link>
+        <Link className={styles.brand} href="/"><BrandMark /></Link>
         <div className={styles.formContent}>{children}</div>
         <div className={styles.footer}><span>Melyron · From Data to Intelligence</span><LanguageSwitcher compact /></div>
       </section>

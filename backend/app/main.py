@@ -250,7 +250,7 @@ async def metrics():
 @app.get("/health")
 async def health() -> dict:
     """Liveness only; use /ready for dependency readiness."""
-    return {"status": "healthy"}
+    return {"status": "healthy", "version": __version__}
 
 
 @app.get("/ready")

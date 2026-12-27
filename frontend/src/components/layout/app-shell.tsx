@@ -77,7 +77,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
   return (
     <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
       <div className="sidebar-brand-row">
-        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate} aria-label="Melyron home">
+        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate}>
           <BrandMark compact={collapsed} />
           {collapsed && <span className="sr-only">Melyron</span>}
         </Link>

@@ -14,7 +14,7 @@ function LegalShell({ title, children }: { title: string; children: React.ReactN
   return (
     <div className="landing">
       <header className="landing-header">
-        <Link href="/" aria-label="Melyron home"><BrandMark /></Link>
+        <Link href="/"><BrandMark /></Link>
         <nav aria-label="Legal">
           <LanguageSwitcher compact />
           <Link className="button button-ghost" href="/terms">Terms</Link>
