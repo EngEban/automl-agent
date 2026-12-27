@@ -4,9 +4,13 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -27,15 +31,25 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r backend/requirements-dev.txt
+          cache-dependency-path: backend/requirements-dev.lock.txt
+      - run: pip install --require-hashes -r backend/requirements-dev.lock.txt
       - run: python -m ruff check app tests
         working-directory: backend
-      - run: python -m pytest -q -p no:cacheprovider
+      - run: python -m pyright
+        working-directory: backend
+      - run: python scripts/check_api_docs.py
+        working-directory: backend
+      - run: python -m pytest -q -p no:cacheprovider --cov=app --cov-report=xml --cov-report=term
         working-directory: backend
         env:
           TEST_DATABASE_URL: postgresql+psycopg2://melyron:melyron-ci-only@localhost:5432/melyron_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -57,13 +71,43 @@ jobs:
           NEXT_PUBLIC_API_BASE_URL: https://api.example.com
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f docker/backend.Dockerfile -t melyron-backend:ci .
+      - run: docker build -f docker/backend.Dockerfile --target runtime -t melyron-backend:ci .
+      - run: docker build -f docker/backend.Dockerfile --target runtime-worker -t melyron-worker:ci .
       - run: docker build -f docker/frontend.Dockerfile -t melyron-frontend:ci .
       - run: docker build -f docker/migrate.Dockerfile -t melyron-migrate:ci .
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          {
+            echo "MELYRON_E2E_REDIS_PASSWORD=$(openssl rand -hex 16)"
+            echo "MELYRON_E2E_SECRET_KEY=$(openssl rand -hex 32)"
+            echo "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+            echo "MELYRON_E2E_ARTIFACT_DIR=$RUNNER_TEMP/melyron-e2e-artifacts"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/melyron-e2e-artifacts"
+      - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npm run e2e
+        working-directory: frontend
+      - if: failure()
+        run: docker compose -f docker/docker-compose.e2e.yml logs
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,12 +118,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: pip install --require-hashes -r backend/requirements-dev.lock.txt
       # CVE-2026-137940 (Pillow ImageMath INT32_MIN overflow) has no fixed
       # Pillow release yet and the app does not use PIL.ImageMath; remove
       # this ignore as soon as a fixed Pillow version is available.
-      - run: pip install pip-audit && pip-audit -r backend/requirements.txt --ignore-vuln CVE-2026-137940
+      - run: pip-audit -r backend/requirements.lock.txt --ignore-vuln CVE-2026-137940
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm audit --audit-level=high
+      - run: npm audit --audit-level=moderate
         working-directory: frontend
