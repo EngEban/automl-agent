@@ -98,13 +98,30 @@ jobs:
       - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
       - name: Wait for E2E API and worker readiness
         run: |
+          compose="docker compose -f docker/docker-compose.e2e.yml"
+          $compose ps -a
+          ready=""
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18100/ready; then
+              ready=1
               break
+            fi
+            # Fail fast with diagnostics if a required container died
+            # instead of waiting the full five minutes blindly.
+            if $compose ps -a --format '{{.Service}} {{.State}}' | grep -E '^(e2e-api|e2e-migrate|e2e-mock-provider) (exited|dead)'; then
+              echo "::error::A required E2E container exited before API readiness"
+              $compose ps -a
+              $compose logs --tail=200 e2e-migrate e2e-api e2e-worker e2e-mock-provider
+              exit 1
             fi
             sleep 5
           done
-          curl -fsS http://127.0.0.1:18100/ready
+          if [ -z "$ready" ]; then
+            echo "::error::E2E API did not become ready on http://127.0.0.1:18100/ready"
+            $compose ps -a
+            $compose logs --tail=200
+            exit 1
+          fi
           for i in $(seq 1 30); do
             if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
               break
