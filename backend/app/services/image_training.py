@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import multiprocessing
 import random
 import shutil
 import os
@@ -736,6 +737,22 @@ def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
     return payload
 
 
+def effective_dataloader_workers(requested: int) -> int:
+    """Clamp DataLoader workers to what this process may spawn.
+
+    Celery prefork workers are daemonic processes, and daemonic
+    processes may not have children, so any ``num_workers > 0`` makes
+    image training fail outright under the default worker pool.
+    Loading then happens in-process (0); non-daemonic contexts keep
+    the requested parallelism.
+    """
+    if requested <= 0:
+        return 0
+    if multiprocessing.current_process().daemon:
+        return 0
+    return requested
+
+
 def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
                  num_workers: int):
     torch = _require_torch()
@@ -747,7 +764,7 @@ def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
         dataset,
         batch_size=batch_size,
         shuffle=shuffle,
-        num_workers=num_workers,
+        num_workers=effective_dataloader_workers(num_workers),
         generator=generator if shuffle else None,
         drop_last=False,
     )
@@ -857,7 +874,9 @@ def train_image_classifier(
     batch_size = effective_batch_size or config.batch_size
     if batch_size < 1 or batch_size > limits.max_batch_size:
         raise ImageTrainingError(f"Invalid effective batch size {batch_size}.")
-    workers = max(0, min(num_workers, limits.max_dataloader_workers))
+    workers = effective_dataloader_workers(
+        max(0, min(num_workers, limits.max_dataloader_workers))
+    )
 
     seeded = seed_everything(config.seed)
     splits = split_result or split_images(items, config.splits, class_names)

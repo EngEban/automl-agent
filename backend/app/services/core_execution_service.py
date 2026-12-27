@@ -1387,6 +1387,10 @@ def _execute_training(
     # the effective attempt (manual, Auto, or approved recommendation), or
     # None when the baseline produced the model.
     state["target_column"] = target
+    # Record the exact feature columns training consumed so the portable
+    # notebook can reproduce this run; without them export must refuse
+    # rather than guess every non-target column (which could leak).
+    state["feature_columns"] = list(X.columns)
     if feature_selection_execution is not None:
         state["feature_selection_config"] = next(
             (
