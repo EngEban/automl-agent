@@ -142,13 +142,20 @@ export function ImageDatasetPanel({
   const [samples, setSamples] = useState<{ total: number; items: ImageSample[] } | null>(null);
   const [samplesBusy, setSamplesBusy] = useState(false);
   const [toolsError, setToolsError] = useState("");
+  // Latest-callback ref: the summary fetch keys off token/session, so a
+  // new parent callback identity must not refetch, but the fetch must
+  // still notify the current callback.
+  const onSummaryRef = useRef(onSummary);
+  useEffect(() => {
+    onSummaryRef.current = onSummary;
+  });
 
   useEffect(() => {
     const controller = new AbortController();
     getImageSummary(token, sessionId, controller.signal)
       .then((summary) => {
         setMeta(summary);
-        onSummary?.(summary);
+        onSummaryRef.current?.(summary);
       })
       .catch((err: unknown) => {
         if (!isApiCancelled(err)) {
@@ -156,8 +163,6 @@ export function ImageDatasetPanel({
         }
       });
     return () => controller.abort();
-    // onSummary is a stable-enough callback from the parent detail view.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, sessionId]);
 
   useEffect(() => {
