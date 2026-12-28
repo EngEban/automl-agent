@@ -8,6 +8,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 class AccountProfileRead(BaseModel):
     id: str
     email: EmailStr
+    pending_email: EmailStr | None = None
     is_active: bool
     created_at: datetime
 
@@ -32,7 +33,9 @@ class PasswordChangeRequest(BaseModel):
 
 
 class DeactivateAccountRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=1024)
+    # Optional: Google-only accounts have no password; the authenticated
+    # session plus the DEACTIVATE confirmation is their re-authentication.
+    current_password: str = Field(default="", max_length=1024)
     confirmation: str = Field(min_length=1, max_length=32)
 
 

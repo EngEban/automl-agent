@@ -1,7 +1,7 @@
 """Owner-scoped, paginated reads for persisted analysis runs."""
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import math
 from typing import Any, Literal
 
@@ -23,7 +23,7 @@ _ALLOWED_STATUSES = ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES
 _MAX_PAGE = 1_000_000
 _MAX_PAGE_SIZE = 100
 _MAX_SEARCH_LENGTH = 100
-_TASK_TYPES = {"classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition"}
+_TASK_TYPES = {"classification", "regression", "clustering", "anomaly_detection", "dimensionality_reduction", "targetless_composition", "image_classification"}
 
 
 def _safe_error_summary(status: str, raw_response: Any) -> str | None:
@@ -65,6 +65,15 @@ def _operation_metadata(config_json: Any, session_task_type: str | None) -> dict
             "operation_kind": "targetless",
             "task_type": str(execution.get("task_type") or "clustering"),
             "estimator_id": str(execution["estimator_id"]) if isinstance(execution.get("estimator_id"), str) else None,
+        }
+    if kind == "image_classification":
+        image = config.get("image")
+        image = image if isinstance(image, dict) else {}
+        architecture = image.get("architecture")
+        return {
+            "operation_kind": "image_classification",
+            "task_type": "image_classification",
+            "estimator_id": architecture if isinstance(architecture, str) else None,
         }
     if kind == "standard_automl":
         return {
@@ -166,6 +175,7 @@ def list_run_history(
     session_id: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    tz_offset_minutes: int = 0,
     search: str | None = None,
     sort_by: RunHistorySort = "created_at",
     sort_order: RunHistoryOrder = "desc",
@@ -181,6 +191,11 @@ def list_run_history(
         raise ValueError("Invalid task type")
     if date_from is not None and date_to is not None and date_from > date_to:
         raise ValueError("Invalid date range")
+    if not -14 * 60 <= tz_offset_minutes <= 14 * 60:
+        raise ValueError("Invalid timezone offset")
+    # CR4-28: date bounds are the caller's local calendar days. The
+    # client sends its UTC offset so "today" is not silently UTC.
+    local_tz = timezone(timedelta(minutes=tz_offset_minutes))
     if sort_by not in {"created_at", "updated_at"} or sort_order not in {"asc", "desc"}:
         raise ValueError("Invalid sort option")
     if search is not None and len(search) > _MAX_SEARCH_LENGTH:
@@ -209,6 +224,7 @@ def list_run_history(
             (and_(kind == "targetless", config["execution_configuration"]["operation_kind"].as_string() == "targetless_composition"), "targetless_composition"),
             (agent_task.in_(["clustering", "anomaly_detection", "dimensionality_reduction"]), agent_task),
             (kind == "targetless", func.coalesce(execution_task, "clustering")),
+            (kind == "image_classification", "image_classification"),
             (kind == "standard_automl", func.coalesce(execution_task, SessionModel.task_type, "supervised")),
             else_=SessionModel.task_type,
         )
@@ -216,12 +232,12 @@ def list_run_history(
     if date_from is not None:
         filters.append(
             AnalysisRun.created_at
-            >= datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+            >= datetime.combine(date_from, time.min, tzinfo=local_tz).astimezone(timezone.utc)
         )
     if date_to is not None:
         filters.append(
             AnalysisRun.created_at
-            <= datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+            <= datetime.combine(date_to, time.max, tzinfo=local_tz).astimezone(timezone.utc)
         )
     normalized_search = search.strip() if search is not None else ""
     if normalized_search:

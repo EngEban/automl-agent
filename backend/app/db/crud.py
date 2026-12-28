@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import (
@@ -24,12 +25,24 @@ from app.db.models import (
     User,
 )
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES, transition_run_status
+from app.core.source_url import sanitize_source_path
+from app.utils.emails import normalize_email
+
+# Hard ceilings for list helpers (P-06): no caller can accidentally
+# materialize an unbounded table slice. Callers that page pass an
+# explicit smaller limit; the defaults are generous enough for the
+# internal summary/lookup callers that historically read "all".
+MAX_LIST_ARTIFACTS = 5_000
+MAX_LIST_RUNS = 500
+MAX_LIST_MODEL_VERSIONS = 500
+MAX_LIST_OPERATIONS = 1_000
+MAX_LIST_MESSAGES = 500
 
 # ==========================================
 # USER
 # ==========================================
 def get_user_by_email(db: DBSession, email: str) -> Optional[User]:
-    return db.query(User).filter(User.email == email).first()
+    return db.query(User).filter(User.email == normalize_email(email)).first()
 
 def create_user(db: DBSession, **kwargs) -> User:
     obj = User(**kwargs)
@@ -52,9 +65,14 @@ def update_user(db: DBSession, user_id: str, **updates) -> Optional[User]:
 # SESSION
 # ==========================================
 def create_session(db: DBSession, *, commit: bool = True, **kwargs) -> Session:
+    if "source_path" in kwargs:
+        kwargs["source_path"] = sanitize_source_path(kwargs["source_path"])
     obj = Session(**kwargs)
     db.add(obj)
     try:
+        db.flush()
+        from app.services.dataset_version_service import ensure_current_version
+        ensure_current_version(db, obj)
         if commit:
             db.commit()
         else:
@@ -65,11 +83,25 @@ def create_session(db: DBSession, *, commit: bool = True, **kwargs) -> Session:
         db.rollback()
         raise
 
-def get_session(db: DBSession, session_id: str) -> Optional[Session]:
+def _get_or_none(db: DBSession, model, row_id):
+    """Fetch by id; DB failures propagate instead of masquerading as
+    "not found" (CR2-09). A malformed id that the DB itself rejects
+    (PostgreSQL UUID cast) still reads as not-found."""
     try:
-        return db.get(Session, session_id)
-    except Exception:
-        return None
+        return db.get(model, row_id)
+    except SQLAlchemyError:
+        db.rollback()
+        from uuid import UUID
+
+        try:
+            UUID(str(row_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        raise
+
+
+def get_session(db: DBSession, session_id: str) -> Optional[Session]:
+    return _get_or_none(db, Session, session_id)
 
 
 def get_session_for_update(db: DBSession, session_id: str) -> Optional[Session]:
@@ -84,11 +116,14 @@ def list_sessions(
     offset: int = 0,
     search: str | None = None,
     archived_only: bool = False,
+    modality: str | None = None,
+    source_type: str | None = None,
 ) -> list[Session]:
     stmt = (
         select(Session)
         .where(Session.user_id == user_id)
-        .order_by(Session.created_at.desc())
+        # id tiebreaker keeps pagination stable when timestamps collide.
+        .order_by(Session.created_at.desc(), Session.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -97,6 +132,10 @@ def list_sessions(
         if archived_only
         else Session.archived_at.is_(None)
     )
+    if modality:
+        stmt = stmt.where(Session.modality == modality)
+    if source_type:
+        stmt = stmt.where(Session.source_type == source_type)
     if search:
         escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -108,6 +147,39 @@ def list_sessions(
             )
         )
     return list(db.scalars(stmt))
+
+
+def count_sessions(
+    db: DBSession,
+    user_id: str,
+    search: str | None = None,
+    archived_only: bool = False,
+    modality: str | None = None,
+    source_type: str | None = None,
+) -> int:
+    from sqlalchemy import func as _func
+
+    stmt = select(_func.count(Session.id)).where(Session.user_id == user_id)
+    stmt = stmt.where(
+        Session.archived_at.is_not(None)
+        if archived_only
+        else Session.archived_at.is_(None)
+    )
+    if modality:
+        stmt = stmt.where(Session.modality == modality)
+    if source_type:
+        stmt = stmt.where(Session.source_type == source_type)
+    if search:
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        stmt = stmt.where(
+            or_(
+                Session.name.ilike(pattern, escape="\\"),
+                Session.source_type.ilike(pattern, escape="\\"),
+                cast(Session.id, String).ilike(pattern, escape="\\"),
+            )
+        )
+    return int(db.scalar(stmt) or 0)
 
 
 def list_recommended_sessions(
@@ -204,8 +276,10 @@ def dismiss_session_recent(
 
 
 def update_session(db: DBSession, session_id: str, **updates) -> Optional[Session]:
+    # A failed update must surface (CR2-09), not read as success to
+    # callers that ignore the return value.
     try:
-        obj = db.get(Session, session_id)
+        obj = _get_or_none(db, Session, session_id)
         if obj is None:
             return None
         for key, value in updates.items():
@@ -213,21 +287,21 @@ def update_session(db: DBSession, session_id: str, **updates) -> Optional[Sessio
         db.commit()
         db.refresh(obj)
         return obj
-    except Exception:
+    except SQLAlchemyError:
         db.rollback()
-        return None
+        raise
 
 def delete_session(db: DBSession, session_id: str) -> bool:
     try:
-        obj = db.get(Session, session_id)
+        obj = _get_or_none(db, Session, session_id)
         if obj is None:
             return False
         db.delete(obj)
         db.commit()
         return True
-    except Exception:
+    except SQLAlchemyError:
         db.rollback()
-        return False
+        raise
 
 # ==========================================
 # MESSAGE
@@ -239,14 +313,36 @@ def create_message(db: DBSession, **kwargs) -> Message:
     db.refresh(obj)
     return obj
 
-def list_messages(db: DBSession, session_id: str, limit: int = 200) -> list[Message]:
+def list_messages(
+    db: DBSession,
+    session_id: str,
+    limit: int = 200,
+    before_id: str | None = None,
+) -> list[Message]:
+    """Return the newest ``limit`` messages in chronological order.
+
+    CR2-08/CR4-04: the window used to be the *oldest* ``limit`` rows, so
+    after 200 messages neither the UI nor the Agent memory ever saw a
+    newer message. ``before_id`` pages backwards from that message
+    (exclusive) for "load older" history.
+    """
+    stmt = select(Message).where(Message.session_id == session_id)
+    if before_id is not None:
+        cursor = db.get(Message, before_id)
+        if cursor is None or str(cursor.session_id) != str(session_id):
+            return []
+        stmt = stmt.where(
+            (Message.created_at < cursor.created_at)
+            | (
+                (Message.created_at == cursor.created_at)
+                & (Message.id < cursor.id)
+            )
+        )
     stmt = (
-        select(Message)
-        .where(Message.session_id == session_id)
-        .order_by(Message.created_at.asc())
-        .limit(limit)
+        stmt.order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(max(1, min(limit, MAX_LIST_MESSAGES)))
     )
-    return list(db.scalars(stmt))
+    return list(reversed(list(db.scalars(stmt))))
 
 # ==========================================
 # OPERATION
@@ -258,11 +354,14 @@ def create_operation(db: DBSession, **kwargs) -> Operation:
     db.refresh(obj)
     return obj
 
-def list_operations(db: DBSession, session_id: str) -> list[Operation]:
+def list_operations(
+    db: DBSession, session_id: str, *, limit: int = MAX_LIST_OPERATIONS
+) -> list[Operation]:
     stmt = (
         select(Operation)
         .where(Operation.session_id == session_id)
         .order_by(Operation.created_at.asc())
+        .limit(max(1, min(limit, MAX_LIST_OPERATIONS)))
     )
     return list(db.scalars(stmt))
 
@@ -276,18 +375,85 @@ def create_artifact(db: DBSession, **kwargs) -> Artifact:
     db.refresh(obj)
     return obj
 
-def list_artifacts(db: DBSession, session_id: str) -> list[Artifact]:
+def list_artifacts(
+    db: DBSession,
+    session_id: str,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+    artifact_type: str | None = None,
+) -> list[Artifact]:
+    # Default is the hard ceiling, never unbounded (P-06).
     stmt = (
         select(Artifact)
         .where(Artifact.session_id == session_id)
-        .order_by(Artifact.created_at.asc())
+        .order_by(Artifact.created_at.asc(), Artifact.id.asc())
+    )
+    if artifact_type is not None:
+        stmt = stmt.where(Artifact.artifact_type == artifact_type)
+    effective = MAX_LIST_ARTIFACTS if limit is None else limit
+    stmt = stmt.limit(max(1, min(effective, MAX_LIST_ARTIFACTS))).offset(
+        max(0, offset)
     )
     return list(db.scalars(stmt))
+
+
+def count_artifacts(
+    db: DBSession, session_id: str, *, artifact_type: str | None = None
+) -> int:
+    stmt = select(func.count(Artifact.id)).where(
+        Artifact.session_id == session_id
+    )
+    if artifact_type is not None:
+        stmt = stmt.where(Artifact.artifact_type == artifact_type)
+    return int(db.scalar(stmt) or 0)
+
+
+def get_artifact(
+    db: DBSession, session_id: str, artifact_id: str
+) -> Optional[Artifact]:
+    """Direct indexed lookup instead of scanning the session (CR2-11)."""
+    return db.scalars(
+        select(Artifact).where(
+            Artifact.id == artifact_id,
+            Artifact.session_id == session_id,
+        )
+    ).first()
+
+
+def latest_artifact(
+    db: DBSession,
+    session_id: str,
+    artifact_type: str,
+    *,
+    run_id: str | None = None,
+) -> Optional[Artifact]:
+    stmt = (
+        select(Artifact)
+        .where(
+            Artifact.session_id == session_id,
+            Artifact.artifact_type == artifact_type,
+        )
+        .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+        .limit(1)
+    )
+    if run_id is not None:
+        stmt = stmt.where(Artifact.meta["run_id"].as_string() == run_id)
+    return db.scalars(stmt).first()
 
 # ==========================================
 # ANALYSIS RUN
 # ==========================================
 def create_run(db: DBSession, **kwargs) -> AnalysisRun:
+    if "config_json" in kwargs:
+        from app.schemas.run_config import validate_run_config
+
+        kwargs["config_json"] = validate_run_config(kwargs.get("config_json"))
+    if not kwargs.get('dataset_version_id') and kwargs.get('session_id'):
+        session = db.get(Session, kwargs['session_id'])
+        if session is not None:
+            from app.services.dataset_version_service import ensure_current_version
+            kwargs['dataset_version_id'] = ensure_current_version(db, session).id
     obj = AnalysisRun(**kwargs)
     db.add(obj)
     db.commit()
@@ -295,10 +461,7 @@ def create_run(db: DBSession, **kwargs) -> AnalysisRun:
     return obj
 
 def get_run(db: DBSession, run_id: str) -> Optional[AnalysisRun]:
-    try:
-        return db.get(AnalysisRun, run_id)
-    except Exception:
-        return None
+    return _get_or_none(db, AnalysisRun, run_id)
 
 
 def get_run_by_task_id(db: DBSession, task_id: str) -> Optional[AnalysisRun]:
@@ -372,6 +535,15 @@ def get_active_run_for_session(
     )
     return db.scalars(stmt).first()
 
+def count_active_runs_for_user(db: DBSession, requested_by: str) -> int:
+    return int(db.scalar(
+        select(func.count()).select_from(AnalysisRun).where(
+            AnalysisRun.requested_by == requested_by,
+            AnalysisRun.status.in_(ACTIVE_RUN_STATUSES),
+        )
+    ) or 0)
+
+
 def reconcile_orphaned_queued_runs(
     db: DBSession,
     session_id: str,
@@ -399,11 +571,56 @@ def reconcile_orphaned_queued_runs(
         db.commit()
     return runs
 
-def list_runs_for_session(db: DBSession, session_id: str) -> list[AnalysisRun]:
+def sweep_stale_queued_runs(
+    db: DBSession,
+    *,
+    requested_by: str,
+    older_than_seconds: int,
+    limit: int = 100,
+    now: datetime | None = None,
+) -> list[AnalysisRun]:
+    """Fail owner-scoped queued runs that were never dispatched and are stale.
+
+    Only runs with no Celery task ID are touched, so a live or recoverable
+    execution (which always carries a task ID and a Redis lease) can never be
+    failed by this sweeper. Rows are locked before transition.
+    """
+    from datetime import timedelta
+
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=older_than_seconds)
+    stmt = (
+        select(AnalysisRun)
+        .where(
+            AnalysisRun.requested_by == requested_by,
+            AnalysisRun.status == "queued",
+            AnalysisRun.task_id.is_(None),
+            AnalysisRun.created_at < cutoff,
+        )
+        .order_by(AnalysisRun.created_at.asc())
+        .limit(max(1, min(limit, 500)))
+        .with_for_update()
+    )
+    runs = list(db.scalars(stmt).all())
+    for run in runs:
+        transition_run_status(run, "failed")
+        run.error_code = "task_dispatch_failed"
+        run.error_message = "The run was never dispatched to Celery."
+        run.message = run.error_message
+        run.current_step = "dispatch"
+        run.finished_at = now or datetime.now(timezone.utc)
+    if runs:
+        db.commit()
+    return runs
+
+
+def list_runs_for_session(
+    db: DBSession, session_id: str, *, limit: int = MAX_LIST_RUNS
+) -> list[AnalysisRun]:
     stmt = (
         select(AnalysisRun)
         .where(AnalysisRun.session_id == session_id)
         .order_by(AnalysisRun.created_at.desc())
+        .limit(max(1, min(limit, MAX_LIST_RUNS)))
     )
     return list(db.scalars(stmt))
 
@@ -499,6 +716,16 @@ def list_events_for_run(db: DBSession, run_id: str, limit: int = 100) -> list[Ru
 # EXPERIMENT
 # ==========================================
 def create_experiment(db: DBSession, *, commit: bool = True, **kwargs) -> Experiment:
+    if not kwargs.get('dataset_version_id') and kwargs.get('run_id'):
+        run = db.get(AnalysisRun, kwargs['run_id'])
+        if run is not None:
+            kwargs['dataset_version_id'] = run.dataset_version_id
+    raw_config = kwargs.get('config_json')
+    config: dict = raw_config if isinstance(raw_config, dict) else {}
+    if not kwargs.get('task_type') and isinstance(config.get('task_type'), str):
+        kwargs['task_type'] = config['task_type'][:50]
+    if not kwargs.get('target_column') and isinstance(config.get('target'), str):
+        kwargs['target_column'] = config['target'][:255]
     obj = Experiment(**kwargs)
     db.add(obj)
     if commit:
@@ -543,8 +770,18 @@ def next_model_version(
         .where(
             Experiment.session_id == session_id,
             ModelVersion.model_name == model_name,
-            Experiment.config_json["task_type"].as_string() == task_type,
-            Experiment.config_json["target"].as_string() == target_column,
+            # Explicit family columns, with the JSON path only as a
+            # legacy-row fallback (CR2-24).
+            or_(
+                Experiment.task_type == task_type,
+                (Experiment.task_type.is_(None))
+                & (Experiment.config_json["task_type"].as_string() == task_type),
+            ),
+            or_(
+                Experiment.target_column == target_column,
+                (Experiment.target_column.is_(None))
+                & (Experiment.config_json["target"].as_string() == target_column),
+            ),
         )
     )
     return int(latest or 0) + 1
@@ -552,12 +789,19 @@ def next_model_version(
 def get_model_version(db: DBSession, model_version_id: str) -> Optional[ModelVersion]:
     return db.get(ModelVersion, model_version_id)
 
-def list_model_versions(db: DBSession, session_id: str) -> list[ModelVersion]:
+def list_model_versions(
+    db: DBSession,
+    session_id: str,
+    limit: int = MAX_LIST_MODEL_VERSIONS,
+    offset: int = 0,
+) -> list[ModelVersion]:
     stmt = (
         select(ModelVersion)
         .join(Experiment)
         .where(Experiment.session_id == session_id)
         .order_by(ModelVersion.created_at.desc())
+        .limit(max(1, min(limit, MAX_LIST_MODEL_VERSIONS)))
+        .offset(max(0, offset))
     )
     return list(db.scalars(stmt))
 
@@ -572,10 +816,7 @@ def create_plan(db: DBSession, **kwargs) -> AnalysisPlan:
     return obj
 
 def get_plan(db: DBSession, plan_id: str) -> Optional[AnalysisPlan]:
-    try:
-        return db.get(AnalysisPlan, plan_id)
-    except Exception:
-        return None
+    return _get_or_none(db, AnalysisPlan, plan_id)
 
 def get_latest_plan_for_run(db: DBSession, run_id: str) -> Optional[AnalysisPlan]:
     stmt = (

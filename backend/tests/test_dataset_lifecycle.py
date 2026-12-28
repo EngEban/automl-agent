@@ -250,8 +250,16 @@ def test_postgresql_archive_and_new_run_requests_serialize_on_session_lock():
         if connection.scalar(text("SELECT current_database()")) != "melyron_registry_test":
             engine.dispose()
             pytest.skip("The configured PostgreSQL URL did not connect to melyron_registry_test.")
-        revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
-        if revision != "c9d0e1f2a3b4":
+        # The database is migrated to head by conftest provisioning; accept
+        # any revision at or past the lifecycle migration by checking the
+        # migrated schema itself instead of pinning one historical revision.
+        has_lifecycle_column = connection.scalar(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name = 'sessions' AND column_name = 'archived_at'"
+            )
+        )
+        if not has_lifecycle_column:
             engine.dispose()
             pytest.skip("The dedicated PostgreSQL database has not been upgraded to the lifecycle migration.")
 

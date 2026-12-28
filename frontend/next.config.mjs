@@ -1,0 +1,49 @@
+/** @type {import('next').NextConfig} */
+
+// CR4-18: connect-src is pinned to the configured API origin instead
+// of any http/https host. In production resolveApiBaseUrl (client.ts)
+// additionally refuses a non-https, non-loopback API origin.
+function apiOrigin() {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (!configured) return "http://localhost:8100";
+  try {
+    return new URL(configured).origin;
+  } catch {
+    return "http://localhost:8100";
+  }
+}
+
+const securityHeaders = [
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+  { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+  {
+    key: "Content-Security-Policy",
+    value: [
+      "default-src 'self'",
+      // Next.js emits inline flight/bootstrap scripts; a nonce CSP
+      // would force dynamic rendering of every route. Kept
+      // deliberately (documented in REPAIR_PROGRAM_AR.md CR4-18);
+      // connect/img destinations are pinned below.
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "img-src 'self' data: blob: https://*.googleusercontent.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      `connect-src 'self' ${apiOrigin()}`,
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "form-action 'self' https://accounts.google.com",
+      "object-src 'none'",
+    ].join("; "),
+  },
+];
+
+const nextConfig = {
+  async headers() {
+    return [{ source: "/(.*)", headers: securityHeaders }];
+  },
+};
+
+export default nextConfig;

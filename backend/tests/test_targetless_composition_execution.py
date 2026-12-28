@@ -221,9 +221,14 @@ def test_composition_single_load_handoff_and_publication(
         )
         assert len(cluster_result["fitted_row_outputs"]["fit_predict"]) == len(frame)
         artifacts = db.scalars(select(Artifact)).all()
-        assert len(artifacts) == 4 and all(
+        # 2 stage models + 2 stage results + composition report + notebook (P6).
+        assert len(artifacts) == 6 and all(
             a.meta["run_id"] == run_id for a in artifacts
         )
+        assert sorted(a.artifact_type for a in artifacts) == [
+            "notebook", "report", "targetless_model", "targetless_model",
+            "targetless_result", "targetless_result",
+        ]
 
 
 @pytest.mark.parametrize(

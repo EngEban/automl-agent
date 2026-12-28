@@ -41,15 +41,16 @@ test("shared session and run query values retain UUID validation", () => {
 
 test("the legacy Reports route redirects to the unified Results page", () => {
   const route = readFileSync(new URL("../src/app/workspace/reports/page.tsx", import.meta.url), "utf8");
-  assert.match(route, /redirect\(resultsReportsHref\(params\)\)/);
+  assert.match(route, /tab: "reports"/);
 });
 
-test("the unified page always renders Results and Reports together with one context", () => {
+test("PUX-13: the unified page tabs Results and Reports with one context", () => {
   const page = readFileSync(new URL("../src/features/results/results-reports-page.tsx", import.meta.url), "utf8");
   assert.match(page, /<ResultsPage[\s\S]*initialRunId=\{runId\}/);
   assert.match(page, /<ReportsPage[\s\S]*contextRunId=\{runId\}/);
   assert.match(page, /onContextChange=\{updateContext\}/);
-  assert.doesNotMatch(page, /visitedSections|results-reports-switcher|Open Reports/);
+  assert.match(page, /role="tablist"/);
+  assert.match(page, /Reports & exports/);
 });
 
 test("report selection and report downloads retain the selected run ID", () => {

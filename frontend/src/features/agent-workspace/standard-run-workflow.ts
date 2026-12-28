@@ -1,10 +1,8 @@
 import type { AnalysisOptions, ChatAcceptedResponse, StandardRunRequest } from "@/types/api";
+import { isRecord } from "../../lib/shared.ts";
 
 export const STANDARD_RUN_ENDPOINT = "/runs/standard";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function standardRunErrorMessage(detail: unknown): string | null {
   if (typeof detail === "string" && detail.trim()) return detail.trim().slice(0, 500);

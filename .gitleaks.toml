@@ -1,0 +1,22 @@
+title = "Melyron gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Narrow line-level false positives only; every other rule and location
+# still applies. (No paths criterion: gitleaks treats allowlist criteria
+# as alternatives, so a paths entry would allowlist whole files.)
+# 1. The generic-api-key rule matches the HTTP header name in FastAPI's
+#    Header(alias="Idempotency-Key") declarations. This is a public
+#    header name, not a credential.
+# 2. A repair-program regression test historically used a synthetic
+#    key-shaped value to prove error messages do not leak values. The
+#    test now uses a non-key-shaped value; this pattern only covers the
+#    historical synthetic assignment so PR-range scans stay clean.
+[allowlist]
+description = "Idempotency-Key header name and historical synthetic test value"
+regexTarget = "line"
+regexes = [
+  '''alias="Idempotency-Key"''',
+  '''secret = "[a-z]+-[0-9]+-[a-z]+"''',
+]

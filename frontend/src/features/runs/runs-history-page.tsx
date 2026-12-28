@@ -12,7 +12,7 @@ import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { ACTIVE_RUN_STATUSES, formatRunDuration, runDurationMilliseconds, runStatusPresentation } from "@/features/agent-workspace/run-state";
-import { listRunHistory, rerunRun } from "@/features/runs/runs-history-api";
+import { listRunHistory, rerunRun, retryQueuedRun } from "@/features/runs/runs-history-api";
 import { downloadDimensionalityReductionResults, downloadSessionArtifactById } from "@/features/results/results-api";
 import {
   compositeHistoryNavigation,
@@ -107,6 +107,8 @@ function HistorySkeleton() {
 function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; accessToken: string | null; onUnauthorized: () => void }) {
   const router = useRouter();
   const [isRerunning, setIsRerunning] = useState(false);
+  const [isRetryingDispatch, setIsRetryingDispatch] = useState(false);
+  const [dispatchNotice, setDispatchNotice] = useState("");
   const [rerunError, setRerunError] = useState("");
   const [downloadError, setDownloadError] = useState("");
   const [downloading, setDownloading] = useState(false);
@@ -138,9 +140,9 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       anchor.href = url;
       anchor.download = file.filename ?? `dimensionality_reduction_${kind}`;
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       else setDownloadError(error instanceof ApiError ? error.message : "This artifact could not be downloaded.");
     } finally {
       setDownloading(false);
@@ -157,7 +159,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       idempotencyKey.current = null;
       router.push(`/workspace/agent?session_id=${encodeURIComponent(run.session_id)}&run_id=${encodeURIComponent(accepted.run_id)}`);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         onUnauthorized();
         return;
       }
@@ -171,7 +173,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
     <tr>
       <th scope="row">
         <span className="runs-history-dataset">{run.dataset_name}</span>
-        <small className="runs-history-current-stage">{composition ? "Composite · Reduction + Clustering" : run.operation_kind === "targetless" ? `Unsupervised · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "agent_targetless" ? `Agent · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "standard_automl" ? "Standard AutoML" : "Agent run"}{run.estimator_id ? ` · ${run.estimator_id}` : ""}</small>
+        <small className="runs-history-current-stage">{composition ? "Composite · Reduction + Clustering" : run.operation_kind === "targetless" ? `Unsupervised · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "agent_targetless" ? `Agent · ${run.task_type === "dimensionality_reduction" ? "Dimensionality Reduction" : run.task_type === "anomaly_detection" ? "Anomaly Detection" : "Clustering"}` : run.operation_kind === "image_classification" ? "Image classification" : run.operation_kind === "standard_automl" ? "Standard AutoML" : "Agent run"}{run.estimator_id ? ` · ${run.estimator_id}` : ""}</small>
         {composition && <details><summary>Composite stages</summary>
           <p>Original features · {composition.original_feature_count} · Prepared · {composition.prepared_dimensions?.columns ?? "Unavailable"} · Components · {composition.component_count ?? "Unavailable"} · Fitted rows · {composition.fitted_row_count ?? "Unavailable"}</p>
           {composition.stages.map((stage) => <p key={stage.stage}>{stage.estimator_id} · {stage.status}
@@ -211,7 +213,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
         ) : "—"}
         {run.current_step && <small className="runs-history-current-stage">Stage · {run.current_step.replaceAll("_", " ")}</small>}
       </td>
-      <td>{run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
+      <td>{run.task_type === "image_classification" ? "Image classification" : run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
       <td>{presentation.targetColumn || "—"}</td>
       <td><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
       <td>{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>
@@ -234,8 +236,33 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
             {drLinks.playgroundHref && <Link className="button button-ghost" href={drLinks.playgroundHref}>Playground</Link>}
             {(["report", "notebook", "csv"] as const).filter((kind) => kind === "report" ? dr.report_artifact_id : kind === "notebook" ? dr.notebook_artifact_id : dr.result_artifact_id).map((kind) => <Button key={kind} type="button" variant="ghost" disabled={downloading || !accessToken} onClick={() => void downloadDr(kind)}>Download {kind.toUpperCase()}</Button>)}
           </>}
+          {run.status === "queued" && (
+            <Button type="button" variant="outline" loading={isRetryingDispatch} disabled={!accessToken}
+              onClick={() => void (async () => {
+                if (!accessToken || isRetryingDispatch) return;
+                setIsRetryingDispatch(true);
+                setDispatchNotice("");
+                setRerunError("");
+                try {
+                  const result = await retryQueuedRun(accessToken, run.id);
+                  setDispatchNotice(`Dispatch retried (${result.dispatch_retry}); the run is queued again.`);
+                } catch (error) {
+                  if (error instanceof ApiError && error.status === 401) onUnauthorized();
+                  else if (error instanceof ApiError && error.status === 409) {
+                    setRerunError("This run can no longer be redelivered (a worker already claimed it or it left the queue). Refresh to see its current state.");
+                  } else {
+                    setRerunError(error instanceof ApiError ? error.message : "Dispatch retry failed.");
+                  }
+                } finally {
+                  setIsRetryingDispatch(false);
+                }
+              })()}>
+              Retry dispatch
+            </Button>
+          )}
           {run.can_rerun && <Button type="button" variant="outline" loading={isRerunning} disabled={!accessToken} onClick={() => void startRerun()}>Run again</Button>}
         </div>
+        {dispatchNotice && <span role="status">{dispatchNotice}</span>}
         {rerunError && <span className="runs-history-rerun-error" role="alert">{rerunError}</span>}
         {downloadError && <span className="runs-history-rerun-error" role="alert">{downloadError}</span>}
       </td>
@@ -297,7 +324,7 @@ export function RunsHistoryPage() {
           setRequestResult({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
@@ -354,7 +381,6 @@ export function RunsHistoryPage() {
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Runs" }]}
       activeItem="Runs"
       homeHref="/workspace"
-      statusLabel="Private workspace"
       actions={<Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} disabled={loadState === "loading"} onClick={() => setReloadGeneration((value) => value + 1)}>Refresh runs</Button>}
     >
       <div className={`runs-history-page ${styles.page}`}>
@@ -385,8 +411,8 @@ export function RunsHistoryPage() {
           </form>
           <div className="runs-history-filters">
             <SelectField label="Task type" value={filters.taskType ?? ""} options={TASK_OPTIONS} onChange={(event) => updateFilter("taskType", event.currentTarget.value)} />
-            <TextInput label="Created from (UTC date)" type="date" value={filters.dateFrom} onChange={(event) => updateFilter("dateFrom", event.currentTarget.value)} />
-            <TextInput label="Created through (UTC date)" type="date" value={filters.dateTo} onChange={(event) => updateFilter("dateTo", event.currentTarget.value)} />
+            <TextInput label="Created from (local date)" type="date" value={filters.dateFrom} onChange={(event) => updateFilter("dateFrom", event.currentTarget.value)} />
+            <TextInput label="Created through (local date)" type="date" value={filters.dateTo} onChange={(event) => updateFilter("dateTo", event.currentTarget.value)} />
             <SelectField
               label="Sort runs"
               value={`${filters.sortBy}:${filters.sortOrder}`}

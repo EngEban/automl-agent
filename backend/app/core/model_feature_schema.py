@@ -18,6 +18,12 @@ def make_stored_feature_schema(
     named_steps = getattr(fitted_pipeline, "named_steps", {})
     preprocessor = named_steps.get("prep") if isinstance(named_steps, Mapping) else None
     date_columns = getattr(preprocessor, "date_columns_", ())
+    if not date_columns and isinstance(named_steps, Mapping):
+        # CR37: SFS pipelines carry prep="passthrough"; the fitted date
+        # metadata lives on the selector's final preprocessor.
+        selector = named_steps.get("feature_selection")
+        final_preprocessor = getattr(selector, "final_preprocessor_", None)
+        date_columns = getattr(final_preprocessor, "date_columns_", ())
     feature_names = set(feature_dtypes)
     date_features = {
         name: {"logical_type": "date_like"}

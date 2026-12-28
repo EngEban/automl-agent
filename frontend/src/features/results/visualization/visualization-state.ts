@@ -131,3 +131,61 @@ export function visualizationReadouts(response: VisualizationResponse): Visualiz
 
   return readouts;
 }
+
+const CHART_NAMES: Record<string, string> = {
+  histogram: "Histogram",
+  density: "Density plot",
+  category_frequency: "Category frequency chart",
+  box: "Box plot",
+  scatter: "Scatter plot",
+  correlation: "Correlation matrix",
+  missingness: "Missing values chart",
+  evaluation: "Evaluation chart",
+};
+
+function finiteNumbers(values: unknown[]): number[] {
+  return values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+}
+
+/**
+ * PUX-10: a spoken/text summary of a chart — type, axes, point count,
+ * and the numeric range — so the chart is not "image" to a screen
+ * reader. The full values live in the adjacent data table.
+ */
+export function chartTextSummary(response: VisualizationResponse): string {
+  const name = CHART_NAMES[response.chart_type] ?? "Chart";
+  const axes = [response.x, response.y].filter(Boolean).join(" versus ");
+  const numeric = finiteNumbers(
+    response.data.flatMap((row) => Object.values(row)),
+  );
+  const range = numeric.length
+    ? ` Values range from ${Math.min(...numeric).toPrecision(4)} to ${Math.max(...numeric).toPrecision(4)}.`
+    : "";
+  const sampled = response.sampled
+    ? ` Based on a sample of ${response.sample_count.toLocaleString()} of ${response.row_count.toLocaleString()} rows.`
+    : ` Based on ${response.row_count.toLocaleString()} rows.`;
+  return `${name}${axes ? ` of ${axes}` : ""}, ${response.data.length} data points.${range}${sampled} Full values are in the data table below the chart.`;
+}
+
+/** Bounded, display-ready rows for the chart data table (PUX-10). */
+export function chartDataTable(
+  response: VisualizationResponse,
+  maxRows = 50,
+): { columns: string[]; rows: string[][]; truncated: boolean } {
+  const columns: string[] = [];
+  for (const row of response.data) {
+    for (const key of Object.keys(row)) {
+      if (!columns.includes(key) && columns.length < 8) columns.push(key);
+    }
+  }
+  const rows = response.data.slice(0, maxRows).map((row) =>
+    columns.map((column) => {
+      const value = row[column];
+      if (value === null || value === undefined) return "—";
+      if (typeof value === "number") return Number.isFinite(value) ? value.toPrecision(5) : "—";
+      if (Array.isArray(value)) return `${value.length} values`;
+      return String(value).slice(0, 60);
+    }),
+  );
+  return { columns, rows, truncated: response.data.length > maxRows };
+}

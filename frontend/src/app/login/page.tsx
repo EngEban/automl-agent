@@ -16,6 +16,9 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
           destination={safeAuthDestination(firstAuthSearchParam(params.next))}
           registered={firstAuthSearchParam(params.registered) === "1"}
           verified={firstAuthSearchParam(params.verified) === "true"}
+          emailChanged={firstAuthSearchParam(params.email_changed) === "true"}
+          deactivated={firstAuthSearchParam(params.deactivated) === "true"}
+          resetToken={firstAuthSearchParam(params.reset_token)}
           googleResult={firstAuthSearchParam(params.google)}
           googleErrorCode={firstAuthSearchParam(params.google_error)}
         />

@@ -123,6 +123,12 @@ async function loadSettingsData(token: string, signal?: AbortSignal): Promise<Se
 
 export function AIProviderSettingsPage() {
   const { accessToken } = useAuth();
+  // CR4-22: mutations capture the token identity; a late result for a
+  // previous user/session is dropped instead of written over the new
+  // context. (Identity token is stable across routine refresh.)
+  const tokenRef = useRef(accessToken);
+  useEffect(() => { tokenRef.current = accessToken; }, [accessToken]);
+  const isCurrentToken = (token: string) => tokenRef.current === token;
   const [data, setData] = useState<SettingsData | null>(null);
   const [loadNotice, setLoadNotice] = useState<SettingsNotice | null>(null);
   const [notice, setNotice] = useState<SettingsNotice | null>(null);
@@ -179,6 +185,7 @@ export function AIProviderSettingsPage() {
         listProviderProfiles(token),
         listProviderAssignments(token),
       ]);
+      if (!isCurrentToken(token)) return false;
       setData((current) => current ? { ...current, profiles, assignments } : current);
       setProviderStateStale(false);
       return true;
@@ -197,10 +204,12 @@ export function AIProviderSettingsPage() {
 
   async function retryProviderRefresh() {
     if (!accessToken) return;
+    const token = accessToken;
     setPendingAction("refresh-providers");
     setNotice(null);
     try {
-      const refreshed = await refreshProviderState(accessToken);
+      const refreshed = await refreshProviderState(token);
+      if (!isCurrentToken(token)) return;
       setNotice(refreshed
         ? { tone: "success", title: "Provider settings refreshed", message: "The active provider and saved profiles now match the backend." }
         : providerSyncNotice());
@@ -211,6 +220,7 @@ export function AIProviderSettingsPage() {
 
   async function saveProfile(draft: ProfileDraft, existingProfile: ProviderProfile | null) {
     if (!accessToken) throw new Error("Sign in again to manage AI providers.");
+    const token = accessToken;
     const { credential, ...profileFields } = draft;
     const needsRetest = Boolean(existingProfile && (
       credential
@@ -226,20 +236,21 @@ export function AIProviderSettingsPage() {
           endpoint_url: profileFields.endpoint_url,
           configuration: profileFields.configuration,
         };
-        const updated = await updateProviderProfile(accessToken, existingProfile.id, updates);
+        const updated = await updateProviderProfile(token, existingProfile.id, updates);
         markProviderStateStale();
         mergeProfile(updated);
         if (credential) {
-          const credentialUpdated = await replaceProviderCredential(accessToken, existingProfile.id, credential);
+          const credentialUpdated = await replaceProviderCredential(token, existingProfile.id, credential);
           markProviderStateStale();
           mergeProfile(credentialUpdated);
         }
       } else {
-        const created = await createProviderProfile(accessToken, draft);
+        const created = await createProviderProfile(token, draft);
         markProviderStateStale();
         mergeProfile(created);
       }
-      const refreshed = await refreshProviderState(accessToken);
+      const refreshed = await refreshProviderState(token);
+      if (!isCurrentToken(token)) return;
       setNotice({
         ...(refreshed
           ? {
@@ -253,20 +264,22 @@ export function AIProviderSettingsPage() {
           }
           : providerSyncNotice()),
       });
-      setEditor(undefined);
+      if (isCurrentToken(token)) setEditor(undefined);
     } catch (error) {
-      const refreshed = await refreshProviderState(accessToken);
-      if (!refreshed) setNotice(providerSyncNotice());
+      const refreshed = await refreshProviderState(token);
+      if (!refreshed && isCurrentToken(token)) setNotice(providerSyncNotice());
       throw error;
     }
   }
 
   async function runConnectionTest(profile: ProviderProfile) {
     if (!accessToken) return;
+    const token = accessToken;
     setPendingAction("test:" + profile.id);
     setNotice(null);
     try {
-      const result = await testProviderConnection(accessToken, profile.id);
+      const result = await testProviderConnection(token, profile.id);
+      if (!isCurrentToken(token)) return;
       setTestResults((current) => ({ ...current, [profile.id]: result }));
       markProviderStateStale();
       const testedProfile = {
@@ -277,7 +290,7 @@ export function AIProviderSettingsPage() {
         last_connection_checked_at: result.checked_at,
       } satisfies ProviderProfile;
       mergeProfile(testedProfile);
-      const refreshed = await refreshProviderState(accessToken);
+      const refreshed = await refreshProviderState(token);
       const pipelineCompatible = ["chat_completion", "tool_calling"].every(
         (capability) => result.capabilities[capability] !== "unsupported",
       );
@@ -297,20 +310,21 @@ export function AIProviderSettingsPage() {
               : "The connection works, but this model does not support all capabilities required for analysis.",
         });
     } catch (error) {
-      await refreshProviderState(accessToken);
-      setNotice(noticeForError(error));
+      await refreshProviderState(token);
+      if (isCurrentToken(token)) setNotice(noticeForError(error));
     } finally {
-      setPendingAction(null);
+      if (isCurrentToken(token)) setPendingAction(null);
     }
   }
 
   async function activateProviderProfile(profile: ProviderProfile) {
     if (!accessToken) return;
+    const token = accessToken;
     setPendingAction("activate:" + profile.id);
     setNotice(null);
     try {
-      await setProviderAssignment(accessToken, "pipeline_agent", profile.id);
-      const refreshed = await refreshProviderState(accessToken);
+      await setProviderAssignment(token, "pipeline_agent", profile.id);
+      const refreshed = await refreshProviderState(token);
       setNotice(refreshed
         ? {
           tone: "success",
@@ -319,45 +333,46 @@ export function AIProviderSettingsPage() {
         }
         : providerSyncNotice());
     } catch (error) {
-      await refreshProviderState(accessToken);
-      setNotice(noticeForError(error));
+      await refreshProviderState(token);
+      if (isCurrentToken(token)) setNotice(noticeForError(error));
     } finally {
-      setPendingAction(null);
+      if (isCurrentToken(token)) setPendingAction(null);
     }
   }
 
   async function confirmAction() {
     if (!accessToken || !confirmation) return;
+    const token = accessToken;
     const action = confirmation;
     setPendingAction("confirm");
     setNotice(null);
     try {
       if (action.kind === "delete-profile") {
-        await deleteProviderProfile(accessToken, action.profile.id);
+        await deleteProviderProfile(token, action.profile.id);
         markProviderStateStale();
         setData((current) => current ? {
           ...current,
           profiles: current.profiles.filter((profile) => profile.id !== action.profile.id),
         } : current);
-        const refreshed = await refreshProviderState(accessToken);
+        const refreshed = await refreshProviderState(token);
         setNotice(refreshed
           ? { tone: "success", title: "Provider removed", message: "The provider profile was removed." }
           : providerSyncNotice());
       } else if (action.kind === "remove-credential") {
-        const updated = await removeProviderCredential(accessToken, action.profile.id);
+        const updated = await removeProviderCredential(token, action.profile.id);
         markProviderStateStale();
         mergeProfile(updated);
-        const refreshed = await refreshProviderState(accessToken);
+        const refreshed = await refreshProviderState(token);
         setNotice(refreshed
           ? { tone: "success", title: "Credential removed", message: "Add a valid credential and pass a new connection test before using this profile for analysis." }
           : providerSyncNotice());
       }
-      setConfirmation(null);
+      if (isCurrentToken(token)) setConfirmation(null);
     } catch (error) {
-      await refreshProviderState(accessToken);
-      setNotice(noticeForError(error));
+      await refreshProviderState(token);
+      if (isCurrentToken(token)) setNotice(noticeForError(error));
     } finally {
-      setPendingAction(null);
+      if (isCurrentToken(token)) setPendingAction(null);
     }
   }
 
@@ -373,7 +388,6 @@ export function AIProviderSettingsPage() {
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Settings" }, { label: "AI providers" }]}
       activeItem="AI Providers"
       homeHref="/workspace"
-      statusLabel="Provider configuration"
       actions={<Button onClick={() => { setNotice(null); setEditor(null); }} leadingIcon={<Plus size={16} />} disabled={!data}>Add provider</Button>}
     >
       <div className={`provider-settings-page ${styles.page}`}>
@@ -417,6 +431,14 @@ export function AIProviderSettingsPage() {
                   <p className="section-overline">YOUR CONFIGURATION</p>
                   <h2 id="provider-profiles-title">Provider profiles</h2>
                   <p>Connection tests verify profiles without changing the Pipeline assignment. Activate a tested compatible profile to switch providers.</p>
+                  <p role="note">
+                    Privacy: when you run an analysis or chat, your messages,
+                    dataset column names and summary statistics are sent to
+                    the provider you connect here, under that provider&apos;s
+                    own privacy policy. Raw dataset rows are not sent for
+                    planning, but column names and statistics can still be
+                    sensitive — connect only providers you trust with them.
+                  </p>
                 </div>
                 <span className="provider-count">{data.profiles.length} {data.profiles.length === 1 ? "profile" : "profiles"}</span>
               </div>

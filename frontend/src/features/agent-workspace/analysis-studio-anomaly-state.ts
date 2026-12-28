@@ -1,4 +1,5 @@
-import type { ModelCatalogEntry, TargetlessExecutionOptions } from "@/types/api";
+import type { ModelCatalogEntry, TargetlessExecutionOptions, TargetlessFeatureSelectionConfig } from "@/types/api";
+import { validateTargetlessFeatureSelectionConfig } from "./analysis-studio-targetless-feature-selection-state.ts";
 
 export type AnomalyLabelValueType = "string" | "number" | "boolean";
 export interface AnomalyLabelValueDraft {
@@ -45,6 +46,7 @@ export function buildAnomalyExecutionOptions(
   evaluationTargetColumn: string,
   anomalyValueDraft: AnomalyLabelValueDraft,
   parameterValues: Record<string, string>,
+  featureSelection?: TargetlessFeatureSelectionConfig | null,
 ): TargetlessExecutionOptions | null {
   if (!model || model.task_type !== "anomaly_detection" || !model.id.startsWith("anomaly_detection.")) return null;
   if (!featureColumns.length || featureColumns.some((name) => !name.trim())
@@ -74,6 +76,10 @@ export function buildAnomalyExecutionOptions(
 
   const anomalyLabelValue = evaluationTargetColumn ? parseAnomalyLabelValue(anomalyValueDraft) : undefined;
   if (evaluationTargetColumn && anomalyLabelValue === undefined) return null;
+  const selection = featureSelection == null
+    ? null
+    : validateTargetlessFeatureSelectionConfig(featureSelection);
+  if (featureSelection != null && !selection) return null;
   return {
     operation_kind: "targetless",
     task_type: "anomaly_detection",
@@ -81,6 +87,7 @@ export function buildAnomalyExecutionOptions(
     feature_columns: [...featureColumns],
     ...(evaluationTargetColumn ? { evaluation_target_column: evaluationTargetColumn, evaluation_anomaly_label_value: anomalyLabelValue } : {}),
     estimator_parameters: parameters,
+    ...(selection ? { feature_selection: selection } : {}),
   };
 }
 

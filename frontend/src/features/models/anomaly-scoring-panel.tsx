@@ -31,7 +31,7 @@ export function AnomalyScoringPanel({ token, sessionId, onUnauthorized }: { toke
       .then((items) => setArtifactListState({ sessionId, status: "ready", items: items.filter((item) => item.artifact_kind === "fitted_model" && item.task_type === "anomaly_detection") }))
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        const unauthorized = reason instanceof ApiError && (reason.status === 401 || reason.status === 403);
+        const unauthorized = reason instanceof ApiError && (reason.status === 401);
         setArtifactListState({
           sessionId,
           status: "error",
@@ -76,7 +76,7 @@ export function AnomalyScoringPanel({ token, sessionId, onUnauthorized }: { toke
       setResponseState({ artifactId: artifact.id, response: result });
     } catch (reason) {
       if (isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setInputErrorState({ artifactId: artifact.id, message: reason instanceof ApiError ? reason.message : "Anomaly scoring failed." });
     } finally {
       setSubmitting(false);

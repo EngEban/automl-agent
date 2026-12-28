@@ -29,8 +29,10 @@ def _model_summary(model) -> dict:
 
 
 def _history_item(operation: PredictionHistoryOperation) -> dict:
+    raw_summary = dict(operation.summary_json or {})
+    raw_summary.pop("_source", None)
     summary = (
-        PredictionHistoryBatchSummary.model_validate(operation.summary_json)
+        PredictionHistoryBatchSummary.model_validate(raw_summary)
         if operation.operation_type == "batch"
         else None
     )

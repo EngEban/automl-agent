@@ -31,13 +31,13 @@ test("theme preference accepts only the supported vocabulary", () => {
   assert.equal(isThemePreference(null), false);
 });
 
-test("theme preference is read safely and defaults to dark", () => {
+test("theme preference is read safely and defaults to system (PUX-26)", () => {
   assert.equal(readThemePreference(createStorage({ [THEME_STORAGE_KEY]: "dark" })), "dark");
   assert.equal(readThemePreference(createStorage({ [THEME_STORAGE_KEY]: "light" })), "light");
   assert.equal(readThemePreference(createStorage({ [THEME_STORAGE_KEY]: "system" })), "system");
-  assert.equal(readThemePreference(createStorage({ [THEME_STORAGE_KEY]: "unknown" })), "dark");
-  assert.equal(readThemePreference(null), "dark");
-  assert.equal(readThemePreference({ getItem() { throw new Error("Unavailable"); } }), "dark");
+  assert.equal(readThemePreference(createStorage({ [THEME_STORAGE_KEY]: "unknown" })), "system");
+  assert.equal(readThemePreference(null), "system");
+  assert.equal(readThemePreference({ getItem() { throw new Error("Unavailable"); } }), "system");
 });
 
 test("theme preference persists under the stable local key", () => {
@@ -46,15 +46,15 @@ test("theme preference persists under the stable local key", () => {
   assert.equal(storage.getItem(THEME_STORAGE_KEY), "light");
 });
 
-test("pre-hydration theme respects saved preferences and defaults to dark", () => {
-  for (const [saved, expected] of [[null, "dark"], ["invalid", "dark"], ["light", "light"], ["dark", "dark"], ["system", "system"]]) {
+test("pre-hydration theme respects saved preferences and defaults to system (PUX-26)", () => {
+  for (const [saved, expected] of [[null, "system"], ["invalid", "system"], ["light", "light"], ["dark", "dark"], ["system", "system"]]) {
     const document = { documentElement: { dataset: {} } };
     runInNewContext(THEME_BOOTSTRAP_SCRIPT, { document, localStorage: createStorage({ [THEME_STORAGE_KEY]: saved }) });
     assert.equal(document.documentElement.dataset.theme, expected);
   }
   const document = { documentElement: { dataset: {} } };
   runInNewContext(THEME_BOOTSTRAP_SCRIPT, { document, get localStorage() { throw new Error("Unavailable"); } });
-  assert.equal(document.documentElement.dataset.theme, "dark");
+  assert.equal(document.documentElement.dataset.theme, "system");
 });
 
 test("system theme resolves from the operating system preference", () => {

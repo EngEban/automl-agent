@@ -1,7 +1,15 @@
 -r requirements.txt
 
 # Test suite
-pytest==8.3.2
+pytest==8.4.2
+pytest-asyncio==1.5.0
+# Coverage measurement (T-01): report + diff-coverage gate in CI.
+pytest-cov==7.1.0
 
 # Code quality
 ruff==0.17.6
+# Basic type checking on the enforced-clean module set (T-07).
+pyright==1.1.414
+# Dependency audit (D-02): pinned tool, run against the full
+# hashed lockfile, not only direct requirements.
+pip-audit==2.10.1

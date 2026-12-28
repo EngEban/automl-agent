@@ -1,6 +1,8 @@
 """Authenticated APIs for user-owned AI provider profiles and assignments."""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Response, status
 
 from app.api.deps import CurrentUser, DB
@@ -214,17 +216,30 @@ async def test_provider_connection(
     db: DB,
     current_user: CurrentUser,
 ) -> ProviderConnectionTestRead:
-    try:
+    # Sync SQLAlchemy work runs off the event loop (P-01); the session
+    # is only ever used from one thread at a time in this handler.
+    def _load_profile():
         profile = provider_profiles.get_owned_profile(
             db, str(current_user.id), profile_id,
         )
+        fingerprint = provider_profiles.connection_test_fingerprint(profile)
+        # Release the pooled DB connection before the external test
+        # (up to PROVIDER_TEST_TIMEOUT_SECONDS); the profile columns
+        # are loaded and record_connection_result re-queries under
+        # lock (CR2-19).
+        db.expunge(profile)
+        db.rollback()
+        return profile, fingerprint
+
+    try:
+        profile, expected_fingerprint = await asyncio.to_thread(_load_profile)
     except ProviderManagementError as exc:
         _raise_http_error(exc)
 
-    expected_fingerprint = provider_profiles.connection_test_fingerprint(profile)
     outcome = await test_provider_profile(profile)
     try:
-        provider_profiles.record_connection_result(
+        await asyncio.to_thread(
+            provider_profiles.record_connection_result,
             db,
             profile,
             connected=outcome.status == "connected",
@@ -234,10 +249,10 @@ async def test_provider_connection(
             expected_fingerprint=expected_fingerprint,
         )
     except ProviderManagementError as exc:
-        db.rollback()
+        await asyncio.to_thread(db.rollback)
         _raise_http_error(exc)
     except Exception:
-        db.rollback()
+        await asyncio.to_thread(db.rollback)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={

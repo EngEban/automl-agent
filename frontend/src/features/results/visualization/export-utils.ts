@@ -97,7 +97,7 @@ export function downloadCsv(data: Array<Record<string, unknown>>, filename: stri
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadSvg(svg: SVGSVGElement | null, filename: string): void {
@@ -109,7 +109,7 @@ export function downloadSvg(svg: SVGSVGElement | null, filename: string): void {
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function downloadPng(

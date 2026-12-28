@@ -90,7 +90,7 @@ export function ClusteringRunResults({
           setFittedRowsState({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+        if (reason instanceof ApiError && (reason.status === 401)) {
           setFittedRowsState({ key: requestKey, state: "cancelled" });
           onUnauthorized();
         } else setFittedRowsState({

@@ -43,9 +43,11 @@ def adapt_analysis_options(options: Mapping[str, Any] | BaseModel | None) -> Exe
     """Translate current AnalysisOptions without changing its public schema."""
     if options is None:
         return ExecutionOptions()
-    return ExecutionOptions.model_validate(
-        _mapping_from(options, name="Analysis options")
-    )
+    payload = _mapping_from(options, name="Analysis options")
+    # The recommendation reference is an Advanced lifecycle handle, not a
+    # Core training option; the executor reserves it separately.
+    payload.pop("feature_selection_recommendation_id", None)
+    return ExecutionOptions.model_validate(payload)
 
 
 def adapt_legacy_analysis_options(
@@ -118,12 +120,30 @@ def validate_execution_configuration(
             ],
         )
 
+    from app.core.split_strategy import normalize_split_options, validate_split_column
+
+    strategy, split_column = normalize_split_options(
+        source_options.split_strategy,
+        source_options.group_column,
+        source_options.time_column,
+    )
+    if strategy != "random":
+        validate_split_column(
+            frame, strategy=strategy, split_column=split_column,
+            target_column=str(target),
+        )
     # Match the trainer's target cleaning before resolving its training split.
     X, y, _ = preprocessing.prepare_xy_for_training(frame, target)
     if X.shape[1] == 0:
         raise ValueError("Training requires at least one feature column besides the target.")
+    if strategy != "random" and X.shape[1] < 2:
+        raise ValueError(
+            "Training requires at least one feature column besides the "
+            "target and the split column."
+        )
     split_features = pd.DataFrame(index=pd.RangeIndex(len(X)))
-    del X
+    if strategy == "random":
+        del X
 
     target_is_categorical = model_selector.is_categorical_target_schema(frame[target])
     if source_options.task_type is None:
@@ -134,6 +154,31 @@ def validate_execution_configuration(
             target_name=target,
         )
         task_type_source = "inferred"
+    elif strategy != "random":
+        from app.core.split_strategy import cv_splitter as _strategy_cv
+        from app.core.split_strategy import holdout_indices as _strategy_holdout
+
+        model_selector.infer_task_type(y, explicit_task_type=source_options.task_type)
+        train_idx, _test_idx, _meta = _strategy_holdout(
+            X, y, strategy=strategy, split_column=split_column,
+            task_type=source_options.task_type,
+            test_size=float(settings.TEST_SIZE),
+            random_state=int(settings.RANDOM_STATE),
+        )
+        X_train, y_train = split_features.iloc[train_idx], y.iloc[train_idx]
+        task_type = source_options.task_type
+        task_type_source = "explicit"
+        _strategy_splitter = _strategy_cv(
+            strategy=strategy, n_train=len(X_train),
+            n_groups=int(X[split_column].iloc[train_idx].nunique())
+            if strategy == "group" else None,
+            requested_folds=source_options.cv_folds,
+        )
+        if _strategy_splitter is None:
+            raise ValueError(
+                "The split training partition is too small for "
+                "cross-validation. Add more data or adjust TEST_SIZE."
+            )
     else:
         model_selector.infer_task_type(y, explicit_task_type=source_options.task_type)
         X_train, _, y_train, _ = trainer._split_data(
@@ -155,10 +200,13 @@ def validate_execution_configuration(
     if not 1 <= effective_trials <= 10:
         raise ValueError("tuning_trials must be between 1 and 10.")
 
-    splitter = trainer._cv_configuration(
-        y_train,
-        task_type,
-        requested_folds=source_options.cv_folds,
+    splitter = (
+        _strategy_splitter if strategy != "random"
+        else trainer._cv_configuration(
+            y_train,
+            task_type,
+            requested_folds=source_options.cv_folds,
+        )
     )
     if splitter is None:
         raise ValueError(
@@ -361,21 +409,37 @@ def validate_targetless_execution_configuration(
     | TargetlessExecutionConfiguration
     | Mapping[str, Any],
     frame: pd.DataFrame,
+    *,
+    stored_target_column: str | None = None,
 ) -> TargetlessExecutionConfiguration:
     """Resolve an explicit targetless request without target inference or fitting.
 
     Only stable IDs present in the implemented catalog and marked targetless
     are accepted. Callers must verify ownership before loading or passing the
     dataset, as with supervised config.
+
+    Leakage guard (P6): when ``stored_target_column`` (the session's stored
+    supervised target) is supplied and exists in the dataset, it is always
+    excluded from the resolved features — for ``feature_columns=None`` /
+    ``"all"`` and for explicit lists alike — and the exclusion is recorded
+    on the canonical configuration as ``excluded_session_target_column``.
     """
+    recorded_excluded_target: str | None = None
     if isinstance(options, TargetlessExecutionConfiguration):
         if str(options.session_id) != str(session_id):
             raise ValueError(
                 "Targetless execution configuration session_id does not match "
                 "the selected session."
             )
+        recorded_excluded_target = options.excluded_session_target_column
         source_options = TargetlessExecutionOptions.model_validate(
-            options.model_dump(exclude={"session_id", "resource_limits"})
+            options.model_dump(
+                exclude={
+                    "session_id",
+                    "resource_limits",
+                    "excluded_session_target_column",
+                }
+            )
         )
     elif isinstance(options, TargetlessExecutionOptions):
         source_options = options
@@ -410,8 +474,10 @@ def validate_targetless_execution_configuration(
             f"Estimator '{source_options.estimator_id}' requires a target and "
             "cannot be used for targetless execution."
         )
-    parameters = dict(estimator.default_parameters)
-    parameters.update(source_options.estimator_parameters)
+    # CR31: resolve the seed placeholder from current settings.
+    parameters = model_catalog.effective_estimator_parameters(
+        estimator, source_options.estimator_parameters
+    )
     supported_methods = model_catalog.supported_methods_for(estimator, parameters)
     if not {"fit", "fit_predict"}.intersection(supported_methods):
         raise ValueError(
@@ -468,8 +534,30 @@ def validate_targetless_execution_configuration(
             raise ValueError(
                 "evaluation_target_column cannot be selected as a training feature."
             )
+    # P6 leakage guard: the stored session target never enters targetless
+    # fitting, however the feature list was supplied.
+    excluded_session_target = recorded_excluded_target
+    stored_target = (
+        stored_target_column.strip()
+        if isinstance(stored_target_column, str) and stored_target_column.strip()
+        else None
+    )
+    if stored_target is not None and stored_target in columns:
+        if stored_target in resolved_features:
+            resolved_features = [
+                column for column in resolved_features if column != stored_target
+            ]
+            excluded_session_target = stored_target
+        elif source_options.feature_columns is None:
+            # "all eligible columns" would have included the stored target;
+            # record that it was deliberately withheld.
+            excluded_session_target = stored_target
     if not resolved_features:
-        raise ValueError("Targetless execution requires at least one eligible feature.")
+        raise ValueError(
+            "Targetless execution requires at least one eligible feature "
+            "after excluding the evaluation label and the stored session "
+            "target column."
+        )
 
     if estimator.task_type == "clustering":
         requested_clusters = parameters.get("n_clusters")
@@ -478,8 +566,8 @@ def validate_targetless_execution_configuration(
                 "Estimator parameter 'n_clusters' cannot exceed the number of rows."
             )
         if estimator.id == "clustering.agglomerative":
-            linkage = parameters.get("linkage", dict(estimator.default_parameters).get("linkage"))
-            metric = parameters.get("metric", dict(estimator.default_parameters).get("metric"))
+            linkage = parameters.get("linkage", model_catalog.effective_estimator_parameters(estimator).get("linkage"))
+            metric = parameters.get("metric", model_catalog.effective_estimator_parameters(estimator).get("metric"))
             distance_threshold = parameters.get("distance_threshold")
             if linkage == "ward" and metric != "euclidean":
                 raise ValueError("Ward linkage requires the euclidean metric.")
@@ -488,7 +576,7 @@ def validate_targetless_execution_configuration(
                     raise ValueError(
                         "Agglomerative distance_threshold requires explicitly set n_clusters to null."
                     )
-            elif parameters.get("n_clusters", dict(estimator.default_parameters).get("n_clusters")) is None:
+            elif parameters.get("n_clusters", model_catalog.effective_estimator_parameters(estimator).get("n_clusters")) is None:
                 raise ValueError(
                     "Agglomerative n_clusters may be null only when distance_threshold is set."
                 )
@@ -571,5 +659,6 @@ def validate_targetless_execution_configuration(
         estimator_parameters=parameters,
         preprocessing=source_options.preprocessing,
         feature_selection=source_options.feature_selection,
+        excluded_session_target_column=excluded_session_target,
         resource_limits=limits,
     )

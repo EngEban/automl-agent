@@ -37,6 +37,10 @@ export function buildRunsHistoryQuery(query: RunsHistoryQuery): string {
   if (query.sessionId) params.set("session_id", query.sessionId);
   if (query.dateFrom) params.set("date_from", query.dateFrom);
   if (query.dateTo) params.set("date_to", query.dateTo);
+  if (query.dateFrom || query.dateTo) {
+    // Local calendar days, not UTC (CR4-28).
+    params.set("tz_offset_minutes", String(-new Date().getTimezoneOffset()));
+  }
   if (query.search.trim()) params.set("search", query.search.trim());
   return params.toString();
 }

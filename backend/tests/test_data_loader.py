@@ -69,6 +69,7 @@ def test_csv_below_or_at_limit_keeps_every_row_and_is_not_marked_sampled(
         "sampling_limit": limit,
         "sampling_method": "none",
         "sampling_seed": settings.RANDOM_STATE,
+        "sampling_warning": None,
         "chunk_size": 3,
     }
     assert frame.attrs["_source_row_ids"] == list(range(row_count))
@@ -104,6 +105,7 @@ def test_csv_reservoir_sampling_is_uniform_seeded_ordered_and_bounded(
         "sampling_limit": 9,
         "sampling_method": "reservoir",
         "sampling_seed": 19,
+        "sampling_warning": data_loader.SAMPLING_WARNING,
         "chunk_size": 7,
     }
 
@@ -131,7 +133,8 @@ def test_csv_parsing_preserves_mixed_values_missingness_quotes_and_utf8(
     assert frame.columns.tolist() == ["id", "measure", "category", "note"]
     assert frame["id"].tolist() == [1, 2, 3, 4]
     assert frame["measure"].dtype == object
-    assert frame["measure"].tolist() == ["1.5", None, "three", "4.5"]
+    # CR13: mixed object values keep their types; only strings are stripped.
+    assert frame["measure"].tolist() == [1.5, None, "three", "4.5"]
     assert frame["category"].tolist() == ["blue", "red", "blue", None]
     assert frame["note"].tolist() == [
         "Paris, France", 'contains "quotes"', "München", "東京"
@@ -304,6 +307,7 @@ def test_non_csv_formats_keep_full_reader_behavior_and_report_sample_scope(
         "sampling_limit": 5,
         "sampling_method": "uniform_random_sample",
         "sampling_seed": settings.RANDOM_STATE,
+        "sampling_warning": data_loader.SAMPLING_WARNING,
         "chunk_size": None,
     }
     from app.core.report_generator import _normalize_data

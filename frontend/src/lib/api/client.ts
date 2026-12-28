@@ -1,8 +1,11 @@
 import {
   ApiError,
+  ApiResponseError,
   normalizeApiError,
   normalizeTransportError,
+  parseRetryAfter,
 } from "@/lib/api/errors";
+import { truncateFilename } from "@/lib/download";
 import { canRetryAfterAuthRefresh } from "@/lib/api/request-policy";
 import { xhrUpload } from "@/lib/api/upload-transport";
 import type { UploadProgress } from "@/lib/api/upload-transport";
@@ -64,6 +67,18 @@ export function resolveApiBaseUrl(
     );
   }
 
+  // CR4-18: in production the API origin must be https (bearer tokens,
+  // passwords and provider credentials travel to it); plain http is
+  // only acceptable for an explicit loopback development origin.
+  const loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(
+    parsed.hostname.toLowerCase(),
+  );
+  if (environment === "production" && parsed.protocol !== "https:" && !loopback) {
+    throw new ApiConfigurationError(
+      "NEXT_PUBLIC_API_BASE_URL must use https in production (http is only allowed for localhost).",
+    );
+  }
+
   const normalizedOrigin = `${parsed.protocol}//${parsed.host}`;
   const normalizedPath = parsed.pathname.replace(/\/+$/, "");
   const backendOrigin = normalizedPath && normalizedPath !== "/"
@@ -89,6 +104,8 @@ export interface ApiRequestOptions<TBody = never>
   signal?: AbortSignal;
   timeoutMs?: number;
   onUploadProgress?: (progress: UploadProgress) => void;
+  /** CR4-09: runtime shape check; throw ApiResponseError on drift. */
+  validateResponse?: (value: unknown) => unknown;
   _allowRefresh?: boolean;
 }
 
@@ -101,7 +118,17 @@ export type RefreshApiResult =
 let refreshInFlight: Promise<RefreshApiResult> | null = null;
 let authAccessTokenCallback: ((accessToken: string) => void) | null = null;
 let authInvalidSessionCallback: (() => void) | null = null;
-let latestRefreshedAccessToken: string | null = null;
+let authCurrentTokenGetter: (() => string | null) | null = null;
+// CR4-02/CR4-05: there is deliberately no module-global "latest
+// refreshed" token that overrides the caller. The provider registers
+// a getter for its current token, and it is substituted only when it
+// is a strictly fresher token for the *same* JWT subject as the
+// explicit per-request token. That lets the provider keep the token
+// identity in React state stable across refreshes (so effects keyed
+// on it do not refetch/reset forms every 15 minutes) while requests
+// still carry the freshest credential for that same user. A token
+// for a different subject, a non-JWT token, or no explicit token is
+// always used exactly as passed.
 
 export function setAuthAccessTokenCallback(
   callback: ((accessToken: string) => void) | null,
@@ -113,16 +140,66 @@ export function setAuthInvalidSessionCallback(callback: (() => void) | null): vo
   authInvalidSessionCallback = callback;
 }
 
+export function setAuthCurrentTokenGetter(
+  getter: (() => string | null) | null,
+): void {
+  authCurrentTokenGetter = getter;
+}
+
+function jwtSubjectAndExpiry(
+  token: string,
+): { subject: string; expiresAt: number } | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(
+      atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")),
+    ) as { sub?: unknown; exp?: unknown };
+    if (typeof payload.sub !== "string" || typeof payload.exp !== "number") {
+      return null;
+    }
+    return { subject: payload.sub, expiresAt: payload.exp };
+  } catch {
+    return null;
+  }
+}
+
+/** Fresher same-subject token from the provider, else the explicit one. */
+export function resolveCurrentAccessToken(token: string): string {
+  const current = authCurrentTokenGetter?.();
+  if (!current || current === token) return token;
+  const explicit = jwtSubjectAndExpiry(token);
+  const candidate = jwtSubjectAndExpiry(current);
+  if (
+    explicit
+    && candidate
+    && candidate.subject === explicit.subject
+    && candidate.expiresAt > explicit.expiresAt
+  ) {
+    return current;
+  }
+  return token;
+}
+
+/** Milliseconds until the token expires, or null when unknown. */
+export function accessTokenExpiryDelayMs(
+  token: string,
+  nowMs: number = Date.now(),
+): number | null {
+  const parsed = jwtSubjectAndExpiry(token);
+  if (!parsed) return null;
+  return parsed.expiresAt * 1000 - nowMs;
+}
+
 export function clearRefreshedAccessToken(): void {
-  latestRefreshedAccessToken = null;
   clearStoredPendingRefreshKey(getPendingRefreshStorage());
 }
 
 export function clearRefreshCoordinatorForTests(): void {
   refreshInFlight = null;
-  latestRefreshedAccessToken = null;
   authAccessTokenCallback = null;
   authInvalidSessionCallback = null;
+  authCurrentTokenGetter = null;
 }
 
 function notifyConfirmedInvalidSession(): void {
@@ -143,7 +220,6 @@ async function performRefresh(idempotencyKey: string): Promise<RefreshApiResult>
     });
     if (typeof result.access_token !== "string") return { status: "unavailable" };
     clearStoredPendingRefreshKey(getPendingRefreshStorage());
-    latestRefreshedAccessToken = result.access_token;
     authAccessTokenCallback?.(result.access_token);
     return { status: "authenticated", access_token: result.access_token };
   } catch (error) {
@@ -185,7 +261,10 @@ async function readError(response: Response): Promise<ApiError> {
     }
   }
 
-  return normalizeApiError(response.status, body);
+  return normalizeApiError(response.status, body, {
+    retryAfterSeconds: parseRetryAfter(response.headers.get("Retry-After")),
+    requestId: response.headers.get("X-Request-ID"),
+  });
 }
 
 /** Typed JSON request helper for the existing FastAPI /api routes. */
@@ -200,6 +279,7 @@ export async function apiRequest<TResponse, TBody = never>(
     signal: externalSignal,
     timeoutMs = 15_000,
     onUploadProgress,
+    validateResponse,
     _allowRefresh = true,
     ...requestInit
   } = options;
@@ -220,8 +300,9 @@ export async function apiRequest<TResponse, TBody = never>(
 
   const headers = new Headers(suppliedHeaders);
   headers.set("Accept", "application/json");
-  if (latestRefreshedAccessToken || token) {
-    headers.set("Authorization", `Bearer ${latestRefreshedAccessToken ?? token}`);
+  const effectiveToken = token ? resolveCurrentAccessToken(token) : token;
+  if (effectiveToken) {
+    headers.set("Authorization", `Bearer ${effectiveToken}`);
   }
   if (
     typeof document !== "undefined"
@@ -233,7 +314,13 @@ export async function apiRequest<TResponse, TBody = never>(
       .find((part) => part.startsWith("automl_csrf="));
     if (csrfCookie) {
       const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
-      if (csrfToken) headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+      if (csrfToken) {
+        try {
+          headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+        } catch {
+          headers.set("X-CSRF-Token", csrfToken);
+        }
+      }
     }
   }
 
@@ -266,7 +353,20 @@ export async function apiRequest<TResponse, TBody = never>(
 
     if (!response.ok) throw await readError(response);
     if (response.status === 204) return undefined as TResponse;
-    return (await response.json()) as TResponse;
+    // CR4-09: an empty or non-JSON 200 is a contract drift, reported
+    // as a recoverable invalid-response error instead of a raw
+    // SyntaxError or a cast that explodes later in a panel.
+    const contentType = response.headers.get("Content-Type") ?? "";
+    const text = await response.text();
+    if (!text.trim()) throw new ApiResponseError();
+    if (contentType && !contentType.includes("json")) throw new ApiResponseError();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      throw new ApiResponseError();
+    }
+    return (validateResponse ? validateResponse(parsed) : parsed) as TResponse;
   } catch (error) {
     const normalizedError = normalizeTransportError(error, {
       timeoutMs,
@@ -291,6 +391,19 @@ export async function apiRequest<TResponse, TBody = never>(
             _allowRefresh: false,
           });
         }
+        if (refreshed.status === "blocked" || refreshed.status === "unavailable") {
+          // CR4-01: renewal could not reach a verdict (CSRF/Origin
+          // block or transport outage). Surface a retryable 503, not
+          // the 401 that pages treat as "log out everywhere".
+          throw new ApiError(
+            "Your session could not be renewed right now. Please try again.",
+            503,
+            undefined,
+            "session_refresh_unavailable",
+          );
+        }
+        // "invalid": the centralized handler already invalidated the
+        // session; the original 401 is the honest result.
       }
     }
     throw error;
@@ -326,15 +439,27 @@ function responseFilename(contentDisposition: string | null): string | null {
     .pop()
     ?.replace(/[\x00-\x1f\x7f]/g, "")
     .trim();
-  return safeName && safeName !== "." && safeName !== ".." ? safeName.slice(0, 180) : null;
+  return safeName && safeName !== "." && safeName !== ".." ? truncateFilename(safeName) : null;
 }
 
 /** Authenticated binary download and safe filename metadata from the response. */
+export const DEFAULT_DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024;
+
 export async function apiDownloadFile(
   path: string,
-  options: { token: string; signal?: AbortSignal; timeoutMs?: number },
+  options: {
+    token: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxBytes?: number;
+  },
 ): Promise<ApiDownloadFile> {
-  const { token, signal: externalSignal, timeoutMs = 30_000 } = options;
+  const {
+    token,
+    signal: externalSignal,
+    timeoutMs = 120_000,
+    maxBytes = DEFAULT_DOWNLOAD_MAX_BYTES,
+  } = options;
   const controller = new AbortController();
   let didTimeout = false;
   const timeout = setTimeout(() => {
@@ -361,31 +486,83 @@ export async function apiDownloadFile(
   };
 
   try {
-    const accessToken = latestRefreshedAccessToken ?? token;
-    let response = await sendDownloadRequest(accessToken);
+    let response = await sendDownloadRequest(resolveCurrentAccessToken(token));
 
     if (response.status === 401 && token) {
-      // Another request may already have refreshed the session while this
-      // download was in flight. Reuse that token before starting another
-      // refresh operation.
-      let retryToken = latestRefreshedAccessToken !== accessToken
-        ? latestRefreshedAccessToken
-        : null;
-      if (!retryToken) {
-        const refreshed = await refreshApiSession();
-        if (refreshed.status === "authenticated") {
-          retryToken = refreshed.access_token;
-        }
+      // Concurrent downloads share one in-flight refresh; the retry
+      // uses the token that refresh returned, never a stored global.
+      let retryToken: string | null = null;
+      const refreshed = await refreshApiSession();
+      if (refreshed.status === "authenticated") {
+        retryToken = refreshed.access_token;
       }
 
       if (retryToken) {
         response = await sendDownloadRequest(retryToken);
+      } else if (
+        refreshed.status === "blocked" || refreshed.status === "unavailable"
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ApiError(
+          "Your session could not be renewed right now. Please try again.",
+          503,
+          undefined,
+          "session_refresh_unavailable",
+        );
       }
     }
 
     if (!response.ok) throw await readError(response);
+    // CR4-19: refuse oversized artifacts before buffering them whole;
+    // stream with a running cap when no trustworthy length is sent.
+    const declaredLength = Number(response.headers.get("Content-Length"));
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ApiError(
+        "This download is larger than the browser can safely hold. Please try a smaller export.",
+        413,
+        undefined,
+        "download_too_large",
+      );
+    }
+    let blob: Blob;
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks: BlobPart[] = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          received += value.byteLength;
+          if (received > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new ApiError(
+              "This download is larger than the browser can safely hold. Please try a smaller export.",
+              413,
+              undefined,
+              "download_too_large",
+            );
+          }
+          chunks.push(value as BlobPart);
+        }
+      }
+      blob = new Blob(chunks, {
+        type: response.headers.get("Content-Type") ?? "application/octet-stream",
+      });
+    } else {
+      blob = await response.blob();
+      if (blob.size > maxBytes) {
+        throw new ApiError(
+          "This download is larger than the browser can safely hold. Please try a smaller export.",
+          413,
+          undefined,
+          "download_too_large",
+        );
+      }
+    }
     return {
-      blob: await response.blob(),
+      blob,
       filename: responseFilename(response.headers.get("Content-Disposition")),
     };
   } catch (error) {
@@ -403,7 +580,12 @@ export async function apiDownloadFile(
 /** Authenticated binary download through the same API origin and error handling. */
 export async function apiDownload(
   path: string,
-  options: { token: string; signal?: AbortSignal; timeoutMs?: number },
+  options: {
+    token: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxBytes?: number;
+  },
 ): Promise<Blob> {
   return (await apiDownloadFile(path, options)).blob;
 }

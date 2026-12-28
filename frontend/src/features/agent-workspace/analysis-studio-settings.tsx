@@ -6,7 +6,14 @@ import { ChevronDown, Database, Gauge, Layers3, SlidersHorizontal } from "lucide
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { CheckboxField, SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
-import type { ExecutionPlanResponse, ModelCatalogEntry, SessionDetails, TargetlessExecutionOptions, TargetlessCompositionOptions } from "@/types/api";
+import type { AnalysisOptions, ExecutionPlanResponse, FeatureSelectionRecommendation, ModelCatalogEntry, SessionDetails, TargetlessExecutionOptions, TargetlessCompositionOptions } from "@/types/api";
+import { FeatureSelectionRecommendationPanel } from "./feature-selection-recommendation-panel";
+import { FeatureSelectionBenchmarkPanel } from "./feature-selection-benchmark-panel";
+import { FeatureSelectionDraftFields } from "./feature-selection-draft-fields";
+import {
+  benchmarkTrainingContextSummary,
+  benchmarkTrainingOptions,
+} from "./feature-selection-benchmark-state";
 import { getModelCatalog } from "./model-catalog-api";
 import { availableModelOptions } from "./model-catalog-state";
 import { buildClusteringExecutionOptions } from "./analysis-studio-clustering-state";
@@ -14,7 +21,16 @@ import { buildAnomalyExecutionOptions, parameterMaximum, type AnomalyLabelValueT
 import { buildDimensionalityReductionExecutionOptions } from "./analysis-studio-dimensionality-reduction-state";
 import { buildCompositionOptions } from "./analysis-studio-composition-state";
 import {
+  DEFAULT_TARGETLESS_FEATURE_SELECTION_DRAFT,
+  targetlessFeatureSelectionConfigFromDraft,
+  targetlessFeatureSelectionSummary,
+  type TargetlessFeatureSelectionDraft,
+  type TargetlessFeatureSelectionMethod,
+} from "./analysis-studio-targetless-feature-selection-state.ts";
+import {
   analysisTaskLabel,
+  buildAdvancedAnalysisOptions,
+  featureSelectionConfigFromDraft,
   analysisTargetLabel,
   estimateSfsFitCost,
   SFS_ESTIMATOR_FIT_BUDGET,
@@ -55,6 +71,11 @@ interface AnalysisStudioSettingsProps {
   onStart: () => void;
   onStartStandard: () => void;
   onStartTargetless: (configuration: TargetlessExecutionOptions | TargetlessCompositionOptions) => void;
+  onRecommendationApproved: (
+    recommendation: FeatureSelectionRecommendation | null,
+    optionsKey: string,
+    trainingOptions?: AnalysisOptions,
+  ) => void;
 }
 
 interface ModelCatalogState {
@@ -84,6 +105,90 @@ function CatalogStageFields({ model, values, disabled, onChange }: {
         value={value} disabled={disabled} onChange={(event) => onChange(parameter.name, event.currentTarget.value)} />;
     })}
   </fieldset>;
+}
+
+function TargetlessFeatureSelectionFields({ draft, disabled, onChange }: {
+  draft: TargetlessFeatureSelectionDraft;
+  disabled: boolean;
+  onChange: (value: Partial<TargetlessFeatureSelectionDraft>) => void;
+}) {
+  const config = targetlessFeatureSelectionConfigFromDraft(draft);
+  const invalid = draft.enabled && config === undefined;
+  return (
+    <fieldset className="analysis-studio-fields">
+      <legend>Feature selection (optional)</legend>
+      <Toggle
+        label="Enable targetless feature selection"
+        description="Label-free filtering of the prepared features. Supervised methods are not available for unsupervised tasks."
+        checked={draft.enabled}
+        disabled={disabled}
+        onCheckedChange={(value) => onChange({ enabled: value })}
+      />
+      {draft.enabled && <>
+        <SelectField
+          label="Method"
+          value={draft.method}
+          disabled={disabled}
+          options={[
+            { label: "Variance filter", value: "variance_filter" },
+            { label: "Correlation filter", value: "correlation_filter" },
+          ]}
+          onChange={(event) => {
+            const method = event.currentTarget.value as TargetlessFeatureSelectionMethod;
+            onChange({
+              method,
+              threshold: method === "correlation_filter" ? "0.95" : "0",
+            });
+          }}
+        />
+        <TextInput
+          label="Threshold"
+          hint={draft.method === "correlation_filter"
+            ? "Absolute correlation in [0, 1]. Correlated features are ranked by prepared variance, which depends on scaling."
+            : "Prepared variance must exceed this value. With scaling on, the threshold is in scaled units, not raw dataset units."}
+          type="number"
+          min={0}
+          max={draft.method === "correlation_filter" ? 1 : undefined}
+          step="any"
+          value={draft.threshold}
+          disabled={disabled}
+          onChange={(event) => onChange({ threshold: event.currentTarget.value })}
+        />
+        <TextInput
+          label="Top K (optional)"
+          hint="Keep at most this many prepared features (1-300), ranked by variance."
+          type="number"
+          min={1}
+          max={300}
+          step={1}
+          value={draft.topK}
+          disabled={disabled}
+          onChange={(event) => onChange({ topK: event.currentTarget.value })}
+        />
+        <TextInput
+          label="Minimum features"
+          hint="Selection must retain at least this many prepared features (1-300)."
+          type="number"
+          min={1}
+          max={300}
+          step={1}
+          value={draft.minFeatures}
+          disabled={disabled}
+          onChange={(event) => onChange({ minFeatures: event.currentTarget.value })}
+        />
+        <p className="analysis-studio-note">
+          Selection runs once on the prepared matrix, so one-hot categories can be
+          dropped independently of their source column. If the selector cannot
+          retain enough features, the run continues with the baseline prepared
+          features and the fallback is recorded in the result, report, and notebook.
+        </p>
+        {invalid && <p className="analysis-studio-inline-error" role="alert">
+          Enter a valid threshold, an optional top K between 1 and 300, and a
+          minimum feature count that does not exceed top K.
+        </p>}
+      </>}
+    </fieldset>
+  );
 }
 
 function Section({ title, description, icon, children, open = false }: { title: string; description: string; icon: ReactNode; children: ReactNode; open?: boolean }) {
@@ -126,10 +231,22 @@ export function AnalysisStudioSettings({
   onStart,
   onStartStandard,
   onStartTargetless,
+  onRecommendationApproved,
 }: AnalysisStudioSettingsProps) {
   const [modelCatalogState, setModelCatalogState] = useState<ModelCatalogState | null>(null);
   const [modelCatalogReload, setModelCatalogReload] = useState(0);
+  const [adoptedRecommendation, setAdoptedRecommendation] = useState<{
+    sessionId: string;
+    recommendation: FeatureSelectionRecommendation;
+    trainingOptions: AnalysisOptions;
+    contextSummary: string;
+    nonce: number;
+  } | null>(null);
   const [operation, setOperation] = useState<Workflow>("supervised");
+  // PUX-14: Simple is the default — target, task, train. Everything
+  // else (workflows, preprocessing, tuning, AI planning) is Advanced.
+  const [mode, setMode] = useState<"simple" | "advanced">("simple");
+  const effectiveOperation: Workflow = mode === "simple" ? "supervised" : operation;
   const [compositionFeatures, setCompositionFeatures] = useState<Record<string, string[]>>({});
   const [compositionMetricRows, setCompositionMetricRows] = useState("2000");
   const [clusterModelId, setClusterModelId] = useState("");
@@ -146,6 +263,10 @@ export function AnalysisStudioSettings({
   const [reductionParameters, setReductionParameters] = useState<Record<string, Record<string, string>>>({});
   const [reductionFeaturesBySession, setReductionFeaturesBySession] = useState<Record<string, string[]>>({});
   const [nmfNonnegativeTransform, setNmfNonnegativeTransform] = useState<"" | "minmax">("");
+  const [clusterSelectionDraft, setClusterSelectionDraft] = useState<TargetlessFeatureSelectionDraft>(DEFAULT_TARGETLESS_FEATURE_SELECTION_DRAFT);
+  const [anomalySelectionDraft, setAnomalySelectionDraft] = useState<TargetlessFeatureSelectionDraft>(DEFAULT_TARGETLESS_FEATURE_SELECTION_DRAFT);
+  const [reductionSelectionDraft, setReductionSelectionDraft] = useState<TargetlessFeatureSelectionDraft>(DEFAULT_TARGETLESS_FEATURE_SELECTION_DRAFT);
+  const [compositionSelectionDraft, setCompositionSelectionDraft] = useState<TargetlessFeatureSelectionDraft>(DEFAULT_TARGETLESS_FEATURE_SELECTION_DRAFT);
   const currentModelCatalogState = modelCatalogState?.accessToken === accessToken
     && modelCatalogState.reload === modelCatalogReload
     ? modelCatalogState
@@ -176,16 +297,23 @@ export function AnalysisStudioSettings({
   const clusteringModels = modelCatalog.filter((entry) => entry.task_type === "clustering");
   const anomalyModels = modelCatalog.filter((entry) => entry.task_type === "anomaly_detection");
   const reductionModels = modelCatalog.filter((entry) => entry.task_type === "dimensionality_reduction");
+  const storedTargetColumn = session?.target_column ?? targetColumn ?? "";
+  const eligibleColumns = columns.filter((column) => column !== storedTargetColumn);
+  const clusterSelectionConfig = targetlessFeatureSelectionConfigFromDraft(clusterSelectionDraft);
+  const anomalySelectionConfig = targetlessFeatureSelectionConfigFromDraft(anomalySelectionDraft);
+  const reductionSelectionConfig = targetlessFeatureSelectionConfigFromDraft(reductionSelectionDraft);
+  const compositionSelectionConfig = targetlessFeatureSelectionConfigFromDraft(compositionSelectionDraft);
   const reductionFeatures = session
-    ? (reductionFeaturesBySession[session.id] ?? columns).filter((column) => columns.includes(column))
+    ? (reductionFeaturesBySession[session.id] ?? eligibleColumns).filter((column) => eligibleColumns.includes(column))
     : [];
   const clusterFeatures = (() => {
-    const kept = clusterFeatureSelection.filter((column) => columns.includes(column));
-    if (!columns.length || kept.length === clusterFeatureSelection.length) return kept;
-    return kept.length ? kept : columns.filter((column) => column !== evaluationLabel);
+    const kept = clusterFeatureSelection.filter((column) => eligibleColumns.includes(column));
+    if (!eligibleColumns.length || kept.length === clusterFeatureSelection.length) return kept;
+    return kept.length ? kept : eligibleColumns.filter((column) => column !== evaluationLabel);
   })();
   const anomalyFeatures = session
-    ? anomalyFeaturesBySession[session.id] ?? columns.filter((column) => column !== anomalyEvaluationLabel)
+    ? (anomalyFeaturesBySession[session.id] ?? eligibleColumns.filter((column) => column !== anomalyEvaluationLabel))
+      .filter((column) => eligibleColumns.includes(column))
     : [];
   const selectedClusterModel = clusteringModels.find((entry) => entry.id === clusterModelId) ?? clusteringModels[0];
   const selectedClusterParameters = selectedClusterModel
@@ -219,13 +347,16 @@ export function AnalysisStudioSettings({
       ]),
     )
     : {};
-  const anomalyRequest = buildAnomalyExecutionOptions(
-    selectedAnomalyModel ?? null,
-    anomalyFeatures,
-    anomalyEvaluationLabel,
-    { type: anomalyValueType, value: anomalyValue },
-    selectedAnomalyParameters,
-  );
+  const anomalyRequest = anomalySelectionConfig === undefined
+    ? null
+    : buildAnomalyExecutionOptions(
+      selectedAnomalyModel ?? null,
+      anomalyFeatures,
+      anomalyEvaluationLabel,
+      { type: anomalyValueType, value: anomalyValue },
+      selectedAnomalyParameters,
+      anomalySelectionConfig,
+    );
   const anomalyModeValue = selectedAnomalyModel?.capability_mode_parameter
     ? selectedAnomalyParameters[selectedAnomalyModel.capability_mode_parameter] ?? "false"
     : "";
@@ -244,18 +375,24 @@ export function AnalysisStudioSettings({
       ]),
     )
     : {};
-  const reductionRequest = buildDimensionalityReductionExecutionOptions(
-    selectedReductionModel ?? null,
-    reductionFeatures,
-    selectedReductionParameters,
-    selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
-  );
+  const reductionRequest = reductionSelectionConfig === undefined
+    ? null
+    : buildDimensionalityReductionExecutionOptions(
+      selectedReductionModel ?? null,
+      reductionFeatures,
+      selectedReductionParameters,
+      selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
+      reductionSelectionConfig,
+    );
   const reductionParameterError = Boolean(selectedReductionModel && reductionFeatures.length && !reductionRequest);
-  const sharedFeatures = session ? (compositionFeatures[session.id] ?? columns).filter((column) => columns.includes(column)) : [];
-  const compositionRequest = buildCompositionOptions(session?.id ?? "", sharedFeatures, selectedReductionModel ?? null,
-    selectedReductionParameters, selectedClusterModel ?? null, selectedClusterParameters,
-    selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
-    preprocessingConfigFromDraft(preprocessing), Number(compositionMetricRows));
+  const sharedFeatures = session ? (compositionFeatures[session.id] ?? eligibleColumns).filter((column) => eligibleColumns.includes(column)) : [];
+  const compositionRequest = compositionSelectionConfig === undefined
+    ? null
+    : buildCompositionOptions(session?.id ?? "", sharedFeatures, selectedReductionModel ?? null,
+      selectedReductionParameters, selectedClusterModel ?? null, selectedClusterParameters,
+      selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : "",
+      preprocessingConfigFromDraft(preprocessing), Number(compositionMetricRows),
+      compositionSelectionConfig);
   const compositionDRValid = Boolean(buildDimensionalityReductionExecutionOptions(selectedReductionModel ?? null,
     sharedFeatures, selectedReductionParameters, selectedReductionModel?.id === "dimensionality_reduction.nmf" ? nmfNonnegativeTransform : ""));
   const compositionClusterValid = Boolean(buildClusteringExecutionOptions(selectedClusterModel ?? null, sharedFeatures, "", selectedClusterParameters));
@@ -263,6 +400,10 @@ export function AnalysisStudioSettings({
   const sfsFeatureCount = Math.max(0, columns.length - (targetColumn && columns.includes(targetColumn) ? 1 : 0));
   const sfsInnerFolds = Number(trainingControls.cvFolds) || 5;
   const sfsTopK = Number(featureSelection.topK);
+  const adoptedNonce = adoptedRecommendation
+    && adoptedRecommendation.sessionId === session?.id
+    ? adoptedRecommendation.nonce
+    : 0;
   const sfsCost = featureSelection.method === "sfs"
     ? estimateSfsFitCost(sfsFeatureCount, sfsTopK, featureSelection.direction, sfsInnerFolds)
     : null;
@@ -270,18 +411,18 @@ export function AnalysisStudioSettings({
   function updateAnomalyFeatures(update: string[] | ((current: string[]) => string[])) {
     if (!session) return;
     setAnomalyFeaturesBySession((currentBySession) => {
-      const current = currentBySession[session.id] ?? columns.filter((column) => column !== anomalyEvaluationLabel);
+      const current = currentBySession[session.id] ?? eligibleColumns.filter((column) => column !== anomalyEvaluationLabel);
       const next = typeof update === "function" ? update(current) : update;
-      return { ...currentBySession, [session.id]: next.filter((column) => columns.includes(column) && column !== anomalyEvaluationLabel) };
+      return { ...currentBySession, [session.id]: next.filter((column) => eligibleColumns.includes(column) && column !== anomalyEvaluationLabel) };
     });
   }
 
   function updateReductionFeatures(update: string[] | ((current: string[]) => string[])) {
     if (!session) return;
     setReductionFeaturesBySession((currentBySession) => {
-      const current = currentBySession[session.id] ?? columns;
+      const current = currentBySession[session.id] ?? eligibleColumns;
       const next = typeof update === "function" ? update(current) : update;
-      return { ...currentBySession, [session.id]: next.filter((column) => columns.includes(column)) };
+      return { ...currentBySession, [session.id]: next.filter((column) => eligibleColumns.includes(column)) };
     });
   }
 
@@ -310,12 +451,14 @@ export function AnalysisStudioSettings({
   }
 
   function submitClustering() {
-    if (!selectedClusterModel || !clusterFeatures.length || clusterParameterError) return;
+    if (!selectedClusterModel || !clusterFeatures.length || clusterParameterError
+      || clusterSelectionConfig === undefined) return;
     const request = buildClusteringExecutionOptions(
       selectedClusterModel,
       clusterFeatures,
       evaluationLabel,
       selectedClusterParameters,
+      clusterSelectionConfig,
     );
     if (request) onStartTargetless(request);
   }
@@ -333,11 +476,22 @@ export function AnalysisStudioSettings({
       <div className="analysis-studio-heading">
         <div>
           <span className="section-overline">ANALYSIS STUDIO</span>
-          <h2>Configure your analysis</h2>
-          <p>Choose the dataset and prediction task. Optional settings below let you refine data preparation, model selection, and evaluation.</p>
+          <h2>{mode === "simple" ? "Train a model" : "Configure your analysis (Advanced)"}</h2>
+          <p>{mode === "simple"
+            ? "Pick what to predict, then train. Standard AutoML is free and needs no AI key; sensible defaults handle the rest."
+            : "Choose the workflow and refine data preparation, model selection, and evaluation."}</p>
+          <div className="studio-mode-toggle" role="radiogroup" aria-label="Analysis mode">
+            {(["simple", "advanced"] as const).map((value) => (
+              <button key={value} type="button" role="radio" aria-checked={mode === value}
+                onClick={() => setMode(value)}>
+                {value === "simple" ? "Simple" : "Advanced"}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
+      {mode === "advanced" && (
       <SelectField
         label="Workflow"
         hint="Choose the operation explicitly. An empty target never switches to an unsupervised workflow automatically."
@@ -346,17 +500,18 @@ export function AnalysisStudioSettings({
         options={[{ label: "Supervised learning", value: "supervised" }, { label: "Unsupervised learning · Clustering", value: "clustering" }, { label: "Unsupervised learning · Anomaly Detection", value: "anomaly_detection" }, { label: "Unsupervised learning · Dimensionality Reduction", value: "dimensionality_reduction" }, { label: "Composite · DR + Clustering", value: "composition" }]}
         onChange={(event) => setOperation(event.currentTarget.value as Workflow)}
       />
+      )}
 
-      {operation === "composition" ? (
+      {effectiveOperation === "composition" ? (
         <div className="analysis-studio-clustering">
           <p className="analysis-studio-note">Dataset → Preprocessing → Dimensionality Reduction → Clustering</p>
           <Section title="Shared dataset and preprocessing" description="Both stages use the selected rows and one fitted preprocessing pipeline." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset"} · source rows follow the existing server loading limits.</p>
-            <Button type="button" variant="outline" disabled={!session || isSubmitting} onClick={() => session && setCompositionFeatures((current) => ({ ...current, [session.id]: [...columns] }))}>Select all features</Button>
+            <Button type="button" variant="outline" disabled={!session || isSubmitting} onClick={() => session && setCompositionFeatures((current) => ({ ...current, [session.id]: [...eligibleColumns] }))}>Select all eligible features</Button>
             <fieldset className="analysis-studio-model-options"><legend>Shared features · {sharedFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column} checked={sharedFeatures.includes(column)} disabled={!session || isSubmitting}
+              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={sharedFeatures.includes(column)} disabled={!session || isSubmitting || column === storedTargetColumn}
                 onChange={(event) => { if (!session) return; const checked = event.currentTarget.checked; setCompositionFeatures((current) => {
-                  const previous = current[session.id] ?? columns;
+                  const previous = current[session.id] ?? eligibleColumns;
                   return { ...current, [session.id]: checked ? [...previous, column] : previous.filter((item) => item !== column) };
                 }); }} />)}
             </fieldset>
@@ -380,6 +535,12 @@ export function AnalysisStudioSettings({
             <TextInput label="Maximum categories" type="number" min={2} max={500} value={preprocessing.maxCategories} onChange={(event) => onPreprocessingChange({ maxCategories: event.currentTarget.value })} />
             <p className="analysis-studio-note">{preprocessingSummaryLabel(preprocessing)}</p>
             {preprocessingError && <p role="alert" className="analysis-studio-inline-error">{preprocessingError}</p>}
+            <TargetlessFeatureSelectionFields
+              draft={compositionSelectionDraft}
+              disabled={isSubmitting}
+              onChange={(value) => setCompositionSelectionDraft((current) => ({ ...current, ...value }))}
+            />
+            <p className="analysis-studio-note">{targetlessFeatureSelectionSummary(compositionSelectionDraft)} · applied once to the shared prepared features before dimensionality reduction.</p>
           </Section>
           <Section title="1 · Dimensionality Reduction" description="Choose the fitted component projection." icon={<Layers3 size={15} aria-hidden="true" />} open>
             {selectedReductionModel && <><SelectField label="DR algorithm" value={selectedReductionModel.id} disabled={isSubmitting}
@@ -409,18 +570,18 @@ export function AnalysisStudioSettings({
           <Button type="button" disabled={!compositionRequest || Boolean(preprocessingError) || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError}
             onClick={() => compositionRequest && onStartTargetless(compositionRequest)}>Start composite workflow</Button>
         </div>
-      ) : operation === "clustering" ? (
+      ) : effectiveOperation === "clustering" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Clustering has no prediction target. Choose the columns used to group the fitted rows." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. The selected feature order is preserved in the run configuration.</p>
             <div className="analysis-studio-fields">
-              <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatureSelection(columns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
+              <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatureSelection(eligibleColumns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
               <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatureSelection((current) => current.filter((column) => column !== label)); }} />
             </div>
             <fieldset className="analysis-studio-model-options">
               <legend>Feature columns · {clusterFeatures.length} selected</legend>
               {columns.map((column) => (
-                <CheckboxField key={column} label={column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel} onChange={(event) => setClusterFeatureSelection(event.currentTarget.checked ? [...clusterFeatures, column] : clusterFeatures.filter((item) => item !== column))} />
+                <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel || column === storedTargetColumn} onChange={(event) => setClusterFeatureSelection(event.currentTarget.checked ? [...clusterFeatures, column] : clusterFeatures.filter((item) => item !== column))} />
               ))}
             </fieldset>
           </Section>
@@ -431,7 +592,7 @@ export function AnalysisStudioSettings({
             {!modelCatalogLoading && !modelCatalogError && selectedClusterModel && <>
               <SelectField label="Algorithm" value={selectedClusterModel.id} disabled={isSubmitting} options={clusteringModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setClusterModelId(event.currentTarget.value)} />
               <p className="analysis-studio-note">{selectedClusterModel.description}</p>
-              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · {selectedClusterModel.resource_units} resource units · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
+              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · compute cost {selectedClusterModel.resource_units} · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
               <fieldset className="analysis-studio-fields">
                 <legend>Supported parameters</legend>
                 {selectedClusterModel.parameter_schemas.map((parameter) => {
@@ -443,19 +604,24 @@ export function AnalysisStudioSettings({
             </>}
             {!modelCatalogLoading && !modelCatalogError && !clusteringModels.length && <p className="analysis-studio-note">No clustering estimator is currently available in the backend catalog.</p>}
           </Section>
-          <div className="analysis-studio-summary" aria-live="polite"><span>Effective workflow</span><strong>{selectedClusterModel?.display_name ?? "Clustering"} · {clusterFeatures.length} features · no target · {session?.dataset_meta?.loading_metadata && typeof session.dataset_meta.loading_metadata === "object" ? "loaded dataset scope" : "saved dataset"}</strong></div>
+          <TargetlessFeatureSelectionFields
+            draft={clusterSelectionDraft}
+            disabled={isSubmitting}
+            onChange={(value) => setClusterSelectionDraft((current) => ({ ...current, ...value }))}
+          />
+          <div className="analysis-studio-summary" aria-live="polite"><span>Effective workflow</span><strong>{selectedClusterModel?.display_name ?? "Clustering"} · {clusterFeatures.length} features · no target · {targetlessFeatureSelectionSummary(clusterSelectionDraft)} · {session?.dataset_meta?.loading_metadata && typeof session.dataset_meta.loading_metadata === "object" ? "loaded dataset scope" : "saved dataset"}</strong></div>
           <p className="analysis-studio-note">Preprocessing warnings and effective resource limits are revalidated by the backend before fitting. DBSCAN and Agglomerative results apply to fitted rows only.</p>
           {clusterParameterError && <p className="analysis-studio-inline-error" role="alert">Enter valid values for all required parameters within the ranges shown.</p>}
-          <div className="analysis-studio-actions"><Button type="button" disabled={!session || !clusterFeatures.length || !selectedClusterModel || clusterParameterError || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitClustering}>{isSubmitting ? "Starting clustering…" : "Start Clustering"}</Button></div>
+          <div className="analysis-studio-actions"><Button type="button" disabled={!session || !clusterFeatures.length || !selectedClusterModel || clusterParameterError || clusterSelectionConfig === undefined || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitClustering}>{isSubmitting ? "Starting clustering…" : "Start Clustering"}</Button></div>
         </div>
-      ) : operation === "anomaly_detection" ? (
+      ) : effectiveOperation === "anomaly_detection" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Anomaly Detection fits selected feature columns only; no target column is required." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
-            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateAnomalyFeatures(columns.filter((column) => column !== anomalyEvaluationLabel))}>Select all eligible features</Button>
+            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateAnomalyFeatures(eligibleColumns.filter((column) => column !== anomalyEvaluationLabel))}>Select all eligible features</Button>
             <fieldset className="analysis-studio-model-options">
               <legend>Feature columns · {anomalyFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column} checked={anomalyFeatures.includes(column)} disabled={!session || isSubmitting || column === anomalyEvaluationLabel} onChange={(event) => updateAnomalyFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
+              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={anomalyFeatures.includes(column)} disabled={!session || isSubmitting || column === anomalyEvaluationLabel || column === storedTargetColumn} onChange={(event) => updateAnomalyFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
             </fieldset>
             <p className="analysis-studio-note">Feature eligibility and preprocessing are validated by the backend catalog and canonical targetless configuration. {selectedAnomalyModel?.requires_scaling ? "This estimator requires scaled feature inputs." : "This estimator does not require feature scaling."}</p>
           </Section>
@@ -495,20 +661,25 @@ export function AnalysisStudioSettings({
             </>}
             {!modelCatalogLoading && !modelCatalogError && !anomalyModels.length && <p className="analysis-studio-note">No anomaly estimator is currently available in the backend catalog.</p>}
           </Section>
-          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedAnomalyModel?.display_name ?? "Anomaly Detection"} · {anomalyFeatures.length} features · no target{selectedAnomalyModel?.capability_mode_parameter === "novelty" ? ` · LOF novelty ${selectedAnomalyParameters.novelty ?? "false"}` : ""} · fitted {anomalyFittedOperations.join(", ") || "none"} · new rows {anomalyNewRowOperations.join(", ") || "none"}</strong></div>
+          <TargetlessFeatureSelectionFields
+            draft={anomalySelectionDraft}
+            disabled={isSubmitting}
+            onChange={(value) => setAnomalySelectionDraft((current) => ({ ...current, ...value }))}
+          />
+          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedAnomalyModel?.display_name ?? "Anomaly Detection"} · {anomalyFeatures.length} features · no target · {targetlessFeatureSelectionSummary(anomalySelectionDraft)}{selectedAnomalyModel?.capability_mode_parameter === "novelty" ? ` · LOF novelty ${selectedAnomalyParameters.novelty ?? "false"}` : ""} · fitted {anomalyFittedOperations.join(", ") || "none"} · new rows {anomalyNewRowOperations.join(", ") || "none"}</strong></div>
           <p className="analysis-studio-note">Higher normalized anomaly scores mean more anomalous. Scores are not probabilities. The worker revalidates estimator parameters, selected features, resource limits, and optional label mapping.</p>
           {anomalyEvaluationLabel && !anomalyValue.trim() && <p className="analysis-studio-inline-error" role="status">Evaluation is disabled until the anomalous label value and its type are supplied.</p>}
           {anomalyParameterError && anomalyFeatures.length > 0 && <p className="analysis-studio-inline-error" role="alert">Enter valid catalog parameters and an explicit anomaly-label mapping, or remove the optional evaluation label.</p>}
           <div className="analysis-studio-actions"><Button type="button" disabled={!session || !anomalyFeatures.length || !selectedAnomalyModel || !anomalyRequest || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitAnomalyDetection}>{isSubmitting ? "Starting anomaly detection…" : "Start Anomaly Detection"}</Button></div>
         </div>
-      ) : operation === "dimensionality_reduction" ? (
+      ) : effectiveOperation === "dimensionality_reduction" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Dimensionality Reduction uses selected features only and never requires or infers a target." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order and source-row order are preserved.</p>
-            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateReductionFeatures(columns)}>Select all eligible features</Button>
+            <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateReductionFeatures(eligibleColumns)}>Select all eligible features</Button>
             <fieldset className="analysis-studio-model-options">
               <legend>Feature columns · {reductionFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column} checked={reductionFeatures.includes(column)} disabled={!session || isSubmitting} onChange={(event) => updateReductionFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
+              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={reductionFeatures.includes(column)} disabled={!session || isSubmitting || column === storedTargetColumn} onChange={(event) => updateReductionFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
             </fieldset>
           </Section>
           <Section title="Dimensionality Reduction estimator" description="Select an implemented estimator and configure only its catalog-supported parameters." icon={<Gauge size={15} aria-hidden="true" />} open>
@@ -531,7 +702,12 @@ export function AnalysisStudioSettings({
             </>}
             {!modelCatalogLoading && !modelCatalogError && !reductionModels.length && <p className="analysis-studio-note">No dimensionality reduction estimator is currently available in the backend catalog.</p>}
           </Section>
-          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedReductionModel?.display_name ?? "Dimensionality Reduction"} · {reductionFeatures.length} selected features · no target · fitted-row projection</strong></div>
+          <TargetlessFeatureSelectionFields
+            draft={reductionSelectionDraft}
+            disabled={isSubmitting}
+            onChange={(value) => setReductionSelectionDraft((current) => ({ ...current, ...value }))}
+          />
+          <div className="analysis-studio-summary" aria-live="polite"><span>Execution summary</span><strong>{session?.name ?? "No dataset"} · {selectedReductionModel?.display_name ?? "Dimensionality Reduction"} · {reductionFeatures.length} selected features · no target · {targetlessFeatureSelectionSummary(reductionSelectionDraft)} · fitted-row projection</strong></div>
           <p className="analysis-studio-note">The worker validates prepared dimensions and resource estimates before fitting. This phase computes the projection and run summary; the matrix is not yet retained for download or visualization.</p>
           {reductionParameterError && reductionFeatures.length > 0 && <p className="analysis-studio-inline-error" role="alert">Enter valid catalog parameters, select explicit MinMax preprocessing for NMF, and use a compatible parameter combination.</p>}
           <div className="analysis-studio-actions"><Button type="button" disabled={!session || !reductionFeatures.length || !selectedReductionModel || !reductionRequest || isSubmitting || isRunActive || modelCatalogLoading || modelCatalogError} onClick={submitDimensionalityReduction}>{isSubmitting ? "Starting dimensionality reduction…" : "Start Dimensionality Reduction"}</Button></div>
@@ -571,13 +747,13 @@ export function AnalysisStudioSettings({
         </div>
         <div className="analysis-studio-actions">
           <Button type="button" disabled={!session || isSubmitting || isRunActive} onClick={onStartStandard}>
-            Start Standard AutoML
+            Train without an AI key
           </Button>
           <Button type="button" variant="outline" disabled={!session || isSubmitting || isRunActive} onClick={onStart}>
-            Start with Agent
+            Start with Agent (needs AI provider)
           </Button>
         </div>
-        <section className="execution-planning" aria-label="AI-assisted execution planning">
+        {mode === "advanced" && (<section className="execution-planning" aria-label="AI-assisted execution planning">
           <div>
             <h3>Plan with AI (optional)</h3>
             <p className="analysis-studio-note">The assigned Pipeline Agent receives your request and dataset column names and types. Planning does not start training.</p>
@@ -634,7 +810,7 @@ export function AnalysisStudioSettings({
                   <div><dt>Preprocessing</dt><dd>{executionPlan.validated_configuration.preprocessing ? JSON.stringify(executionPlan.validated_configuration.preprocessing) : "Automatic defaults"}</dd></div>
                   <div><dt>Feature selection</dt><dd>{executionPlan.validated_configuration.feature_selection ? JSON.stringify(executionPlan.validated_configuration.feature_selection) : "Disabled"}</dd></div>
                   <div><dt>Candidate models</dt><dd>{executionPlan.validated_configuration.effective_training.model_candidates.join(", ")}</dd></div>
-                  <div><dt>Evaluation</dt><dd>{executionPlan.validated_configuration.effective_training.cv_folds} folds · {executionPlan.validated_configuration.effective_training.cv_scoring} · {Math.round(executionPlan.validated_configuration.effective_training.test_size * 100)}% holdout</dd></div>
+                  <div><dt>Evaluation</dt><dd>{executionPlan.validated_configuration.effective_training.cv_folds} folds · {executionPlan.validated_configuration.effective_training.cv_scoring} · {Math.round(executionPlan.validated_configuration.effective_training.test_size * 100)}% held-out test set</dd></div>
                   <div><dt>Hyperparameter tuning</dt><dd>{executionPlan.validated_configuration.effective_training.tuning_enabled ? `Enabled · ${executionPlan.validated_configuration.effective_training.tuning_trials} trials` : "Disabled"}</dd></div>
                   <div><dt>Report</dt><dd>Standard report</dd></div>
                 </dl>
@@ -648,10 +824,10 @@ export function AnalysisStudioSettings({
               </Button>
             </div>
           )}
-        </section>
+        </section>)}
       </Section>
 
-      <>
+      {mode === "advanced" && (<>
           <Section title="Data preprocessing" description="Adjust missing-value handling and feature preparation when the automatic choices do not fit your data." icon={<Layers3 size={15} aria-hidden="true" />}>
             <div className="analysis-studio-preprocessing-section">
               <div className="analysis-studio-subheading">Missing values</div>
@@ -719,78 +895,27 @@ export function AnalysisStudioSettings({
           <Section title="Feature selection" description="Optionally keep useful input columns; selection is fitted only on training folds." icon={<SlidersHorizontal size={15} aria-hidden="true" />}>
             <Toggle
               label="Use feature selection"
-              description="The selector is fitted again inside each training fold and never on final holdout rows."
+              description="The selector is fitted again inside each training fold and never on final held-out test rows."
               checked={featureSelection.enabled}
               onCheckedChange={(checked) => onFeatureSelectionChange({ enabled: checked })}
               disabled={!session || isSubmitting}
             />
             {featureSelection.enabled && (
-              <div className="analysis-studio-fields analysis-studio-feature-fields">
-                <SelectField
-                  label="Selection method"
-                  hint={featureSelection.method === "sfs"
-                    ? "SFS evaluates source columns with fold-local preprocessing inside every inner CV split."
-                    : "Applied after the backend preprocessing pipeline."}
-                  value={featureSelection.method}
-                  disabled={!session || isSubmitting}
-                  options={[
-                    { label: "Mutual information", value: "mutual_information" },
-                    { label: "ANOVA / F-regression", value: "univariate_test" },
-                    { label: "Chi-Square (classification only)", value: "chi2", disabled: selectedTask === "regression" },
-                    { label: "Correlation filter", value: "correlation_filter" },
-                    { label: "Variance filter", value: "variance_filter" },
-                    { label: "Extra Trees importance", value: "extra_trees" },
-                    { label: "L1 model coefficients", value: "l1_model" },
-                    { label: "Recursive Feature Elimination (RFE)", value: "rfe" },
-                    { label: "Sequential Feature Selection (SFS)", value: "sfs" },
-                  ]}
-                  onChange={(event) => {
-                    const method = event.currentTarget.value as FeatureSelectionDraft["method"];
-                    onFeatureSelectionChange({ method, ...(method === "variance_filter" ? { threshold: "0" } : method === "correlation_filter" ? { threshold: "0.95" } : {}) });
-                  }}
-                />
-                {(featureSelection.method === "mutual_information" || featureSelection.method === "univariate_test" || featureSelection.method === "chi2" || featureSelection.method === "extra_trees" || featureSelection.method === "l1_model" || featureSelection.method === "rfe" || featureSelection.method === "correlation_filter" || featureSelection.method === "sfs") && (
-                  <TextInput label={featureSelection.method === "sfs" ? "Number of selected features (top_k)" : "Maximum retained features"} type="number" min={1} max={300} step={1} value={featureSelection.topK} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ topK: event.currentTarget.value })} />
-                )}
-                {featureSelection.method !== "sfs" && <TextInput label="Minimum retained features" type="number" min={1} max={300} step={1} value={featureSelection.minimum} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ minimum: event.currentTarget.value })} />}
-                {featureSelection.method === "sfs" && (
-                  <SelectField
-                    label="Selection direction"
-                    hint={featureSelection.direction === "forward"
-                      ? "Forward starts with no features and adds the best candidate at each step."
-                      : "Backward starts with all source features and removes the least harmful candidate at each step."}
-                    value={featureSelection.direction}
-                    disabled={!session || isSubmitting}
-                    options={[{ label: "Forward selection", value: "forward" }, { label: "Backward selection", value: "backward" }]}
-                    onChange={(event) => onFeatureSelectionChange({ direction: event.currentTarget.value as FeatureSelectionDraft["direction"] })}
-                  />
-                )}
-                {(featureSelection.method === "variance_filter" || featureSelection.method === "correlation_filter") && (
-                  <TextInput label={featureSelection.method === "variance_filter" ? "Variance threshold" : "Absolute correlation threshold"} type="number" min={0} max={featureSelection.method === "variance_filter" ? 1000000000000 : 1} step="any" value={featureSelection.threshold} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ threshold: event.currentTarget.value })} />
-                )}
-                {featureSelection.method === "extra_trees" && <TextInput label="Extra Trees count" type="number" min={10} max={200} step={1} value={featureSelection.trees} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ trees: event.currentTarget.value })} />}
-                {featureSelection.method === "l1_model" && selectedTask === "regression" && (
-                  <TextInput label="Lasso alpha (regularization)" hint="Higher values shrink more coefficients to zero. Blank uses the automatic default of 0.01." type="number" min={0.000001} max={1000} step="any" value={featureSelection.alpha} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ alpha: event.currentTarget.value })} />
-                )}
-                {featureSelection.method === "l1_model" && selectedTask === "classification" && (
-                  <TextInput label="Logistic C (inverse regularization)" hint="Lower values shrink more coefficients to zero. Blank uses the automatic default of 1." type="number" min={0.000001} max={1000} step="any" value={featureSelection.cValue} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ cValue: event.currentTarget.value })} />
-                )}
-                {featureSelection.method === "l1_model" && (
-                  <TextInput label="Maximum L1 iterations" hint="Blank uses 1000 for classification and 5000 for regression." type="number" min={100} max={20000} step={1} value={featureSelection.maxIter} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ maxIter: event.currentTarget.value })} />
-                )}
-                {featureSelection.method === "rfe" && (
-                  <TextInput label="RFE elimination step" hint="Features removed per elimination cycle: a whole number from 1 to 100, or a fraction below 1 (0.1 removes 10% per cycle). Blank uses the automatic default of 0.1." type="number" min={0.01} max={100} step="any" value={featureSelection.step} disabled={!session || isSubmitting} onChange={(event) => onFeatureSelectionChange({ step: event.currentTarget.value })} />
-                )}
-                {featureSelection.method === "sfs" && sfsCost && (
+              <FeatureSelectionDraftFields
+                draft={featureSelection}
+                selectedTask={selectedTask}
+                disabled={!session || isSubmitting}
+                onChange={onFeatureSelectionChange}
+                includeMethodSelect
+                sfsNote={sfsCost ? (
                   <p className={sfsCost.overBudget ? "analysis-studio-inline-error" : "analysis-studio-note"} role={sfsCost.nearBudget ? "alert" : undefined}>
-                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} fits.
+                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} model trainings with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} trainings.
                     {sfsCost.overBudget ? " This exceeds the budget and cannot be submitted." : sfsCost.nearBudget ? " This is close to the fit budget." : ""}
                   </p>
-                )}
-                {featureSelection.method === "sfs" && !sfsCost && (
+                ) : (
                   <p className="analysis-studio-inline-error" role="alert">Choose a valid feature count and top_k from 1 through the available source features to estimate SFS cost.</p>
                 )}
-              </div>
+              />
             )}
             {featureSelection.enabled && featureSelection.method === "l1_model" && selectedTask === "" && (
               <p className="analysis-studio-note">The task type is not resolved yet, so the L1 regularization parameter stays on its automatic default (alpha for regression, C for classification). Choose the task type above to tune it.</p>
@@ -798,7 +923,68 @@ export function AnalysisStudioSettings({
             {featureSelection.enabled && featureSelection.method === "chi2" && selectedTask === "regression" && (
               <p className="analysis-studio-inline-error" role="alert">Chi-Square selection supports classification tasks only. Choose another selection method before starting this regression task.</p>
             )}
-            <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the holdout isolated.` : "No selector will be added to the training pipeline."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
+            {!featureSelection.enabled && (
+              <Toggle
+                label="Turn off automatic feature selection"
+                description="In Simple mode Melyron may automatically apply a selector when the dataset is wide. Turn this on to keep every feature; you can also ask in chat to train without feature selection."
+                checked={featureSelection.autoOptOut === true}
+                onCheckedChange={(checked) => onFeatureSelectionChange({ autoOptOut: checked })}
+                disabled={!session || isSubmitting}
+              />
+            )}
+            <p className="analysis-studio-note">{featureSelection.enabled ? `Configured selector: ${methodLabel}. Training records fold-specific fits and keeps the held-out test set isolated.` : featureSelection.autoOptOut ? "Automatic feature selection is off: no selector will be added, and the run records that you opted out." : "No manual selector is configured. In Simple mode Melyron may still apply an automatic selector and will record the method, reason, and fallback; in Advanced or Standard runs no selector is added unless you configure one above."} <Link href="/workspace/datasets">Review dataset exploration</Link>.</p>
+            <FeatureSelectionBenchmarkPanel
+              key={`benchmark-${session?.id ?? "no-session"}`}
+              sessionId={session?.id ?? null}
+              accessToken={accessToken}
+              options={buildAdvancedAnalysisOptions({
+                targetColumn,
+                taskType,
+                featureSelection,
+                sourceFeatureCount: sfsFeatureCount,
+                sfsInnerFolds,
+                trainingControls,
+                preprocessing,
+              })}
+              taskType={selectedTask}
+              sourceFeatureCount={sfsFeatureCount}
+              cvFolds={sfsInnerFolds}
+              manualDraft={featureSelection}
+              disabled={!session || isSubmitting || Boolean(session?.archived_at)}
+              onAdopted={(recommendation, benchmark) => {
+                if (!session) return;
+                setAdoptedRecommendation({
+                  sessionId: session.id,
+                  recommendation,
+                  trainingOptions: benchmarkTrainingOptions(benchmark),
+                  contextSummary: benchmarkTrainingContextSummary(benchmark),
+                  nonce: Date.now(),
+                });
+              }}
+            />
+            <FeatureSelectionRecommendationPanel
+              key={`${session?.id ?? "no-session"}-${adoptedNonce}`}
+              sessionId={session?.id ?? null}
+              accessToken={accessToken}
+              options={buildAdvancedAnalysisOptions({
+                targetColumn,
+                taskType,
+                featureSelection,
+                sourceFeatureCount: sfsFeatureCount,
+                sfsInnerFolds,
+                trainingControls,
+                preprocessing,
+              })}
+              manualConfig={featureSelection.enabled
+                ? featureSelectionConfigFromDraft(featureSelection, taskType, sfsFeatureCount, sfsInnerFolds) ?? null
+                : null}
+              disabled={!session || isSubmitting || Boolean(session?.archived_at)}
+              externalRecommendation={adoptedRecommendation
+                && adoptedRecommendation.sessionId === session?.id
+                ? adoptedRecommendation
+                : null}
+              onApprovedChange={onRecommendationApproved}
+            />
           </Section>
 
           <Section title="Model selection" description="Choose candidate algorithms to compare, or let Melyron select compatible models automatically." icon={<Gauge size={15} aria-hidden="true" />}>
@@ -837,7 +1023,7 @@ export function AnalysisStudioSettings({
             <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
           </Section>
 
-          <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final holdout stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final held-out test set stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
             <div className="analysis-studio-fields">
               <SelectField
                 label="Cross-validation folds"
@@ -863,7 +1049,34 @@ export function AnalysisStudioSettings({
                 onChange={(event) => onTrainingControlsChange({ cvScoring: event.currentTarget.value as TrainingControlsDraft["cvScoring"] })}
               />
             </div>
-            <p className="analysis-studio-note">The independent holdout is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
+            <div className="analysis-studio-fields">
+              <SelectField
+                label="Holdout split strategy"
+                hint="Group keeps each entity on one side; time keeps the holdout strictly in the future. Requires an explicit task type."
+                value={trainingControls.splitStrategy ?? ""}
+                disabled={!session || isSubmitting}
+                options={[
+                  { label: "Random / stratified (default)", value: "" },
+                  { label: "Group (entity-safe)", value: "group" },
+                  { label: "Time (future holdout)", value: "time" },
+                ]}
+                onChange={(event) => onTrainingControlsChange({ splitStrategy: event.currentTarget.value as TrainingControlsDraft["splitStrategy"], splitColumn: "" })}
+              />
+              {trainingControls.splitStrategy && (
+                <SelectField
+                  label={trainingControls.splitStrategy === "group" ? "Group (entity) column" : "Time column"}
+                  hint="This column drives the split and is excluded from training features."
+                  value={trainingControls.splitColumn ?? ""}
+                  disabled={!session || isSubmitting}
+                  options={[{ label: "Choose a column", value: "" }, ...columns.filter((column) => column !== targetColumn).map((column) => ({ label: column, value: column }))]}
+                  onChange={(event) => onTrainingControlsChange({ splitColumn: event.currentTarget.value })}
+                />
+              )}
+            </div>
+            {trainingControls.splitStrategy
+              ? <p className="analysis-studio-note">Leakage-safe split: cross-validation follows the same strategy, and SFS is refused with group/time splitting.</p>
+              : <p className="analysis-studio-note">If the same entity repeats across rows or the data is time-ordered, a random split can leak and overstate performance — consider group or time splitting.</p>}
+            <p className="analysis-studio-note">The independent held-out test set is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
           <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>
             <SelectField
@@ -883,7 +1096,7 @@ export function AnalysisStudioSettings({
             />
             {trainingControls.tuningEnabled === true && <TextInput label="Tuning trials" hint="More trials can improve parameter search but take longer. Limit: 1–10." type="number" min={1} max={10} step={1} value={trainingControls.tuningTrials} disabled={!session || isSubmitting} onChange={(event) => onTrainingControlsChange({ tuningTrials: event.currentTarget.value })} />}
           </Section>
-      </>
+      </>)}
       </>
       )}
     </Card>

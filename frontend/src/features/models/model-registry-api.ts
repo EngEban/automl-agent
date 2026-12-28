@@ -1,13 +1,16 @@
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryItem, ModelRegistryPage } from "@/types/api";
 import { buildModelRegistryQuery, type ModelRegistryQuery } from "@/features/models/model-registry-state";
+import { assertFields, assertPage } from "@/lib/api/response-validation";
 
 export function listModelRegistry(
   token: string,
   query: ModelRegistryQuery,
   signal?: AbortSignal,
 ): Promise<ModelRegistryPage> {
-  return apiRequest<ModelRegistryPage>(`/models?${buildModelRegistryQuery(query)}`, { token, signal });
+  return apiRequest<ModelRegistryPage>(`/models?${buildModelRegistryQuery(query)}`, {
+    token, signal, validateResponse: (value) => assertPage(value),
+  });
 }
 
 export function getModelRegistryDetail(
@@ -15,7 +18,10 @@ export function getModelRegistryDetail(
   modelVersionId: string,
   signal?: AbortSignal,
 ): Promise<ModelRegistryDetail> {
-  return apiRequest<ModelRegistryDetail>(`/models/${encodeURIComponent(modelVersionId)}`, { token, signal });
+  return apiRequest<ModelRegistryDetail>(`/models/${encodeURIComponent(modelVersionId)}`, {
+    token, signal,
+    validateResponse: (value) => assertFields(value, { id: "string", version: "number" }),
+  });
 }
 
 export function downloadModelRegistryArtifact(

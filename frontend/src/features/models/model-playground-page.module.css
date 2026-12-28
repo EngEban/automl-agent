@@ -22,7 +22,7 @@
   border-radius: var(--radius-control-small);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.3;
   text-align: center;
   white-space: normal;
@@ -136,7 +136,7 @@
 .page :global(.playground-model-pagination .button) {
   min-height: 34px;
   padding-inline: 11px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.playground-selected-model) {
@@ -179,7 +179,7 @@
   display: inline-block;
   margin-top: 7px;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -280,12 +280,12 @@
 
 .page :global(.playground-result-meta dt) {
   color: var(--text-muted);
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .page :global(.playground-result-meta dd) {
   color: var(--text-primary);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.playground-class-probabilities li),

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from celery.exceptions import SoftTimeLimitExceeded
 from app.config.settings import settings
 from app.core.data_loader import describe
 from app.core.run_lifecycle import TERMINAL_RUN_STATUSES
@@ -215,6 +216,9 @@ def _safe_training_payload(training: dict[str, Any], configuration: ExecutionCon
         "final_test_metrics": training.get("final_test_metrics"),
         "preprocessing_operations": training.get("preprocessing_operations", []),
         "feature_selection": training.get("feature_selection", {"enabled": False}),
+        "feature_selection_config": training.get("feature_selection_config"),
+        "feature_selection_execution": training.get("feature_selection_execution"),
+        "feature_selection_shadow": training.get("feature_selection_shadow"),
         "training_controls": training.get("training_controls", {}),
         "preprocessing_config": training.get("preprocessing_config", {}),
         "memory_summary": training.get("memory_summary", {}),
@@ -252,7 +256,11 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
         db,
         session_id=session_id,
         op_type="eda",
-        details={"target": configuration.target_column, "task_type": configuration.task_type},
+        details={
+            "target": configuration.target_column,
+            "task_type": configuration.task_type,
+            "run_id": run_id,
+        },
     )
 
     data_description = describe(frame)
@@ -264,10 +272,23 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
     if profile_path.exists():
         data_description["profile"] = json.loads(profile_path.read_text(encoding="utf-8"))
 
-    operations = [
-        {"type": operation.op_type, "details": operation.details}
-        for operation in crud.list_operations(db, session_id)
-    ]
+    # Scope operations to this run: prefer the snapshot captured at training
+    # time, then operations tagged with this run id. Older untagged session
+    # operations are never attributed to this run.
+    snapshot_operations = report_state.get("operations")
+    if isinstance(snapshot_operations, list) and snapshot_operations:
+        operations = [
+            item for item in snapshot_operations if isinstance(item, dict)
+        ]
+        operations_scope = "training_run_snapshot"
+    else:
+        operations = [
+            {"type": operation.op_type, "details": operation.details}
+            for operation in crud.list_operations(db, session_id)
+            if isinstance(operation.details, dict)
+            and str(operation.details.get("run_id")) == str(run_id)
+        ]
+        operations_scope = "training_run_tagged"
     versions = crud.list_model_versions(db, session_id)
     version = next(
         (
@@ -283,6 +304,11 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
         "data": data_description,
         "eda": eda,
         "operations": operations,
+        "scope_notes": {
+            "operations": operations_scope,
+            "eda": "regenerated_for_this_run",
+            "registry": "training_run" if version is not None else "unavailable",
+        },
         "training": _safe_training_payload(training, configuration),
         "task_type": configuration.task_type,
         "target_column": configuration.target_column,
@@ -299,7 +325,7 @@ def _generate_report_inputs(db, session_id: str, run_id: str, configuration: Exe
     }
 
 
-@celery_app.task(name="run_standard_automl_task")
+@celery_app.task(name="run_standard_automl_task", soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS, time_limit=max(settings.CELERY_TASK_TIME_LIMIT_SECONDS, settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10))
 def run_standard_automl_task(run_id: str) -> dict[str, Any]:
     """Execute one Standard run without Pipeline Agent or provider resolution."""
     db = SessionLocal()
@@ -421,6 +447,8 @@ def run_standard_automl_task(run_id: str) -> dict[str, Any]:
                 status="cancelled", trained=trained,
             )
             return {"status": status, "run_id": run_id}
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as exc:
             logger.warning(
                 "Standard AutoML report generation failed (run_id=%s error_type=%s)",
@@ -474,7 +502,7 @@ def run_standard_automl_task(run_id: str) -> dict[str, Any]:
     except OperationCancelled:
         if claimed and owner_id is not None and session_id is not None:
             if lease is None:
-                raise RuntimeError("The Standard AutoML execution lease is unavailable.")
+                raise RuntimeError("The Standard AutoML execution lease is unavailable.") from None
             status = _finalize_claimed(
                 lease,
                 db, run_id=run_id, session_id=session_id, owner_id=owner_id,

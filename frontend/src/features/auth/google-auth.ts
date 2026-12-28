@@ -5,7 +5,8 @@ export type GoogleAuthErrorCode =
   | "invalid_response"
   | "account_conflict"
   | "account_inactive"
-  | "provider_unavailable";
+  | "provider_unavailable"
+  | "registration_closed";
 
 const GOOGLE_AUTH_ERRORS: Record<GoogleAuthErrorCode, string> = {
   cancelled: "Google sign-in was cancelled. You can try again or use your email and password.",
@@ -15,6 +16,7 @@ const GOOGLE_AUTH_ERRORS: Record<GoogleAuthErrorCode, string> = {
   account_conflict: "An account already uses this email. Sign in with that account; automatic linking is disabled.",
   account_inactive: "This account is inactive or deactivated. Contact support.",
   provider_unavailable: "Google sign-in is temporarily unavailable. Please try again shortly.",
+  registration_closed: "Melyron is in private Beta and new Google sign-ups are invite-only or closed. Existing accounts can still sign in.",
 };
 
 export function googleAuthErrorMessage(code: string | null | undefined): string {

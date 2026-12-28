@@ -37,7 +37,34 @@ test("evaluation keeps zero values, rejects malformed metrics, and distinguishes
     method: null,
     testRows: null,
     metrics: {},
+    perClass: [],
+    confusion: null,
   });
+});
+
+test("evaluation parses per-class metrics and confusion matrix, rejecting malformed shapes", () => {
+  const evaluation = readEvaluation({
+    evaluation: {
+      available: true,
+      metrics: { Accuracy: 0.5 },
+      per_class: [
+        { label: "a", precision: 1 / 3, recall: 0.5, f1: 0.4, support: 2 },
+        { label: 7, precision: 0, recall: 0, f1: 0, support: 0 },
+        { label: "broken", precision: "high", recall: 0, f1: 0, support: 1 },
+      ],
+      confusion_matrix: { labels: ["a", "b"], matrix: [[1, 1], [2, 0]] },
+    },
+  });
+  assert.deepEqual(evaluation.perClass.map((row) => row.label), ["a", "7"]);
+  assert.deepEqual(evaluation.confusion, { labels: ["a", "b"], matrix: [[1, 1], [2, 0]] });
+  const malformed = readEvaluation({
+    evaluation: {
+      available: true,
+      metrics: { Accuracy: 0.5 },
+      confusion_matrix: { labels: ["a", "b"], matrix: [[1]] },
+    },
+  });
+  assert.equal(malformed.confusion, null);
 });
 
 test("metric presentation respects the stored task type for classification and regression", () => {
@@ -85,7 +112,8 @@ test("automatic feature selection summary reports the final applied selector and
     feature_selection_execution: {
       schema_version: 1,
       source: "simple_agent_auto_policy",
-      policy: { policy_rule_id: "R4", decision_reason: "Width is in the selector range." },
+      policy: { policy_rule_id: "R4", policy_version: "1", config: { method: "variance_filter", threshold: 0 }, decision_reason: "Width is in the selector range." },
+      dataset_fingerprint: { status: "available", sha256: "abc123" },
       outcome: "selector_applied",
       effective: {
         applied: true,
@@ -104,7 +132,12 @@ test("automatic feature selection summary reports the final applied selector and
 
   assert.deepEqual(summary, {
     outcome: "selector_applied",
+    source: "simple_agent_auto_policy",
+    fallbackUsed: true,
     policyRuleId: "R4",
+    policyVersion: "1",
+    parameters: { method: "variance_filter", threshold: 0 },
+    datasetFingerprint: "abc123",
     decisionReason: "Width is in the selector range.",
     effectiveMethod: "variance_filter",
     selectedFeatureCount: 18,
@@ -143,6 +176,22 @@ test("automatic feature selection summary distinguishes baseline decisions and f
   assert.equal(baseline?.decisionReason, "At most 25 features.");
   assert.equal(failed?.outcome, "baseline_after_selection_failures");
   assert.equal(failed?.attempts[0]?.failureReason, null);
+});
+
+test("opted-out automatic selection is reported as the user's decision", () => {
+  const summary = readFeatureSelectionExecution({
+    feature_selection_execution: {
+      schema_version: 1,
+      source: "simple_agent_auto_policy",
+      policy: { policy_version: "1", decision_reason: "Not applied because the user opted out." },
+      outcome: "opted_out",
+      effective: { applied: false, method: null, excluded_feature_count: 0 },
+      attempts: [],
+    },
+  });
+  assert.equal(summary?.outcome, "opted_out");
+  assert.equal(summary?.excludedFeatureCount, 0);
+  assert.equal(summary?.policyVersion, "1");
 });
 
 test("legacy, shadow, and malformed selection policy metadata is ignored", () => {

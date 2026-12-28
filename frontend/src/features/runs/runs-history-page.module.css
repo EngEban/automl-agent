@@ -28,7 +28,7 @@
   color: var(--text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 580;
   white-space: nowrap;
   transition: border-color var(--duration-fast) var(--ease-standard), background var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
@@ -68,7 +68,7 @@
 
 .page :global(.runs-history-search .field-label),
 .page :global(.runs-history-filters .field-label) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.runs-history-search .input),
@@ -134,7 +134,7 @@
   top: 0;
   background: color-mix(in srgb, var(--surface-muted) 84%, var(--surface));
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.runs-history-table tbody tr:hover),
@@ -153,12 +153,12 @@
 .page :global(.runs-history-provider),
 .page :global(.runs-history-error-summary),
 .page :global(.runs-history-rerun-error) {
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
 .page :global(.runs-history-progress) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.runs-history-progress progress) {
@@ -174,7 +174,7 @@
   min-height: 30px;
   padding-inline: 8px;
   border-radius: var(--radius-control-small);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.runs-history-pagination) {
@@ -186,12 +186,12 @@
 .page :global(.runs-history-pagination .button) {
   min-height: 36px;
   padding-inline: 13px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.runs-history-note) {
   gap: 8px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 @media (max-width: 900px) {

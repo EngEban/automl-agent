@@ -1,0 +1,10 @@
+/* Carbon & Citrus tokens only (globals.css variables); no hard-coded palette. */
+.panel { display: grid; gap: 12px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.note { color: var(--text-secondary); margin: 0; }
+.list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.list li { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 10px 12px; background: var(--surface); display: grid; gap: 6px; color: var(--text-primary); overflow-wrap: anywhere; }
+.job { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; background: var(--surface); display: grid; gap: 8px; }
+.jobHeader { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; color: var(--text-primary); }
+.progressTrack { height: 12px; border-radius: 999px; background: var(--surface-muted); overflow: hidden; }
+.progressFill { height: 100%; background: var(--brand-lemon); transition: width .4s var(--motion-ease-standard); }

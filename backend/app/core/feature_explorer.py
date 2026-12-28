@@ -19,10 +19,16 @@ MAX_TRANSFORMED_SELECTION_FEATURES = 300
 CORRELATION_THRESHOLD = 0.95
 
 
+def _seed() -> int:
+    from app.config.settings import settings
+
+    return int(settings.RANDOM_STATE)
+
+
 def _bounded_sample(frame: pd.DataFrame, limit: int) -> pd.DataFrame:
     if len(frame) <= limit:
         return frame
-    return frame.sample(n=limit, random_state=42).sort_index()
+    return frame.sample(n=limit, random_state=_seed()).sort_index()
 
 
 def _correlations(frame: pd.DataFrame, target_column: str | None = None) -> dict[str, Any]:
@@ -87,30 +93,31 @@ def _correlations(frame: pd.DataFrame, target_column: str | None = None) -> dict
     }
 
 
-def _feature_for_transformed_name(transformed_name: str, source_columns: list[str]) -> str | None:
-    name = transformed_name.split("__", 1)[-1]
-    matches = [
-        column for column in source_columns
-        if name == column or name.startswith(f"{column}_") or name.startswith(f"{column}-")
-    ]
-    return max(matches, key=len) if matches else None
-
-
 def _aggregate_scores(
     scores: np.ndarray,
-    transformed_names: list[str],
+    source_for_position: list[str | None],
     source_columns: list[str],
 ) -> dict[str, float]:
+    """Aggregate transformed-dimension scores per source feature (CR23).
+
+    Attribution comes from fitted transformer metadata
+    (``build_original_feature_map``), never from parsing feature names:
+    prefix matching misattributes e.g. ``age_group`` dimensions to ``age``.
+    Dimensions are averaged, not maxed, so a source with many categories
+    is not inflated by its single largest dimension.
+    """
     grouped: dict[str, list[float]] = {column: [] for column in source_columns}
-    for name, raw_score in zip(transformed_names, scores):
-        column = _feature_for_transformed_name(str(name), source_columns)
+    for column, raw_score in zip(source_for_position, scores, strict=False):
         try:
             score = float(raw_score)
         except (TypeError, ValueError, OverflowError):
             continue
-        if column is not None and np.isfinite(score):
+        if column is not None and column in grouped and np.isfinite(score):
             grouped[column].append(score)
-    return {column: max(values) if values else 0.0 for column, values in grouped.items()}
+    return {
+        column: float(np.mean(values)) if values else 0.0
+        for column, values in grouped.items()
+    }
 
 
 def _ranked_features(scores: dict[str, float], order: list[str]) -> list[str]:
@@ -155,7 +162,7 @@ def _split_training_rows(
     X_train, X_holdout, y_train, _ = _split_data(X, y, task_type)
     holdout_rows = int(len(X_holdout))
     if len(X_train) > MAX_SELECTION_ROWS:
-        sampled = X_train.sample(n=MAX_SELECTION_ROWS, random_state=42)
+        sampled = X_train.sample(n=MAX_SELECTION_ROWS, random_state=_seed())
         X_train = sampled
         y_train = y_train.loc[sampled.index]
     return X_train, y_train, holdout_rows
@@ -230,6 +237,16 @@ def _selection_comparison(
             "holdout_rows_used_for_selection": 0,
         }
 
+    from app.services.feature_selection_resolution import build_original_feature_map
+
+    feature_map = build_original_feature_map(preprocessor)
+    if feature_map.get("available"):
+        transformed_sources: list[str | None] = [
+            str(item["original_feature"])
+            for item in feature_map["transformed_to_original"]
+        ]
+    else:
+        transformed_sources = []
     kept = [str(column) for column in getattr(preprocessor, "kept_columns_", [])]
     removed_constant = [str(column) for column in getattr(preprocessor, "removed_constant_columns_", [])]
     removed_duplicates = getattr(preprocessor, "removed_duplicate_columns_", [])
@@ -251,15 +268,22 @@ def _selection_comparison(
         *, name: str, method: str, method_type: str, description: str,
         requirements: str, matrix: Any, names: list[str], config: dict[str, Any],
         source_order: list[str], limitations: list[str],
+        source_for_position: list[str | None] | None = None,
     ) -> None:
         started = time.perf_counter()
         try:
+            if source_for_position is None:
+                source_for_position = list(names)
+            if len(source_for_position) != len(names) or any(
+                source is None for source in source_for_position
+            ):
+                raise ValueError("Fitted feature attribution is unavailable.")
             selector = TrainingFeatureSelector(method=method, task_type=task_type, **config)
             selector.fit(matrix, y_train)
-            scores = _aggregate_scores(selector.scores_, names, source_order)
+            scores = _aggregate_scores(selector.scores_, source_for_position, source_order)
             selected_sources = {
-                source for index in selector.selected_indices_
-                if (source := _feature_for_transformed_name(names[int(index)], source_order))
+                source_for_position[int(index)]
+                for index in selector.selected_indices_
             }
             ranked = _ranked_features(scores, source_order)
             selected = [feature for feature in ranked if feature in selected_sources][:max_features]
@@ -290,6 +314,7 @@ def _selection_comparison(
         requirements="Training-partition feature values only.",
         matrix=transformed, names=transformed_names,
         config={"threshold": 1e-12, "min_features": 1}, source_order=kept,
+        source_for_position=transformed_sources,
         limitations=["This method is a basic quality filter and does not use the target."],
     )
 
@@ -311,7 +336,7 @@ def _selection_comparison(
             matrix=numeric.to_numpy(dtype=float), names=list(numeric.columns),
             config={"threshold": CORRELATION_THRESHOLD, "top_k": max_features, "min_features": 1},
             source_order=list(numeric.columns),
-            limitations=["Categorical features are excluded; correlation is not applied to category codes.", "The ranking value is raw feature variance, so its magnitude depends on feature units."],
+            limitations=["Categorical features are excluded; correlation is not applied to category codes.", "Features are ranked by absolute correlation with the target (scale-free)."],
         )
     else:
         method_rows.append(_method_result(
@@ -345,13 +370,14 @@ def _selection_comparison(
                 description=description,
                 requirements="Classification or numeric regression target.",
                 matrix=transformed, names=transformed_names,
+                source_for_position=transformed_sources,
                 config={
                     "top_k": min(max_features, max(1, dimension_count)),
                     "min_features": 1,
                     **({"n_estimators": 100} if method == "extra_trees" else {}),
                 },
                 source_order=kept,
-                limitations=["Encoded category scores are combined by taking the maximum dimension score per source feature."],
+                limitations=["Encoded category scores are combined by averaging dimension scores per source feature (fitted-metadata attribution)."],
             )
 
     frequencies: dict[str, int] = {}

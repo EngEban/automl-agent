@@ -23,11 +23,12 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | Tool | Boundary |
 | --- | --- |
 | `get_session_status` | Read saved pipeline state, target/task information, model metrics, and artifact types. |
-| `inspect_dataset` | Read profile, shape, types, missingness, cardinality, quality warnings, and target suggestions. Up to five sample rows are returned only when explicitly requested. |
+| `inspect_dataset` | Read profile, shape, types, missingness, cardinality, quality warnings, and target suggestions. Raw sample rows are never returned to the model or stored in Agent history; inspect examples in the authenticated dataset UI. |
 | `run_eda` | Compute descriptive exploratory analysis and save its summary/figures; does not train models. |
 | `run_preprocessing` | Validate and save a preprocessing blueprint for an existing target; learned preprocessing values are fit in training folds during training. |
 | `set_target_column` | Set an existing dataset column as the selected prediction target. |
 | `train_models` | Call the shared Core Execution Service for validated model training and evaluation; requires trusted run context. |
+| `recommend_feature_selection` | In Advanced Mode, persist a pending proposal without fitting a selector. The result includes a durable recommendation ID; the tool cannot approve it. `train_models` can consume that ID only after the authenticated owner has approved it through the recommendation API. |
 | `run_clustering` | Run only for an explicit clustering/grouping request. Accepts a stable ID from the five implemented clustering estimators, selected features, an optional evaluation-only label, and allowlisted parameters; validates and executes through the targetless Core service in the Agent run context. |
 | `run_anomaly_detection` | Run only for an explicit anomaly/outlier request. Accepts one of the four anomaly catalog IDs, selected features, optional evaluation-only label with an explicit anomaly-value mapping, and allowlisted parameters; validates and executes through the same targetless service. LOF novelty mode is respected. |
 | `propose_plan` | Create a bounded plan that can wait for explicit owner approval before execution. |
@@ -35,6 +36,19 @@ Tool names and JSON schemas are registered in `pipeline_agent/tools.py`. The exe
 | `generate_report` | Generate and register a report using the standard report service and saved pipeline facts. |
 | `get_operations_log` | Read recorded preprocessing/analysis operations. |
 | `load_from_kaggle` | Load a dataset through the configured Kaggle connector for an owned session. |
+| `inspect_image_dataset` | Image sessions only: class distribution, imbalance, duplicates, dimensions, and quality issues. Read-only. |
+| `recommend_image_config` | Recommend a V1 image architecture/config with rationale; does not train and never enables pretrained downloads silently. |
+| `propose_image_training_plan` | Save an image training workflow as a pending plan for explicit owner approval; never starts training. |
+| `start_image_training` | Queue training only from the owner-approved plan of the current run, unchanged; refuses without durable approval. |
+| `get_image_training_status` | Monitor the latest image run (status, progress, epoch metrics). |
+| `explain_image_results` | Explain the newest registered image model's recorded evaluation and top confusions. |
+| `list_image_models` / `image_prediction_help` | List registered image versions; explain Playground single/batch prediction (chat does not run inference). |
+| `generate_image_notebook` | Generate the portable notebook locally from a completed run's recorded config; no external upload. Colab/Kaggle handoff needs explicit user action. |
+| `profile_image_dataset` | Bounded image quality/representation profile (near-duplicates, blur/brightness, PCA/clustering/anomaly summary); read-only. |
+| `recommend_image_automl` | Recommend bounded image AutoML candidates; benchmark training still requires explicit confirmation outside chat. |
+| `compare_image_runs` | Compare recorded image run metrics/configs; does not train or adopt a model. |
+
+The same Agent serves both modalities: trusted planning reads the session's explicit `modality` and only enables that modality's tools (Arabic and English image requests are both recognized). Tabular tools refuse image sessions and image tools refuse tabular sessions. No Agent tool uploads data externally, registers/activates/archives/deletes a model, or deletes/relabels data.
 
 Tool parameter schemas disallow additional properties and bound user-selectable values. Dataset paths and artifacts are validated by their owning services; the Agent does not execute model-produced Python or shell commands.
 
@@ -76,4 +90,9 @@ The proposal uses the existing run plan and approval workflow. Execution compare
 - Training uses existing leakage-aware splits and preprocessing; dataset sampling and memory safeguards remain enforced in the core services.
 - Tool names and arguments are allowlisted; tool and iteration limits bound the orchestration loop.
 - Cancellation is observed between operations; run events are persisted before they are streamed.
+- A proposal ID, copied selector settings, or an Agent conversation response cannot authorize Advanced Feature Selection. Training checks the durable owner-scoped approval, freshness, policy and request context, then consumes it once for the claimed run.
 - Standard AutoML can execute without an LLM provider. AI planning is optional and requires explicit user approval before execution.
+
+## Advanced image gap tools
+
+The unified optional Agent can inspect dataset versions, asynchronous import status, recorded image errors, resume eligibility, and ONNX/deployment readiness. These tools are read-only: adaptive training, cancellation, resume, model activation, export, and external operations require explicit user action/approval outside chat.

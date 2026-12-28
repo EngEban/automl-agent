@@ -31,7 +31,7 @@ export function CompositeRegistryPanel({ token, sessionId, runId, onUnauthorized
       if (!controller.signal.aborted) setResult({ key, data });
     }).catch((error: unknown) => {
       if (controller.signal.aborted || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       else setResult({ key, error: error instanceof ApiError ? error.message : "Composite models could not be loaded." });
     });
     return () => controller.abort();

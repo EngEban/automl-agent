@@ -1,28 +1,78 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Activity, ArrowRight, Boxes, CheckCircle2, CircleX, Clock3, Database, FlaskConical, Sparkles } from "lucide-react";
+import { Activity, ArrowRight, Boxes, CheckCircle2, CircleX, Clock3, Database, FlaskConical, ImagePlus, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Badge, Card } from "@/components/ui/surfaces";
 import type { DashboardActivityItem, DashboardRecentRun, DashboardSession, DashboardSummary } from "@/types/api";
-import { dashboardContentState, dashboardMetricValues, dashboardProgress, dashboardRunStatus, dashboardStatusDistribution, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
+import { useLocale } from "@/features/i18n/locale-provider";
+import { onboardingProgress } from "@/features/onboarding/sample-data";
+import { shortId } from "@/lib/shared";
+import { dashboardContentState, dashboardGreeting, dashboardMetricValues, dashboardProgress, dashboardRunStatus, dashboardStatusDistribution, dashboardWeeklyActivity, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
 export type { DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
 export function DashboardHero({ onImport }: { onImport: () => void }) {
+  const { t } = useLocale();
   return (
     <section className="card dashboard-hero" aria-labelledby="dashboard-title">
       <div>
-        <p className="dashboard-eyebrow">Melyron workspace</p>
-        <h1 id="dashboard-title">From Data to <em>Intelligence.</em></h1>
-        <p className="dashboard-hero-description">Import a dataset, describe your goal, approve a plan, and follow your analysis as it runs.</p>
+        <p className="dashboard-eyebrow">{dashboardGreeting(new Date().getHours())} · {t("hero.eyebrow")}</p>
+        <h1 id="dashboard-title">{t("hero.titleA")} <em>{t("hero.titleB")}</em></h1>
+        <p className="dashboard-hero-description">{t("hero.description")}</p>
         <div className="dashboard-hero-actions">
-          <Link className="button button-primary" href="/workspace/agent"><Sparkles size={16} aria-hidden="true" /> Ask the Agent</Link>
-          <Button variant="outline" leadingIcon={<Database size={16} aria-hidden="true" />} onClick={onImport}>Import dataset</Button>
+          <Link className="button button-primary" href="/workspace/agent">{t("hero.trainFree")}</Link>
+          <Button variant="outline" leadingIcon={<Database size={16} aria-hidden="true" />} onClick={onImport}>{t("hero.importTabular")}</Button>
+          <Link className="button button-outline" href="/workspace/datasets?add=image"><ImagePlus size={16} aria-hidden="true" /> {t("hero.importImage")}</Link>
+          <Link className="button button-ghost" href="/workspace/agent"><Sparkles size={16} aria-hidden="true" /> {t("hero.askAgent")}</Link>
         </div>
       </div>
     </section>
+  );
+}
+
+export function DashboardOnboarding({ summary, onImport, onSampleTabular, onSampleImage, sampleBusy }: {
+  summary: DashboardSummary | null;
+  onImport: () => void;
+  onSampleTabular: () => void;
+  onSampleImage: () => void;
+  sampleBusy: string;
+}) {
+  const { t } = useLocale();
+  const progress = onboardingProgress(summary);
+  const steps = [
+    { done: progress.hasDataset, label: t("onboarding.step1") },
+    { done: progress.hasRun, label: t("onboarding.step2") },
+    { done: progress.hasModel, label: t("onboarding.step3") },
+  ];
+  return (
+    <Card className="dashboard-panel dashboard-onboarding">
+      <div className="dashboard-panel-heading">
+        <div><h2>{t("onboarding.title")}</h2><p>{progress.completedSteps} / 3 · {t("onboarding.done")}</p></div>
+      </div>
+      <ol className="dashboard-start-list">
+        {steps.map((step, index) => (
+          <li key={step.label} aria-current={!step.done && steps.slice(0, index).every((s) => s.done) ? "step" : undefined}>
+            <span className="dashboard-step" aria-hidden="true">{step.done ? <CheckCircle2 size={16} /> : index + 1}</span>
+            <div><strong>{step.label}</strong>{step.done && <p>{t("onboarding.done")}</p>}</div>
+            {index === 0 && !step.done && (
+              <span className="dashboard-onboarding-actions">
+                <Button size="compact" onClick={onImport}>{t("hero.importTabular")}</Button>
+                <Button size="compact" variant="outline" loading={sampleBusy === "tabular"} disabled={Boolean(sampleBusy)} onClick={onSampleTabular}>{t("onboarding.sampleTabular")}</Button>
+                <Button size="compact" variant="outline" loading={sampleBusy === "image"} disabled={Boolean(sampleBusy)} onClick={onSampleImage}>{t("onboarding.sampleImage")}</Button>
+              </span>
+            )}
+            {index === 1 && progress.hasDataset && !step.done && (
+              <Link className="button button-primary button-size-compact" href="/workspace/agent">{t("onboarding.openAgent")}</Link>
+            )}
+            {index === 2 && progress.hasModel && (
+              <Link className="button button-outline button-size-compact" href="/workspace/playground"><FlaskConical size={14} aria-hidden="true" /> {t("onboarding.openPlayground")}</Link>
+            )}
+          </li>
+        ))}
+      </ol>
+    </Card>
   );
 }
 
@@ -83,8 +133,8 @@ export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; st
             const status = dashboardRunStatus(run.status);
             const progress = dashboardProgress(run.progress_percent);
             return <tr key={run.id}>
-              <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"}</span>
-                <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)}>{run.id}</Link></th>
+              <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"} {run.modality === "image" && <Badge tone="blue">Image</Badge>}</span>
+                <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)} title={run.id}>Run {shortId(run.id)}</Link></th>
               <td><StatusChip status={run.status} /></td>
               <td><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
                 <span className="dashboard-progress-track" aria-hidden="true"><span style={{ width: (progress ?? 0) + "%" }} /></span>
@@ -147,6 +197,8 @@ export function RunsByStatus({ counts, state }: { counts: Record<string, number>
 
 export function RecentActivity({ activity, state, onImport }: { activity: DashboardActivityItem[]; state: DashboardLoadState; onImport: () => void }) {
   const content = dashboardContentState(state, activity.length > 0);
+  const weekly = dashboardWeeklyActivity(activity, new Date());
+  const weeklyMax = Math.max(1, ...weekly.map((bucket) => bucket.value));
   return <Card className="dashboard-panel">
     <div className="dashboard-panel-heading"><div><h2>Activity</h2><p>Datasets, runs and models</p></div></div>
     {content === "loading" ? <ActivitySkeleton /> : content === "error" ? <EmptyState title="Activity unavailable" description="Retry the dashboard request to load activity." /> :
@@ -156,17 +208,16 @@ export function RecentActivity({ activity, state, onImport }: { activity: Dashbo
         <div className="dashboard-activity-copy"><strong>{item.title}</strong><span>{item.detail}</span></div>
         <time dateTime={validDate(item.created_at)}>{formatTimestamp(item.created_at)}</time>
       </li>)}</ol>}
-  </Card>;
-}
-
-export function DashboardQuickActions({ onImport }: { onImport: () => void }) {
-  return <Card className="dashboard-panel">
-    <div className="dashboard-panel-heading"><div><h2>Start an analysis</h2><p>From dataset to prediction</p></div></div>
-    <ol className="dashboard-start-list">
-      <li><span className="dashboard-step">1</span><div><strong>Import a dataset</strong><p>Upload a file or import from a supported source.</p></div><Button size="compact" onClick={onImport}>Import</Button></li>
-      <li><span className="dashboard-step">2</span><div><strong>Choose how to run</strong><p>Configure Standard AutoML or use the Agent.</p></div><Link className="button button-outline button-size-compact" href="/workspace/agent">Open Agent</Link></li>
-      <li><span className="dashboard-step">3</span><div><strong>Predict with your model</strong><p>Open the Playground for a saved model.</p></div><Link className="button button-outline button-size-compact" href="/workspace/playground"><FlaskConical size={14} aria-hidden="true" /> Playground</Link></li>
-    </ol>
+    {content === "ready" && (
+      <div className="dashboard-weekly" aria-label="Activity in the last seven days">
+        {weekly.map((bucket) => (
+          <span key={bucket.key} title={`${bucket.label}: ${bucket.value} events`}>
+            <span className="dashboard-weekly-bar" style={{ height: `${Math.max(8, (bucket.value / weeklyMax) * 100)}%` }} />
+            <small>{bucket.label}</small>
+          </span>
+        ))}
+      </div>
+    )}
   </Card>;
 }
 
@@ -204,11 +255,16 @@ export function RecentDatasets({ sessions, state, onImport }: {
 
 function SessionRow({ session }: { session: DashboardSession }) {
   const status = sessionStatus(session.status);
-  const rowCount = metadataCount(session.dataset_meta, "n_rows");
-  const columnCount = metadataCount(session.dataset_meta, "n_columns");
+  const rowCount = session.row_count ?? metadataCount(session.dataset_meta, "n_rows");
+  const columnCount = session.column_count ?? metadataCount(session.dataset_meta, "n_columns");
   const sourceRowCount = metadataCount(nestedMetadata(session.dataset_meta, "loading_metadata"), "original_row_count");
   const timestamp = session.updated_at ?? session.created_at;
-  const rowSummary = rowCount === null
+  const isImage = session.modality === "image";
+  const imageCount = session.total_images ?? metadataCount(session.dataset_meta, "total_images");
+  const classCount = session.class_count ?? (Array.isArray(session.dataset_meta?.classes) ? session.dataset_meta.classes.length : null);
+  const rowSummary = isImage
+    ? `${imageCount === null ? "Image count unavailable" : `${new Intl.NumberFormat().format(imageCount)} images`}${classCount !== null ? ` · ${classCount} classes` : ""}`
+    : rowCount === null
     ? "Row count unavailable"
     : sourceRowCount !== null && sourceRowCount > rowCount
       ? `${new Intl.NumberFormat().format(rowCount)} loaded of ${new Intl.NumberFormat().format(sourceRowCount)} source rows`
@@ -216,12 +272,12 @@ function SessionRow({ session }: { session: DashboardSession }) {
   return (
     <tr>
       <th scope="row">
-        <span className="dashboard-dataset-name">{session.name}</span>
-        <span className="dashboard-dataset-meta">{rowSummary}{columnCount !== null && ` · ${columnCount} columns`}</span>
+        <span className="dashboard-dataset-name bidi-isolate" dir="auto">{session.name}</span>
+        <span className="dashboard-dataset-meta">{rowSummary}{!isImage && columnCount !== null && ` · ${columnCount} columns`}</span>
       </th>
       <td><Badge tone={status.tone}>{status.label}</Badge></td>
-      <td>{session.target_column || "—"}</td>
-      <td>{session.task_type || "—"}</td>
+      <td>{isImage ? "Class folders" : session.target_column || "—"}</td>
+      <td>{isImage ? "Image classification" : session.task_type || "—"}</td>
       <td><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
     </tr>
   );

@@ -85,13 +85,14 @@ def test_approved_composition_and_history(targetless_store, frame, monkeypatch, 
         assert summary["prediction_available"]
         assert [s["status"] for s in summary["stages"]] == ["completed", "completed"]
         assert all(s["artifacts_available"] for s in summary["stages"])
-        db.add(Artifact(session_id=store.session_id, artifact_type="report", file_path="report.html",
-                        meta={"run_id": rid}))
-        db.add(Artifact(session_id=store.session_id, artifact_type="notebook", file_path="notebook.ipynb",
-                        meta={"run_id": rid}))
-        db.commit()
+        # P6: composition execution itself registers report + notebook deliverables.
         linked = list_run_history(db, owner_id=str(store.owner_id), run_id=rid)["items"][0]["composition_summary"]
         assert linked["report_artifact_id"] and linked["notebook_artifact_id"]
+        deliverables = {str(a.id): a for a in db.query(Artifact).all()
+                        if a.artifact_type in {"report", "notebook"}}
+        assert deliverables[linked["report_artifact_id"]].meta["artifact_kind"] == "composition_report"
+        assert deliverables[linked["notebook_artifact_id"]].meta["artifact_kind"] == \
+            "composition_reproduction_notebook"
         artifacts = {str(a.id): a for a in db.query(Artifact).all()}
         refs = summary["stages"][1]["artifacts"]
         del artifacts[refs["model_artifact_id"]]

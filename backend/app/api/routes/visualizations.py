@@ -1,16 +1,20 @@
 """Owned, read-only visualization data endpoints for the Results workspace."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
 import numpy as np
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 
+from app.core.artifact_signing import verify_artifact
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.db import crud
@@ -54,7 +58,18 @@ def _owned_session(session_id: str, db: DB, current_user: CurrentUser):
     return session, canonical_id
 
 
-def _load_owned_frame(session_id: str) -> pd.DataFrame:
+# Bounded frame cache (P-04): chart changes used to re-read and
+# unpickle the full dataset on every request. Keyed by
+# (session, mtime, size) so a replaced dataset reloads; bounded by
+# both entry count and estimated bytes. Signature verification
+# still runs on every load (cache hit included) via verify_artifact
+# on the file before the cached frame is returned.
+_frame_cache: "OrderedDict[tuple[str, int, int], tuple[pd.DataFrame, int]]" = OrderedDict()
+_frame_cache_lock = threading.Lock()
+_frame_cache_bytes = 0
+
+
+def _owned_raw_path(session_id: str) -> Path:
     sessions_root = Path(settings.STORAGE_DIR, "sessions").resolve()
     try:
         session_dir = (sessions_root / session_id).resolve(strict=True)
@@ -65,6 +80,29 @@ def _load_owned_frame(session_id: str) -> pd.DataFrame:
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.") from exc
     if not raw_path.is_file():
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.")
+    return raw_path
+
+
+def _load_owned_frame(session_id: str) -> pd.DataFrame:
+    raw_path = _owned_raw_path(session_id)
+    try:
+        stat = raw_path.stat()
+        verify_artifact(raw_path, kind="dataset_cache")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Visualization dataset could not be read (error_type=%s)", type(exc).__name__)
+        raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.") from exc
+    capacity = int(settings.VISUALIZATION_FRAME_CACHE_ENTRIES)
+    key = (session_id, stat.st_mtime_ns, stat.st_size)
+    if capacity > 0:
+        with _frame_cache_lock:
+            cached = _frame_cache.get(key)
+            if cached is not None:
+                _frame_cache.move_to_end(key)
+                # Shallow copy: callers may add columns to their
+                # working frame; cached blocks stay untouched.
+                return cached[0].copy(deep=False)
     try:
         frame = pd.read_pickle(raw_path)
     except Exception as exc:
@@ -72,7 +110,50 @@ def _load_owned_frame(session_id: str) -> pd.DataFrame:
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.") from exc
     if not isinstance(frame, pd.DataFrame):
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.")
+    if capacity > 0:
+        global _frame_cache_bytes
+        try:
+            estimated = int(frame.memory_usage(deep=True).sum())
+        except Exception:
+            estimated = stat.st_size
+        max_bytes = int(settings.VISUALIZATION_FRAME_CACHE_MAX_MB) * 1024 * 1024
+        if max_bytes <= 0 or estimated <= max_bytes:
+            with _frame_cache_lock:
+                if not _frame_cache:
+                    _frame_cache_bytes = 0
+                previous = _frame_cache.pop(key, None)
+                if previous is not None:
+                    _frame_cache_bytes -= previous[1]
+                _frame_cache[key] = (frame, estimated)
+                _frame_cache_bytes += estimated
+                while len(_frame_cache) > capacity or (
+                    max_bytes > 0 and _frame_cache_bytes > max_bytes
+                ):
+                    _evicted_key, (_evicted, evicted_bytes) = _frame_cache.popitem(
+                        last=False
+                    )
+                    _frame_cache_bytes -= evicted_bytes
+        return frame.copy(deep=False)
     return frame
+
+
+def _visualization_etag(session_id: str, request: Request) -> str | None:
+    """Strong validator for one visualization request (P-04).
+
+    Derived from the dataset file identity plus the full query
+    string, so any dataset replacement or parameter change yields a
+    different tag. Returns None when the file cannot be stat'ed
+    (the handler then proceeds without conditional handling).
+    """
+    try:
+        stat = _owned_raw_path(session_id).stat()
+    except Exception:
+        return None
+    digest = hashlib.sha256(
+        f"{session_id}|{stat.st_mtime_ns}|{stat.st_size}|"
+        f"{request.url.query}".encode()
+    ).hexdigest()
+    return f'"{digest}"'
 
 
 @router.get("/{session_id}", response_model=VisualizationResponse)
@@ -80,6 +161,9 @@ def get_visualization(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
+    request: Request,
+    response: Response,
+    if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     chart: Literal["histogram", "density", "category_frequency", "box", "scatter", "correlation", "missingness", "evaluation"] = "histogram",
     x: str | None = Query(default=None, max_length=255),
     y: str | None = Query(default=None, max_length=255),
@@ -102,6 +186,16 @@ def get_visualization(
     run_id: str | None = Query(default=None, max_length=128),
 ) -> VisualizationResponse:
     session, canonical_id = _owned_session(session_id, db, current_user)
+    # With a run_id the payload also reflects live training state,
+    # which the dataset fingerprint cannot capture: no validator.
+    etag = _visualization_etag(canonical_id, request) if run_id is None else None
+    if etag is not None:
+        response.headers["ETag"] = etag
+        # Private: the payload is owner-scoped; revalidate always so
+        # a replaced dataset is never served stale.
+        response.headers["Cache-Control"] = "private, no-cache"
+        if if_none_match is not None and if_none_match.strip() == etag:
+            return Response(status_code=304, headers={"ETag": etag})
     if run_id is not None:
         run = crud.get_run(db, run_id)
         if run is None or str(run.session_id) != canonical_id or str(run.requested_by) != str(current_user.id):
@@ -171,8 +265,9 @@ def get_composite_visualization(
             db, session_id=canonical_id, artifact_id=dr.artifacts.result_artifact_id, user_id=str(current_user.id))
         assignments = load_targetless_result_artifact(
             db, session_id=canonical_id, artifact_id=cluster.artifacts.result_artifact_id, user_id=str(current_user.id))
-        artifact = next((item for item in crud.list_artifacts(db, canonical_id)
-            if str(item.id) == cluster.artifacts.result_artifact_id), None)
+        artifact = crud.get_artifact(
+            db, canonical_id, cluster.artifacts.result_artifact_id
+        )
         if artifact is None:
             raise ValueError("Composite clustering result is unavailable.")
         meta = artifact.meta or {}
@@ -277,11 +372,9 @@ def get_clustering_visualization(
     if config.get("execution_kind") != "targetless" or not isinstance(result, dict) or result.get("task_type") != "clustering":
         raise HTTPException(status_code=404, detail="Clustering results are not available for this run")
     result_artifact_id = result.get("result_artifact_id") or result.get("artifact_id")
-    artifact = next(
-        (item for item in crud.list_artifacts(db, canonical_id)
-         if str(item.id) == str(result_artifact_id) and item.artifact_type == "targetless_result"),
-        None,
-    )
+    artifact = crud.get_artifact(db, canonical_id, str(result_artifact_id))
+    if artifact is not None and artifact.artifact_type != "targetless_result":
+        artifact = None
     if artifact is None:
         raise HTTPException(status_code=404, detail="Fitted clustering results are unavailable")
     try:
@@ -365,11 +458,9 @@ def get_clustering_visualization(
     centers_truncated = False
     raw_centers = bundle.get("cluster_centers")
     model_artifact_id = bundle.get("model_artifact_id")
-    model_artifact = next(
-        (item for item in crud.list_artifacts(db, canonical_id)
-         if str(item.id) == str(model_artifact_id) and item.artifact_type == "targetless_model"),
-        None,
-    )
+    model_artifact = crud.get_artifact(db, canonical_id, str(model_artifact_id))
+    if model_artifact is not None and model_artifact.artifact_type != "targetless_model":
+        model_artifact = None
     if model_artifact is not None and raw_centers is not None:
         try:
             model_bundle = load_targetless_model_artifact(
@@ -383,7 +474,7 @@ def get_clustering_visualization(
                 for cluster_index, center in enumerate(center_matrix[:50, :20]):
                     centers.append({
                         "cluster_id": cluster_index,
-                        "coordinates": {name: float(value) for name, value in zip(center_dimensions, center) if math.isfinite(float(value))},
+                        "coordinates": {name: float(value) for name, value in zip(center_dimensions, center, strict=False) if math.isfinite(float(value))},
                     })
         except TargetlessArtifactError as exc:
             detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
@@ -432,11 +523,9 @@ def get_anomaly_visualization(
     if y is not None and x is None:
         raise HTTPException(status_code=422, detail="Choose a feature for the horizontal axis before choosing a second feature.")
     result_artifact_id = result.get("result_artifact_id") or result.get("artifact_id")
-    artifact = next(
-        (item for item in crud.list_artifacts(db, canonical_id)
-         if str(item.id) == str(result_artifact_id) and item.artifact_type == "targetless_result"),
-        None,
-    )
+    artifact = crud.get_artifact(db, canonical_id, str(result_artifact_id))
+    if artifact is not None and artifact.artifact_type != "targetless_result":
+        artifact = None
     if artifact is None:
         raise HTTPException(status_code=404, detail="Fitted anomaly results are unavailable")
     try:

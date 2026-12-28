@@ -26,6 +26,7 @@ from app.core.artifact_manifest import (
 from app.db import crud
 from app.db.models import Artifact
 from app.services.anomaly_evaluation import orient_anomaly_scores
+from app.core.artifact_signing import ArtifactTrustError, verify_artifact
 from app.utils.artifact_paths import resolve_artifact_path
 
 
@@ -450,6 +451,10 @@ def _load_targetless_artifact(
         permitted_root=settings.STORAGE_DIR,
     )
     _verify_digest(path, meta.get("artifact_sha256"))
+    try:
+        verify_artifact(path, kind="targetless_artifact")
+    except ArtifactTrustError as exc:
+        raise TargetlessArtifactError("unverified_artifact", str(exc)) from exc
     try:
         bundle = joblib.load(path)
     except Exception as exc:

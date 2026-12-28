@@ -28,10 +28,12 @@ def test_prepare_training_data_separates_target_and_records_cleaning_operations(
     assert result.y.tolist() == ["yes", "no", "yes"]
     assert result.X.index.tolist() == [0, 1, 2]
     assert result.y.index.tolist() == [0, 1, 2]
-    assert result.target_operations == [
-        {"type": "drop_missing_target", "count": 1},
-        {"type": "drop_duplicates", "count": 1},
-    ]
+    assert result.target_operations[0] == {"type": "drop_missing_target", "count": 1}
+    # CR11: duplicate removal records the population change explicitly.
+    dedup = result.target_operations[1]
+    assert dedup["type"] == "drop_duplicates" and dedup["count"] == 1
+    assert dedup["rows_before"] == 4 and dedup["rows_after"] == 3
+    assert "deduplicated population" in dedup["warning"]
 
 
 def test_prepare_training_data_normalizes_configuration_and_builds_blueprint():

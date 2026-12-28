@@ -1,5 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
+import { isRecord, dateTimeLabel } from "../../lib/shared.ts";
+
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
@@ -16,11 +19,19 @@ import { isTerminalRunStatus, shouldAcceptRunSnapshot } from "@/features/agent-w
 import {
   downloadSessionArtifact,
   downloadSessionArtifactById,
+  exportPortableNotebook,
   listRunModelVersions,
   listSessionArtifacts,
   listSessionModelVersions,
 } from "@/features/results/results-api";
-import type { DownloadableArtifactType } from "@/features/results/results-api";
+import type { DownloadableArtifactType, NotebookEnvironment } from "@/features/results/results-api";
+import {
+  NOTEBOOK_PROVIDERS,
+  notebookExportNotice,
+} from "@/features/results/notebook-export-state";
+const NotebookHandoffPanel = dynamic(() => import("@/features/results/notebook-handoff-panel").then((m) => m.NotebookHandoffPanel), { loading: () => <Skeleton /> });
+const ImageResultsPanel = dynamic(() => import("@/features/image/image-panels").then((m) => m.ImageResultsPanel), { loading: () => <Skeleton /> });
+import { sessionModality } from "@/features/image/image-state";
 import {
   evaluationMetricBars,
   latestArtifactsForRun,
@@ -31,11 +42,11 @@ import {
   unassociatedSessionArtifacts,
 } from "@/features/results/results-state";
 import { modelVersionDetailHref } from "@/features/models/model-registry-state";
-import { ResultsVisualizationWorkspace } from "@/features/results/visualization/results-visualization-workspace";
-import { ClusteringRunResults } from "@/features/results/clustering-run-results";
-import { AnomalyRunResults } from "@/features/results/anomaly-run-results";
-import { DimensionalityReductionRunResults } from "@/features/results/dimensionality-reduction-run-results";
-import { CompositeRunResults } from "@/features/results/composite-run-results";
+const ResultsVisualizationWorkspace = dynamic(() => import("@/features/results/visualization/results-visualization-workspace").then((m) => m.ResultsVisualizationWorkspace), { loading: () => <Skeleton /> });
+const ClusteringRunResults = dynamic(() => import("@/features/results/clustering-run-results").then((m) => m.ClusteringRunResults), { loading: () => <Skeleton /> });
+const AnomalyRunResults = dynamic(() => import("@/features/results/anomaly-run-results").then((m) => m.AnomalyRunResults), { loading: () => <Skeleton /> });
+const DimensionalityReductionRunResults = dynamic(() => import("@/features/results/dimensionality-reduction-run-results").then((m) => m.DimensionalityReductionRunResults), { loading: () => <Skeleton /> });
+const CompositeRunResults = dynamic(() => import("@/features/results/composite-run-results").then((m) => m.CompositeRunResults), { loading: () => <Skeleton /> });
 import { compositeVisualizationRefs } from "@/features/results/composite-workflow-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type {
@@ -102,9 +113,6 @@ function agentWorkspaceHref(sessionId: string, runId?: string | null, intent?: "
   return `/workspace/agent?${query.toString()}`;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function recordOf(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
@@ -151,16 +159,10 @@ function safeErrorMessage(error: unknown, resource: "session" | "run" | "models"
 }
 
 function isAuthorizationError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+  return error instanceof ApiError && (error.status === 401);
 }
 
-function dateLabel(value: string | null | undefined): string {
-  if (!value) return "Unavailable";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
+const dateLabel = dateTimeLabel;
 
 function metricLabel(metric: string): string {
   const names: Record<string, string> = {
@@ -337,7 +339,44 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
         ))}
       </ul>
       {metricBars.length > 0 && !classification && <p className="results-evaluation-note results-chart-note">Bar length shows relative magnitude only; metric direction is shown on each metric card.</p>}
-      {classification && <p className="results-evaluation-note">The backend returns aggregate classification metrics here. Confusion-matrix values and per-class reports are not included in this API response.</p>}
+      {classification && evaluation.perClass.length > 0 && (
+        <div className="results-per-class">
+          <h3>Per-class holdout metrics</h3>
+          <table>
+            <thead><tr><th scope="col">Class</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">F1</th><th scope="col">Support</th></tr></thead>
+            <tbody>
+              {evaluation.perClass.map((row) => (
+                <tr key={row.label}>
+                  <th scope="row">{row.label}</th>
+                  <td>{(row.precision * 100).toFixed(1)}%</td>
+                  <td>{(row.recall * 100).toFixed(1)}%</td>
+                  <td>{(row.f1 * 100).toFixed(1)}%</td>
+                  <td>{row.support.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {classification && evaluation.confusion && (
+        <div className="results-confusion">
+          <h3>Confusion matrix (rows: actual, columns: predicted)</h3>
+          <table>
+            <thead>
+              <tr><th scope="col">Actual \ Predicted</th>{evaluation.confusion.labels.map((label) => <th key={label} scope="col">{label}</th>)}</tr>
+            </thead>
+            <tbody>
+              {evaluation.confusion.matrix.map((row, index) => (
+                <tr key={evaluation.confusion!.labels[index]}>
+                  <th scope="row">{evaluation.confusion!.labels[index]}</th>
+                  {row.map((cell, cellIndex) => <td key={cellIndex}>{cell.toLocaleString()}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {classification && evaluation.perClass.length === 0 && <p className="results-evaluation-note">Per-class metrics and confusion-matrix values were not included for this model version.</p>}
       {regression && <p className="results-evaluation-note">The backend returns aggregate regression metrics here. Actual-versus-predicted samples and residual values are not included in this API response.</p>}
       {!classification && !regression && <p className="results-evaluation-note">Task-specific charts are hidden because the session does not identify a classification or regression task.</p>}
     </Card>
@@ -369,23 +408,37 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
     <Card className="results-section-card">
       <div className="results-section-heading"><div><span className="section-overline">TRAINING FEATURE SELECTION</span><h2>Selected features</h2></div></div>
       {autoPolicy && (
-        <section className="results-auto-policy" aria-label="Simple Auto feature selection decision">
-          <h3>Simple Auto selection decision</h3>
+        <section className="results-auto-policy" aria-label="Feature selection decision">
+          <h3>{autoPolicy.source === "advanced_recommendation" ? "Approved recommendation decision" : "Simple Auto selection decision"}</h3>
           <p className="results-selection-summary">
             {autoPolicy.outcome === "selector_applied" ? (
-              <>Policy selected <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "a selector"}</strong> and it was applied to training data.</>
+              <>{autoPolicy.source === "advanced_recommendation" ? "Approved" : "Policy selected"} <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "a selector"}</strong> and it was applied to training data.</>
+            ) : autoPolicy.outcome === "selector_applied_after_fallback" ? (
+              <>The approved selector failed, so the planned fallback <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "selector"}</strong> was applied instead.</>
             ) : autoPolicy.outcome === "baseline_after_selection_failures" ? (
               <>Selector attempts failed and the baseline pipeline was used.</>
+            ) : autoPolicy.outcome === "baseline_approved" ? (
+              <>The approved recommendation kept the baseline pipeline.</>
             ) : autoPolicy.outcome === "no_selection_required" ? (
               <>The policy kept the baseline pipeline because the dataset did not need feature selection.</>
+            ) : autoPolicy.outcome === "opted_out" ? (
+              <>Automatic feature selection was turned off at your request; all features were kept.</>
             ) : (
               <>The policy selected the baseline pipeline.</>
             )}
             {autoPolicy.policyRuleId && ` · Policy ${autoPolicy.policyRuleId}`}
-            {autoPolicy.outcome === "selector_applied" && autoPolicy.selectedFeatureCount !== null && ` · ${autoPolicy.selectedFeatureCount} transformed features retained`}
+            {autoPolicy.policyVersion && ` · Policy version ${autoPolicy.policyVersion}`}
+            {autoPolicy.excludedFeatureCount !== null && autoPolicy.outcome.startsWith("selector_applied") && ` · ${autoPolicy.excludedFeatureCount} transformed features excluded`}
+            {autoPolicy.outcome.startsWith("selector_applied") && autoPolicy.selectedFeatureCount !== null && ` · ${autoPolicy.selectedFeatureCount} transformed features retained`}
             {autoPolicy.outcome === "baseline_after_selection_failures" && autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length > 0 && ` · ${autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").length} selector attempts failed`}
           </p>
           {autoPolicy.decisionReason && <p className="results-selection-note">{autoPolicy.decisionReason}</p>}
+          {Object.keys(autoPolicy.parameters).length > 0 && (
+            <dl className="results-selection-config">{Object.entries(autoPolicy.parameters).map(([key, value]) => (
+              <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{String(value)}</dd></div>
+            ))}</dl>
+          )}
+          {autoPolicy.datasetFingerprint && <p className="results-selection-note">Dataset fingerprint: {autoPolicy.datasetFingerprint.slice(0, 16)}…</p>}
           {autoPolicy.attempts.some((attempt) => attempt.status === "selector_failed") && (
             <ul className="results-auto-policy-attempts">
               {autoPolicy.attempts.filter((attempt) => attempt.status === "selector_failed").map((attempt, index) => (
@@ -396,7 +449,7 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
               ))}
             </ul>
           )}
-          {autoPolicy.outcome === "selector_applied" && autoPolicy.featureMappingAvailable && autoPolicy.selectedOriginalFeatureNames.length > 0 && (
+          {autoPolicy.outcome.startsWith("selector_applied") && autoPolicy.featureMappingAvailable && autoPolicy.selectedOriginalFeatureNames.length > 0 && (
             <p className="results-selection-note">
               Selected source features: {autoPolicy.selectedOriginalFeatureNames.slice(0, 15).join(", ")}
               {autoPolicy.selectedOriginalFeatureNames.length > 15 ? `, and ${autoPolicy.selectedOriginalFeatureNames.length - 15} more` : ""}.
@@ -676,11 +729,17 @@ export function ResultsPage({
     let active = true;
     let requestInFlight = false;
     const refreshRun = async () => {
-      if (requestInFlight) return;
+      if (requestInFlight || document.hidden) return;
       requestInFlight = true;
       try {
         const latest = await getAgentRun(accessToken, monitoredRunId, controller.signal);
         if (!active) return;
+        if (isTerminalRunStatus(latest.status)) {
+          // Models/artifacts were fetched before completion; reload once
+          // so the finished run's outputs appear without a manual retry.
+          setReloadGeneration((current) => current + 1);
+          return;
+        }
         setResultData((current) => {
           if (!current || current.key !== monitoredResultKey || !current.run) return current;
           if (!shouldAcceptRunSnapshot(current.run, latest, current.run.event_sequence)) return current;
@@ -837,7 +896,7 @@ export function ResultsPage({
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       setDownloadNotice(`${config.label} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -910,7 +969,7 @@ export function ResultsPage({
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       setDownloadNotice(`${artifactLabel} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -929,6 +988,57 @@ export function ResultsPage({
     }
   }
 
+  async function handleNotebookExport(environment: NotebookEnvironment) {
+    if (!accessToken || !selectedSession || !selectedRunId || downloadingArtifact) return;
+    const downloadKey = `notebook-export:${environment}`;
+    setDownloadingArtifact(downloadKey);
+    setDownloadError("");
+    setDownloadNotice(
+      environment === "download"
+        ? "Preparing notebook…"
+        : `Preparing notebook for ${NOTEBOOK_PROVIDERS[environment].label}…`,
+    );
+    try {
+      const file = await exportPortableNotebook(
+        accessToken,
+        selectedSession.id,
+        selectedRunId,
+        environment,
+      );
+      const objectUrl = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = file.filename || `melyron-${environment}-notebook.ipynb`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      if (environment !== "download") {
+        window.open(NOTEBOOK_PROVIDERS[environment].url, "_blank", "noopener,noreferrer");
+      }
+      setDownloadNotice(notebookExportNotice(environment));
+    } catch (error) {
+      if (isApiCancelled(error)) {
+        setDownloadError("");
+        return;
+      }
+      if (isAuthorizationError(error)) {
+        logout();
+        return;
+      }
+      setDownloadNotice("");
+      setDownloadError(
+        error instanceof ApiError && error.status === 422
+          ? "Export failed: this run does not have complete saved reproducibility metadata, so a faithful portable notebook cannot be generated."
+          : error instanceof ApiError && error.status === 409
+            ? "Export failed: wait for this run to finish before exporting its notebook."
+            : "Export failed. The notebook could not be prepared; no file was sent to an external provider.",
+      );
+    } finally {
+      setDownloadingArtifact("");
+    }
+  }
+
   const runIsPending = Boolean(visibleData?.run && !isTerminalRunStatus(visibleData.run.status));
   const runDidNotSucceed = Boolean(visibleData?.run && ["failed", "cancelled"].includes(visibleData.run.status));
   return (
@@ -937,10 +1047,9 @@ export function ResultsPage({
       eyebrow="MODEL EVALUATION"
       description="Review model comparisons, holdout metrics, and available analysis files for your dataset sessions."
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Results" }]}
-      activeItem="Results"
+      activeItem="Results & reports"
       homeHref="/workspace"
-      statusLabel="Private workspace"
-      embedded={embedded}
+            embedded={embedded}
     >
       <div className={`results-page ${styles.page}`}>
         {selectionErrorMessage && <Alert tone="error" title="Invalid results link">{selectionErrorMessage}</Alert>}
@@ -980,6 +1089,19 @@ export function ResultsPage({
         ) : visibleData?.session && (
           <>
             {visibleData.run && <RunStatusCard run={visibleData.run} sessionId={visibleData.session.id} runError={visibleData.runError} />}
+            {sessionModality(visibleData.session) === "image" && accessToken && (
+              <Card className="results-section-card">
+                <div className="results-section-heading">
+                  <div><span className="section-overline">IMAGE CLASSIFICATION</span><h2>Evaluation results</h2></div>
+                  <Badge tone="brand">Image</Badge>
+                </div>
+                <ImageResultsPanel
+                  token={accessToken}
+                  sessionId={visibleData.session.id}
+                  runId={selectedRunId}
+                />
+              </Card>
+            )}
             {(sessionLevelArtifacts.length > 0 || Boolean(selectedRunId && visibleData.artifactsError))
               && (!selectedRunId || (visibleData.run && !visibleData.runError)) && (
               <Alert tone="info" title="Run-specific model registry">
@@ -1071,7 +1193,7 @@ export function ResultsPage({
               </Card>
             )}
 
-            {(!visibleData.run?.composition_provenance || composition) && <ResultsVisualizationWorkspace
+            {visibleData.session.modality !== "image" && (!visibleData.run?.composition_provenance || composition) && <ResultsVisualizationWorkspace
               token={accessToken ?? ""}
               sessionId={visibleData.session.id}
               runId={selectedRunId}
@@ -1132,7 +1254,32 @@ export function ResultsPage({
               onUnauthorized={logout}
             />}
 
-            {canShowFinalResults && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
+            {canShowFinalResults && selectedRunId && (
+              <Card className="results-section-card">
+                <div className="results-section-heading">
+                  <div><span className="section-overline">NOTEBOOK EXPORT</span><h2>Reproduce this run anywhere</h2></div>
+                </div>
+                <p className="results-unavailable-copy">
+                  A self-contained notebook generated from this run&apos;s saved configuration.
+                  Download it on its own, or open it directly in Colab or Kaggle after a
+                  one-time account connection. Your dataset is never uploaded automatically;
+                  you provide it in the provider yourself.
+                </p>
+                <NotebookHandoffPanel
+                  accessToken={accessToken ?? ""}
+                  sessionId={visibleData.session.id}
+                  runId={selectedRunId}
+                  downloadingArtifact={downloadingArtifact}
+                  onUnauthorized={logout}
+                  onDownloadNotebook={() => { void handleNotebookExport("download"); }}
+                  onManualUpload={(provider) => { void handleNotebookExport(provider); }}
+                />
+                {downloadError && <Alert tone="error" title="Export failed">{downloadError}</Alert>}
+                {downloadNotice && <Alert tone="success" title="Notebook export">{downloadNotice}</Alert>}
+              </Card>
+            )}
+
+            {canShowFinalResults && sessionModality(visibleData.session) !== "image" && !visibleData.run?.composition_provenance && visibleData.run?.targetless_result?.task_type !== "clustering" && visibleData.run?.targetless_result?.task_type !== "anomaly_detection" && visibleData.run?.targetless_result?.task_type !== "dimensionality_reduction" && (
               <>
                 <Card className="results-overview-card">
                   <div className="results-overview-heading">

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { Activity, Check, CircleAlert, Clock3, Radio, RotateCw, X } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
@@ -15,6 +15,7 @@ import { dimensionalityReductionNavigation } from "@/features/runs/runs-history-
 import { compositeHistoryNavigation } from "@/features/runs/runs-history-state";
 import { ApiError, apiRequest } from "@/lib/api/client";
 import { CompositionStages } from "@/features/results/composite-run-results";
+import { estimatedRemainingMilliseconds, shortId } from "@/lib/shared";
 
 type Tone = RunStatusTone;
 
@@ -149,9 +150,18 @@ function RunStageSummary({ run, events }: { run: AnalysisRunStatus | null; event
   );
 }
 
-function ActivityTimeline({ events }: { events: RunEventRead[] }) {
+const EVENT_DISPLAY_CAP = 200;
+
+const ActivityTimeline = memo(function ActivityTimeline({ events }: { events: RunEventRead[] }) {
   const scrollRef = useRef<HTMLOListElement>(null);
   const nearBottomRef = useRef(true);
+  const [visibleCount, setVisibleCount] = useState(EVENT_DISPLAY_CAP);
+  // CR4-16: render only the latest events by default; older ones
+  // load on demand instead of mounting up to 10,000 DOM rows.
+  const visibleEvents = events.length > visibleCount
+    ? events.slice(events.length - visibleCount)
+    : events;
+  const hiddenCount = events.length - visibleEvents.length;
 
   useEffect(() => {
     const list = scrollRef.current;
@@ -168,7 +178,14 @@ function ActivityTimeline({ events }: { events: RunEventRead[] }) {
         nearBottomRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 72;
       }}
     >
-      {events.map((event) => {
+      {hiddenCount > 0 && (
+        <li className="run-event run-event-more">
+          <Button type="button" variant="outline" onClick={() => setVisibleCount((count) => count + EVENT_DISPLAY_CAP)}>
+            Show {Math.min(hiddenCount, EVENT_DISPLAY_CAP)} earlier events ({hiddenCount} hidden)
+          </Button>
+        </li>
+      )}
+      {visibleEvents.map((event) => {
         const tone = eventTone(event);
         const metadata = safeMetadata(event);
         const hasProgress = Number.isFinite(event.progress_percent) && event.progress_percent > 0 && event.progress_percent <= 100;
@@ -195,6 +212,40 @@ function ActivityTimeline({ events }: { events: RunEventRead[] }) {
       })}
     </ol>
   );
+});
+
+/** CR4-16: the 1s clock re-renders only this label, not the panel. */
+function RunDurationLabel({ run, isActive }: { run: AnalysisRunStatus; isActive: boolean }) {
+  const [now, setNow] = useState(0);
+  useEffect(() => {
+    if (!isActive || !run.started_at) return;
+    const update = () => setNow(Date.now());
+    const initial = window.setTimeout(update, 0);
+    const interval = window.setInterval(update, 1_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+    };
+  }, [isActive, run.id, run.started_at]);
+  const duration = runDurationMilliseconds(
+    run.started_at, run.finished_at, isActive && now > 0 ? now : undefined,
+  );
+  return <>{formatRunDuration(duration)}</>;
+}
+
+function RunEtaLabel({ run, progress }: { run: AnalysisRunStatus; progress: number | null }) {
+  const [now, setNow] = useState(0);
+  useEffect(() => {
+    const update = () => setNow(Date.now());
+    const initial = window.setTimeout(update, 0);
+    const interval = window.setInterval(update, 5_000);
+    return () => { window.clearTimeout(initial); window.clearInterval(interval); };
+  }, []);
+  const etaMs = now > 0
+    ? estimatedRemainingMilliseconds(runDurationMilliseconds(run.started_at, null, now), progress)
+    : null;
+  if (etaMs === null) return null;
+  return <p className="run-eta">About {formatRunDuration(etaMs)} left (rough estimate from current pace).</p>;
 }
 
 export function RunMonitorPanel({
@@ -229,7 +280,6 @@ export function RunMonitorPanel({
   onCancel: () => void;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
-  const [clockReading, setClockReading] = useState<{ runKey: string; now: number } | null>(null);
   const [approving, setApproving] = useState(false);
   const [approvalError, setApprovalError] = useState("");
   const status = run ? runStatusPresentation(run.status) : null;
@@ -246,8 +296,9 @@ export function RunMonitorPanel({
     ? compositeHistoryNavigation({ id: composite.run_id, session_id: composite.session_id }) : null;
   const pendingReduction = run?.status === "awaiting_approval" ? run.pending_dimensionality_reduction_plan : null;
   const pendingComposition = run?.status === "awaiting_approval" ? run.pending_composition_plan : null;
+  const pendingImage = run?.status === "awaiting_approval" ? run.pending_image_plan : null;
   const approveReduction = async () => {
-    const planId = pendingReduction?.plan_id ?? pendingComposition?.plan_id;
+    const planId = pendingReduction?.plan_id ?? pendingComposition?.plan_id ?? pendingImage?.plan_id;
     if (!accessToken || !run || !planId || approving) return;
     setApproving(true);
     setApprovalError("");
@@ -266,24 +317,38 @@ export function RunMonitorPanel({
     && !result.href.includes("\\"),
   ) ?? [];
   const isActive = run !== null && ["queued", "running", "cancelling", "awaiting_input", "awaiting_approval"].includes(run.status);
-  const runKey = run ? `${run.id}:${run.started_at ?? ""}` : "";
-  const clockNow = clockReading?.runKey === runKey ? clockReading.now : 0;
-
+  // PUX-16: notify on completion (opt-in), and reflect state in the
+  // tab title so a background tab still communicates.
+  const [notifyOverride, setNotifyOverride] = useState<boolean | null>(null);
+  const permissionGranted = useSyncExternalStore(
+    () => () => undefined,
+    () => typeof Notification !== "undefined" && Notification.permission === "granted",
+    () => false,
+  );
+  const notifyEnabled = notifyOverride ?? permissionGranted;
+  const setNotifyEnabled = setNotifyOverride;
+  const previousStatusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!isActive || !run?.started_at) return;
-    const activeRunKey = `${run.id}:${run.started_at}`;
-    const updateClock = () => setClockReading({ runKey: activeRunKey, now: Date.now() });
-    const initialTick = window.setTimeout(updateClock, 0);
-    const interval = window.setInterval(updateClock, 1_000);
-    return () => {
-      window.clearTimeout(initialTick);
-      window.clearInterval(interval);
-    };
-  }, [isActive, run?.id, run?.started_at]);
-
-  const duration = run
-    ? runDurationMilliseconds(run.started_at, run.finished_at, isActive && clockNow > 0 ? clockNow : undefined)
-    : null;
+    if (!run) return;
+    const previous = previousStatusRef.current;
+    previousStatusRef.current = run.status;
+    const originalTitle = document.title.replace(/^\(\d+%?\) |^✓ |^✕ /, "");
+    if (isActive) {
+      document.title = progress !== null ? `(${Math.round(progress)}%) ${originalTitle}` : originalTitle;
+    } else if (terminal && previous && previous !== run.status) {
+      document.title = `${run.status === "succeeded" ? "✓" : "✕"} ${originalTitle}`;
+      if (notifyEnabled && document.hidden) {
+        try {
+          new Notification(`Melyron run ${run.status.replaceAll("_", " ")}`, {
+            body: `${sessionName} · Run ${shortId(run.id)}`,
+          });
+        } catch {
+          // Notification construction can fail on some platforms.
+        }
+      }
+    }
+    return () => { document.title = originalTitle; };
+  }, [run, isActive, terminal, progress, notifyEnabled, sessionName]);
 
   return (
     <Card className="run-monitor-panel" aria-label="Run monitoring">
@@ -296,7 +361,7 @@ export function RunMonitorPanel({
         <div className="run-monitor-runline">
           {status && <StatusIndicator label={status.label} tone={status.tone} />}
           <span>Dataset · {sessionName}</span>
-          <span>Run ID · <code>{run?.id ?? runId}</code></span>
+          <span>Run · <code title={run?.id ?? runId}>{shortId(run?.id ?? runId)}</code></span>
           {run?.provider_attributions?.map((attribution) => (
             <span key={`${attribution.resolved_at}-${attribution.profile_id ?? attribution.provider_id}`}>
               Provider · {attribution.profile_name || attribution.provider_name} · {attribution.model_identifier}
@@ -306,15 +371,16 @@ export function RunMonitorPanel({
         {run && <div className="run-monitor-runline run-monitor-timing">
           <span>Started · {run.started_at ? formatTimestamp(run.started_at) : "Not recorded"}</span>
           <span>Finished · {run.finished_at ? formatTimestamp(run.finished_at) : terminal ? "Not recorded" : "In progress"}</span>
-          <span>Duration · {formatRunDuration(duration)}</span>
+          <span>Duration · <RunDurationLabel run={run} isActive={isActive} /></span>
           {run.current_step && <span>Current stage · {stageLabel(run.current_step)}</span>}
         </div>}
         {run && status && <p className="run-monitor-description">{status.description}</p>}
         {run?.composition_provenance && <CompositionStages run={run} />}
         {progress !== null && (
           <div className="run-progress-block">
-            <div><span>Backend-reported progress</span><strong>{progress}%</strong></div>
-            <progress max={100} value={progress} aria-label={`Backend-reported run progress ${progress} percent`} />
+            <div><span>Progress</span><strong>{progress}%</strong></div>
+            <progress max={100} value={progress} aria-label={`Run progress ${progress} percent`} />
+            {isActive && run && <RunEtaLabel run={run} progress={progress} />}
           </div>
         )}
         <div className="run-monitor-actions">
@@ -326,6 +392,13 @@ export function RunMonitorPanel({
           )}
           {(streamState === "disconnected" || streamState === "error") && !terminal && (
             <Button type="button" variant="outline" leadingIcon={<RotateCw size={14} />} onClick={onReconnect}>Reconnect</Button>
+          )}
+          {isActive && typeof Notification !== "undefined" && Notification.permission === "default" && !notifyEnabled && (
+            <Button type="button" variant="outline" onClick={() => {
+              void Notification.requestPermission().then((permission) => setNotifyEnabled(permission === "granted"));
+            }}>
+              Notify me when done
+            </Button>
           )}
           {canCancel && (
             <Button type="button" variant="destructive" disabled={isCancelling} leadingIcon={<X size={14} />} onClick={() => setConfirmCancel(true)}>
@@ -344,6 +417,15 @@ export function RunMonitorPanel({
         <p>Features · {Array.isArray(pendingReduction.options.feature_columns) ? pendingReduction.options.feature_columns.join(", ") : "All eligible features"}</p>
         <pre>{JSON.stringify({ parameters: pendingReduction.options.estimator_parameters, preprocessing: pendingReduction.options.preprocessing }, null, 2)}</pre>
         <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve plan and run</Button>
+        {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
+      </section>}
+      {pendingImage && <section className="run-user-response" aria-label="Image training plan">
+        <h3>Review image training plan</h3>
+        <p>{pendingImage.architecture} · {pendingImage.training_mode} · {pendingImage.epochs} epochs · batch {pendingImage.batch_size} · {pendingImage.image_size}px</p>
+        <p>Classes · {pendingImage.class_names.join(", ")}</p>
+        <pre>{JSON.stringify({ augmentation: pendingImage.augmentation }, null, 2)}</pre>
+        <p>Training starts only after you approve this exact plan.</p>
+        <Button type="button" disabled={!accessToken || approving} loading={approving} onClick={() => void approveReduction()}>Approve image plan and run</Button>
         {approvalError && <Alert tone="error" title="Approval unavailable">{approvalError}</Alert>}
       </section>}
       {pendingComposition && <section className="run-user-response" aria-label="Composite plan">

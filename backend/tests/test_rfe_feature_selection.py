@@ -76,7 +76,7 @@ def _patch_rfe_convergence(monkeypatch, warn_plan, task: str = "classification")
             values = np.arange(n_features, dtype=float) + 1.0
             self.coef_ = values.reshape(1, -1) if task == "classification" else values
             if plan and plan.pop(0):
-                warnings.warn("simulated non-convergence", ConvergenceWarning)
+                warnings.warn("simulated non-convergence", ConvergenceWarning, stacklevel=2)
             return self
 
     monkeypatch.setattr(

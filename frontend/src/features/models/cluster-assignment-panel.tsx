@@ -20,7 +20,7 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
   const [artifactListState, setArtifactListState] = useState<ArtifactListState | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [recordsText, setRecordsText] = useState("[]");
-  const [assignments, setAssignments] = useState<TargetlessClusterAssignmentResponse | null>(null);
+  const [assignmentsState, setAssignmentsState] = useState<{ artifactId: string; response: TargetlessClusterAssignmentResponse } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [inputError, setInputError] = useState("");
   const requestKey = `${token}:${sessionId ?? ""}`;
@@ -51,7 +51,7 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
           setArtifactListState({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+        if (reason instanceof ApiError && (reason.status === 401)) {
           setArtifactListState({ key: requestKey, state: "cancelled" });
           onUnauthorized();
         } else setArtifactListState({
@@ -65,6 +65,10 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
 
   const selectedArtifact = useMemo(() => artifacts.find((item) => item.id === selectedId) ?? artifacts[0] ?? null, [artifacts, selectedId]);
   const canAssign = Boolean(selectedArtifact && canAssignNewClusters(selectedArtifact));
+  const assignments = assignmentsState && selectedArtifact
+    && assignmentsState.artifactId === selectedArtifact.id
+    ? assignmentsState.response
+    : null;
 
   async function submit() {
     if (!sessionId || !selectedArtifact || !canAssign || submitting) return;
@@ -78,12 +82,16 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
       return;
     }
     setSubmitting(true);
-    setAssignments(null);
+    setAssignmentsState(null);
+    const artifactId = selectedArtifact.id;
     try {
-      setAssignments(await assignTargetlessClusters(token, sessionId, selectedArtifact.id, validated.records));
+      const response = await assignTargetlessClusters(token, sessionId, artifactId, validated.records);
+      // CR4-22: keyed by artifact; a late result never renders
+      // under a different selected model.
+      setAssignmentsState({ artifactId, response });
     } catch (reason) {
       if (isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setInputError(reason instanceof ApiError ? reason.message : "Cluster assignment failed.");
     } finally {
       setSubmitting(false);
@@ -99,7 +107,7 @@ export function ClusterAssignmentPanel({ token, sessionId, onUnauthorized }: { t
       {error && <Alert tone="error" title="Artifact list unavailable">{error}</Alert>}
       {sessionId && !loading && !error && artifacts.length === 0 && <Alert tone="info" title="No fitted clustering artifacts">Complete a clustering run from Analysis Studio first.</Alert>}
       {selectedArtifact && <>
-        <SelectField label="Fitted clustering model" value={selectedArtifact.id} options={artifacts.map((artifact) => ({ label: `${artifact.estimator_id ?? "Clustering model"} · ${artifact.run_id ?? "run"}`, value: artifact.id }))} onChange={(event) => { setSelectedId(event.currentTarget.value); setAssignments(null); }} />
+        <SelectField label="Fitted clustering model" value={selectedArtifact.id} options={artifacts.map((artifact) => ({ label: `${artifact.estimator_id ?? "Clustering model"} · ${artifact.run_id ?? "run"}`, value: artifact.id }))} onChange={(event) => { setSelectedId(event.currentTarget.value); setAssignmentsState(null); }} />
         {!canAssign ? (
           <Alert tone={selectedArtifact.dependency_compatibility === "incompatible" || selectedArtifact.dependency_compatibility === "unsupported" ? "error" : "warning"} title={selectedArtifact.supported_operations?.includes("predict") ? "Artifact is not compatible" : "Fitted-dataset clustering only"}>
             {selectedArtifact.supported_operations?.includes("predict")

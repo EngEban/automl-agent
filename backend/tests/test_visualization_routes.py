@@ -114,7 +114,17 @@ def _get_visualization(store, user_id: str, session_id: str, **query):
         "run_id": None,
     }
     values.update(query)
-    return visualization_routes.get_visualization(session_id, store.db, _user(user_id), **values)
+    # Phase 9 ETag support (P-04): direct calls pass a fake
+    # request/response pair like FastAPI would inject.
+    from types import SimpleNamespace as _NS
+
+    from fastapi import Response as _Response
+
+    request = _NS(url=_NS(query=""))
+    return visualization_routes.get_visualization(
+        session_id, store.db, _user(user_id), request, _Response(),
+        if_none_match=None, **values
+    )
 
 
 def test_visualization_uses_selected_session_id_and_preserves_saved_data(visualization_store) -> None:

@@ -1,6 +1,5 @@
-import { redirect } from "next/navigation";
-import { DEFAULT_AUTH_DESTINATION } from "@/features/auth/auth-utils";
+import { LandingPage } from "@/features/onboarding/landing-page";
 
 export default function HomePage() {
-  redirect(DEFAULT_AUTH_DESTINATION);
+  return <LandingPage />;
 }

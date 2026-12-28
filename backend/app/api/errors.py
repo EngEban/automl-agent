@@ -42,6 +42,7 @@ _SAFE_PROVIDER_ERROR_CODES = frozenset({
     "invalid_configuration",
     "invalid_display_name",
     "invalid_endpoint",
+    "local_endpoint_disabled",
     "local_endpoint_host_not_allowed",
     "invalid_model_identifier",
     "invalid_profile_update",
@@ -123,6 +124,12 @@ _SAFE_PROVIDER_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
     "invalid_profile_update": (422, frozenset({
         "The provider profile update contains unsupported fields.",
     })),
+    "local_endpoint_disabled": (422, frozenset({
+        "Local provider endpoints are disabled in hosted deployments. "
+        "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
+        "single-tenant deployment.",
+        "Local provider endpoints are disabled in hosted deployments.",
+    })),
     "local_endpoint_host_not_allowed": (422, frozenset({
         "Local provider endpoints must use localhost or a loopback IP address.",
     })),
@@ -191,12 +198,15 @@ _SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
     }),
     401: frozenset({
         "Could not validate credentials",
+        "The current password is incorrect.",
         "Google authentication rejected",
         "Invalid credentials",
         "No valid access session",
     }),
     403: frozenset({
         "Inactive user",
+        "This account has been deactivated",
+        "This account is not active.",
         "Invalid CSRF token",
         "Invalid request origin",
         "Please verify your email first",
@@ -216,14 +226,67 @@ _SAFE_LEGACY_DETAILS: dict[int, frozenset[str]] = {
     }),
     409: frozenset({
         "Duplicate run request",
+        "Email changes are unavailable for accounts linked to Google.",
+        "That email address is already in use.",
         "Plan is not pending approval",
         "Run is not waiting for approval",
         "The saved dataset is unavailable for feature analysis.",
     }),
     422: frozenset({
+        "Choose a password different from the current password.",
+        'Type "DEACTIVATE" to confirm this action.',
         "Feature analysis request is invalid for this dataset.",
         "Prediction records are invalid.",
     }),
+}
+# Notebook-handoff (Colab/Kaggle) outcomes the frontend branches on by
+# code; messages are fixed strings from the service, never user input or
+# provider response text.
+_SAFE_NOTEBOOK_HANDOFF_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
+    "not_configured": (503, frozenset({
+        "Google Drive notebook handoff is not configured on this server.",
+        "Kaggle notebook handoff is not configured on this server.",
+    })),
+    "not_connected": (409, frozenset({
+        "Connect your Google Drive account before opening this notebook in Colab.",
+        "Connect your Kaggle account before opening this notebook in Kaggle.",
+    })),
+    "provider_auth_expired": (409, frozenset({
+        "Your Google Drive connection has expired or was revoked. "
+        "Reconnect it and try again.",
+        "Your Kaggle token was rejected. Reconnect Kaggle with a valid "
+        "token and try again.",
+    })),
+    "provider_unavailable": (502, frozenset({
+        "The notebook provider could not be reached. Try again later.",
+    })),
+    "run_not_completed": (409, frozenset({
+        "Wait for the run to finish before opening its notebook.",
+        "Wait for the run to finish before exporting its notebook.",
+    })),
+    "missing_reproducibility_metadata": (422, frozenset({
+        "This run is missing the recorded configuration needed to "
+        "reproduce it in a notebook.",
+    })),
+    "unsupported_run_configuration": (422, frozenset({
+        "This run's recorded configuration cannot be reproduced in a "
+        "portable notebook.",
+    })),
+    "unsupported_split_strategy": (422, frozenset({
+        "This run's split strategy cannot be reproduced in a "
+        "portable notebook.",
+    })),
+    "invalid_kaggle_token": (422, frozenset({
+        "Kaggle rejected this username and token. Check them and try again.",
+    })),
+}
+# Dataset-deletion conflicts the frontend branches on by code; messages are
+# fixed strings from the route, never user input.
+_SAFE_DATASET_DELETE_DETAILS: dict[str, str] = {
+    "active_runs": "Dataset deletion is blocked while a Run is active. Use the existing safe cancellation flow and retry after it reaches a terminal state.",
+    "active_session": "Dataset deletion is blocked while the session is still processing.",
+    "stale_preview": "The dataset dependencies changed after the preview. Review a refreshed preview before deleting.",
+    "confirmation": "The permanent deletion confirmation phrase does not match the reviewed dataset.",
 }
 _VALIDATION_MESSAGES = {
     "bool_parsing": "Enter true or false.",
@@ -251,6 +314,17 @@ def _error_for_status(status_code: int) -> tuple[str, str]:
 def _safe_http_detail(status_code: int, detail: Any) -> Any:
     """Preserve only explicitly recognized legacy details."""
     code, message = _error_for_status(status_code)
+    if isinstance(detail, dict):
+        detail_code = detail.get("code")
+        detail_message = detail.get("message")
+        if (
+            isinstance(detail_code, str)
+            and detail_code in _SAFE_NOTEBOOK_HANDOFF_DETAILS
+            and isinstance(detail_message, str)
+            and _SAFE_NOTEBOOK_HANDOFF_DETAILS[detail_code][0] == status_code
+            and detail_message in _SAFE_NOTEBOOK_HANDOFF_DETAILS[detail_code][1]
+        ):
+            return {"code": detail_code, "message": detail_message}
     if status_code >= 500:
         if isinstance(detail, dict):
             detail_code = detail.get("code")
@@ -260,6 +334,9 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
 
     if isinstance(detail, str) and detail in _SAFE_LEGACY_DETAILS.get(status_code, ()):
         return detail
+
+    if status_code == 422 and isinstance(detail, list):
+        return _validation_detail([item for item in detail if isinstance(item, dict)])
 
     if isinstance(detail, dict):
         detail_code = detail.get("code")
@@ -271,6 +348,13 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
             and detail_code in _SAFE_PROVIDER_DETAILS
             and _SAFE_PROVIDER_DETAILS[detail_code][0] == status_code
             and detail_message in _SAFE_PROVIDER_DETAILS[detail_code][1]
+        ):
+            return {"code": detail_code, "message": detail_message}
+
+        if (
+            status_code == 409
+            and isinstance(detail_code, str)
+            and _SAFE_DATASET_DELETE_DETAILS.get(detail_code) == detail_message
         ):
             return {"code": detail_code, "message": detail_message}
 
@@ -291,6 +375,29 @@ def _safe_http_detail(status_code: int, detail: Any) -> Any:
                     "status_url": expected_status_url,
                 }
 
+        # A well-formed machine code from a route is safe to pass even
+        # when its free-text message is not allowlisted: the client
+        # gets the code it can branch on plus the fixed server message,
+        # instead of the detail being silently swallowed (CR2-18).
+        known_code = (
+            detail_code in _SAFE_PROVIDER_ERROR_CODES
+            or detail_code in _SAFE_NOTEBOOK_HANDOFF_DETAILS
+            or detail_code in _SAFE_DATASET_DELETE_DETAILS
+        )
+        if (
+            isinstance(detail_code, str)
+            and _SAFE_CODE.fullmatch(detail_code)
+            and not known_code
+        ):
+            return {"code": detail_code, "message": message}
+
+    if detail is not None and not isinstance(detail, list):
+        # Developer visibility: a detail was replaced by the generic
+        # message. Log its shape (never its text) so new routes notice.
+        logger.warning(
+            "HTTP detail replaced by generic message (status=%s detail_type=%s)",
+            status_code, type(detail).__name__,
+        )
     return message
 
 
@@ -302,6 +409,8 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
             part
             for part in location
             if part in {"body", "query", "path", "header", "cookie"}
+            or (isinstance(part, str) and _SAFE_CODE.fullmatch(part))
+            or (isinstance(part, int) and not isinstance(part, bool) and 0 <= part <= 10_000)
         ]
         error_type = error.get("type")
         message = (
@@ -317,6 +426,19 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return safe_errors
 
 
+# CR4-26: stable machine codes for legacy auth details, so clients
+# branch on error.code instead of matching server message text. The
+# detail string itself is unchanged (additive contract).
+_LEGACY_DETAIL_CODES: dict[str, str] = {
+    "Email already registered": "email_already_registered",
+    "This account has been deactivated": "account_deactivated",
+    "Please verify your email first": "email_verification_required",
+    "Invalid credentials": "invalid_credentials",
+    "Inactive user": "account_inactive",
+    "This account is not active.": "account_inactive",
+}
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Register API error handlers without exposing exception text or inputs."""
 
@@ -326,6 +448,8 @@ def install_error_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         code, message = _error_for_status(exc.status_code)
         detail = _safe_http_detail(exc.status_code, exc.detail)
+        if isinstance(detail, str) and detail in _LEGACY_DETAIL_CODES:
+            code = _LEGACY_DETAIL_CODES[detail]
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": detail, "error": {"code": code, "message": message}},
@@ -341,6 +465,24 @@ def install_error_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=422,
             content={"detail": detail, "error": {"code": code, "message": message}},
+        )
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    @app.exception_handler(SQLAlchemyError)
+    async def handle_database_error(request: Request, exc: Exception) -> JSONResponse:
+        # A database outage is 503, not 404/500 (CR2-09).
+        route = request.scope.get("route")
+        logger.error(
+            "Database error (method=%s route=%s error_type=%s)",
+            request.method,
+            getattr(route, "path", "unknown"),
+            type(exc).__name__,
+        )
+        code, message = _error_for_status(503)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": message, "error": {"code": code, "message": message}},
         )
 
     @app.exception_handler(Exception)

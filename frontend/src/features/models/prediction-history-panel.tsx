@@ -169,7 +169,7 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
       })
       .catch((error: unknown) => {
         if (requestId !== listGeneration.current || isApiCancelled(error)) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+        if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
         setListState({ state: "error", message: safeLoadMessage(error) });
       });
     return () => {
@@ -189,7 +189,7 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
       })
       .catch((error: unknown) => {
         if (requestId !== modelGeneration.current || isApiCancelled(error)) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+        if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
         setModelState({ state: "error", message: safeLoadMessage(error) });
       });
     return () => {
@@ -236,7 +236,7 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
       }
     } catch (error: unknown) {
       if (requestId !== detailGeneration.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       setDetailStates((current) => ({ ...current, [item.id]: { state: "error", message: safeLoadMessage(error) } }));
     }
   };
@@ -256,7 +256,7 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
       setConfirmDeleteId("");
       setRefresh((value) => value + 1);
     } catch (error: unknown) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onUnauthorized();
+      if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       setActionError("This prediction history record could not be deleted. Refresh and try again.");
     } finally {
       setDeletingId("");

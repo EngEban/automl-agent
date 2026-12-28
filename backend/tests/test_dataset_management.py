@@ -234,7 +234,7 @@ def test_kaggle_import_normalizes_url_and_commits_session_with_provenance_atomic
     observed_references = []
 
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             observed_references.append(reference)
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
@@ -267,7 +267,7 @@ def test_kaggle_database_failure_rolls_back_session_and_provenance_together(
     dataset_store, monkeypatch
 ):
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
             csv_path.write_text("feature\n1\n2\n", encoding="utf-8")
@@ -297,7 +297,7 @@ def test_kaggle_import_keeps_files_when_commit_succeeded_but_acknowledgement_was
     dataset_store, monkeypatch
 ):
     class FakeConnector:
-        def download_to_staging(self, reference, destination):
+        def download_to_staging(self, reference, destination, max_bytes=None):
             destination.mkdir(parents=True, exist_ok=True)
             csv_path = destination / "dataset.csv"
             csv_path.write_text("feature\n1\n2\n", encoding="utf-8")
@@ -477,7 +477,7 @@ def test_delete_rejects_uncontained_upload_source_path(dataset_store):
         assert db.get(SessionModel, session.id) is not None
 
 
-def test_partial_cleanup_is_reported_and_retried_on_later_library_load(dataset_store, monkeypatch):
+def test_partial_cleanup_is_reported_and_retried_by_maintenance(dataset_store, monkeypatch):
     with dataset_store.factory() as db:
         session = _create_session(db, dataset_store)
         session_dir = dataset_store.sessions / session.id
@@ -498,7 +498,9 @@ def test_partial_cleanup_is_reported_and_retried_on_later_library_load(dataset_s
         assert len(tombstones) == 1
 
         monkeypatch.setattr(session_service.shutil, "rmtree", real_rmtree)
-        session_routes.list_sessions(db, _user(dataset_store.owner_id), limit=50, offset=0)
+        # GET no longer runs global cleanup (CR2-14); scheduled
+        # maintenance retries the tombstone removal.
+        session_service.reconcile_session_deletion_storage(db)
         assert not tombstones[0].exists()
 
 

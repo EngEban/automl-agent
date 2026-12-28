@@ -29,13 +29,15 @@ The design preview route is available only in development at `/design-preview`.
 
 ## Tests and checks
 
-Frontend tests use Node.js's built-in test runner. Run all discovered test files from this directory:
+Frontend tests use Node.js's built-in test runner through the `test` npm script. They cover pure state logic plus real component render tests (`tests/component-render.test.mjs`, server-rendered HTML/ARIA assertions without an extra test dependency):
 
 ~~~powershell
-node --test
+npm test
 ~~~
 
-There is no `test` npm script in the current manifest. Available npm checks and build commands are:
+Playwright e2e (`e2e/infrastructure.spec.ts`, `e2e/accessibility.spec.ts` with desktop + mobile projects) runs against the isolated e2e compose stack; the same suite runs in the CI `e2e` job; see `docs/operations/CI_MANUAL_CHANGES.md` for the verified CI state.
+
+Available npm checks and build commands are:
 
 ~~~powershell
 npm run lint

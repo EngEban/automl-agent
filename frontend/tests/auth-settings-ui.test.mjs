@@ -21,10 +21,11 @@ test("login retains the existing email, Google redirect, session restore, and re
   assert.match(loginForm, /register\?next=\$\{encodeURIComponent\(destination\)\}/);
 });
 
-test("registration retains the current email and password requirements without adding account fields", () => {
-  assert.match(registerForm, /Array\.from\(password\)\.length < 8/);
+test("PUX-08: registration keeps email/password rules and adds Beta consent", () => {
+  assert.match(registerForm, /validatePassword\(password\)/);
   assert.match(registerForm, /confirmation !== password/);
-  assert.match(registerForm, /await register\(\{ email: normalizedEmail, password \}\)/);
+  assert.match(registerForm, /terms_accepted: termsAccepted/);
+  assert.match(registerForm, /Beta terms/);
   assert.match(registerForm, /login\?registered=1&next=/);
   assert.doesNotMatch(registerForm, /label="(?:Full )?Name"/i);
 });

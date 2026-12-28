@@ -158,7 +158,7 @@ export function ModelComparisonPanel({
           setListResult({ key: listKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           onUnauthorized();
           return;
         }
@@ -202,7 +202,7 @@ export function ModelComparisonPanel({
         setDetails((current) => ({ ...current, [modelId]: { state: "cancelled" } }));
         return null;
       }
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         onUnauthorized();
       }
       setDetails((current) => ({

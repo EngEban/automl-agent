@@ -25,7 +25,7 @@ import httpx
 import dns.exception
 import dns.resolver
 
-from app.config.settings import settings
+from app.config.settings import is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,15 @@ def _positive_integer_setting(name: str, value: Any) -> int:
             f"Invalid configuration: {name} must be a positive integer."
         )
     return int(value)
+
+
+SAMPLING_WARNING = (
+    "Uniform row sampling was applied at load time: rare classes, small "
+    "groups, and time-series density in the loaded sample may differ from "
+    "the source (a very rare class can disappear entirely). Verify class, "
+    "group, and time coverage before training, especially for group/time "
+    "split strategies."
+)
 
 
 def _sampling_seed() -> int:
@@ -192,6 +201,7 @@ def _read_csv_chunked(
             "sampling_limit": sample_limit,
             "sampling_method": "reservoir" if source_rows > sample_limit else "none",
             "sampling_seed": int(seed),
+            "sampling_warning": SAMPLING_WARNING if source_rows > sample_limit else None,
             "chunk_size": chunk_size,
         }
         sampled.attrs["_source_row_ids"] = source_row_ids
@@ -239,11 +249,39 @@ def _read_bytes(content: bytes, fmt: str) -> pd.DataFrame:
 
 
 def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Normalize column names."""
+    """Normalize column names, disambiguating collisions deterministically.
+
+    ``"a b"`` and ``"a_b"`` both normalize to ``a_b``; silently keeping
+    duplicate labels loses a column downstream (CR4). Later collisions
+    get ``__2``, ``__3``... suffixes and every rename is recorded in
+    ``df.attrs["column_renames"]`` for loading metadata.
+    """
     # Renaming the axis does not mutate the caller's frame; a shallow view
     # avoids copying every loaded cell solely to normalize column names.
     df = df.copy(deep=False)
-    df.columns = [str(c).strip().replace(" ", "_") for c in df.columns]
+    normalized = [
+        str(c).strip().replace(" ", "_") or f"unnamed_{position}"
+        for position, c in enumerate(df.columns)
+    ]
+    taken = set(normalized)
+    used: set[str] = set()
+    cleaned: list[str] = []
+    renames: list[dict[str, str]] = []
+    for original, name in zip(df.columns, normalized, strict=False):
+        candidate = name
+        if candidate in used:
+            suffix = 2
+            candidate = f"{name}__{suffix}"
+            while candidate in used or candidate in taken:
+                suffix += 1
+                candidate = f"{name}__{suffix}"
+        used.add(candidate)
+        cleaned.append(candidate)
+        if candidate != str(original):
+            renames.append({"from": str(original), "to": candidate})
+    df.columns = cleaned
+    if renames:
+        df.attrs["column_renames"] = renames
     return df
 
 
@@ -269,6 +307,14 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
     original_row_count = int(loading_metadata.get("original_row_count", len(df)))
     if df.empty:
         raise DataLoadError("Dataset is empty.")
+    if df.shape[1] > settings.MAX_DATASET_COLUMNS:
+        raise DataLoadError(
+            f"Dataset has too many columns (limit {settings.MAX_DATASET_COLUMNS})."
+        )
+    if df.shape[0] * df.shape[1] > settings.MAX_DATASET_CELLS:
+        raise DataLoadError(
+            f"Dataset has too many cells (limit {settings.MAX_DATASET_CELLS})."
+        )
 
     df = _clean_columns(df)
     if isinstance(source_non_null_mask, list) and len(source_non_null_mask) == df.shape[1]:
@@ -290,8 +336,21 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
         source_row_ids = [source_row_ids[position] for position in selected_positions]
         df = df.iloc[selected_positions].reset_index(drop=True)
 
+    # CR13: elementwise cleanup. ``astype(str)`` turned real missing values
+    # into the category "None" and erased legitimate "nan"/"None" strings.
+    def _clean_object_value(value):
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        try:
+            if value is None or bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return value
+
     for col in df.select_dtypes(include="object").columns:
-        df[col] = df[col].astype(str).str.strip().replace({"nan": None, "": None})
+        df[col] = df[col].map(_clean_object_value)
 
     if not loading_metadata:
         sampled = original_row_count > sample_limit
@@ -302,10 +361,13 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
             "sampling_limit": sample_limit,
             "sampling_method": "uniform_random_sample" if sampled else "none",
             "sampling_seed": _sampling_seed(),
+            "sampling_warning": SAMPLING_WARNING if sampled else None,
             "chunk_size": None,
         }
     else:
         loading_metadata["loaded_row_count"] = int(len(df))
+        if loading_metadata.get("sampling_applied"):
+            loading_metadata.setdefault("sampling_warning", SAMPLING_WARNING)
     if len(source_row_ids) != len(df):
         raise DataLoadError("Source row identity metadata does not match the loaded rows.")
     sampled = bool(loading_metadata.get("sampling_applied", False))
@@ -314,6 +376,9 @@ def _post_process(df: pd.DataFrame, source: str) -> pd.DataFrame:
     df.attrs["_source_row_scope"] = (
         "loaded_sample" if sampled else str(source_row_scope or "full_source")
     )
+    column_renames = df.attrs.get("column_renames")
+    if column_renames:
+        loading_metadata["column_renames"] = column_renames
     df.attrs["loading_metadata"] = loading_metadata
 
     source_label = (
@@ -334,9 +399,24 @@ def load_from_bytes(content: bytes, filename: str) -> pd.DataFrame:
     return _post_process(df, source=f"upload:{filename}")
 
 
-def _download_url_to_temp(url: str, content) -> str:
-    """Download a URL into an already size-bounded temporary file."""
-    max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+def _pinned_url(parsed, pinned_ip: str, port: int, default_port: int) -> str:
+    """Build the SSRF-pinned URL; IPv6 literals need brackets in netloc (CR26)."""
+    host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = host if port == default_port else f"{host}:{port}"
+    return urlunparse((
+        parsed.scheme, netloc, parsed.path, parsed.params,
+        parsed.query, parsed.fragment,
+    ))
+
+
+def download_url_to_temp(url: str, content, max_bytes: int | None = None) -> str:
+    """Download a URL into a size-bounded temp file (SSRF-hardened).
+
+    Shared by tabular URL import and image ZIP URL import; callers pass
+    their own ceiling.  Returns the final URL after redirects.
+    """
+    if max_bytes is None:
+        max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     current_url = url
     downloaded_bytes = 0
     for redirect_number in range(MAX_REDIRECTS + 1):
@@ -352,17 +432,14 @@ def _download_url_to_temp(url: str, content) -> str:
         except ValueError as exc:
             raise DataLoadError("URL contains an invalid port.") from exc
 
-        pinned_netloc = pinned_ip
-        if port != default_port:
-            pinned_netloc += f":{port}"
-        pinned_url = urlunparse((
-            parsed.scheme,
-            pinned_netloc,
-            parsed.path,
-            parsed.params,
-            parsed.query,
-            parsed.fragment,
-        ))
+        if parsed.username or parsed.password:
+            # CR26: userinfo was silently dropped by pinning; reject it
+            # explicitly instead of fetching a different URL than supplied.
+            raise DataLoadError(
+                "URLs with embedded credentials are not supported for import; "
+                "remove the userinfo and retry."
+            )
+        pinned_url = _pinned_url(parsed, pinned_ip, port, default_port)
 
         host_header = hostname if ":" not in hostname else f"[{hostname}]"
         if port != default_port:
@@ -413,7 +490,7 @@ def _download_url_to_temp(url: str, content) -> str:
                         try:
                             if int(content_length) > max_bytes:
                                 raise DataLoadError(
-                                    f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                    f"File exceeds {max_bytes // (1024 * 1024)} MB."
                                 )
                         except ValueError:
                             logger.warning(
@@ -426,7 +503,7 @@ def _download_url_to_temp(url: str, content) -> str:
                         downloaded_bytes += len(chunk)
                         if downloaded_bytes > max_bytes:
                             raise DataLoadError(
-                                f"File exceeds {settings.MAX_FILE_SIZE_MB} MB."
+                                f"File exceeds {max_bytes // (1024 * 1024)} MB."
                             )
                         content.write(chunk)
                     return current_url
@@ -449,6 +526,9 @@ def _download_url_to_temp(url: str, content) -> str:
                 "The remote dataset source could not be reached."
             ) from exc
     raise DataLoadError("Too many URL redirects.")
+
+
+_download_url_to_temp = download_url_to_temp
 
 
 def _zip_dataset_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
@@ -634,8 +714,31 @@ def _validate_remote_url(url: str) -> str:
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise DataLoadError("URL must use http:// or https://")
+    if scheme == "http" and is_remote_deployment(settings):
+        # Plain HTTP import is a local-dev convenience only (M-03):
+        # remotely it allows interception/tampering of the source.
+        raise DataLoadError(
+            "URL must use https:// on a remotely accessible deployment."
+        )
     if not parsed.hostname:
         raise DataLoadError("URL must include a hostname.")
+    # Only standard web ports (M-03): the platform must not be usable
+    # to probe arbitrary public services.
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise DataLoadError("URL contains an invalid port.") from exc
+    if explicit_port is not None and explicit_port not in {80, 443}:
+        raise DataLoadError("URL port must be 80 or 443.")
+    if explicit_port is not None and (
+        (scheme == "https" and explicit_port == 80)
+        or (scheme == "http" and explicit_port == 443)
+    ):
+        raise DataLoadError("URL port does not match its scheme.")
+    logger.info(
+        "Remote import destination host=%s scheme=%s",
+        parsed.hostname, scheme,
+    )
 
     hostname = parsed.hostname.rstrip(".").lower()
     if hostname in BLOCKED_HOSTNAMES or hostname.endswith(".localhost"):

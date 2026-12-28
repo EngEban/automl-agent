@@ -224,6 +224,16 @@ def evaluate_external_anomaly_labels(
             "status": "skipped",
             "warning": "External evaluation was skipped because the selected label has no non-missing values.",
         }
+    if not any(truth):
+        # A typo'd or wrong-typed anomaly value would otherwise produce a
+        # misleading all-normal confusion matrix with recall 0.
+        return {
+            "status": "skipped",
+            "warning": (
+                "External evaluation was skipped because the specified "
+                "anomaly label value does not occur in the evaluation column."
+            ),
+        }
 
     y_true = np.asarray(truth, dtype=np.int8)
     y_pred = (predicted[valid_positions] == -1).astype(np.int8)
@@ -243,8 +253,13 @@ def evaluate_external_anomaly_labels(
         metrics["average_precision"] = float(average_precision_score(y_true, y_score))
     else:
         warnings.append("ROC-AUC and Average Precision require both normal and anomaly labels.")
+    warnings.append(
+        "External labels were compared with scores on the same fitted rows "
+        "(in-sample); this is not an independent/holdout evaluation."
+    )
     return {
         "status": "completed",
+        "display_label": "External labels, in-sample scores (not independent)",
         "evaluation_scope": evaluation_scope,
         "data_scope": "in_sample_fitted_rows",
         "anomaly_label_value": anomaly_label_value,

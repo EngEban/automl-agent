@@ -291,7 +291,8 @@ def test_variance_and_correlation_selection_are_label_free_and_optional(monkeypa
     correlation = TargetlessFeatureSelector(
         "correlation_filter", threshold=0.95
     ).fit(values)
-    assert correlation.get_support(indices=True).tolist() == [1, 2]
+    # CR19: scale-free normalized-variance ranking keeps column 0.
+    assert correlation.get_support(indices=True).tolist() == [0, 2]
     with pytest.raises(FeatureSelectionError, match="does not accept target values"):
         TargetlessFeatureSelector("variance_filter", threshold=0.0).fit(
             values, y=np.asarray([0, 1, 0, 1])

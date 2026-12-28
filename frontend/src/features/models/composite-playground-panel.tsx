@@ -22,7 +22,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
   const [rows, setRows] = useState<Array<Record<string, string>>>([{}]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const [result, setResult] = useState<CompositePrediction | null>(null);
+  const [resultState, setResultState] = useState<{ key: string; result: CompositePrediction } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const predictionController = useRef<AbortController | null>(null);
   useEffect(() => () => predictionController.current?.abort(), []);
@@ -32,6 +32,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
   const modelKey = `${listKey}:${runId}`;
   const model = loaded?.key === modelKey ? loaded.model : undefined;
   const form = model ? getFeatureInputFields(model.input_feature_schema, model.feature_metadata) : null;
+  const result = resultState?.key === modelKey ? resultState.result : null;
 
   useEffect(() => {
     if (!sessionId || !token) return;
@@ -40,7 +41,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       if (!controller.signal.aborted) setItems({ key: listKey, artifacts: compositeModelCandidates(artifacts) });
     }).catch((reason: unknown) => {
       if (controller.signal.aborted || isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setItems({ key: listKey, artifacts: [], error: reason instanceof ApiError ? reason.message : "Composite models could not be listed." });
     });
     return () => controller.abort();
@@ -53,13 +54,13 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       .then((next) => { if (!controller.signal.aborted) setLoaded({ key: modelKey, model: next }); })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+        if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
         else setLoaded({ key: modelKey, error: reason instanceof ApiError ? reason.message : "Composite model could not be loaded." });
       });
     return () => controller.abort();
   }, [sessionId, token, runId, modelKey, onUnauthorized]);
 
-  function reset() { setRows([{}]); setErrors({}); setError(""); setResult(null); }
+  function reset() { setRows([{}]); setErrors({}); setError(""); setResultState(null); }
   async function submit() {
     if (!model?.prediction_available || !sessionId || submitting || predictionController.current || !form?.supported) return;
     const records: Array<Record<string, unknown>> = [];
@@ -73,7 +74,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       }
     });
     if (Object.keys(validation).length) { setErrors(validation); return; }
-    setErrors({}); setError(""); setResult(null); setSubmitting(true);
+    setErrors({}); setError(""); setResultState(null); setSubmitting(true);
     const controller = new AbortController();
     predictionController.current = controller;
     try {
@@ -81,10 +82,10 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       if (controller.signal.aborted) return;
       if (!next.row_count || next.coordinates.length !== next.row_count || next.cluster_assignments.length !== next.row_count)
         throw new Error("The prediction response is empty or incomplete.");
-      setResult(next); setRows([{}]);
+      setResultState({ key: modelKey, result: next }); setRows([{}]);
     } catch (reason) {
       if (controller.signal.aborted || isApiCancelled(reason)) return;
-      if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) onUnauthorized();
+      if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setError(reason instanceof Error ? reason.message : "Composite prediction failed.");
     } finally { predictionController.current = null; if (!controller.signal.aborted) setSubmitting(false); }
   }
@@ -111,9 +112,9 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
             {form.fields.map((field) => field.kind === "boolean"
               ? <SelectField key={field.name} label={field.name} value={row[field.name] ?? ""} disabled={submitting}
                 options={[{ label: "Missing", value: "" }, { label: "True", value: "true" }, { label: "False", value: "false" }]}
-                onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResult(null); }} />
+                onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResultState(null); }} />
               : <TextInput key={field.name} label={field.name} hint={field.hint} value={row[field.name] ?? ""} disabled={submitting}
-                error={errors[`${index}:${field.name}`]} onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResult(null); }} />)}
+                error={errors[`${index}:${field.name}`]} onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResultState(null); }} />)}
             {rows.length > 1 && <Button type="button" variant="outline" disabled={submitting} onClick={() => setRows((current) => current.filter((_, i) => i !== index))}>Remove row</Button>}
             {errors[String(index)] && <p role="alert">{errors[String(index)]}</p>}
           </fieldset>)}

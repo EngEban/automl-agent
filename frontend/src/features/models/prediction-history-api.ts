@@ -54,6 +54,8 @@ export interface PredictionHistoryModelDetail extends PredictionHistoryModelSumm
 
 export interface PredictionHistoryItem {
   id: string;
+  /** Client-reported results, not server-verified audit records. */
+  source: "client_reported";
   operation_type: PredictionHistoryOperationType;
   status: PredictionHistoryOperationStatus;
   created_at: string;

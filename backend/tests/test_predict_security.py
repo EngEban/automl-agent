@@ -52,6 +52,7 @@ def test_owner_can_list_models_without_internal_artifact_fields(monkeypatch) -> 
             "id": "model-1",
             "model_name": "Classifier",
             "version": 1,
+            "modality": "tabular",
             "metrics": {"accuracy": 0.9},
             "status": "candidate",
         }
@@ -190,7 +191,9 @@ def test_artifact_inside_storage_is_validated_before_loading(monkeypatch, tmp_pa
     )
 
     assert response.predictions == [1]
-    assert load.call_args.args[0] == artifact.resolve()
+    # Phase 8 (L-04): verified bytes from a single open handle are
+    # deserialized, not a reopened path.
+    assert load.call_args.args[0].read() == b"mock artifact"
 
 
 def test_artifact_outside_storage_is_rejected_before_loading(monkeypatch, tmp_path) -> None:

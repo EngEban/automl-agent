@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { UUID_PATTERN } from "../../lib/shared.ts";
 import Link from "next/link";
 import { ArrowLeft, Download, ExternalLink, RefreshCw, WandSparkles } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -12,9 +13,10 @@ import { downloadModelRegistryArtifact, getModelRegistryDetail } from "@/feature
 import { hasRecordedMetadata, isCurrentModelRegistryRequest, modelArtifactLabel, modelLifecycleStatusLabel, modelLifecycleStatusTone, modelMetricSummary, modelRegistryFailureMessage, modelResultsHref } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail } from "@/types/api";
+import { featureSelectionDisplay, truncationNote } from "@/features/models/feature-selection-registry-state";
 import styles from "./model-version-detail-page.module.css";
+import { ImageEvaluationPanel } from "@/features/image/image-panels";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface DetailResult {
   key: string;
@@ -48,6 +50,140 @@ function MetadataTable({ title, values }: { title: string; values: Record<string
   );
 }
 
+function FeatureSelectionCard({ model }: { model: ModelRegistryDetail }) {
+  const display = featureSelectionDisplay(model);
+  const { summary, execution, shadow } = display;
+  const benchmark = execution?.benchmark_provenance;
+  const fingerprint =
+    execution?.dataset_fingerprint?.sha256 ?? shadow?.dataset_fingerprint?.sha256;
+  const rankingAvailable = Boolean(
+    summary &&
+      summary.importance_scores_available !== false &&
+      [...summary.selected.rows, ...summary.excluded.rows].some(
+        (row) => row.rank != null || row.score != null,
+      ),
+  );
+  const parameterEntries = Object.entries(summary?.configuration ?? {}).filter(
+    ([, value]) => value !== null && value !== undefined,
+  );
+  return (
+    <Card className="model-detail-card">
+      <span className="section-overline">FEATURE SELECTION</span>
+      <h2>{display.statusLabel}</h2>
+      <dl className="model-detail-metadata">
+        {display.sourceLabel && <div><dt>Source</dt><dd>{display.sourceLabel}</dd></div>}
+        {execution?.outcome && <div><dt>Outcome</dt><dd>{execution.outcome}</dd></div>}
+        {execution?.policy?.policy_version && (
+          <div><dt>Policy</dt><dd>{execution.policy.policy_rule_id ?? "—"} · version {execution.policy.policy_version}</dd></div>
+        )}
+        {execution?.fallback_used != null && (
+          <div><dt>Fallback used</dt><dd>{execution.fallback_used ? "Yes — see attempts" : "No"}</dd></div>
+        )}
+        {summary?.input_features != null && (
+          <div><dt>Transformed features</dt><dd>{summary.input_features} in · {summary.retained_features ?? "—"} retained{summary.fit_rows != null ? ` · fitted on ${summary.fit_rows} training rows` : ""}</dd></div>
+        )}
+        {fingerprint && <div><dt>Dataset fingerprint</dt><dd><code>{fingerprint}</code></dd></div>}
+        {benchmark && (
+          <div><dt>Benchmark provenance</dt><dd>Benchmark <code>{benchmark.benchmark_id}</code>{benchmark.rank != null ? ` · rank ${benchmark.rank}` : ""}{benchmark.benchmark_fingerprint ? <> · fingerprint <code>{benchmark.benchmark_fingerprint}</code></> : null}</dd></div>
+        )}
+      </dl>
+      {execution?.policy?.decision_reason && (
+        <p className="model-detail-unavailable">Decision reason: {execution.policy.decision_reason}</p>
+      )}
+      {execution?.outcome === "opted_out" && (
+        <p className="model-detail-unavailable">
+          The user opted out of automatic feature selection
+          {execution.opt_out?.reason ? `: ${execution.opt_out.reason}` : "."}
+        </p>
+      )}
+      {parameterEntries.length > 0 && (
+        <dl className="model-detail-metadata">
+          {parameterEntries.map(([key, value]) => (
+            <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{displayValue(value)}</dd></div>
+          ))}
+        </dl>
+      )}
+      {execution?.attempts && execution.attempts.length > 0 && (
+        <>
+          <h3>Selection attempts</h3>
+          <ul>
+            {execution.attempts.map((attempt, index) => (
+              <li key={index}>
+                #{attempt.attempt ?? index + 1} {attempt.method ?? "—"} → {attempt.status ?? "—"}
+                {attempt.failure_category ? ` (${attempt.failure_category})` : ""}
+                {attempt.final_effective_method ? " · final effective" : ""}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {summary?.selection_order && summary.selection_order.length > 0 && (
+        <>
+          <h3>Selection order (no importance ranking)</h3>
+          <ol>
+            {summary.selection_order.map((step, index) => (
+              <li key={index}>{step.action ?? "selected"}: {step.feature}</li>
+            ))}
+          </ol>
+        </>
+      )}
+      {summary && summary.selected.rows.length > 0 && (
+        <>
+          <h3>Selected features ({summary.selected.shown} of {summary.selected.total})</h3>
+          <ul>
+            {summary.selected.rows.map((row) => (
+              <li key={row.name}>
+                <code>{row.name}</code>
+                {row.source_feature ? <> ← {row.source_feature}</> : null}
+                {rankingAvailable && row.rank != null ? <> · rank {row.rank}</> : null}
+                {rankingAvailable && row.score != null ? <> · score {row.score}</> : null}
+              </li>
+            ))}
+          </ul>
+          {truncationNote(summary.selected) && (
+            <p className="model-detail-unavailable">{truncationNote(summary.selected)}</p>
+          )}
+        </>
+      )}
+      {summary && summary.excluded.rows.length > 0 && (
+        <>
+          <h3>Excluded features ({summary.excluded.shown} of {summary.excluded.total})</h3>
+          <ul>
+            {summary.excluded.rows.map((row) => (
+              <li key={row.name}>
+                <code>{row.name}</code>
+                {row.source_feature ? <> ← {row.source_feature}</> : null}
+                {rankingAvailable && row.rank != null ? <> · rank {row.rank}</> : null}
+                {row.reason ? <> · {row.reason}</> : null}
+              </li>
+            ))}
+          </ul>
+          {truncationNote(summary.excluded) && (
+            <p className="model-detail-unavailable">{truncationNote(summary.excluded)}</p>
+          )}
+        </>
+      )}
+      {summary?.original_feature_mapping && (
+        <p className="model-detail-unavailable">
+          {summary.original_feature_mapping.available
+            ? `Original-to-transformed mapping recorded for ${summary.original_feature_mapping.total} original features` +
+              (summary.original_feature_mapping.display_truncated
+                ? ` (this view shows the first ${summary.original_feature_mapping.shown}).`
+                : ".")
+            : "Original-to-transformed mapping was not available in the saved record."}
+        </p>
+      )}
+      {shadow && (
+        <p className="model-detail-unavailable">
+          Shadow proposal (audit only, never applied): {shadow.proposed_method ?? "none"}
+          {shadow.policy_version ? ` · policy version ${shadow.policy_version}` : ""}
+          {shadow.decision_reason ? `. ${shadow.decision_reason}` : ""}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: string }) {
   const { accessToken, user, logout } = useAuth();
   const [reloadGeneration, setReloadGeneration] = useState(0);
@@ -75,7 +211,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
           setResult({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           void logout();
           return;
         }
@@ -100,7 +236,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
       anchor.href = url;
       anchor.download = file.filename ?? `model_${model.id}.pkl`;
       anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setDownloadState("idle");
     } catch (downloadFailure) {
       setDownloadState("error");
@@ -128,7 +264,6 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
       breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Models", href: "/workspace/models" }, { label: "Version details" }]}
       activeItem="Models"
       homeHref="/workspace"
-      statusLabel="Private workspace"
       actions={<div className="model-detail-actions"><Link className="button button-outline" href={`/workspace/playground?model_id=${encodeURIComponent(modelVersionId)}`}><WandSparkles size={14} aria-hidden="true" />Open in Playground</Link><Link className="button button-outline" href="/workspace/models"><ArrowLeft size={14} aria-hidden="true" />Back to models</Link></div>}
     >
       <div className={styles.page}>
@@ -162,7 +297,15 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
               <div><dt>Lifecycle status</dt><dd><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></dd></div>
               <div><dt>Experiment ID</dt><dd><code>{model.experiment_id}</code></dd></div>
               <div><dt>Associated run</dt><dd><Link href={modelResultsHref(model)}>{model.run_id}<ExternalLink size={13} aria-hidden="true" /></Link></dd></div>
-              <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
+              <div><dt>Modality</dt><dd>{model.modality === "image" ? "Image classification" : "Tabular"}</dd></div>
+              {model.modality === "image" ? (
+                <>
+                  <div><dt>Architecture</dt><dd>{model.image_architecture ?? "Not recorded"}</dd></div>
+                  <div><dt>Classes</dt><dd>{model.image_class_names.join(", ") || "Not recorded"}</dd></div>
+                </>
+              ) : (
+                <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
+              )}
               <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
             </dl>
             <p className="model-detail-download">
@@ -236,8 +379,22 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
                 ))}</tbody>
               </table></div>}
           </Card>
-          <MetadataTable title="Evaluation metrics" values={model.metrics} />
-          <MetadataTable title="Training configuration" values={model.training_configuration} />
+          {model.modality === "image" && model.image_evaluation && (
+            <Card className="model-detail-card">
+              <span className="section-overline">IMAGE EVALUATION</span>
+              <h2>Evaluation results</h2>
+              <ImageEvaluationPanel evaluation={model.image_evaluation} />
+            </Card>
+          )}
+          {model.modality === "image" && model.image_config && (
+            <MetadataTable
+              title="Image training configuration"
+              values={model.image_config as unknown as Record<string, unknown>}
+            />
+          )}
+          {model.modality !== "image" && <FeatureSelectionCard model={model} />}
+          <MetadataTable title="Evaluation metrics" values={Object.fromEntries(Object.entries(model.metrics).filter(([key]) => !key.startsWith("feature_selection")))} />
+          <MetadataTable title="Training configuration" values={Object.fromEntries(Object.entries(model.training_configuration).filter(([key]) => !key.startsWith("feature_selection")))} />
           <MetadataTable title="Hyperparameters" values={model.hyperparameters} />
           <Card className="model-detail-card">
             <h2>Input features</h2>

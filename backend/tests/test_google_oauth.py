@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from fastapi import HTTPException, Response
-from jose import jwt
+import jwt
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -88,12 +88,11 @@ def callback_request(
 
 
 def run_immediate(coroutine):
-    try:
-        coroutine.send(None)
-    except StopIteration as completed:
-        return completed.value
-    coroutine.close()
-    raise AssertionError("the mocked OAuth callback unexpectedly performed asynchronous I/O")
+    # The callback offloads sync DB work with asyncio.to_thread
+    # (CR2-19), so it needs a real event loop.
+    import asyncio
+
+    return asyncio.run(coroutine)
 
 
 def jwt_base64_uint(value: int) -> str:

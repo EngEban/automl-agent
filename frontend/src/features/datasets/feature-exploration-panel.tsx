@@ -326,7 +326,7 @@ export function FeatureExplorationPanel({
         setError("");
         return;
       }
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
         return;
       }

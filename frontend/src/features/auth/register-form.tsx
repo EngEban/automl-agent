@@ -5,12 +5,15 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { PasswordInput, TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { AuthError, PasswordStrength } from "@/features/auth/auth-form-parts";
 import { useAuth } from "@/features/auth/auth-provider";
 import { authErrorMessage } from "@/features/auth/auth-utils";
+import { isValidEmail, validatePassword } from "@/lib/validation";
+import { ApiError } from "@/lib/api/errors";
+import { apiRequest } from "@/lib/api/client";
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 
 export function RegisterForm({ destination }: { destination: string }) {
   const router = useRouter();
@@ -21,6 +24,20 @@ export function RegisterForm({ destination }: { destination: string }) {
   const [fieldErrors, setFieldErrors] = useState<{ email?: string; password?: string; confirmation?: string }>({});
   const [requestError, setRequestError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
+  const [registrationMode, setRegistrationMode] = useState<"open" | "invite" | "closed" | "unknown">("unknown");
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ mode: string }>("/auth/registration")
+      .then((result) => {
+        if (!active) return;
+        setRegistrationMode(result.mode === "invite" || result.mode === "closed" ? result.mode : "open");
+      })
+      .catch(() => { if (active) setRegistrationMode("unknown"); });
+    return () => { active = false; };
+  }, []);
   const submitLock = useRef(false);
 
   useEffect(() => {
@@ -32,9 +49,18 @@ export function RegisterForm({ destination }: { destination: string }) {
     if (submitLock.current) return;
     const normalizedEmail = email.trim();
     const nextErrors: { email?: string; password?: string; confirmation?: string } = {};
-    if (!EMAIL_PATTERN.test(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
-    if (Array.from(password).length < 8) nextErrors.password = "Use at least 8 characters.";
+    if (!isValidEmail(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
+    const passwordError = validatePassword(password);
+    if (passwordError) nextErrors.password = passwordError;
     if (confirmation !== password) nextErrors.confirmation = "Passwords do not match.";
+    if (!termsAccepted) {
+      setRequestError("Please accept the Beta terms and privacy notice to register.");
+      return;
+    }
+    if (registrationMode === "invite" && !inviteCode.trim()) {
+      setRequestError("Enter your Beta invite code to register.");
+      return;
+    }
     setFieldErrors(nextErrors);
     setRequestError("");
     if (Object.keys(nextErrors).length) return;
@@ -42,12 +68,20 @@ export function RegisterForm({ destination }: { destination: string }) {
     submitLock.current = true;
     setSubmitting(true);
     try {
-      const result = await register({ email: normalizedEmail, password });
+      const result = await register({ email: normalizedEmail, password, terms_accepted: termsAccepted, ...(inviteCode.trim() ? { invite_code: inviteCode.trim() } : {}) });
       if (typeof result.message !== "string" || !result.message.trim()) {
         throw new Error("Unexpected registration response.");
       }
       router.replace(`/login?registered=1&next=${encodeURIComponent(destination)}`);
     } catch (error) {
+      if (error instanceof ApiError && error.fieldErrors.length) {
+        const map = error.fieldErrorMap();
+        setFieldErrors((current) => ({
+          ...current,
+          ...(map.email ? { email: map.email } : {}),
+          ...(map.password ? { password: map.password } : {}),
+        }));
+      }
       setRequestError(authErrorMessage(error, "register"));
     } finally {
       submitLock.current = false;
@@ -108,7 +142,29 @@ export function RegisterForm({ destination }: { destination: string }) {
           error={fieldErrors.confirmation}
           required
         />
-        <Button className="auth-submit" type="submit" loading={submitting}>Create account</Button>
+        {registrationMode === "invite" && (
+          <TextInput
+            label="Beta invite code"
+            value={inviteCode}
+            onChange={(event) => setInviteCode(event.target.value)}
+            placeholder="Your invite code"
+            required
+          />
+        )}
+        <CheckboxField
+          label="I accept the Beta terms and privacy notice"
+          checked={termsAccepted}
+          onChange={(event) => setTermsAccepted(event.currentTarget.checked)}
+          required
+        />
+        <p className="auth-switch-copy">
+          Read the <Link href="/terms">Beta terms</Link> and <Link href="/privacy">privacy notice</Link> before registering.
+        </p>
+        {registrationMode === "closed" ? (
+          <p role="status">Registration is currently closed — Melyron is in private Beta. Existing accounts can sign in.</p>
+        ) : (
+          <Button className="auth-submit" type="submit" loading={submitting}>Create account</Button>
+        )}
       </form>
 
       <p className="auth-switch-copy">Already have an account? <Link href={`/login?next=${encodeURIComponent(destination)}`}>Sign in</Link></p>

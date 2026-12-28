@@ -25,6 +25,7 @@ from app.services import auth_service
 from app.services.model_registry import _owner_scoped_query, _serialize_item
 from app.config.settings import settings
 from app.utils.artifact_paths import resolve_artifact_path
+from app.utils.emails import normalize_email
 
 
 class AccountServiceError(Exception):
@@ -73,27 +74,59 @@ def _check_password(user: User, password: str) -> None:
 
 
 def update_profile(db: DBSession, user_id: str, email: str, current_password: str) -> User:
+    """Stage an email change; it applies only after the new address
+    confirms via the verification link sent to it. Until then the
+    current email stays the login and password-recovery address, so a
+    typo cannot hand account recovery to a stranger."""
     user = _locked_user(db, user_id)
     _check_password(user, current_password)
-    normalized = email.strip().lower()
-    if user.google_id and normalized != user.email.strip().lower():
+    normalized = normalize_email(email)
+    if user.google_id and normalized != normalize_email(user.email):
         raise AccountServiceError(409, "Email changes are unavailable for accounts linked to Google.")
+    if normalized == normalize_email(user.email):
+        user.pending_email = None
+        db.commit()
+        db.refresh(user)
+        return user
     existing = db.scalar(
-        select(User.id).where(func.lower(User.email) == normalized, User.id != user.id).limit(1)
+        select(User.id).where(
+            (User.email == normalized) | (func.lower(User.email) == normalized),
+            User.id != user.id,
+        ).limit(1)
     )
     if existing is not None:
         raise AccountServiceError(409, "That email address is already in use.")
-    old_email = user.email
-    old_hash = user.hashed_password
-    result = db.execute(
-        update(User)
-        .where(User.id == user.id, User.email == old_email, User.hashed_password == old_hash)
-        .values(email=normalized)
+    user.pending_email = normalized
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> User:
+    """Apply a staged email change after new-address confirmation."""
+    user = _locked_user(db, user_id)
+    normalized = normalize_email(pending_email)
+    if not user.pending_email or normalize_email(user.pending_email) != normalized:
+        raise AccountServiceError(400, "Invalid or expired email change confirmation.")
+    existing = db.scalar(
+        select(User.id).where(
+            (User.email == normalized) | (func.lower(User.email) == normalized),
+            User.id != user.id,
+        ).limit(1)
     )
-    if result.rowcount != 1:
-        db.rollback()
-        raise AccountServiceError(409, "Account details changed in another request. Reload and try again.")
+    if existing is not None:
+        user.pending_email = None
+        db.commit()
+        raise AccountServiceError(409, "That email address is already in use.")
     user.email = normalized
+    user.pending_email = None
+    # Email is the recovery identity; force re-login everywhere.
+    now = datetime.now(timezone.utc)
+    for session in db.execute(
+        select(RefreshSession).where(RefreshSession.user_id == user.id)
+    ).scalars():
+        if session.revoked_at is None:
+            session.revoked_at = now
     try:
         db.commit()
     except IntegrityError:
@@ -101,7 +134,6 @@ def update_profile(db: DBSession, user_id: str, email: str, current_password: st
         raise AccountServiceError(409, "That email address is already in use.") from None
     db.refresh(user)
     return user
-
 
 def change_password(
     db: DBSession,
@@ -207,41 +239,71 @@ def _file_available(path: str, session_id: str) -> bool:
         return False
 
 
+# Per-section ceiling for the metadata export (P-06): the export is
+# built in memory, so each section is capped and any truncation is
+# reported explicitly in the payload instead of silently dropping
+# rows or growing without bound.
+EXPORT_MAX_ROWS_PER_SECTION = 10_000
+
+
 def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
     user = db.get(User, user_id)
     if user is None:
         raise AccountServiceError(404, "Account not found.")
-    sessions = db.scalars(
-        select(Session).where(Session.user_id == user_id).order_by(Session.created_at.asc())
-    ).all()
+    cap = EXPORT_MAX_ROWS_PER_SECTION
+
+    def _bounded(rows):
+        rows = list(rows)
+        return rows[:cap], len(rows) > cap
+
+    sessions, truncated_datasets = _bounded(db.scalars(
+        select(Session).where(Session.user_id == user_id)
+        .order_by(Session.created_at.asc()).limit(cap + 1)
+    ).all())
     session_owner = {str(row.id): str(row.user_id) for row in sessions}
-    runs = db.scalars(
+    runs, truncated_runs = _bounded(db.scalars(
         select(AnalysisRun)
         .where(AnalysisRun.requested_by == user_id)
-        .order_by(AnalysisRun.created_at.asc())
-    ).all()
-    model_rows = db.execute(_owner_scoped_query(user_id).order_by(ModelVersion.created_at.asc())).all()
-    artifact_rows = db.execute(
+        .order_by(AnalysisRun.created_at.asc()).limit(cap + 1)
+    ).all())
+    model_rows, truncated_models = _bounded(db.execute(
+        _owner_scoped_query(user_id)
+        .order_by(ModelVersion.created_at.asc()).limit(cap + 1)
+    ).all())
+    artifact_rows, truncated_artifacts = _bounded(db.execute(
         select(Artifact, Session)
         .join(Session, Session.id == Artifact.session_id)
         .where(Session.user_id == user_id)
-        .order_by(Artifact.created_at.asc())
-    ).all()
-    source_rows = db.execute(
+        .order_by(Artifact.created_at.asc()).limit(cap + 1)
+    ).all())
+    source_rows, truncated_sources = _bounded(db.execute(
         select(DatasetSource, Session)
         .join(Session, Session.id == DatasetSource.session_id)
         .where(Session.user_id == user_id)
-        .order_by(DatasetSource.download_at.asc())
-    ).all()
-    profiles = db.scalars(
+        .order_by(DatasetSource.download_at.asc()).limit(cap + 1)
+    ).all())
+    profiles, truncated_profiles = _bounded(db.scalars(
         select(AIProviderProfile).where(AIProviderProfile.user_id == user_id)
-    ).all()
-    assignments = db.scalars(
-        select(UserAgentProviderAssignment).where(UserAgentProviderAssignment.user_id == user_id)
-    ).all()
+        .limit(cap + 1)
+    ).all())
+    assignments, truncated_assignments = _bounded(db.scalars(
+        select(UserAgentProviderAssignment)
+        .where(UserAgentProviderAssignment.user_id == user_id).limit(cap + 1)
+    ).all())
+    truncated = {
+        "datasets": truncated_datasets,
+        "dataset_sources": truncated_sources,
+        "analysis_runs": truncated_runs,
+        "models": truncated_models,
+        "artifacts": truncated_artifacts,
+        "ai_provider_profiles": truncated_profiles,
+        "provider_assignments": truncated_assignments,
+    }
 
     return {
         "export_version": 1,
+        "truncated": truncated,
+        "truncation_limit_per_section": cap,
         "scope": "Metadata only. Dataset files, model/report file contents, chat history, push tokens, credentials, and filesystem paths are excluded.",
         "account": {
             "id": str(user.id),
@@ -255,6 +317,7 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "id": str(row.id),
                 "name": _safe_export_label(row.name),
                 "source_type": _safe_export_label(row.source_type, 50),
+                "modality": _safe_export_label(getattr(row, "modality", "tabular"), 20),
                 "target_column": _safe_export_label(row.target_column),
                 "task_type": _safe_export_label(row.task_type, 50),
                 "status": _safe_export_label(row.status, 50),
@@ -279,6 +342,12 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             {
                 "id": str(row.id),
                 "dataset_id": str(row.session_id),
+                "modality": _safe_export_label(
+                    next((getattr(s, "modality", "tabular") for s in sessions if str(s.id) == str(row.session_id)), "tabular"), 20
+                ),
+                "execution_kind": _safe_export_label(
+                    (row.config_json or {}).get("execution_kind") if isinstance(row.config_json, dict) else None, 50
+                ),
                 "status": row.status,
                 "current_step": _safe_export_label(row.current_step, 100),
                 "progress_percent": row.progress_percent,
@@ -321,7 +390,8 @@ def deactivate_account(db: DBSession, user_id: str, password: str, confirmation:
     if confirmation != "DEACTIVATE":
         raise AccountServiceError(422, 'Type "DEACTIVATE" to confirm this action.')
     user = _locked_user(db, user_id)
-    _check_password(user, password)
+    if user.hashed_password:
+        _check_password(user, password)
     active_run = db.scalar(
         select(AnalysisRun.id)
         .where(
@@ -355,3 +425,115 @@ def deactivate_account(db: DBSession, user_id: str, password: str, confirmation:
         )
     )
     db.commit()
+
+
+def schedule_account_deletion(
+    db: DBSession, user_id: str, password: str | None, confirmation: str
+) -> datetime:
+    """Schedule full deletion after the retention window (M-09).
+
+    The account is deactivated immediately (sessions revoked,
+    credentials wiped, like deactivate); maintenance hard-deletes
+    rows and files once ACCOUNT_DELETION_RETENTION_DAYS elapse.
+    Signing back in is impossible; support can cancel by clearing
+    deletion_scheduled_at before the window ends.
+    """
+    if confirmation != "DELETE":
+        raise AccountServiceError(422, 'Type "DELETE" to confirm this action.')
+    user = _locked_user(db, user_id)
+    if user.hashed_password:
+        _check_password(user, password)
+    active_run = db.scalar(
+        select(AnalysisRun.id)
+        .where(
+            AnalysisRun.requested_by == user.id,
+            AnalysisRun.status.in_(ACTIVE_RUN_STATUSES),
+        )
+        .limit(1)
+    )
+    if active_run is not None:
+        raise AccountServiceError(
+            409, "Wait for active analysis operations to finish first."
+        )
+    now = datetime.now(timezone.utc)
+    user.deletion_scheduled_at = now
+    user.is_active = False
+    user.deactivated_at = now
+    user.push_subscription = None
+    db.execute(
+        update(RefreshSession)
+        .where(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None))
+        .values(revoked_at=now, refresh_request_hash=None,
+                refresh_response_ciphertext=None)
+    )
+    db.execute(
+        update(AIProviderProfile)
+        .where(AIProviderProfile.user_id == user.id)
+        .values(credential_ciphertext=None, credential_key_version=None,
+                connection_status=None, connection_error_code=None,
+                last_connection_checked_at=None)
+    )
+    db.commit()
+    return now
+
+
+def build_export_archive(db: DBSession, user_id: str):
+    """ZIP with metadata JSON + the user's own dataset/artifact files.
+
+    Bounded by the storage quota; credentials/tokens/paths outside
+    the user's session directories are never included (M-09).
+    Returns a Path to a temp file the caller must delete.
+    """
+    import json
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.services.session_service import SESSIONS_DIR
+
+    metadata = export_user_metadata(db, user_id)
+    metadata["scope"] = (
+        "Metadata JSON plus your dataset and artifact files. "
+        "Credentials, tokens and push subscriptions are excluded."
+    )
+    session_ids = [
+        str(row.id)
+        for row in db.scalars(
+            select(Session.id).where(Session.user_id == user_id)
+        ).all()
+    ]
+    handle = tempfile.NamedTemporaryFile(
+        prefix="melyron-export-", suffix=".zip", delete=False
+    )
+    total = 0
+    limit = settings.MAX_STORAGE_BYTES_PER_USER
+    with zipfile.ZipFile(handle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "account-data.json",
+            json.dumps(jsonable_encoder(metadata), indent=2),
+        )
+        for session_id in session_ids:
+            session_dir = Path(SESSIONS_DIR) / session_id
+            if not session_dir.is_dir():
+                continue
+            for file_path in sorted(session_dir.rglob("*")):
+                if not file_path.is_file() or file_path.is_symlink():
+                    continue
+                if file_path.name.endswith(".sig.json"):
+                    continue
+                total += file_path.stat().st_size
+                if total > limit:
+                    handle.close()
+                    Path(handle.name).unlink(missing_ok=True)
+                    raise AccountServiceError(
+                        413, "Export exceeds the storage quota."
+                    )
+                archive.write(
+                    file_path,
+                    arcname=f"datasets/{session_id}/"
+                    + str(file_path.relative_to(session_dir)),
+                )
+    handle.close()
+    return Path(handle.name)

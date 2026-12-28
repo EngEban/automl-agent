@@ -1,6 +1,16 @@
-const SAFE_REPLAY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
-
-/** Authentication refresh may replay only safe methods or keyed actions. */
-export function canRetryAfterAuthRefresh(method: string, headers: Headers): boolean {
-  return SAFE_REPLAY_METHODS.has(method.toUpperCase()) || headers.has("Idempotency-Key");
+/**
+ * CR4-01: after a 401 the request may always be replayed once the
+ * session refreshes. The backend rejects an expired access token in
+ * the auth dependency before any handler runs, so the original
+ * request had no side effect to duplicate (auth routes themselves are
+ * excluded by the caller). Refusing to replay unkeyed writes used to
+ * turn a routine 15-minute token expiry into a full logout.
+ */
+export function canRetryAfterAuthRefresh(
+  method: string,
+  headers: Headers,
+): boolean {
+  void method;
+  void headers;
+  return true;
 }

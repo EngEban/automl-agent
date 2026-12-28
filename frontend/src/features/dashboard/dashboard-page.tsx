@@ -4,16 +4,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert } from "@/components/ui/feedback";
+import { ErrorSupportDetails } from "@/components/ui/error-support";
 import { Button } from "@/components/ui/button";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import { useAuth } from "@/features/auth/auth-provider";
-import { loadDashboard, type DashboardData } from "@/features/dashboard/dashboard-api";
+import { loadDashboard, uploadDatasetSession, type DashboardData } from "@/features/dashboard/dashboard-api";
+import { createImageSample } from "@/features/image/image-api";
+import { onboardingProgress, sampleTabularFile, SAMPLE_IMAGE_NAME, SAMPLE_TABULAR_NAME, SAMPLE_TABULAR_TARGET } from "@/features/onboarding/sample-data";
+import { createIntentKey } from "@/lib/idempotency";
 import { dashboardFailureState, isCurrentDashboardRequest } from "@/features/dashboard/dashboard-state";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   DashboardMetrics,
   DashboardHero,
-  DashboardQuickActions,
+  DashboardOnboarding,
   RecentActivity,
   RecentAnalyses,
   RecentDatasets,
@@ -39,9 +43,12 @@ function DashboardPageContent() {
   const [loadState, setLoadState] = useState<DashboardLoadState>("loading");
   const [dashboardReload, setDashboardReload] = useState(0);
   const [loadError, setLoadError] = useState("");
+  const [loadErrorRaw, setLoadErrorRaw] = useState<unknown>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
+  const [sampleBusy, setSampleBusy] = useState("");
+  const sampleIntent = useRef(createIntentKey());
   const dashboardRequest = useRef<{ token: string; promise: Promise<DashboardData> } | null>(null);
   const dashboardLoadLock = useRef(false);
   const dashboardRevision = useRef(0);
@@ -67,12 +74,13 @@ function DashboardPageContent() {
       .catch((error: unknown) => {
         if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;
         if (dashboardRequest.current === request) dashboardRequest.current = null;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
         const failure = dashboardFailureState(error, isApiCancelled, dashboardErrorMessage);
         setLoadError(failure.message);
+        setLoadErrorRaw(error);
         setLoadState(failure.state);
       })
       .finally(() => {
@@ -102,6 +110,36 @@ function DashboardPageContent() {
 
   const openImport = () => { setUploadNotice(""); setImportDialogOpen(true); };
 
+  // PUX-05: one-click samples so the first model needs no own data.
+  const createSample = async (kind: "tabular" | "image") => {
+    if (!accessToken || sampleBusy) return;
+    setSampleBusy(kind);
+    setUploadNotice("");
+    try {
+      const created = kind === "tabular"
+        ? await uploadDatasetSession(accessToken, {
+            name: SAMPLE_TABULAR_NAME,
+            file: sampleTabularFile(),
+            targetColumn: SAMPLE_TABULAR_TARGET,
+            idempotencyKey: sampleIntent.current.keyFor("sample-tabular"),
+          })
+        : await createImageSample(accessToken, { name: SAMPLE_IMAGE_NAME });
+      sampleIntent.current.confirm();
+      handleSessionCreated(created);
+      setUploadNotice(
+        kind === "tabular"
+          ? "Sample table created with target “churned”. Open training and start Standard AutoML — no AI key needed."
+          : "Sample image dataset created. Open it from Datasets to train an image classifier — no AI key needed.",
+      );
+    } catch {
+      setLoadError("The sample could not be created. Check your connection and dataset quota, then try again.");
+    } finally {
+      setSampleBusy("");
+    }
+  };
+  const progress = onboardingProgress(summary);
+  const firstRun = loadState === "ready" && progress.isFirstRun;
+
   return (
     <>
       <AppShell
@@ -109,7 +147,6 @@ function DashboardPageContent() {
         breadcrumbs={[{ label: "Workspace" }, { label: "Overview" }]}
         activeItem="Overview"
         homeHref="/workspace"
-        statusLabel="Signed in"
       >
         <div className="dashboard-stack" onPointerMove={(event) => {
           const card = (event.target as Element).closest<HTMLElement>(".card");
@@ -122,12 +159,17 @@ function DashboardPageContent() {
           {uploadNotice && <Alert tone="success" title="Dataset ready">{uploadNotice}</Alert>}
           {loadError && (
             <div className="dashboard-error-row">
-              <Alert tone="error" title="Dashboard data unavailable">{loadError}</Alert>
+              <Alert tone="error" title="Dashboard data unavailable">{loadError}<ErrorSupportDetails error={loadErrorRaw} /></Alert>
               <Button variant="outline" onClick={retryDashboard}>Try again</Button>
             </div>
           )}
 
-          <DashboardMetrics summary={summary} state={loadState} />
+          {firstRun ? (
+            <DashboardOnboarding summary={summary} onImport={openImport} sampleBusy={sampleBusy}
+              onSampleTabular={() => void createSample("tabular")} onSampleImage={() => void createSample("image")} />
+          ) : (
+            <DashboardMetrics summary={summary} state={loadState} />
+          )}
           <div className="dashboard-analysis-grid">
             <RecentAnalyses runs={summary?.recent_runs ?? []} state={loadState} />
             <RunsByStatus counts={summary?.run_status_counts ?? null} state={loadState} />
@@ -138,7 +180,10 @@ function DashboardPageContent() {
               state={loadState}
               onImport={openImport}
             />
-            <DashboardQuickActions onImport={openImport} />
+            {progress.isComplete || firstRun ? null : (
+              <DashboardOnboarding summary={summary} onImport={openImport} sampleBusy={sampleBusy}
+                onSampleTabular={() => void createSample("tabular")} onSampleImage={() => void createSample("image")} />
+            )}
           </div>
 
           <RecentDatasets

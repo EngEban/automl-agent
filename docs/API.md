@@ -29,8 +29,13 @@ Unauthenticated or invalid access normally returns `401`; inactive/deactivated a
 
 | Method and path | Access | Main request | Response and important errors |
 | --- | --- | --- | --- |
-| `POST /api/auth/register` | Public | JSON `{email, password}`; password minimum is eight characters. | Message confirming registration and verification email attempt. `400` if the email already exists; `422` for invalid input. New accounts start inactive. |
+| `GET /api/auth/registration` | Public | — | `{mode, terms_required}` for the Beta gate (`open`/`invite`/`closed`, from `REGISTRATION_MODE`). |
+| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Message confirming registration and verification email attempt. `400` if the email already exists or terms were not accepted; `403` when registration is closed or the invite code is invalid; `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open. |
 | `GET /api/auth/verify-email` | Public | Query `token`. | Redirects to the frontend login page after verification. `400` for invalid/expired token, `403` for deactivated account, `404` if the account is missing. |
+| `POST /api/auth/resend-verification` | Public | JSON `{email}`. | Generic message whether or not an unverified account exists; sends a fresh verification email when one does. |
+| `POST /api/auth/password-reset/request` | Public | JSON `{email}`. | Generic message whether or not an account exists; sends a reset email linking to the frontend login page with `reset_token` when one does. |
+| `POST /api/auth/password-reset/complete` | Public | JSON `{token, password}`; password at least eight characters, at most 72 UTF-8 bytes. | `message`; revokes all refresh sessions. `400` for an invalid/expired token. |
+| `GET /api/auth/verify-email-change` | Public | Query `token`. | Redirects to the frontend login page with `email_changed=true`. `400` for an invalid/expired token. |
 | `POST /api/auth/login` | Public | JSON `{email, password}`. | `access_token`, `token_type`, and `user`; also sets the server-tracked browser session cookies. `401` for bad credentials, `403` for unverified or deactivated accounts. |
 | `GET /api/auth/google/start` | Public | Optional `next` relative frontend destination. | Redirect to Google; validates and stores state/PKCE/nonce context server-side. Configuration or provider errors redirect to the frontend with an error result. |
 | `GET or POST /api/auth/google/callback` | Public callback | Google callback fields; uses the configured redirect flow and one-time state cookie. | Redirect to the frontend and establishes the normal application session on success. Invalid state, OAuth, or token verification redirects with a safe error code. |
@@ -75,6 +80,21 @@ All `/api/sessions` routes require access and operate only on the caller's owned
 | `POST /api/sessions/uci-preview` | JSON `{reference}` (UCI ID, name, or official URL). | Dataset metadata, variables, targets, missing counts, and sample rows. Unsupported repository records can return `import_supported: false` with a fallback message. |
 | `POST /api/sessions/uci-import` | JSON `{name, preview_id, target_column?, notes?}`. | `201` `SessionRead` using the owner-scoped preview. Expired/invalid previews return `409`; size/source errors include `413`, `422`, `502`–`504`. |
 | `POST /api/sessions/upload` | Multipart `name`, `file`, optional `target_column` and `notes`; required `Idempotency-Key` UUID header. | `201` `SessionRead`. Errors include `400` invalid key/empty file, `409` conflicting replay, `413` size limit, `422` unsupported content, and source/storage errors. |
+| `POST /api/sessions/image-upload` | Multipart `name`, `file` (ZIP, one folder per class), optional `notes`; optional `Idempotency-Key` UUID header. | `201` `SessionRead` with `modality: "image"`. Unsafe archives (traversal/symlink/zip-bomb/magic-byte mismatch) return `422`, oversize `413`, quota `429`; any failure rolls back fully. |
+| `GET /api/sessions/{session_id}/image-summary` | Path ID. | `ImageDatasetMeta`: classes/counts, imbalance, dimensions, formats, duplicates, fingerprint, preview items. `404` if not an owned image session. |
+| `GET /api/sessions/{session_id}/image-preview` | Query `relative_path` from the summary preview list. | The allowlisted dataset image (`nosniff`, private cache). `404` otherwise. |
+| `POST /api/sessions/image-url` / `image-kaggle` / `image-uci` / `image-sample` | Source-specific JSON (`url`, `kaggle_ref`, UCI reference, or sample name) plus name/notes. | `201` image `SessionRead` with provenance. URL import is SSRF-hardened; Kaggle uses server-configured credentials only; UCI image import requires an official ZIP archive and otherwise returns an explicit fallback error. |
+| `POST /api/sessions/image-preview` | Multipart image ZIP. | Dry-run layout/class/count preview; creates no session or permanent files. |
+| `GET /api/sessions/quota` | None. | Owner dataset/storage quota usage and limits. |
+| `GET /api/sessions/{session_id}/image-samples` | Optional `class_name`, `limit`, `offset`. | Paginated manifest samples for an owned image dataset. |
+| `GET /api/sessions/{session_id}/image-profile` | Path ID. | Bounded quality/representation profile: near-duplicates, blur/brightness, histograms, PCA/clustering/anomaly summary. |
+| `GET /api/sessions/{session_id}/image-integrity` | Path ID. | Manifest/file hash integrity result. |
+| `POST /api/sessions/{session_id}/clone` | Path ID. | Independent image dataset clone with lineage metadata. |
+| `GET /api/sessions/{session_id}/image-export` | Path ID. | ZIP export rebuilt from the owned image manifest. |
+| `GET /api/sessions/{session_id}/image-automl/recommendation` | Optional candidate/epoch/image-size bounds. | Deterministic bounded image AutoML candidates; proposal only. |
+| `POST /api/image-automl/benchmark` | JSON session/candidate budget with `confirm: true`. | `202` sequential benchmark runs on identical splits; confirmation is mandatory. Selection ranks validation macro-F1 only (`selection_split: "val"`); requires `val_ratio > 0`. |
+| `GET /api/image-automl/compare` | `benchmark_id`, `session_id`, or comma-separated `run_ids`. | Owner-scoped recorded run metrics/config comparison. `best_run_id` ranks `selection_macro_f1` (validation); headline metrics are the final evaluation (`evaluated_on`, usually test) and never drive selection. Runs without selection metrics are not ranked. |
+| `POST /api/image-automl/benchmark/{benchmark_id}/adopt` | JSON `{run_id}`. | Adopts a completed candidate and cancels remaining queued benchmark candidates. |
 | `POST /api/sessions/kaggle` | JSON `{name, kaggle_ref, target_column?, notes?}`. | `201` `SessionRead`. Kaggle credential/configuration errors return `503`; timeout/unreachable/invalid dataset errors are mapped to `504`/`502`/`422`. |
 | `GET /api/sessions` | Query `limit` (1–100, default 50), `offset`, `search` (up to 100 chars), `archived_only`. | List of `SessionListItem` values for active or archived datasets. |
 | `GET /api/sessions/recommendations` | None. | Up to five owner-scoped recent suggestions. |
@@ -97,7 +117,34 @@ All routes below require access.
 | Method and path | Main request/query | Response and important errors |
 | --- | --- | --- |
 | `POST /api/chat/{session_id}` | JSON `message`, `mode` (`simple` or `advanced`), optional `analysis_options`, optional `report_mode` (`standard` only); optional `Idempotency-Key` header. Analysis options require Advanced mode. | `202` with `run_id`, `status`, and `status_url`. `404` if session not owned, `409` if archived or another run is active, `422` invalid request or unsupported report mode, `503` queue unavailable. |
-| `GET /api/chat/{session_id}/messages` | Query `limit` (default 200). | Owned session's persisted messages: ID, role, content, and timestamp. |
+| `GET /api/chat/{session_id}/messages` | Query `limit` 1–200 (default 200), optional `before` message UUID. | The **newest** `limit` owned-session messages in chronological order (ID, role, content, timestamp); `before` pages to older messages. |
+
+## Advanced Feature Selection recommendation lifecycle
+
+All routes require the authenticated owner. Modifying routes also use the application's existing CSRF check for cookie-backed requests. Creation returns a durable pending proposal and never fits a selector or creates a training run. Recommendations expire two hours after creation. Content-identical requests create separate records unless the caller repeats an explicit `Idempotency-Key`; a key reused with different request content returns `409`.
+
+| Method and path | Main request/query | Response and important errors |
+| --- | --- | --- |
+| `POST /api/feature-selection/recommendation` | JSON `{session_id, selection_request, options}`; optional `Idempotency-Key` header. | Durable proposal with UUID recommendation ID, `lifecycle_status: "pending"`, `proposal_status: "proposal_only"`, `execution_status: "not_executed"`, expiration, fingerprint, context digest, policy explanation, and proposed configuration. `404` if session is not owned; `409` archived/unavailable data or idempotency conflict; `422` invalid settings or unresolved target. |
+| `GET /api/feature-selection/recommendations/{recommendation_id}` | Recommendation UUID. | Owner-scoped stored proposal and lifecycle metadata. Pending or approved records past expiry are marked `expired` as they are read. `404` for invalid, missing, or unowned IDs. |
+| `POST /api/feature-selection/recommendations/{recommendation_id}/approve` | No body. The server uses the stored proposal. | Changes `pending` to `approved` and records actor/time after checking expiration, session ownership, current dataset fingerprint, task/configuration context, policy version, and selector compatibility. `404` unavailable; `409` stale, expired, or invalid transition. |
+| `POST /api/feature-selection/recommendations/{recommendation_id}/reject` | No body. | Changes `pending` to `rejected` and records actor/time. Rejected records cannot be approved or consumed. `404` unavailable; `409` expired or invalid transition. |
+
+The Agent's `train_models` tool may include `feature_selection_recommendation_id` after approval. The backend checks the owner, session, Advanced run, status, expiration, freshness, policy and exact training context, then uses the stored configuration. Consumption is an atomic `approved` to `consumed` transition associated with the already claimed `AnalysisRun`; a recommendation can authorize at most one run. The recommendation API itself does not create or enqueue a run.
+
+Allowed transitions are `pending → approved`, `pending → rejected`, `pending → expired`, `pending → stale`, and `approved → consumed`, `approved → expired`, or `approved → stale`. Rejected, expired, stale, and consumed records are terminal.
+
+## Feature Selection benchmarks
+
+Owner-scoped fair comparison of selector configurations against a server-added baseline, executed by Celery on the training partition only; the holdout is reserved and never used for selection. See [feature-selection-benchmarks.md](feature-selection-benchmarks.md) for the fairness contract, lifecycle, and resource budgets.
+
+| Method and path | Main request/query | Response and important errors |
+| --- | --- | --- |
+| `POST /api/feature-selection/benchmarks` | JSON `{session_id, candidates, options}`; optional `Idempotency-Key`. `candidates` are explicit `FeatureSelectionConfig` entries from the nine methods; `options` holds target/task/preprocessing, at most one model, `cv_folds`, `cv_scoring`. | `202` queued benchmark with fingerprints, resolved config, and baseline candidate. `404` unowned session; `409` archived/unavailable data or idempotency conflict; `422` invalid context or resource budget exceeded; `429` active/daily quota; `503` dispatch failed (stays queued, replay re-dispatches). |
+| `GET /api/feature-selection/benchmarks` | Query `session_id`, `status`, `limit`, `offset`. | Caller's benchmarks, newest first, without per-fold rows. `404` for an unowned `session_id` filter. |
+| `GET /api/feature-selection/benchmarks/{benchmark_id}` | Benchmark UUID. | Status/progress/heartbeat, candidates with CV mean/std, stability, selected counts, runtime, rank/best, and per-fold results with fold signatures. `404` for invalid, missing, or unowned IDs. |
+| `POST /api/feature-selection/benchmarks/{benchmark_id}/cancel` | No body. | Queued benchmarks cancel immediately; running benchmarks move to `cancelling` and stop cooperatively. `409` for terminal benchmarks. |
+| `POST /api/feature-selection/benchmarks/{benchmark_id}/candidates/{candidate_id}/adopt` | No body. | Creates (or returns) a pending P2 recommendation for a completed candidate, with benchmark id/fingerprints in its provenance; never approves or executes. `409` stale/not adoptable; `422` baseline candidate. |
 
 ## Run configuration and execution provenance
 
@@ -127,7 +174,8 @@ All routes require access to the owned run.
 | `GET /api/runs` | Query `page` (default 1), `page_size` (1–100, default 25), optional `status`, `date_from`, `date_to`, `search`, `sort_by` (`created_at`/`updated_at`), and `sort_order`. | Paged run items with dataset name, status/progress, operation kind, task/estimator identity, target, timestamps, error summary, rerun eligibility, Agent response, and provider attribution. `422` invalid filters. |
 | `POST /api/runs/{run_id}/rerun` | Required `Idempotency-Key` header (1–255 chars); no JSON body. | `202` and a new run ID/status URL for a replayable prior Agent request. `409` if not rerunnable, archived, active, non-replayable, or key reused for a different request; `503` dispatch unavailable. |
 | `POST /api/runs/{run_id}/retry` | No body. | Re-dispatches the same still-queued Agent, Standard AutoML, or targetless run only before a worker claims it and only when the Redis lease is absent. Returns run ID/status/dispatch retry number. The dispatch retry limit is three. `409` if ineligible; `503` if execution state or dispatch is unavailable. |
-| `POST /api/runs/{run_id}/approve` | JSON `{plan_id}`. | Queues the approved Agent plan and returns run ID/status. `404` plan/run unavailable; `409` run not awaiting approval or plan not pending; `503` dispatch failed. |
+| `POST /api/runs/{run_id}/approve` | JSON `{plan_id}`. | Atomically approves and queues the Agent plan (concurrent approvals: one succeeds, one `409`). On dispatch failure the plan returns to `pending` and the run to `awaiting_approval` (`503`), so approval can be retried. `404` plan/run unavailable. |
+| `POST /api/runs/{run_id}/input` | JSON `{message}` (1–20000 chars). | Answers a run in `awaiting_input` and re-queues it (`202`); exactly one reply resumes it (`409` otherwise). Dispatch failure returns it to `awaiting_input` (`503`). Unanswered runs expire after `AWAITING_INPUT_TIMEOUT_SECONDS` (default 7 days) when read. |
 | `POST /api/runs/{run_id}/cancel` | No body. | `202` with run ID/status/event sequence/cancellation flag/message. Cancellation is cooperative at worker checkpoints; terminal runs are reported as already terminal. |
 | `GET /api/runs/{run_id}/events/history` | Query `limit` (1–200, default 50), optional UUID `cursor`. | `items`, `next_cursor`, and `has_more`; events are persisted and ordered. `400` invalid cursor. |
 | `GET /api/runs/{run_id}/events` | Optional `Last-Event-ID` header. | Server-Sent Events with event IDs, event types, and JSON payloads; reconnect from a valid event ID. `400` invalid cursor. |
@@ -151,9 +199,24 @@ All routes below require access to the owned session. File responses use safe do
 | `POST /api/artifacts/{session_id}/report` | JSON `report_mode` (`standard` only; defaults to `standard`), optional `run_id`. AI and unknown report modes return `422` with a validation message that only standard reports are supported. | `ReportGenerationResponse`: report/artifact/run IDs, `report_mode: "standard"`, generation status/formats, filenames, timestamp, and safe error fields. `409` if analysis is active or required saved training output is missing; generation failure can return `502`. |
 | `GET /api/artifacts/{session_id}/report` | Optional `run_id`. | Latest PDF report for the session/run; `404` when unavailable. |
 | `GET /api/artifacts/{session_id}/report-html` | Optional `run_id`. | Registered HTML report when present; `404` when unavailable. |
-| `GET /api/artifacts/{session_id}/notebook` | Optional `run_id`. | Generated notebook file; `404` when unavailable. For clustering, the notebook uses the saved stable estimator ID, effective parameters, canonical feature order, Melyron loader/preprocessor/evaluation services, dependency versions, and a source-row mapping hash. It requires the Melyron backend environment and a dataset matching the original loaded rows; new-row prediction code is included only when the artifact manifest declares `predict`. |
+| `GET /api/artifacts/{session_id}/notebook` | Optional `run_id`. | Generated notebook file; `404` when unavailable. For supervised runs, the notebook is Melyron-backed: it refits the run's recorded preprocessing configuration and feature selector (with policy/fallback/benchmark provenance stated) through the production pipeline builder and recreates the recorded holdout split; an unknown recorded model or missing recorded configuration produces no notebook rather than a substituted fallback. For clustering, the notebook uses the saved stable estimator ID, effective parameters, canonical feature order, Melyron loader/preprocessor/evaluation services, dependency versions, and a source-row mapping hash. It requires the Melyron backend environment and a dataset matching the original loaded rows; new-row prediction code is included only when the artifact manifest declares `predict`. |
+| `GET /api/artifacts/{session_id}/runs/{run_id}/notebook/export` | `environment` = `download`, `colab`, or `kaggle`. | Self-contained portable `.ipynb` generated only from the configuration recorded with the owned, completed run (supervised snapshot or canonical targetless/composition configuration), including feature-selection provenance. It needs only pandas/numpy/scipy/scikit-learn, contains no dataset rows or credentials, and never uploads anything to a provider: the user downloads the file, opens Colab/Kaggle, imports it, and provides the original dataset there (Colab upload/Drive, Kaggle Add Input under `/kaggle/input/`). `404` for another user's session/run, `409` for an unfinished run, `422` with a structured code when recorded reproducibility metadata is missing or unsupported; no settings are invented from current UI/session state. |
 | `GET /api/artifacts/{session_id}/dataset` | Session ID. | Original uploaded data file when that session has one; `404` for other source types or unavailable data. |
 | `GET /api/artifacts/{session_id}/cleaned-dataset` | Optional `run_id`. | Latest cleaned, unscaled CSV; `404` when unavailable. |
+
+## Direct notebook handoff (Colab/Kaggle)
+
+Optional one-time account linking lets **Open in Colab/Kaggle** transfer the generated portable notebook directly into the user's own provider account; Download stays on the artifacts export endpoint above, and no dataset is ever transferred. Colab uses Google Drive OAuth with the narrow `drive.file` scope only (upload to the user's Drive, then `colab.research.google.com/drive/{fileId}`); Kaggle uses the user's own API token to push a private kernel. Provider tokens are stored Fernet-encrypted server-side and never returned. When the server lacks the Google client or encryption key (`GOOGLE_DRIVE_CLIENT_ID/SECRET`, falling back to `GOOGLE_CLIENT_ID/SECRET`, and `NOTEBOOK_HANDOFF_ENCRYPTION_KEY`, falling back to `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`), the feature reports `configured: false` and stays disabled. All routes require access except the Google callback, which is protected by a one-time, expiring, user-bound OAuth state with PKCE. Re-opening the same run updates/reuses the same Drive file or Kaggle kernel (`reused: true`) instead of creating duplicates.
+
+| Method and path | Main request | Response and important errors |
+| --- | --- | --- |
+| `GET /api/notebook-handoff/status` | None. | `{google_drive: {configured, connected, account_hint}, kaggle: {configured, connected, username}}`; hints are display labels only, never credentials. |
+| `POST /api/notebook-handoff/google/connect` | None. | `{authorization_url}` for the Google consent screen (`drive.file`, offline access, PKCE S256). `503` with code `not_configured` when Google/encryption settings are missing. |
+| `GET /api/notebook-handoff/google/callback` | Google `code`/`state` (or `error`) query. | `302` redirect to `FRONTEND_URL` with `?notebook_handoff=google_connected` or `google_error`; replayed/expired state is rejected. |
+| `DELETE /api/notebook-handoff/google` | None. | `204`; deletes the stored connection and best-effort revokes the token at Google. Idempotent. |
+| `POST /api/notebook-handoff/kaggle` | JSON `{username, token}`. | Kaggle status object as in `status.kaggle`; the token is verified against the Kaggle API, stored encrypted, and never echoed. `422` code `invalid_kaggle_token` for a rejected token, `503` code `not_configured` without an encryption key. |
+| `DELETE /api/notebook-handoff/kaggle` | None. | `204`; deletes the stored token. Idempotent. |
+| `POST /api/notebook-handoff/sessions/{session_id}/runs/{run_id}/open/{provider}` | `provider` = `colab` or `kaggle`. | `{url, provider, reused}` with the provider notebook URL. Structured `detail {code, message}` errors: `404` for another user's session/run, `409` `run_not_completed`, `409` `not_connected`, `503` `not_configured`, `409` `provider_auth_expired` (revoked/expired provider credential), `502` `provider_unavailable`, `422` `missing_reproducibility_metadata` when the run lacks recorded configuration. |
 
 ## Model Registry and prediction
 
@@ -164,12 +227,16 @@ All routes below require access. Registry and prediction routes verify the model
 | Method and path | Main request/query | Response and important errors |
 | --- | --- | --- |
 | `GET /api/models/catalog` | Optional `task_type` capability filter. | Authenticated list of implemented estimator IDs, legacy names, operation capabilities, safe default parameters, and parameter validation schemas. It includes the four anomaly estimators with score directions, label and threshold semantics, parameter/resource bounds, and LOF mode-dependent capabilities; unsupported task filters return an empty list. |
-| `GET /api/models` | Query page/page_size, optional run/session IDs, search, classification/regression task, active_only, and sort field/order. | Paged registry items with lifecycle state, experiment/run/session references, metrics, artifact availability, version count, task/estimator identity, artifact and manifest versions when known, supported operations/output semantics, probability/new-row support, dependency versions, and dependency compatibility (`verified`, `unverified`, or `incompatible`). Metadata is projected from compact JSON; artifact files are not deserialized. |
+| `GET /api/models` | Query page/page_size, optional run/session IDs, search, classification/regression/image_classification task, `modality` (`tabular`/`image`), active_only, and sort field/order. | Paged registry items with lifecycle state, experiment/run/session references, metrics, artifact availability, version count, task/estimator identity, artifact and manifest versions when known, supported operations/output semantics, probability/new-row support, dependency versions, and dependency compatibility (`verified`, `unverified`, or `incompatible`). Metadata is projected from compact JSON; artifact files are not deserialized. |
 | `GET /api/models/{model_version_id}` | Model ID. | Model detail adds feature schema/metadata, training configuration, hyperparameters, and sibling versions. `404` if not owned/found. |
 | `GET /api/models/{model_version_id}/download` | Model ID. | Registered model bundle as a file. `404` model or artifact unavailable. |
 | `POST /api/models/{model_version_id}/promote` | No body. | Updated registry item; `409` invalid lifecycle transition, `404` not owned/found. |
 | `POST /api/models/{model_version_id}/archive` | No body. | Updated registry item; `409` invalid lifecycle transition, `404` not owned/found. |
 | `POST /api/models/{model_version_id}/restore` | No body. | Updated registry item; `409` invalid lifecycle transition, `404` not owned/found. |
+| `POST /api/runs/image` | JSON `{session_id, config}` (`ImageTrainingConfig`; class order/fingerprint pinned server-side); optional `Idempotency-Key`. | `202` `{run_id, status, status_url}`. `409` non-image/archived/active-run conflicts, `422` config above server ceilings, `429` active-run limits. Progress via run events (`image.epoch`). |
+| `GET /api/predict/image/models` | Optional `session_id`. | Selectable owned non-archived image model versions with architecture/classes/metrics/artifact availability. |
+| `POST /api/predict/image/{model_version_id}/single` | Multipart `file` (one image). | `ImagePredictionResponse` with predicted class/confidence/probabilities; invalid image `422`. Uploads are processed in memory, never stored as a dataset. |
+| `POST /api/predict/image/{model_version_id}/batch` | Multipart `files` (bounded count/size). | Per-image results; individual invalid images are inline errors, count/total-size ceilings reject the request with `413`. |
 | `GET /api/predict/models/{session_id}` | Session ID. | Non-archived model summaries for the owned session: ID/name/version/metrics/status. |
 | `POST /api/predict/{model_version_id}` | JSON `{records: [{...}]}`. | Compatibility multi-record prediction: predictions, optional probabilities/class labels/confidences, model ID/name. `422` invalid values; `409` unsupported task/operation or artifact compatibility. Dependency mismatch responses use `{code, message, diagnostics}` and require restoring the recorded exact Python, scikit-learn, NumPy, SciPy, and joblib versions or retraining. `404` model unavailable; `500` unexpected prediction failure. |
 | `POST /api/predict/{model_version_id}/single` | JSON `{record: {...}}` with the model's exact feature schema. | Single prediction using the same prediction response fields. `422` invalid/mismatched input; `409` unsupported task/operation or artifact compatibility, with structured dependency diagnostics for version mismatches; `404` unavailable model. |
@@ -222,7 +289,9 @@ The current provider schemas still recognize a `report_agent` assignment role. T
 
 ## Retained legacy analysis task routes
 
-These authenticated routes use a task-ID submission/status flow. New UI workflows use dataset sessions and AnalysisRuns.
+These authenticated routes use a task-ID submission/status flow. New UI workflows use dataset sessions and AnalysisRuns. They are retained deliberately for API clients (CR4-17): the web UI has no consumer for them, and removing them is a breaking API decision, not a cleanup. The `/api/health/*` routes are likewise operational/status surfaces with no UI consumer.
+
+`POST /api/auth/push-subscription` stores a bounded Web Push subscription, but there is currently no VAPID key configuration or push sender in the backend, so the web UI does not register a service worker or request notification permission yet. Wiring it needs a product/deployment decision (VAPID keys, sender, notification policy) before any UI is added.
 
 | Method and path | Main request | Response and important errors |
 | --- | --- | --- |
@@ -232,11 +301,15 @@ These authenticated routes use a task-ID submission/status flow. New UI workflow
 | `GET /api/analysis/download/report/{task_id}` | Task ID. | Owned task's PDF report; `404` unavailable artifact/task. |
 | `GET /api/analysis/download/model/{task_id}` | Task ID. | Owned task's model artifact; `404` unavailable artifact/task. |
 
+## Aggregated latest reports
+
+`GET /api/artifacts/reports/latest?session_ids=<id>&session_ids=<id>` (at most 20) returns `{items: [{session_id, report}]}` with the latest report artifact per owned session (or `null`), replacing per-session artifact fan-out in list views. Sessions the caller does not own report `null`.
+
 ## Dimensionality reduction history and registry
 
 `GET /api/runs` accepts optional `task_type`, `has_targetless_model`, `run_id`, and `session_id` filters alongside the existing pagination and sorting options. A completed DR entry includes a bounded `dimensionality_reduction_summary` with dimensions, diagnostics, warnings, resource usage, and run-specific artifact IDs. Older entries may omit the summary.
 
-`GET /api/runs/{run_id}` includes `pending_dimensionality_reduction_plan` while a DR proposal awaits approval. Submit its `plan_id` to the existing `POST /api/runs/{run_id}/approve` endpoint. The Agent uses the approved configuration for execution.
+`GET /api/runs/{run_id}` includes `pending_dimensionality_reduction_plan`, `pending_composition_plan`, or `pending_image_plan` while the corresponding Agent proposal awaits approval. Submit its `plan_id` to the existing `POST /api/runs/{run_id}/approve` endpoint. Image training starts only from the approved saved configuration; tabular Standard/Plan/Targetless endpoints reject image sessions with `422 modality_mismatch`.
 
 Run History also accepts `task_type=targetless_composition` and returns a bounded `composition_summary` for recorded composite runs. The summary includes stage identities and artifact references, dimensions, warnings, associated deliverables and manifest-based prediction availability. The Registry uses this same history and its recorded stage associations.
 
@@ -247,3 +320,42 @@ The existing session artifact listing includes bounded DR schema previews, manif
 ## Contract source
 
 Route registration is in `backend/app/api/router.py` and route handlers are in `backend/app/api/routes`. Request and response schemas are in `backend/app/schemas`. The live OpenAPI document remains authoritative if this summary and the generated schema differ.
+
+## Dataset versions, async imports and advanced image tools
+
+- `GET|POST /api/sessions/{session_id}/versions` and `GET /api/sessions/{session_id}/versions/{version_id}` expose immutable shared tabular/image dataset versions.
+- `POST /api/sessions/import-jobs`, `POST /api/sessions/import-jobs/upload`, `GET /api/sessions/import-jobs[/{job_id}]`, and cancel/retry endpoints provide the asynchronous import lifecycle. Supported async sources: image URL/Kaggle/UCI/sample/upload and tabular URL/Kaggle/upload (tabular UCI/sample stay synchronous). The frontend creates these jobs from the existing import/upload dialogs with status, progress, cancel, and retry; synchronous import APIs remain available. Dataset versions and import jobs are shown in dataset details for both tabular and image datasets.
+- `POST /api/image-automl/adaptive-search` requires `confirm=true`; cancel is available per search. Deterministic benchmark remains available. The Optuna objective is validation macro-F1 only; the test split is a final report and never steers trials.
+- `GET /api/image-automl/runs/{run_id}/errors`, `POST /api/image-automl/models/{model_version_id}/gradcam`, `POST /api/image-automl/runs/{run_id}/resume`, ONNX export/download, and deployment readiness are owner-scoped.
+
+## Route index (completeness-checked)
+
+Every registered `/api` route is listed in this document;
+`backend/scripts/check_api_docs.py` verifies coverage against the
+live OpenAPI schema and fails CI when a route is added without
+documentation (DOC-03). The following routes are summarized here
+explicitly (all require access and are owner-scoped unless noted):
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/artifacts/reports/latest` | Latest report per owned session (max 20 `session_ids`). |
+| `GET /api/artifacts/{session_id}/composite/{run_id}` | Composite (DR + clustering) model description for a run. |
+| `POST /api/artifacts/{session_id}/composite/{run_id}/predict` | Predict through a composite model. |
+| `GET /api/auth/account/export/archive` | Full data export archive: metadata plus dataset/artifact files. |
+| `POST /api/auth/account/delete` | Schedule full account deletion after the retention window. |
+| `GET /api/image-automl/models/{model_version_id}/deployment` | Image model deployment readiness. |
+| `POST /api/image-automl/models/{model_version_id}/onnx` | Export an image model to ONNX. |
+| `GET /api/image-automl/models/{model_version_id}/onnx/download` | Download the exported ONNX model. |
+| `POST /api/image-automl/adaptive-search/{search_id}/cancel` | Cancel an adaptive image search. |
+| `POST /api/models/{model_version_id}/activate` | Promote a registered model version to production. |
+| `POST /api/models/{model_version_id}/deactivate` | Demote a registered model version from production. |
+| `POST /api/sessions/image-kaggle` | Import an image dataset from Kaggle. |
+| `POST /api/sessions/image-uci` | Import a UCI image dataset with an official ZIP archive. |
+| `POST /api/sessions/image-sample` | Create the built-in synthetic image sample dataset. |
+| `GET /api/sessions/import-jobs` | List asynchronous dataset import jobs. |
+| `GET /api/sessions/import-jobs/{job_id}` | One import job's status/progress. |
+| `POST /api/sessions/import-jobs/{job_id}/cancel` | Cancel a queued/running import job. |
+| `POST /api/sessions/import-jobs/{job_id}/retry` | Retry a failed/cancelled import job. |
+| `GET /api/sessions/{session_id}/versions` | List immutable dataset versions (`limit`/`offset`). |
+| `POST /api/sessions/{session_id}/versions` | Snapshot the current dataset as a new version. |
+| `GET /api/visualizations/{session_id}/composite` | Composite projection visualization points. |

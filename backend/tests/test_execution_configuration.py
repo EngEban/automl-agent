@@ -48,23 +48,33 @@ def test_shared_analysis_options_keep_the_public_fields_and_defaults():
         "target_column",
         "task_type",
         "feature_selection",
+        "feature_selection_opt_out",
+        "feature_selection_recommendation_id",
         "preprocessing",
         "model_selection",
         "cv_folds",
         "cv_scoring",
         "tuning_enabled",
         "tuning_trials",
+        "split_strategy",
+        "group_column",
+        "time_column",
     }
     assert AnalysisOptions().model_dump() == {
         "target_column": None,
         "task_type": None,
         "feature_selection": None,
+        "feature_selection_opt_out": None,
+        "feature_selection_recommendation_id": None,
         "preprocessing": None,
         "model_selection": None,
         "cv_folds": None,
         "cv_scoring": None,
         "tuning_enabled": None,
         "tuning_trials": None,
+        "split_strategy": None,
+        "group_column": None,
+        "time_column": None,
     }
 
 

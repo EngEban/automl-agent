@@ -10,6 +10,15 @@ const CLASSIFICATION_METRICS = [
   "F1_Macro",
 ] as const;
 const REGRESSION_METRICS = ["MAE", "RMSE", "R2"] as const;
+const IMAGE_METRICS = [
+  "Accuracy",
+  "Precision",
+  "Recall",
+  "F1_Weighted",
+  "F1_Macro",
+  "ROC_AUC",
+  "PR_AUC",
+] as const;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -25,11 +34,13 @@ function numericMetrics(
 ): Record<string, number> {
   const record = asRecord(value);
   if (!record) return {};
-  const supported = model.task_type === "classification"
-    ? CLASSIFICATION_METRICS
-    : model.task_type === "regression"
-      ? REGRESSION_METRICS
-      : [];
+  const supported = model.modality === "image" || model.task_type === "image_classification"
+    ? IMAGE_METRICS
+    : model.task_type === "classification"
+      ? CLASSIFICATION_METRICS
+      : model.task_type === "regression"
+        ? REGRESSION_METRICS
+        : [];
   return Object.fromEntries(
     supported.flatMap((name) => {
       const metric = record[name];
@@ -69,11 +80,13 @@ export function registryComparisonCompatibility(
     taskAndTargetMatch: Boolean(
       first
       && first.task_type
-      && first.target_column
       && models.every(
         (model) =>
-          model.task_type === first.task_type
-          && model.target_column === first.target_column,
+          model.modality === first.modality
+          && model.task_type === first.task_type
+          && (first.modality === "image"
+            ? JSON.stringify(model.image_class_names ?? []) === JSON.stringify(first.image_class_names ?? [])
+            : Boolean(first.target_column) && model.target_column === first.target_column),
       ),
     ),
     datasetIdentityMatches: Boolean(
@@ -89,6 +102,19 @@ export function registryEvaluationMetrics(
   const details = asRecord(model.metrics);
   if (!details) return {};
 
+  if (model.modality === "image" || model.task_type === "image_classification") {
+    const evaluation = model.image_evaluation;
+    if (!evaluation) return {};
+    return numericMetrics({
+      Accuracy: evaluation.accuracy,
+      Precision: evaluation.macro_precision,
+      Recall: evaluation.macro_recall,
+      F1_Weighted: evaluation.weighted_f1,
+      F1_Macro: evaluation.macro_f1,
+      ROC_AUC: evaluation.roc_auc,
+      PR_AUC: evaluation.pr_auc,
+    }, model);
+  }
   if (source === "holdout") {
     const evaluation = asRecord(details.evaluation);
     const holdoutMetrics = numericMetrics(evaluation?.metrics, model);
@@ -117,6 +143,19 @@ export function registryEvaluationMetrics(
 }
 
 function holdoutContext(model: ModelRegistryDetail): string | null {
+  if (model.modality === "image" || model.task_type === "image_classification") {
+    const evaluation = model.image_evaluation;
+    const config = model.image_config;
+    if (!evaluation || !config) return null;
+    return JSON.stringify([
+      evaluation.evaluated_on,
+      evaluation.sample_count,
+      evaluation.class_names,
+      config.dataset_fingerprint ?? null,
+      config.splits ?? null,
+      config.seed ?? null,
+    ]);
+  }
   const evaluation = asRecord(model.metrics.evaluation);
   if (
     evaluation?.available !== true
@@ -141,7 +180,7 @@ export function registryEvaluationContextKey(
 ): string | null {
   const holdout = holdoutContext(model);
   if (holdout === null) return null;
-  if (source === "holdout") return holdout;
+  if (source === "holdout" || model.modality === "image") return holdout;
 
   const config = asRecord(model.training_configuration);
   const controls = asRecord(config?.training_controls);
@@ -171,6 +210,12 @@ export function registryEvaluationContextLabel(
   source: RegistryEvaluationSource,
 ): string {
   const evaluation = asRecord(model.metrics.evaluation);
+  if (model.modality === "image" || model.task_type === "image_classification") {
+    const imageEvaluation = model.image_evaluation;
+    return imageEvaluation
+      ? `${imageEvaluation.evaluated_on} split · ${imageEvaluation.sample_count} images · ${imageEvaluation.class_names.join(", ")}`
+      : "Image evaluation context not recorded";
+  }
   if (source === "holdout") {
     if (!evaluation) return "Holdout context not recorded";
     const parts = [
@@ -196,9 +241,11 @@ export function registryMetricNames(
   models: ModelRegistryDetail[],
   source: RegistryEvaluationSource,
 ): string[] {
-  const order = models[0]?.task_type === "regression"
-    ? REGRESSION_METRICS
-    : CLASSIFICATION_METRICS;
+  const order = models[0]?.modality === "image"
+    ? IMAGE_METRICS
+    : models[0]?.task_type === "regression"
+      ? REGRESSION_METRICS
+      : CLASSIFICATION_METRICS;
   return order.filter((name) =>
     models.some((model) => registryEvaluationMetrics(model, source)[name] !== undefined),
   );

@@ -26,6 +26,3 @@ export function AuthError({ message }: { message: string }) {
   return <Alert tone="error" title="We couldn’t complete that request">{message}</Alert>;
 }
 
-export function AuthNotice({ title, children }: { title: string; children: string }) {
-  return <Alert tone="success" title={title}>{children}</Alert>;
-}

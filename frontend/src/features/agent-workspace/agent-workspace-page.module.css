@@ -53,13 +53,13 @@
 }
 
 .page :global(.agent-conversation-header > div > span) {
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
 .page :global(.agent-conversation-header > a) {
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   text-underline-offset: 3px;
 }
 
@@ -141,11 +141,11 @@
 }
 
 .page :global(.agent-message-heading strong) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.agent-message-heading time) {
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .page :global(.agent-message-content) {
@@ -170,12 +170,12 @@
 
 .page :global(.agent-composer-footer > span),
 .page :global(.agent-safety-note) {
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .page :global(.agent-composer-footer .button) {
   min-height: 36px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.agent-safety-note) {
@@ -219,7 +219,7 @@
 .page :global(.agent-context-stats span),
 .page :global(.agent-context-details > div > span),
 .page :global(.agent-context-details > div > strong) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.analysis-studio-heading h2) {
@@ -227,7 +227,7 @@
 }
 
 .page :global(.analysis-studio-heading p) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.analysis-studio-section) {
@@ -247,11 +247,11 @@
 .page :global(.analysis-studio-section-copy small),
 .page :global(.analysis-studio-fields .field-hint),
 .page :global(.analysis-studio-note) {
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .page :global(.analysis-studio-fields .field-label) {
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.analysis-studio-fields .input) {
@@ -261,7 +261,7 @@
 
 .page :global(.analysis-studio-section-body > .button) {
   min-height: 37px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .page :global(.run-monitor-panel) {
@@ -281,7 +281,7 @@
 }
 
 .page :global(.run-monitor-runline) {
-  font-size: 9px;
+  font-size: 11px;
   line-height: 1.5;
 }
 

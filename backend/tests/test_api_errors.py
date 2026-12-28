@@ -130,8 +130,13 @@ def test_unsafe_http_4xx_detail_is_replaced_without_changing_status_or_envelope(
     response = client.get("/unsafe-4xx")
 
     assert response.status_code == 400
+    # CR2-18: the safe machine code reaches the client; the unsafe
+    # free-text message is replaced by the fixed server message.
     assert response.json() == {
-        "detail": "The request could not be processed.",
+        "detail": {
+            "code": "validation_failed",
+            "message": "The request could not be processed.",
+        },
         "error": {
             "code": "bad_request",
             "message": "The request could not be processed.",
@@ -173,3 +178,61 @@ def test_unexpected_and_upstream_http_errors_do_not_echo_server_payloads():
     assert "secret response" not in upstream.text
     assert upstream.json()["detail"]["code"] == "upstream_failed"
     assert upstream.json()["error"]["code"] == "service_unavailable"
+
+
+def test_dataset_delete_conflict_codes_reach_the_frontend():
+    # Regression: the frontend branches on these codes, but the error
+    # handler replaced them with a generic conflict message.
+    from app.api.errors import _SAFE_DATASET_DELETE_DETAILS, _safe_http_detail
+
+    for code, message in _SAFE_DATASET_DELETE_DETAILS.items():
+        detail = _safe_http_detail(409, {"code": code, "message": message, "runs": [1]})
+        assert detail == {"code": code, "message": message}
+    # Mismatched message for a known code stays generic.
+    detail = _safe_http_detail(409, {"code": "active_runs", "message": "leak"})
+    assert detail == "The request conflicts with the current state."
+
+
+def test_local_endpoint_disabled_detail_is_preserved():
+    from app.api.errors import _safe_http_detail
+
+    detail = _safe_http_detail(
+        422,
+        {
+            "code": "local_endpoint_disabled",
+            "message": "Local provider endpoints are disabled in hosted deployments.",
+        },
+    )
+    assert detail["code"] == "local_endpoint_disabled"
+
+
+def test_legacy_auth_details_carry_stable_error_codes():
+    """CR4-26: clients branch on error.code, not server message text."""
+    app = FastAPI()
+    install_error_handlers(app)
+
+    @app.get("/duplicate")
+    def duplicate():
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    @app.get("/deactivated")
+    def deactivated():
+        raise HTTPException(
+            status_code=403, detail="This account has been deactivated"
+        )
+
+    @app.get("/unverified")
+    def unverified():
+        raise HTTPException(
+            status_code=403, detail="Please verify your email first"
+        )
+
+    client = TestClient(app, raise_server_exceptions=False)
+    duplicate_response = client.get("/duplicate")
+    assert duplicate_response.json()["detail"] == "Email already registered"
+    assert duplicate_response.json()["error"]["code"] == "email_already_registered"
+    assert client.get("/deactivated").json()["error"]["code"] == "account_deactivated"
+    assert (
+        client.get("/unverified").json()["error"]["code"]
+        == "email_verification_required"
+    )

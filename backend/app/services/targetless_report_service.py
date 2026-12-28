@@ -49,6 +49,12 @@ def register_dimensionality_reduction_deliverables(
     preprocessing["feature_selection"] = (
         configuration.feature_selection.model_dump(mode="json") if configuration.feature_selection is not None else None
     )
+    preprocessing["feature_selection_tracking"] = prepared.feature_selection_tracking
+    preprocessing["dropped_features"] = [dict(item) for item in prepared.dropped_features[:30]]
+    preprocessing["dropped_features_total_count"] = len(prepared.dropped_features)
+    preprocessing["dropped_features_truncated_count"] = max(
+        0, len(prepared.dropped_features) - 30
+    )
     metadata = {
         "run_id": str(run.id),
         "operation_kind": "targetless",
@@ -63,6 +69,7 @@ def register_dimensionality_reduction_deliverables(
         "dependency_versions": model_manifest.get("dependency_versions", {}),
         "dependency_compatibility": "verified",
         "processed_row_count": int(prepared.output_row_count),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
     }
     report_payload = {
         "dataset_name": str(session.name or "Dataset"),
@@ -116,6 +123,7 @@ def register_dimensionality_reduction_deliverables(
             model_manifest=model_manifest, source_row_scope=prepared.source_row_scope,
             source_row_count=prepared.original_source_row_count, processed_row_count=prepared.output_row_count,
             source_row_mapping_sha256=outcome.source_row_mapping_sha256, output_dir=output_directory,
+            feature_selection_tracking=prepared.feature_selection_tracking,
         )
         with db.begin_nested():
             artifact = Artifact(session_id=str(session.id), artifact_type="notebook", file_path=str(notebook_path), meta={
@@ -231,6 +239,7 @@ def register_clustering_deliverables(
         "dependency_versions": model_manifest.get("dependency_versions", {}),
         "dependency_compatibility": "verified",
         "reproducibility": "requires_exact_manifest_dependencies_and_matching_source_row_mapping",
+        "feature_selection_tracking": prepared.feature_selection_tracking,
     }
     report_payload = {
         "dataset_name": Path(str(session.name or "Dataset").replace("\\", "/")).name,
@@ -263,6 +272,11 @@ def register_clustering_deliverables(
                 else None
             ),
             "dropped_features": list(prepared.dropped_features[:30]),
+            "dropped_features_total_count": len(prepared.dropped_features),
+            "dropped_features_truncated_count": max(
+                0, len(prepared.dropped_features) - 30
+            ),
+            "feature_selection_tracking": prepared.feature_selection_tracking,
         },
         "center_summary": {
             "available": getattr(estimator, "cluster_centers_", None) is not None
@@ -330,6 +344,7 @@ def register_clustering_deliverables(
             source_row_mapping_sha256=source_mapping_digest,
             metric_sample_rows=int(clustering_summary.get("metric_sample_rows", 0)),
             output_dir=output_directory,
+            feature_selection_tracking=prepared.feature_selection_tracking,
         )
         notebook_path.resolve().relative_to(Path(settings.STORAGE_DIR).resolve())
         notebook_artifact = Artifact(
@@ -439,6 +454,7 @@ def register_anomaly_deliverables(
         "raw_score_method": anomaly_summary.get("raw_score_method"),
         "raw_score_direction": anomaly_summary.get("raw_score_direction"),
         "reproducibility": "requires_exact_manifest_dependencies_and_matching_source_row_mapping",
+        "feature_selection_tracking": prepared.feature_selection_tracking,
     }
     preprocessing = {
         "method": "Melyron IntelligentPreprocessor",
@@ -450,6 +466,11 @@ def register_anomaly_deliverables(
             if configuration.feature_selection is not None else None
         ),
         "dropped_features": list(prepared.dropped_features[:30]),
+        "dropped_features_total_count": len(prepared.dropped_features),
+        "dropped_features_truncated_count": max(
+            0, len(prepared.dropped_features) - 30
+        ),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
     }
     evaluation = anomaly_summary.get("external_evaluation")
     evaluation = evaluation if isinstance(evaluation, dict) else None
@@ -545,6 +566,7 @@ def register_anomaly_deliverables(
             processed_row_count=int(prepared.output_row_count),
             source_row_mapping_sha256=source_mapping_digest,
             output_dir=output_directory,
+            feature_selection_tracking=prepared.feature_selection_tracking,
         )
         notebook_path.resolve().relative_to(Path(settings.STORAGE_DIR).resolve())
         notebook_artifact = Artifact(
@@ -570,3 +592,150 @@ def register_anomaly_deliverables(
         "warnings": warnings,
     }
 
+
+
+def register_composition_deliverables(
+    db: DBSession,
+    *,
+    run: AnalysisRun,
+    session: DatasetSession,
+    configuration: Any,
+    dr_configuration: TargetlessExecutionConfiguration,
+    clustering_parameters: dict[str, Any],
+    prepared: TargetlessFeaturePreparationResult,
+    dr_outcome: Any,
+    clustering_summary: dict[str, Any],
+    warnings: list[str],
+    output_directory: Path,
+    publication: Any | None = None,
+) -> dict[str, Any]:
+    """Register composite report/notebook artifacts (P6).
+
+    Generation failures degrade to recorded warnings; the fitted stage
+    artifacts remain authoritative, matching the single-task deliverables.
+    """
+    selected_names = _bounded_feature_names(prepared.resolved_input_columns)
+    metadata = {
+        "run_id": str(run.id),
+        "operation_kind": "targetless_composition",
+        "task_type": "targetless_composition",
+        "estimator_id": configuration.stages[1].estimator_id,
+        "dr_estimator_id": configuration.stages[0].estimator_id,
+        "source_row_scope": prepared.source_row_scope,
+        "source_row_id_kind": prepared.source_row_id_kind,
+        "source_row_mapping_sha256": dr_outcome.source_row_mapping_sha256,
+        "processed_row_count": int(prepared.output_row_count),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
+        "feature_selection": (
+            configuration.feature_selection.model_dump(mode="json")
+            if configuration.feature_selection is not None
+            else None
+        ),
+        "excluded_session_target_column": (
+            dr_configuration.excluded_session_target_column
+            or configuration.excluded_session_target_column
+        ),
+    }
+    report_payload = {
+        "dataset_name": str(session.name or "Dataset"),
+        "dataset": {
+            "processed_rows": int(prepared.output_row_count),
+            "source_row_scope": prepared.source_row_scope,
+            "selected_features": selected_names,
+            "selected_features_truncated": len(prepared.resolved_input_columns)
+            > len(selected_names),
+            "input_feature_count": int(prepared.input_feature_count),
+            "prepared_feature_count": int(prepared.output_feature_count),
+            "component_count": int(dr_outcome.output_component_count),
+            "component_names": list(dr_outcome.output_feature_names[:50]),
+        },
+        "dimensionality_reduction": {
+            "estimator_id": configuration.stages[0].estimator_id,
+            "parameters": dict(dr_configuration.estimator_parameters),
+        },
+        "clustering_estimator": {
+            "estimator_id": configuration.stages[1].estimator_id,
+            "parameters": dict(clustering_parameters),
+        },
+        "clustering": clustering_summary,
+        "feature_selection_tracking": prepared.feature_selection_tracking,
+        "warnings": [str(item)[:400] for item in warnings[:20]],
+    }
+    deliverable_warnings: list[str] = []
+    report_id = notebook_id = None
+    try:
+        pdf_path, html_path = report_generator.generate_composition_report(
+            str(run.id), report_payload
+        )
+        if publication is not None:
+            publication.track(
+                *[path for path in (pdf_path, html_path) if path is not None]
+            )
+        with db.begin_nested():
+            artifact = Artifact(
+                session_id=str(session.id),
+                artifact_type="report",
+                file_path=str(pdf_path or html_path),
+                meta={
+                    **metadata,
+                    "artifact_kind": "composition_report",
+                    "report_type": "targetless_composition",
+                    "generator": "melyron.targetless.composition",
+                    "generation_status": "success",
+                    "pdf_available": pdf_path is not None,
+                    "html_path": str(html_path),
+                },
+            )
+            db.add(artifact)
+            db.flush()
+            report_id = str(artifact.id)
+        if pdf_path is None:
+            deliverable_warnings.append(
+                "Composite report PDF was unavailable; the HTML report is available."
+            )
+    except Exception:
+        logger.exception("Could not generate/register composite report for run %s", run.id)
+        deliverable_warnings.append(
+            "Composite report generation failed; the fitted result remains available."
+        )
+    try:
+        notebook_path = code_generator.generate_composition_notebook(
+            session_id=str(session.id),
+            dataset_name=str(session.name or "dataset"),
+            configuration=configuration,
+            feature_selection_tracking=prepared.feature_selection_tracking,
+            source_row_scope=prepared.source_row_scope,
+            processed_row_count=int(prepared.output_row_count),
+            source_row_mapping_sha256=dr_outcome.source_row_mapping_sha256,
+            output_dir=output_directory,
+        )
+        if publication is not None:
+            publication.track(notebook_path)
+        with db.begin_nested():
+            artifact = Artifact(
+                session_id=str(session.id),
+                artifact_type="notebook",
+                file_path=str(notebook_path),
+                meta={
+                    **metadata,
+                    "artifact_kind": "composition_reproduction_notebook",
+                    "generator": "melyron.targetless.composition",
+                    "generation_status": "success",
+                },
+            )
+            db.add(artifact)
+            db.flush()
+            notebook_id = str(artifact.id)
+    except Exception:
+        logger.exception(
+            "Could not generate/register composite notebook for run %s", run.id
+        )
+        deliverable_warnings.append(
+            "Composite reproduction notebook generation failed; the fitted "
+            "result remains available."
+        )
+    return {
+        "report_artifact_id": report_id,
+        "notebook_artifact_id": notebook_id,
+        "warnings": deliverable_warnings,
+    }

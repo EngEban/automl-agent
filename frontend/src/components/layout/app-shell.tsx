@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import {
-  Activity, Boxes, ChartNoAxesCombined, ChevronRight, Command,
+  Activity, Boxes, ChartNoAxesCombined, ChevronRight, Command, FlaskConical,
   FolderKanban, LayoutDashboard, Menu, PanelLeftClose,
   Cpu, Monitor, Moon, ShieldCheck, Sparkles, Sun, X,
 } from "lucide-react";
@@ -16,12 +16,18 @@ import { useAuth } from "@/features/auth/auth-provider";
 import type { ThemePreference } from "@/features/theme/theme-preference";
 import { useTheme } from "@/features/theme/theme-provider";
 import { isNavigationItemActive, navigationGroups, type NavigationItemKey } from "@/components/layout/navigation";
+import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
+import type { TranslationKey } from "@/features/i18n/locale";
+import { GlobalSearch } from "@/features/search/global-search";
+import { listRunHistory } from "@/features/runs/runs-history-api";
+import { APP_RELEASE_LABEL } from "@/lib/app-version";
 
 interface NavigationItem {
   label: string;
   icon: LucideIcon;
-  href?: string;
+  href: string;
   active?: boolean;
+  badge?: number;
 }
 
 const navigationIcons: Record<NavigationItemKey, LucideIcon> = {
@@ -31,7 +37,7 @@ const navigationIcons: Record<NavigationItemKey, LucideIcon> = {
   "results-reports": ChartNoAxesCombined,
   models: Boxes,
   runs: Activity,
-  playground: ChartNoAxesCombined,
+  playground: FlaskConical,
   "account-settings": ShieldCheck,
   "ai-providers": Cpu,
 };
@@ -39,21 +45,14 @@ const navigationIcons: Record<NavigationItemKey, LucideIcon> = {
 export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: NavigationItem; collapsed?: boolean; onNavigate?: () => void }) {
   const Icon = item.icon;
   const className = cn("sidebar-item", item.active && "sidebar-item-active", collapsed && "sidebar-item-collapsed");
-  const content = <><Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{item.label}</span></>;
-
-  if (!item.href) {
-    return <button className={cn(className, "sidebar-item-placeholder")} type="button" disabled aria-label={item.label} title={`${item.label} will be available in a later task`}>
-      {content}
-      <span className="sidebar-soon">Soon</span>
-    </button>;
-  }
-
   return <Link className={className} href={item.href} onClick={onNavigate} aria-label={collapsed ? item.label : undefined} aria-current={item.active ? "page" : undefined} title={collapsed ? item.label : undefined}>
-    {content}
+    <Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{item.label}</span>
+    {item.badge ? <span className="sidebar-badge" aria-label={`${item.badge} active`}>{item.badge}</span> : null}
   </Link>;
 }
 
-function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null> }) {
+function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef, activeRuns }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null>; activeRuns: number }) {
+  const { t } = useLocale();
   const navigationRef = useRef<HTMLElement>(null);
   const markerRef = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -78,7 +77,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
   return (
     <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
       <div className="sidebar-brand-row">
-        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate} aria-label="Melyron home">
+        <Link className="sidebar-brand" href={homeHref} onClick={onNavigate}>
           <BrandMark compact={collapsed} />
           {collapsed && <span className="sr-only">Melyron</span>}
         </Link>
@@ -86,22 +85,21 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
           {collapsed ? <ChevronRight size={17} /> : <PanelLeftClose size={17} />}
         </button>
       </div>
-      <div className="workspace-switcher" title="Melyron workspace">
+      <div className="workspace-switcher">
         <span className="workspace-avatar"><Command size={16} aria-hidden="true" /></span>
-        <span className="workspace-copy"><strong>Melyron Workspace</strong><small>Personal workspace</small></span>
-        <ChevronRight className="workspace-chevron" size={15} aria-hidden="true" />
+        <span className="workspace-copy"><strong>{t("shell.workspace")}</strong><small>{t("shell.personal")}</small></span>
       </div>
       <nav ref={navigationRef} className="sidebar-navigation" aria-label="Primary navigation">
         <span ref={markerRef} className="sidebar-active-marker" aria-hidden="true" />
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
-            <p className="sidebar-group-label">{group.label}</p>
-            {group.items.map((item) => <SidebarNavItem key={item.key} item={{ ...item, icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem) }} collapsed={collapsed} onNavigate={onNavigate} />)}
+            <p className="sidebar-group-label">{t(group.labelKey as TranslationKey)}</p>
+            {group.items.map((item) => <SidebarNavItem key={item.key} item={{ ...item, label: t(item.labelKey as TranslationKey), icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem), badge: item.key === "runs" ? activeRuns : undefined }} collapsed={collapsed} onNavigate={onNavigate} />)}
           </div>
         ))}
       </nav>
       <div className="sidebar-footer">
-        <div className="sidebar-build-note"><span className="sidebar-build-dot" /> <span>Melyron</span></div>
+        <div className="sidebar-build-note"><span>{APP_RELEASE_LABEL}</span></div>
       </div>
     </aside>
   );
@@ -129,20 +127,21 @@ export function Breadcrumbs({ items }: { items: BreadcrumbItem[] }) {
   );
 }
 
-const themeOptions: Array<{ value: ThemePreference; label: string; icon: typeof Sun }> = [
-  { value: "light", label: "Light", icon: Sun },
-  { value: "dark", label: "Dark", icon: Moon },
-  { value: "system", label: "System", icon: Monitor },
+const themeOptions: Array<{ value: ThemePreference; labelKey: TranslationKey; icon: typeof Sun }> = [
+  { value: "light", labelKey: "shell.light", icon: Sun },
+  { value: "dark", labelKey: "shell.dark", icon: Moon },
+  { value: "system", labelKey: "shell.system", icon: Monitor },
 ];
 
 function ThemeSelector() {
   const { preference, setPreference } = useTheme();
+  const { t } = useLocale();
 
   return (
     <fieldset className="theme-selector">
-      <legend>Appearance</legend>
+      <legend>{t("shell.appearance")}</legend>
       <div className="theme-options" role="radiogroup" aria-label="Theme preference">
-        {themeOptions.map(({ value, label, icon: Icon }) => (
+        {themeOptions.map(({ value, labelKey, icon: Icon }) => (
           <button
             key={value}
             className="theme-option"
@@ -152,7 +151,7 @@ function ThemeSelector() {
             onClick={() => setPreference(value)}
           >
             <Icon size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>{label}</span>
+            <span>{t(labelKey)}</span>
           </button>
         ))}
       </div>
@@ -162,6 +161,7 @@ function ThemeSelector() {
 
 function UserMenu() {
   const router = useRouter();
+  const { t } = useLocale();
   const { isAuthenticated, user, logout } = useAuth();
   const [logoutError, setLogoutError] = useState("");
   const accountLabel = user?.email ?? "Guest";
@@ -183,16 +183,24 @@ function UserMenu() {
 
   return (
     <details className="user-menu">
-      <summary className="user-menu-trigger" aria-label="Open account menu">
+      <summary className="user-menu-trigger" aria-label={t("shell.openMenu")}>
         <span className="user-avatar" aria-hidden="true">{avatarLabel}</span>
-        <span className="user-menu-copy"><strong>{isAuthenticated ? "Account" : "Guest"}</strong><small>{accountLabel}</small></span>
+        <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small>{accountLabel}</small></span>
         <ChevronRight className="user-menu-chevron" size={15} aria-hidden="true" />
       </summary>
       <div className="user-menu-panel">
         <p>{isAuthenticated ? accountLabel : "Sign in to access your workspace."}</p>
         {logoutError && <p role="alert">{logoutError}</p>}
+        {isAuthenticated && (
+          <nav className="user-menu-links" aria-label={t("shell.account")}>
+            <Link href="/workspace/settings/account">{t("nav.account")}</Link>
+            <Link href="/workspace/settings/ai-providers">{t("nav.providers")}</Link>
+            <Link href="/support">{t("nav.feedback")}</Link>
+          </nav>
+        )}
         <ThemeSelector />
-        <button type="button" onClick={handleAccountAction}>{isAuthenticated ? "Sign out" : "Sign in"}</button>
+        <LanguageSwitcher />
+        <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>
       </div>
     </details>
   );
@@ -203,13 +211,11 @@ export function Header({
   mobileOpen,
   onToggleMobileNavigation,
   mobileMenuButtonRef,
-  statusLabel = "Preview environment",
 }: {
   breadcrumbs: BreadcrumbItem[];
   mobileOpen: boolean;
   onToggleMobileNavigation: () => void;
   mobileMenuButtonRef: RefObject<HTMLButtonElement | null>;
-  statusLabel?: string;
 }) {
   return (
     <header className="app-header">
@@ -218,7 +224,7 @@ export function Header({
       </button>
       <div className="header-brand-mobile"><BrandMark compact /></div>
       <Breadcrumbs items={breadcrumbs} />
-      <div className="header-tools"><span className="header-status"><span /> {statusLabel}</span><UserMenu /></div>
+      <div className="header-tools"><GlobalSearch /><UserMenu /></div>
     </header>
   );
 }
@@ -231,7 +237,6 @@ export function AppShell({
   breadcrumbs = [{ label: "Workspace", href: "/design-preview" }, { label: "Design system" }],
   activeItem,
   homeHref = "/",
-  statusLabel = "Preview environment",
   actions,
   embedded = false,
   hidePageHeader = false,
@@ -243,11 +248,30 @@ export function AppShell({
   breadcrumbs?: BreadcrumbItem[];
   activeItem?: string;
   homeHref?: string;
-  statusLabel?: string;
   actions?: ReactNode;
   embedded?: boolean;
   hidePageHeader?: boolean;
 }) {
+  const { accessToken } = useAuth();
+  const [activeRuns, setActiveRuns] = useState(0);
+  useEffect(() => {
+    if (!accessToken || embedded) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const [running, queued] = await Promise.all([
+          listRunHistory(accessToken, { page: 1, pageSize: 1, search: "", status: "running", dateFrom: "", dateTo: "", sortBy: "created_at", sortOrder: "desc" }),
+          listRunHistory(accessToken, { page: 1, pageSize: 1, search: "", status: "queued", dateFrom: "", dateTo: "", sortBy: "created_at", sortOrder: "desc" }),
+        ]);
+        if (!cancelled) setActiveRuns(running.total + queued.total);
+      } catch {
+        // Indicator only; page-level errors surface elsewhere.
+      }
+    };
+    void load();
+    const interval = window.setInterval(load, 30_000);
+    return () => { cancelled = true; window.clearInterval(interval); };
+  }, [accessToken, embedded]);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -300,12 +324,12 @@ export function AppShell({
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>
-      <a className="skip-link" href="#main-content">Skip to content</a>
+      <a className="skip-link" href="#workspace-content">Skip to content</a>
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation" tabIndex={mobileOpen ? 0 : -1} />
-      <WorkspaceSidebar sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
+      <WorkspaceSidebar activeRuns={activeRuns} sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
       <div className="app-main-column">
-        <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} statusLabel={statusLabel} />
-        <main id="main-content" className="app-page-content" tabIndex={-1}>
+        <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} />
+        <main id="workspace-content" className="app-page-content" tabIndex={-1}>
           {!hidePageHeader && <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />}
           <div className="app-content-inner">{children}</div>
         </main>

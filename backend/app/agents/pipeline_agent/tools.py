@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from app.core.model_catalog import get_estimator_spec, list_estimators, validate_estimator_parameters
-from app.schemas.execution_configuration import TargetlessExecutionOptions
+from app.schemas.execution_configuration import (
+    TargetlessExecutionOptions,
+    TargetlessFeatureSelectionConfig,
+)
 
 
 class ToolValidationError(ValueError):
@@ -39,6 +43,40 @@ _FEATURE_SELECTION_SCHEMA = {
     },
     "required": ["method"],
     "additionalProperties": False,
+}
+
+# P6: unsupervised tasks accept only the two label-free methods. Supervised
+# methods are deliberately absent so they are not executable options here.
+_TARGETLESS_FEATURE_SELECTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "method": {
+            "type": "string",
+            "enum": ["variance_filter", "correlation_filter"],
+            "description": (
+                "Label-free feature selection only. Supervised methods "
+                "(mutual_information, univariate_test, chi2, extra_trees, "
+                "l1_model, rfe, sfs) are not available for targetless tasks."
+            ),
+        },
+        "threshold": {
+            "type": "number",
+            "minimum": 0,
+            "description": (
+                "Variance threshold (prepared/scaled units) or correlation "
+                "threshold in [0, 1], depending on method."
+            ),
+        },
+        "top_k": {"type": "integer", "minimum": 1, "maximum": 300},
+        "min_features": {"type": "integer", "minimum": 1, "maximum": 300},
+    },
+    "required": ["method"],
+    "additionalProperties": False,
+    "description": (
+        "Optional targetless feature selection applied once to the shared "
+        "prepared features. If the selector cannot retain enough features, "
+        "the run falls back to the recorded baseline without selection."
+    ),
 }
 
 _MODEL_SELECTION_ITEMS = list(dict.fromkeys(
@@ -183,6 +221,18 @@ def _TRAINING_CONTROLS_SCHEMA() -> dict[str, object]:
             "type": "integer", "minimum": 1, "maximum": 10,
             "description": "Optional Optuna trial count within the safe server limit.",
         },
+        "split_strategy": {
+            "type": "string", "enum": ["random", "group", "time"],
+            "description": "Optional leakage-safe holdout/CV strategy. Set group/time only on an explicit user signal naming the entity/time column; never choose it automatically. Requires explicit task_type.",
+        },
+        "group_column": {
+            "type": "string",
+            "description": "Entity column for split_strategy=group; no group appears in both training and holdout.",
+        },
+        "time_column": {
+            "type": "string",
+            "description": "Sortable time column for split_strategy=time; holdout is strictly in the future.",
+        },
     }
 
 TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
@@ -205,7 +255,8 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "description": (
                 "In Advanced Mode, resolve a Melyron Feature Selection proposal "
                 "from the current dataset and trusted analysis settings. Returns "
-                "a proposal only. Does not approve it, execute a selector, or train a model."
+                "a durable recommendation ID that is pending owner approval. Does not "
+                "approve it, execute a selector, or train a model."
             ),
             "parameters": copy.deepcopy(_NO_ARGS),
         },
@@ -217,20 +268,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "description": (
                 "Profile the selected session's dataset: shape, columns, data "
                 "types, missing values, cardinality, identifiers, dates, "
-                "quality warnings, and centralized target suggestions. Sample "
-                "values are excluded unless explicitly requested."
+                "quality warnings, and centralized target suggestions. Raw "
+                "sample values are never returned to the model."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "include_sample_rows": {
-                        "type": "boolean",
-                        "description": "Return at most five sample rows. Use only when the user asks to inspect example values.",
-                    },
-                },
-                "required": [],
-                "additionalProperties": False,
-            },
+            "parameters": copy.deepcopy(_NO_ARGS),
         },
     },
     {
@@ -311,6 +352,15 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration. User settings override model-proposed values.",
                     },
+                    "feature_selection_opt_out": {
+                        "type": "boolean",
+                        "description": "Trusted user opt-out of the Simple-mode automatic feature selector. Set only by the backend from the user's request or UI toggle.",
+                    },
+                    "feature_selection_recommendation_id": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Optional durable recommendation ID. The backend accepts it only after the owner explicitly approved that stored recommendation; the server uses the stored configuration.",
+                    },
                     "preprocessing": {
                         **copy.deepcopy(_PREPROCESSING_SCHEMA),
                         "description": "Trusted Advanced Mode preprocessing configuration.",
@@ -357,6 +407,9 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
                         "description": "Optional catalog-supported parameters; values are checked against the selected estimator's schema.",
                     },
+                    "feature_selection": copy.deepcopy(
+                        _TARGETLESS_FEATURE_SELECTION_SCHEMA
+                    ),
                 },
                 "required": ["estimator_id", "feature_columns"],
                 "additionalProperties": False,
@@ -404,6 +457,9 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_ANOMALY_PARAMETERS_SCHEMA),
                         "description": "Optional catalog-supported parameters; the backend validates them for the selected estimator.",
                     },
+                    "feature_selection": copy.deepcopy(
+                        _TARGETLESS_FEATURE_SELECTION_SCHEMA
+                    ),
                 },
                 "required": ["estimator_id", "feature_columns"],
                 "additionalProperties": False,
@@ -535,6 +591,10 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                         **copy.deepcopy(_FEATURE_SELECTION_SCHEMA),
                         "description": "Trusted Advanced Mode feature-selection configuration.",
                     },
+                    "feature_selection_opt_out": {
+                        "type": "boolean",
+                        "description": "Trusted user opt-out of the Simple-mode automatic feature selector.",
+                    },
                     "preprocessing": {
                         **copy.deepcopy(_PREPROCESSING_SCHEMA),
                         "description": "Trusted Advanced Mode preprocessing configuration.",
@@ -561,6 +621,7 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "kaggle_ref": {
                         "type": "string",
                         "minLength": 3,
+                        "maxLength": 200,
                         "description": "Kaggle dataset reference in owner/dataset-name format.",
                     },
                 },
@@ -593,6 +654,7 @@ _DR_TOOL_PARAMETERS = {
             },
             "description": "Explicit feature preprocessing. NMF requires nonnegative prepared values.",
         },
+        "feature_selection": copy.deepcopy(_TARGETLESS_FEATURE_SELECTION_SCHEMA),
     },
     "required": ["task_type", "estimator_id", "feature_columns"],
     "additionalProperties": False,
@@ -625,6 +687,7 @@ _COMPOSITION_PARAMETERS = {
         "clustering_estimator_id": {"type": "string", "enum": [entry.id for entry in _CLUSTERING_SPECS]},
         "clustering_parameters": copy.deepcopy(_CLUSTERING_PARAMETERS_SCHEMA),
         "max_metric_rows": {"type": "integer", "minimum": 2, "maximum": 2000},
+        "feature_selection": copy.deepcopy(_TARGETLESS_FEATURE_SELECTION_SCHEMA),
     },
     "required": ["feature_columns", "preprocessing", "dr_estimator_id", "output_component_count", "clustering_estimator_id"],
     "additionalProperties": False,
@@ -638,6 +701,199 @@ TOOL_SCHEMAS = (*TOOL_SCHEMAS,
     {"type": "function", "function": {
         "name": "run_composition",
         "description": "Execute the already approved composite configuration without changes.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+)
+
+# --- Image classification tools (Phase 10, unified Agent) -------------
+# Same registry/loop as tabular; planning only enables these for image
+# sessions.  Training is proposal-first: propose_image_training_plan
+# saves a pending plan and start_image_training executes only an
+# owner-approved plan, so a chat message alone never starts costly
+# training, uploads anything externally, registers, or deletes a model.
+_IMAGE_PLAN_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "preference": {
+            "type": "string",
+            "enum": ["balanced", "speed", "accuracy"],
+            "description": "Recommendation preference before overrides.",
+        },
+        "architecture": {
+            "type": "string",
+            "enum": ["resnet18", "mobilenet_v3_small", "efficientnet_b0"],
+        },
+        "epochs": {"type": "integer", "minimum": 1, "maximum": 50},
+        "batch_size": {"type": "integer", "minimum": 1, "maximum": 64},
+        "image_size": {"type": "integer", "minimum": 32, "maximum": 384},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "weight_decay": {"type": "number", "minimum": 0, "maximum": 1},
+        "optimizer": {"type": "string", "enum": ["adamw", "sgd"]},
+        "training_mode": {
+            "type": "string",
+            "enum": ["transfer", "feature_extraction", "fine_tuning"],
+        },
+        "loss": {"type": "string", "enum": ["cross_entropy", "focal"]},
+        "label_smoothing": {"type": "number", "minimum": 0, "maximum": 0.99},
+        "class_weighting": {"type": "string", "enum": ["none", "balanced"]},
+        "freeze_backbone_epochs": {"type": "integer", "minimum": 0, "maximum": 50},
+        "early_stopping_patience": {"type": "integer", "minimum": 1, "maximum": 100},
+        "device": {"type": "string", "enum": ["auto", "cpu", "cuda"]},
+        "seed": {"type": "integer", "minimum": 0},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
+TOOL_SCHEMAS = (*TOOL_SCHEMAS,
+    {"type": "function", "function": {
+        "name": "inspect_image_dataset",
+        "description": (
+            "Inspect an image classification dataset: class distribution, "
+            "imbalance, formats, dimensions, duplicates, and data-quality "
+            "issues. Read-only; never deletes or relabels anything."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "recommend_image_config",
+        "description": (
+            "Recommend an image architecture and training configuration "
+            "for this dataset with rationale. Does not train. Pretrained "
+            "weights stay off unless the user explicitly chooses them."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "preference": {
+                    "type": "string",
+                    "enum": ["balanced", "speed", "accuracy"],
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "propose_image_training_plan",
+        "description": (
+            "Save an image training workflow (recommended config plus "
+            "bounded overrides) as a pending plan for explicit user "
+            "approval. This never starts training."
+        ),
+        "parameters": copy.deepcopy(_IMAGE_PLAN_PARAMETERS),
+    }},
+    {"type": "function", "function": {
+        "name": "start_image_training",
+        "description": (
+            "Queue image training from the already owner-approved plan "
+            "for this run, without changes. Refuses when no approved "
+            "plan exists."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "get_image_training_status",
+        "description": (
+            "Monitor the latest image training run: status, progress, "
+            "and recorded per-epoch metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "explain_image_results",
+        "description": (
+            "Explain the newest registered image model's recorded "
+            "evaluation: accuracy, macro F1, per-class metrics, and top "
+            "confusions. Never invents metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "list_image_models",
+        "description": (
+            "List registered image model versions for this dataset. "
+            "Read-only; activation/archiving/deletion need explicit "
+            "user action in the registry."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_prediction_help",
+        "description": (
+            "Explain how to predict with a registered image model in "
+            "the Playground (single/batch) and which models are ready. "
+            "Chat itself does not run image inference."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "profile_image_dataset",
+        "description": (
+            "Profile image dataset quality and visual representation: "
+            "quality score, issues, near-duplicates, brightness/aspect "
+            "distributions, PCA/clustering/anomaly summary. Read-only."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "recommend_image_automl",
+        "description": (
+            "Recommend a bounded AutoML candidate set (architectures, "
+            "learning rates, augmentation) for fair benchmark comparison. "
+            "Does not train; benchmark needs explicit user confirmation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "max_candidates": {"type": "integer", "minimum": 2, "maximum": 6},
+                "epochs": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "compare_image_runs",
+        "description": (
+            "Compare recorded image training/benchmark runs for this "
+            "dataset on evaluation metrics and configuration. Read-only; "
+            "never invents metrics."
+        ),
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "inspect_dataset_versions",
+        "description": "List immutable dataset versions and lineage for this dataset. Read-only.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "get_dataset_import_status",
+        "description": "Show recent asynchronous dataset import jobs for the owner. Read-only; never cancels or retries.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "analyze_image_errors",
+        "description": "Inspect recorded image errors and per-class FP/FN for the latest completed run. Read-only.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_resume_guidance",
+        "description": "Explain whether an interrupted image run can resume and what approval is required. Does not resume training.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "image_export_readiness",
+        "description": "Report ONNX/deployment readiness for the latest registered image model. Read-only; does not export.",
+        "parameters": copy.deepcopy(_NO_ARGS),
+    }},
+    {"type": "function", "function": {
+        "name": "generate_image_notebook",
+        "description": (
+            "Generate the portable notebook locally from a completed "
+            "image run's recorded configuration. Never uploads the "
+            "dataset or notebook externally; Colab/Kaggle handoff needs "
+            "explicit user action."
+        ),
         "parameters": copy.deepcopy(_NO_ARGS),
     }},
 )
@@ -658,6 +914,107 @@ def get_tool_schemas(allowed_names: set[str] | None = None) -> list[dict[str, An
     ]
 
 
+def _validate_value(name: str, value: Any, definition: dict[str, Any],
+                    tool_name: str, depth: int = 0) -> None:
+    """Recursive JSON-schema subset: types, enum, numeric/string/array
+    bounds, nested objects, anyOf (CR3-22)."""
+    if depth > 8:
+        raise ToolValidationError(f"Argument '{name}' for '{tool_name}' is too deeply nested.")
+    if isinstance(definition.get("anyOf"), list):
+        errors = []
+        for candidate in definition["anyOf"]:
+            if not isinstance(candidate, dict):
+                continue
+            try:
+                _validate_value(name, value, candidate, tool_name, depth + 1)
+                return
+            except ToolValidationError as exc:
+                errors.append(str(exc))
+        raise ToolValidationError(
+            f"Argument '{name}' for '{tool_name}' is invalid: "
+            + ("; ".join(errors) or "no alternative matched"))
+    if "enum" in definition and value not in definition["enum"]:
+        choices = ", ".join(str(c) for c in definition["enum"])
+        raise ToolValidationError(
+            f"Argument '{name}' for '{tool_name}' must be one of: {choices}.")
+    expected = definition.get("type")
+    checkers = {
+        "string": lambda v: isinstance(v, str),
+        "boolean": lambda v: isinstance(v, bool),
+        "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number": lambda v: (isinstance(v, (int, float))
+                             and not isinstance(v, bool)
+                             and math.isfinite(float(v))),
+        "object": lambda v: isinstance(v, Mapping),
+        "array": lambda v: isinstance(v, list),
+        "null": lambda v: v is None,
+    }
+    if expected is not None:
+        checker = checkers.get(expected)
+        if checker is None or not checker(value):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be {expected}.")
+    if isinstance(value, str):
+        if len(value) < int(definition.get("minLength", 0)):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' cannot be empty.")
+        # Hard cap even where a schema forgot maxLength.
+        max_length = definition.get("maxLength", 10000)
+        if max_length is not None and len(value) > int(max_length):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' exceeds {max_length} characters.")
+        pattern = definition.get("pattern")
+        if pattern and not re.search(pattern, value):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' has an invalid format.")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in definition and value < definition["minimum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be >= {definition['minimum']}.")
+        if "maximum" in definition and value > definition["maximum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be <= {definition['maximum']}.")
+        if "exclusiveMinimum" in definition and value <= definition["exclusiveMinimum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be > {definition['exclusiveMinimum']}.")
+        if "exclusiveMaximum" in definition and value >= definition["exclusiveMaximum"]:
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' must be < {definition['exclusiveMaximum']}.")
+    if isinstance(value, list):
+        if len(value) < int(definition.get("minItems", 0)):
+            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' has too few items.")
+        max_items = definition.get("maxItems")
+        if max_items is not None and len(value) > int(max_items):
+            raise ToolValidationError(
+                f"Argument '{name}' for '{tool_name}' exceeds {max_items} items.")
+        if definition.get("uniqueItems"):
+            seen = [json.dumps(v, sort_keys=True, default=str) for v in value]
+            if len(seen) != len(set(seen)):
+                raise ToolValidationError(
+                    f"Argument '{name}' for '{tool_name}' must contain unique items.")
+        item_def = definition.get("items")
+        if isinstance(item_def, dict):
+            for item in value:
+                _validate_value(name, item, item_def, tool_name, depth + 1)
+    if isinstance(value, Mapping):
+        properties = definition.get("properties") or {}
+        if properties or definition.get("additionalProperties") is False:
+            extra = set(value) - set(properties)
+            if extra and definition.get("additionalProperties") is False \
+                    and not name.endswith("estimator_parameters"):
+                # estimator_parameters keys are validated against the
+                # selected catalog estimator below, with its message.
+                raise ToolValidationError(
+                    f"Unsupported argument '{name}' for '{tool_name}': unsupported "
+                    f"field(s): {', '.join(sorted(str(k) for k in extra))}.")
+            for required in definition.get("required", []):
+                if required not in value:
+                    raise ToolValidationError(
+                        f"Missing required argument '{required}' for '{tool_name}'.")
+            for key, item in value.items():
+                if key in properties:
+                    _validate_value(f"{name}.{key}", item, properties[key],
+                                    tool_name, depth + 1)
+
+
 def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
     """Validate a decoded argument object against the allowlisted JSON schema."""
     tool = _TOOLS_BY_NAME.get(tool_name)
@@ -665,77 +1022,23 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
         raise UnknownToolError(f"Unknown tool '{tool_name}'.")
     if not isinstance(arguments, Mapping):
         raise ToolValidationError("Tool arguments must be a JSON object.")
-
     schema = tool["function"]["parameters"]
-    properties = schema.get("properties", {})
-    required = schema.get("required", [])
-    extra = set(arguments) - set(properties)
-    if extra:
-        names = ", ".join(sorted(str(key) for key in extra))
-        raise ToolValidationError(f"Unsupported argument(s) for '{tool_name}': {names}.")
-    missing = [name for name in required if name not in arguments]
-    if missing:
-        raise ToolValidationError(
-            f"Missing required argument(s) for '{tool_name}': {', '.join(missing)}."
-        )
-
-    for name, value in arguments.items():
-        if not isinstance(name, str) or name not in properties:
-            raise ToolValidationError("Tool argument names must match the registered schema.")
-        definition = properties[name]
-        expected = definition.get("type")
-        valid_type = {
-            "string": lambda item: isinstance(item, str),
-            "boolean": lambda item: isinstance(item, bool),
-            "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
-            "number": lambda item: (
-                isinstance(item, (int, float))
-                and not isinstance(item, bool)
-                and math.isfinite(float(item))
-            ),
-            "object": lambda item: isinstance(item, Mapping),
-            "array": lambda item: isinstance(item, list),
-        }.get(expected)
-        if valid_type is None and isinstance(definition.get("anyOf"), list):
-            alternatives = definition["anyOf"]
-
-            def matches_any_of(item: Any, candidate: dict[str, Any]) -> bool:
-                if isinstance(candidate.get("anyOf"), list):
-                    return any(matches_any_of(item, nested) for nested in candidate["anyOf"])
-                candidate_type = candidate.get("type")
-                checker = {
-                    "string": lambda value: isinstance(value, str),
-                    "boolean": lambda value: isinstance(value, bool),
-                    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
-                    "number": lambda value: (
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        and math.isfinite(float(value))
-                    ),
-                    "null": lambda value: value is None,
-                }.get(candidate_type)
-                if checker is None or not checker(item):
-                    return False
-                return "enum" not in candidate or item in candidate["enum"]
-
-            def valid_type(item: Any) -> bool:
-                return any(
-                    matches_any_of(item, candidate)
-                    for candidate in alternatives
-                    if isinstance(candidate, dict)
-                )
-        if valid_type is None or not valid_type(value):
-            raise ToolValidationError(
-                f"Argument '{name}' for '{tool_name}' must be {expected or 'valid'}."
+    _validate_value(tool_name, dict(arguments), schema, tool_name)
+    if tool_name in {
+        "run_clustering",
+        "run_anomaly_detection",
+        "run_dimensionality_reduction",
+        "propose_dimensionality_reduction_plan",
+        "propose_composition_plan",
+    } and "feature_selection" in arguments:
+        try:
+            TargetlessFeatureSelectionConfig.model_validate(
+                arguments["feature_selection"]
             )
-        if expected == "string" and len(value) < int(definition.get("minLength", 0)):
-            raise ToolValidationError(f"Argument '{name}' for '{tool_name}' cannot be empty.")
-        if "enum" in definition and value not in definition["enum"]:
-            choices = ", ".join(definition["enum"])
+        except ValueError as exc:
             raise ToolValidationError(
-                f"Argument '{name}' for '{tool_name}' must be one of: {choices}."
-            )
-
+                f"Invalid feature_selection for '{tool_name}': {exc}"
+            ) from exc
     if tool_name in {"run_dimensionality_reduction", "propose_dimensionality_reduction_plan"}:
         try:
             options = TargetlessExecutionOptions.model_validate({"operation_kind": "targetless", **arguments})

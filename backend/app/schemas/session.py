@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class SessionCreateURL(BaseModel):
@@ -80,35 +80,151 @@ class UCIImportCreateRequest(BaseModel):
     notes: Optional[str] = Field(None, max_length=5000)
 
 
+class ImageImportURLRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    url: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageImportKaggleRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    kaggle_ref: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageImportUCIRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    reference: str = Field(..., min_length=1, max_length=2048)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageSampleRequest(BaseModel):
+    name: str = Field(default="Sample shapes", min_length=1, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
+
+
+class ImageArchivePreviewRead(BaseModel):
+    total_images: int
+    classes: list[dict[str, Any]] = Field(default_factory=list)
+    source_splits: dict[str, int] = Field(default_factory=dict)
+    min_images_per_class: int
+    classes_below_minimum: dict[str, int] = Field(default_factory=dict)
+    importable: bool
+
+
+class SessionQuotaRead(BaseModel):
+    datasets_used: int
+    datasets_limit: int
+    storage_bytes_used: int
+    storage_bytes_limit: int
+    image_datasets: int = 0
+    tabular_datasets: int = 0
+
+
 class SessionRead(BaseModel):
     """Full session view."""
     id: str
     name: str
+    modality: Literal["tabular", "image"] = "tabular"
     source_type: str
     target_column: Optional[str] = None
     task_type: Optional[str] = None
     status: str
     dataset_meta: dict[str, Any] = Field(default_factory=dict)
+    source: Optional[dict[str, Any]] = None
     notes: Optional[str] = None
     archived_at: Optional[datetime] = None
+    current_dataset_version_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
 
+    @model_validator(mode="after")
+    def _derive_source(self) -> "SessionRead":
+        if self.source is None and isinstance(self.dataset_meta, dict):
+            source = self.dataset_meta.get("source")
+            if isinstance(source, dict):
+                self.source = source
+            elif self.dataset_meta.get("original_filename"):
+                self.source = {
+                    "type": self.source_type,
+                    "original_filename": self.dataset_meta["original_filename"],
+                }
+        return self
+
 
 class SessionListItem(BaseModel):
-    """Lightweight session view for list endpoints."""
+    """Lightweight session view for list endpoints.
+
+    CR4-15: carries updated_at and slim dataset counts so list
+    consumers (dashboard) do not fan out one detail request per
+    session just to render row/column/image counts.
+    """
     id: str
     name: str
+    modality: Literal["tabular", "image"] = "tabular"
     source_type: str
     status: str
     target_column: Optional[str] = None
     task_type: Optional[str] = None
     archived_at: Optional[datetime] = None
     created_at: datetime
+    updated_at: Optional[datetime] = None
+    row_count: Optional[int] = None
+    column_count: Optional[int] = None
+    total_images: Optional[int] = None
+    class_count: Optional[int] = None
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_counts(cls, data: Any) -> Any:
+        meta = None
+        if isinstance(data, dict):
+            meta = data.get("dataset_meta")
+            if not isinstance(meta, dict):
+                return data
+            data = dict(data)
+        else:
+            meta = getattr(data, "dataset_meta", None)
+            if not isinstance(meta, dict):
+                return data
+            data = {
+                field: getattr(data, field, None)
+                for field in (
+                    "id", "name", "modality", "source_type", "status",
+                    "target_column", "task_type", "archived_at",
+                    "created_at", "updated_at",
+                )
+            }
+
+        def _count(*keys: str) -> Optional[int]:
+            for key in keys:
+                value = meta.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+            return None
+
+        loading = meta.get("loading_metadata")
+        original_rows = (
+            loading.get("original_row_count")
+            if isinstance(loading, dict)
+            else None
+        )
+        data.setdefault("row_count", _count("n_rows") or (
+            original_rows
+            if isinstance(original_rows, int) and original_rows >= 0
+            else None
+        ))
+        data.setdefault("column_count", _count("n_columns"))
+        data.setdefault("total_images", _count("total_images"))
+        classes = meta.get("classes")
+        data.setdefault(
+            "class_count", len(classes) if isinstance(classes, list) else None
+        )
+        return data
 
 class SessionCreateKaggle(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
@@ -119,6 +235,7 @@ class SessionCreateKaggle(BaseModel):
 
 class SessionRename(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
+    notes: Optional[str] = Field(None, max_length=5000)
 
 
 class SessionDeleteResult(BaseModel):

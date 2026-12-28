@@ -9,6 +9,7 @@ import joblib
 from celery.exceptions import Retry
 from sqlalchemy import select
 
+from app.core.artifact_signing import sign_artifact
 from app.config.settings import settings
 from app.core.data_loader import DataSourceTimeout, describe, load_from_path, load_from_url
 from app.core.model_selector import is_categorical_target_schema
@@ -272,6 +273,7 @@ def _cleanup_cancelled_outputs(
     for _artifact_type, path in contained:
         try:
             path.unlink(missing_ok=True)
+            path.with_name(path.name + ".sig.json").unlink(missing_ok=True)
         except OSError:
             logger.exception("Could not remove cancelled legacy artifact file")
             raise
@@ -330,7 +332,7 @@ def _record_legacy_artifact(
         )
 
 
-@celery_app.task(bind=True, name="analyze_dataset")
+@celery_app.task(bind=True, name="analyze_dataset", soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS, time_limit=max(settings.CELERY_TASK_TIME_LIMIT_SECONDS, settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10))
 def analyze_dataset(
     self,
     source_type: str,
@@ -545,6 +547,7 @@ def analyze_dataset(
                 temporary_model_path,
             )
             temporary_model_path.replace(model_path)
+            sign_artifact(model_path, kind="supervised_model")
         finally:
             if temporary_model_path.exists():
                 temporary_model_path.unlink()
@@ -657,7 +660,7 @@ def analyze_dataset(
         raise
     except TrainingCancelled:
         if lease is None or not lease.renew_once():
-            raise RuntimeError("The run execution lease was lost during cancellation.")
+            raise RuntimeError("The run execution lease was lost during cancellation.") from None
         final_status = _finish_legacy_analysis(task_id, status="cancelled")
         _cleanup_cancelled_outputs(
             task_id,
@@ -665,7 +668,7 @@ def analyze_dataset(
             report_result=report_result,
         )
         if final_status != "cancelled":
-            raise RuntimeError("The legacy analysis could not be finalized as cancelled.")
+            raise RuntimeError("The legacy analysis could not be finalized as cancelled.") from None
         return {"status": "cancelled", "task_id": task_id}
     except Exception as exc:
         retry_number = None
@@ -695,7 +698,7 @@ def analyze_dataset(
                     exc=exc,
                     countdown=1,
                     max_retries=MAX_DATA_SOURCE_TIMEOUT_RETRIES,
-                )
+                ) from exc
             logger.warning(
                 "Transient retry is queued but its old lease could not be released (run_id=%s)",
                 run_id,

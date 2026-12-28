@@ -157,6 +157,16 @@ def _factory(
             key: settings.RANDOM_STATE if value == "__RANDOM_STATE__" else value
             for key, value in frozen_parameters.items()
         }
+        # Estimator parallelism ceiling (P-09): catalog defaults use
+        # n_jobs=-1 (all cores); with concurrent Celery training
+        # tasks that oversubscribes the host. Rewrite to the server
+        # ceiling at execution time. Recorded/notebook parameters
+        # keep their historical values.
+        n_jobs = kwargs.get("n_jobs")
+        if isinstance(n_jobs, int) and (
+            n_jobs < 0 or n_jobs > settings.ESTIMATOR_MAX_JOBS
+        ):
+            kwargs["n_jobs"] = settings.ESTIMATOR_MAX_JOBS
         return estimator_class(**kwargs)
 
     return create
@@ -294,10 +304,9 @@ def _targetless_entry(
         estimator_class=estimator_class,
         notebook_parameters=(),
         parameter_schemas=schemas,
-        default_parameters=tuple(
-            (name, settings.RANDOM_STATE if value == "__RANDOM_STATE__" else value)
-            for name, value in defaults.items()
-        ),
+        # Keep the seed placeholder unresolved; effective parameters
+        # resolve it from settings at use time (CR31).
+        default_parameters=tuple(defaults.items()),
         description=description,
         raw_score_methods=raw_score_methods,
         raw_score_direction=raw_score_direction,
@@ -338,7 +347,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.tree",
         estimator_class="DecisionTreeClassifier",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         supports_missing_values=True,
         resource_class="low",
         supports_probability=True,
@@ -352,7 +361,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="RandomForestClassifier",
         parameters={"n_estimators": 100, "random_state": "__RANDOM_STATE__", "n_jobs": -1},
-        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", "__RANDOM_STATE__")),
         supports_missing_values=True,
         resource_class="high",
         is_fast=False,
@@ -368,7 +377,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="HistGradientBoostingClassifier",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         supports_sparse_input=False,
         supports_missing_values=True,
         resource_class="medium",
@@ -384,7 +393,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="GradientBoostingClassifier",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         resource_class="high",
         is_fast=False,
         supports_probability=True,
@@ -421,7 +430,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.tree",
         estimator_class="DecisionTreeRegressor",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         supports_missing_values=True,
         resource_class="low",
     ),
@@ -434,7 +443,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="RandomForestRegressor",
         parameters={"n_estimators": 100, "random_state": "__RANDOM_STATE__", "n_jobs": -1},
-        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", "__RANDOM_STATE__")),
         supports_missing_values=True,
         resource_class="high",
         is_fast=False,
@@ -449,7 +458,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="HistGradientBoostingRegressor",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         supports_sparse_input=False,
         supports_missing_values=True,
         resource_class="medium",
@@ -464,7 +473,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="GradientBoostingRegressor",
         parameters={"random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("random_state", 42),),
+        notebook_parameters=(("random_state", "__RANDOM_STATE__"),),
         resource_class="high",
         is_fast=False,
     ),
@@ -477,7 +486,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="ExtraTreesClassifier",
         parameters={"n_estimators": 100, "random_state": "__RANDOM_STATE__", "n_jobs": -1},
-        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", "__RANDOM_STATE__")),
         resource_class="high",
         is_fast=False,
         tuning_parameters=("n_estimators", "max_depth", "min_samples_split"),
@@ -506,7 +515,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.svm",
         estimator_class="LinearSVC",
         parameters={"max_iter": 5000, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("max_iter", 5000), ("random_state", 42)),
+        notebook_parameters=(("max_iter", 5000), ("random_state", "__RANDOM_STATE__")),
         requires_scaling=True,
         resource_class="medium",
         tuning_parameters=("C",),
@@ -537,8 +546,8 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         legacy_name="KNeighborsClassifier",
         module="sklearn.neighbors",
         estimator_class="KNeighborsClassifier",
-        parameters={"n_neighbors": 1, "n_jobs": -1},
-        notebook_parameters=(("n_neighbors", 1), ("n_jobs", -1)),
+        parameters={"n_neighbors": 5, "n_jobs": -1},
+        notebook_parameters=(("n_neighbors", 5), ("n_jobs", -1)),
         requires_scaling=True,
         resource_class="medium",
         max_training_rows=100_000,
@@ -554,7 +563,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.linear_model",
         estimator_class="SGDClassifier",
         parameters={"max_iter": 1000, "tol": 0.001, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("max_iter", 1000), ("tol", 0.001), ("random_state", 42)),
+        notebook_parameters=(("max_iter", 1000), ("tol", 0.001), ("random_state", "__RANDOM_STATE__")),
         requires_scaling=True,
         resource_class="low",
         tuning_parameters=("alpha",),
@@ -616,7 +625,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="AdaBoostClassifier",
         parameters={"n_estimators": 50, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("n_estimators", 50), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 50), ("random_state", "__RANDOM_STATE__")),
         resource_class="medium",
         tuning_parameters=("n_estimators", "learning_rate"),
         supports_probability=True,
@@ -635,7 +644,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         },
         notebook_parameters=(
             ("hidden_layer_sizes", (32,)), ("max_iter", 250), ("tol", 0.001),
-            ("n_iter_no_change", 10), ("random_state", 42),
+            ("n_iter_no_change", 10), ("random_state", "__RANDOM_STATE__"),
         ),
         requires_scaling=True,
         resource_class="high",
@@ -667,7 +676,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="ExtraTreesRegressor",
         parameters={"n_estimators": 100, "random_state": "__RANDOM_STATE__", "n_jobs": -1},
-        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 100), ("n_jobs", -1), ("random_state", "__RANDOM_STATE__")),
         resource_class="high",
         is_fast=False,
         tuning_parameters=("n_estimators", "max_depth", "min_samples_split"),
@@ -720,8 +729,8 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         legacy_name="KNeighborsRegressor",
         module="sklearn.neighbors",
         estimator_class="KNeighborsRegressor",
-        parameters={"n_neighbors": 1, "n_jobs": -1},
-        notebook_parameters=(("n_neighbors", 1), ("n_jobs", -1)),
+        parameters={"n_neighbors": 5, "n_jobs": -1},
+        notebook_parameters=(("n_neighbors", 5), ("n_jobs", -1)),
         requires_scaling=True,
         resource_class="medium",
         max_training_rows=100_000,
@@ -752,7 +761,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.svm",
         estimator_class="LinearSVR",
         parameters={"max_iter": 5000, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("max_iter", 5000), ("random_state", 42)),
+        notebook_parameters=(("max_iter", 5000), ("random_state", "__RANDOM_STATE__")),
         requires_scaling=True,
         resource_class="medium",
         tuning_parameters=("C",),
@@ -766,7 +775,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.ensemble",
         estimator_class="AdaBoostRegressor",
         parameters={"n_estimators": 50, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("n_estimators", 50), ("random_state", 42)),
+        notebook_parameters=(("n_estimators", 50), ("random_state", "__RANDOM_STATE__")),
         resource_class="medium",
         tuning_parameters=("n_estimators", "learning_rate"),
     ),
@@ -784,7 +793,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         },
         notebook_parameters=(
             ("hidden_layer_sizes", (32,)), ("max_iter", 250), ("tol", 0.001),
-            ("n_iter_no_change", 10), ("random_state", 42),
+            ("n_iter_no_change", 10), ("random_state", "__RANDOM_STATE__"),
         ),
         requires_scaling=True,
         resource_class="high",
@@ -801,7 +810,7 @@ ESTIMATOR_CATALOG: tuple[EstimatorSpec, ...] = (
         module="sklearn.linear_model",
         estimator_class="SGDRegressor",
         parameters={"max_iter": 1000, "tol": 0.001, "random_state": "__RANDOM_STATE__"},
-        notebook_parameters=(("max_iter", 1000), ("tol", 0.001), ("random_state", 42)),
+        notebook_parameters=(("max_iter", 1000), ("tol", 0.001), ("random_state", "__RANDOM_STATE__")),
         requires_scaling=True,
         resource_class="low",
         tuning_parameters=("alpha",),
@@ -1453,10 +1462,21 @@ _BY_TASK_AND_ALIAS = {
     for entry in ESTIMATOR_CATALOG
     for alias in (entry.legacy_name, *entry.aliases)
 }
-_BY_ESTIMATOR_TYPE = {
-    entry.estimator_class: entry
-    for entry in ESTIMATOR_CATALOG
-}
+def _build_estimator_type_index(catalog) -> dict[tuple[str, str], EstimatorSpec]:
+    """Index by (module, class); duplicate keys are a catalog bug (CR32)."""
+    index: dict[tuple[str, str], EstimatorSpec] = {}
+    for entry in catalog:
+        key = (entry.sklearn_module, entry.estimator_class)
+        if key in index:
+            raise ValueError(
+                f"Duplicate estimator catalog key {key}: "
+                f"{index[key].id} and {entry.id}."
+            )
+        index[key] = entry
+    return index
+
+
+_BY_ESTIMATOR_TYPE = _build_estimator_type_index(ESTIMATOR_CATALOG)
 
 _OPERATION_ORDER = (
     "fit",
@@ -1484,8 +1504,15 @@ def effective_estimator_parameters(
     spec: EstimatorSpec,
     parameters: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return catalog defaults overlaid with explicitly supplied parameters."""
-    result = dict(spec.default_parameters)
+    """Return catalog defaults overlaid with explicitly supplied parameters.
+
+    The ``__RANDOM_STATE__`` placeholder resolves from current settings at
+    read time (CR31), never frozen at catalog import.
+    """
+    result = {
+        name: settings.RANDOM_STATE if value == "__RANDOM_STATE__" else value
+        for name, value in spec.default_parameters
+    }
     if parameters:
         result.update(parameters)
     return result
@@ -1603,6 +1630,12 @@ def validate_estimator_parameters(
                 f"Estimator parameter '{name}' for '{spec.id}' must have type '{value_type}'."
             )
         if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # CR33: NaN comparisons are always False, so range checks alone
+            # let NaN through; reject non-finite numbers for every schema.
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"Estimator parameter '{name}' for '{spec.id}' must be finite."
+                )
             if value_type in {"integer_or_fraction", "integer_fraction_or_auto"}:
                 if type(value) is float and value > 1:
                     raise ValueError(
@@ -1844,7 +1877,16 @@ def get_estimator_spec(identifier: str, *, task_type: str | None = None) -> Esti
 def get_estimator_spec_for_instance(estimator: Any) -> EstimatorSpec | None:
     """Return registered metadata without constructing another estimator."""
     estimator_type = type(estimator)
-    return _BY_ESTIMATOR_TYPE.get(estimator_type.__name__)
+    class_name = estimator_type.__qualname__.split(".")[-1]
+    # Catalog modules name the public package (sklearn.linear_model) while
+    # instances report the implementation submodule (..._logistic).
+    for (module, name), entry in _BY_ESTIMATOR_TYPE.items():
+        if name == class_name and (
+            estimator_type.__module__ == module
+            or estimator_type.__module__.startswith(module + ".")
+        ):
+            return entry
+    return None
 
 
 def validate_estimator_compatibility(

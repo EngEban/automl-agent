@@ -4,7 +4,7 @@ This guide covers local development and checks. The root [README](../README.md) 
 
 ## Requirements
 
-- Python 3.11 is the backend Ruff target in `backend/pyproject.toml`. The requirements files do not declare a separate `requires-python` range.
+- Python 3.12 (declared as `requires-python = ">=3.12"` in `backend/pyproject.toml`; CI, Docker, Ruff target, and the hash lockfiles all use 3.12).
 - Node.js 24 or later and npm 11.12.1, as declared in `frontend/package.json`.
 - PostgreSQL and Redis for the full API and Celery worker workflow.
 - Optional: Docker Compose for the repository's PostgreSQL 16 and Redis 7 services.
@@ -25,18 +25,20 @@ The main settings to configure are:
 | --- | --- |
 | Local API and browser origins | `API_HOST`, `API_PORT`, `APP_BASE_URL`, `FRONTEND_URL`, `CORS_ORIGINS` |
 | Host database and Compose database | `DATABASE_URL`; for Compose, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `DATABASE_URL_DOCKER` |
-| Celery/Redis | `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` |
+| Celery/Redis | `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`, `REDIS_STATE_URL` (leases/rate-limit, separate logical DB), `REDIS_PASSWORD` (compose), `TRUSTED_PROXY_IPS` |
 | Authentication and cookies | `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_MINUTES`; optional `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, `AUTH_COOKIE_DOMAIN`, and `REFRESH_RESPONSE_ENCRYPTION_KEY` |
 | User-managed provider credentials | Backend-only `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`. Provider credential create/replace requires usable encryption configuration; production startup validates a strong key. |
 | Optional Google sign-in | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`. The redirect URI must match the Google OAuth client configuration. |
 | Email verification | `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`, `EMAIL_VERIFY_SUBJECT`. |
-| Data and worker bounds | `MAX_FILE_SIZE_MB`, `UPLOAD_RECONCILIATION_GRACE_SECONDS`, `MAX_ROWS_SAMPLE`, `CSV_CHUNK_SIZE`, `DATASET_MEMORY_WARNING_MB`, `RUN_WORKER_HEARTBEAT_SECONDS`, and `RUN_WORKER_LEASE_SECONDS`. |
+| Data and worker bounds | `MAX_FILE_SIZE_MB`, `MAX_DATASETS_PER_USER` (default 100), `MAX_STORAGE_BYTES_PER_USER` (default 5 GiB, enforced at import with HTTP 429), `UPLOAD_RECONCILIATION_GRACE_SECONDS`, `MAX_ROWS_SAMPLE`, `CSV_CHUNK_SIZE`, `DATASET_MEMORY_WARNING_MB`, `RUN_WORKER_HEARTBEAT_SECONDS`, and `RUN_WORKER_LEASE_SECONDS`. |
 | ML defaults and Agent limits | `RANDOM_STATE`, `TEST_SIZE`, `VALIDATION_SIZE`, `MAX_CANDIDATE_MODELS` (automatic shortlist only), `MAX_MANUAL_MODEL_RESOURCE_UNITS`, `MAX_DENSE_CONVERSION_MB`, `PREDICTION_BATCH_SIZE`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_TIMEOUT_SECONDS`, `AGENT_TOOL_TIMEOUT_SECONDS`, `LLM_TEMPERATURE`, and `LLM_MAX_TOKENS`. |
+| Image classification | `IMAGE_MAX_*` import ceilings (archive/uncompressed size, image count, classes, pixels/dimensions), `IMAGE_TRAIN_*` training bounds (epochs, image size, batch, dataloader workers, CPU threads, memory budget, CUDA allowance/fraction, checkpoint size, active runs per user), `IMAGE_PREDICT_*` Playground ceilings. Image classification is a first-class modality; image regression/ViT are outside V1. |
+| Performance & scale | `API_WORKERS`, `TRAINING_WORKER_CONCURRENCY`, `LIGHT_WORKER_CONCURRENCY`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_SECONDS`, `DB_POOL_RECYCLE_SECONDS`, `API_THREADPOOL_TOKENS`, `ESTIMATOR_MAX_JOBS`, `INFERENCE_MODEL_CACHE_*`, `VISUALIZATION_FRAME_CACHE_*`, `SSE_POLL_*`, `REPORT_RENDER_MODE` (`local`/`worker`), `STORAGE_BACKEND` (only `local` today). See [operations/SCALING.md](operations/SCALING.md). |
 | Targetless execution ceilings | `TARGETLESS_MAX_ROWS`, `TARGETLESS_MAX_FEATURES`, `TARGETLESS_MAX_MEMORY_MB`, `TARGETLESS_MAX_EXECUTION_SECONDS`, and `TARGETLESS_MAX_ESTIMATOR_JOBS` are server-side limits for the explicit targetless API and worker. The request contract cannot override them. Clustering and anomaly estimators also have catalog row limits; pairwise/kernel work, Isolation Forest state, Elliptic Envelope dense dimensions, and estimator concurrency are checked before fitting. |
 
-The backend loads its settings from the environment or root `.env`. The checked-in root example still contains `VITE_API_URL`, but the current Next.js app does not use it. Configure the frontend with `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`; the API client appends `/api`. Use `frontend/.env.example` as the template. This variable is public configuration, not a secret.
+The backend loads its settings from the environment or root `.env`. Configure the frontend with `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`; the API client appends `/api`. Use `frontend/.env.example` as the template. This variable is public configuration, not a secret.
 
-For production, replace example credentials, set `ENVIRONMENT=production`, use an access-token signing key of at least 32 characters, and supply the required provider-credential encryption key. Set exact frontend origins in `CORS_ORIGINS`/`FRONTEND_URL` and use HTTPS with cookie settings appropriate to the deployment. Do not put backend credentials in any `NEXT_PUBLIC_*` variable.
+For any remotely accessible deployment (including staging/beta or non-local URLs, not only `ENVIRONMENT=production`), replace example credentials, generate unique secrets (for example `python -c "import secrets; print(secrets.token_urlsafe(48))"` for `SECRET_KEY` and a Fernet key for `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`), set exact HTTPS frontend origins in `CORS_ORIGINS`/`FRONTEND_URL`, and keep secure cookies enabled. Startup rejects placeholder secrets, non-HMAC JWT algorithms, wildcard/non-HTTPS CORS, and insecure cookie overrides. Do not put backend credentials in any `NEXT_PUBLIC_*` variable.
 
 Registration creates an inactive account until email verification. Configure the email sender for verification delivery. Google sign-in is optional and uses the server-side OAuth redirect/callback; Google secrets belong only in the backend environment. Access tokens are held in frontend memory, while the backend uses server-tracked cookies for session restore/refresh/logout and CSRF checks on modifying cookie-backed requests.
 
@@ -67,7 +69,18 @@ python -m venv .venv
 python -m pip install -r requirements-dev.txt
 ~~~
 
-`requirements-dev.txt` includes the pinned runtime dependencies and adds pytest and Ruff. Production/runtime installation uses `python -m pip install -r requirements.txt`.
+`requirements-dev.txt` includes the pinned runtime dependencies and adds pytest, pytest-cov, Ruff, pyright, and pip-audit. Production/runtime installation uses the hash lockfile (below); `requirements.txt` is the pin source for lock generation.
+
+Hash-locked installs are the supported path: `requirements.lock.txt`
+(runtime, used by the Docker images with `--require-hashes`) and
+`requirements-dev.lock.txt` (development/CI), generated with
+`pip-compile --allow-unsafe --generate-hashes` (Python 3.12). Install with
+`python -m pip install --require-hashes -r requirements-dev.lock.txt`.
+Regenerate both lockfiles in the same change whenever a `requirements*.txt`
+pin changes, and audit the full lock with
+`pip-audit -r requirements.lock.txt --ignore-vuln CVE-2026-137940`
+(the Pillow ignore is documented in CI; torch/torchvision `+cpu`
+builds are not on PyPI and are skipped by pip-audit).
 
 ### Apply database migrations
 
@@ -79,7 +92,7 @@ python -m alembic -c backend/alembic.ini upgrade head
 
 For an existing database, take and verify a restorable backup, confirm its current Alembic revision, and review the upgrade scripts before running this command. Do not point it at a database whose owner, contents, or schema history are unknown.
 
-A pre-Alembic database may be stamped at `0001_initial_schema` only after comparing its existing five tables with that revision's columns, constraints, indexes, and data assumptions. Back up first. Do not stamp, drop, reset, or manually edit database rows to bypass migration checks. The current head is `d7e0f1a2b3c4`; the full chain is listed in [Architecture](ARCHITECTURE.md).
+A pre-Alembic database may be stamped at `0001_initial_schema` only after comparing its existing five tables with that revision's columns, constraints, indexes, and data assumptions. Back up first. Do not stamp, drop, reset, or manually edit database rows to bypass migration checks. Check the current head with `python -m alembic -c backend/alembic.ini heads` instead of trusting prose; the chain is listed in [Architecture](ARCHITECTURE.md).
 
 ### Run the API and worker
 
@@ -91,13 +104,17 @@ python -m uvicorn app.main:app --reload --port 8100
 
 Open `http://localhost:8100/docs` for the live OpenAPI schema. The application logs that migrations must be applied; it does not apply them on startup.
 
-In a second terminal, from `backend/`, start the Windows-compatible Celery worker:
+In a second terminal, from `backend/`, start the Windows-compatible Celery worker (all queues in one process locally):
 
 ~~~powershell
-celery -A app.worker.worker:celery_app worker --pool=solo --loglevel=info
+celery -A app.worker.worker:celery_app worker --pool=solo --queues=training,imports,agent,light --loglevel=info
 ~~~
 
-The Compose worker uses concurrency 2 on its Linux container. The local API and worker both need the same database, Redis URLs, and storage configuration.
+Compose instead runs queue-isolated workers: `autodata-worker`
+(`training` queue, concurrency `TRAINING_WORKER_CONCURRENCY`, default 2)
+and `autodata-worker-light` (`imports,agent,light`, default 2), plus
+exactly one `autodata-beat` scheduler. The local API and worker both
+need the same database, Redis URLs, and storage configuration.
 
 ## Frontend installation and startup
 
@@ -113,13 +130,9 @@ Open `http://localhost:3000`. Configure `NEXT_PUBLIC_API_BASE_URL` to the backen
 
 ## Docker Compose application workflow
 
-From the repository root, `docker/docker-compose.yml` can build and start the backend and worker with PostgreSQL and Redis dependencies:
+From the repository root, `docker/docker-compose.yml` builds and starts the full stack: PostgreSQL, authenticated Redis, the slim API image (no Chromium; `API_WORKERS` uvicorn processes, PDF rendering dispatched to the light queue), training and light workers (worker image with Chromium), one beat scheduler, and the frontend service. All published ports are loopback-only; public exposure goes through a TLS reverse proxy you operate.
 
-~~~powershell
-docker compose --env-file .env -f docker/docker-compose.yml up --build backend autodata-worker
-~~~
-
-This full workflow also starts the `autodata-migrate` service, which runs `alembic upgrade head` before the API/worker start. It changes the configured database schema. Review the target database and migration procedure above before using it. The frontend remains a separate local Next.js process unless you provide another deployment layer.
+Migrations are an explicit step, never automatic: take a backup, run `docker compose --profile migrate run --rm autodata-migrate`, then `docker compose up -d`. It changes the configured database schema; review the target database and migration procedure above before using it.
 
 ## Tests and quality checks
 
@@ -127,18 +140,38 @@ These commands inspect or build the checked-out code; they do not start live AI 
 
 ~~~powershell
 python -m pytest -q
+python -m pytest -q --cov=app --cov-report=term   # coverage (T-01)
+python -m pytest -m perf tests/test_performance_budgets.py  # opt-in budgets (T-05)
+python scripts/check_api_docs.py                  # API.md completeness (DOC-03)
+python scripts/check_flaky.py --runs 3 tests/test_api.py    # flaky hunt (T-08)
 python -m compileall -q app tests scripts
 python -m pip check
-python -m ruff check .
+python -m ruff check app tests
+python -m pyright                                 # enforced-clean modules (T-07)
 ~~~
 
 From `frontend/`:
 
 ~~~powershell
-node --test
+npm test
 npm run lint
 npm run typecheck
 npm run build
+npm run e2e:smoke   # Playwright; needs the e2e compose stack
 ~~~
 
-Frontend tests are Node.js built-in test files under `frontend/tests`; `package.json` does not define an npm `test` script. The declared npm scripts are `dev`, `build`, `start`, `lint`, and `typecheck`. See [frontend/README.md](../frontend/README.md) for details.
+Frontend tests are Node.js built-in test files under `frontend/tests`
+(state logic plus real component render tests) run by the `test` npm
+script. Declared npm scripts are `dev`, `build`, `start`, `lint`,
+`typecheck`, `test`, `e2e`, and `e2e:smoke`. See
+[frontend/README.md](../frontend/README.md) for details.
+
+
+## Hardening configuration
+
+Remote/staging/Beta deployments must set distinct `SECRET_KEY`,
+`PROVIDER_CREDENTIAL_ENCRYPTION_KEY`, and `ARTIFACT_SIGNING_KEY` values.
+Unsigned legacy model artifacts are rejected remotely; retrain or re-export
+them. `ALLOW_LOCAL_PROVIDER_ENDPOINTS` and `ENABLE_API_DOCS` default to
+false and should only be enabled for isolated/single-tenant deployments.
+See `docs/hardening/EXECUTION_STATUS.md` and `docs/operations/RUNBOOKS.md`.

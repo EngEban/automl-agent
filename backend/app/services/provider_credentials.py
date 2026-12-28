@@ -1,7 +1,7 @@
 """Versioned authenticated encryption for provider credentials."""
 from __future__ import annotations
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from app.config.settings import settings
 
@@ -13,7 +13,7 @@ class ProviderCredentialConfigurationError(RuntimeError):
     """Raised when the backend cannot safely encrypt or decrypt a credential."""
 
 
-def _fernet() -> Fernet:
+def _fernet() -> MultiFernet:
     configured_key = settings.PROVIDER_CREDENTIAL_ENCRYPTION_KEY
     if not isinstance(configured_key, str) or not configured_key.strip():
         raise ProviderCredentialConfigurationError(
@@ -21,7 +21,12 @@ def _fernet() -> Fernet:
             "PROVIDER_CREDENTIAL_ENCRYPTION_KEY in the backend environment."
         )
     try:
-        return Fernet(configured_key.strip().encode("ascii"))
+        keys = [Fernet(configured_key.strip().encode("ascii"))]
+        previous = settings.PROVIDER_CREDENTIAL_PREVIOUS_KEYS or ""
+        for raw in previous.split(","):
+            if raw.strip():
+                keys.append(Fernet(raw.strip().encode("ascii")))
+        return MultiFernet(keys)
     except (ValueError, TypeError, UnicodeEncodeError):
         raise ProviderCredentialConfigurationError(
             "Provider credential encryption is misconfigured. Set a valid "

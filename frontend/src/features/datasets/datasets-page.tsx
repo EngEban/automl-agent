@@ -1,19 +1,23 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { DATASET_NAME_MAX_LENGTH, DATASET_NOTES_MAX_LENGTH } from "@/lib/validation";
 import Link from "next/link";
 import type { FormEvent } from "react";
 import { Archive, ArrowUpRight, Database, FileSearch, MoreHorizontal, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
+import { ErrorSupportDetails } from "@/components/ui/error-support";
 import { Button } from "@/components/ui/button";
-import { SelectField, TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { UploadDatasetDialog } from "@/features/dashboard/upload-dataset-dialog";
 import { DatasetImportDialog } from "@/features/datasets/dataset-import-dialog";
 import {
   archiveDatasetSession,
+  createDatasetImportJob,
+  createDatasetImportUploadJob,
   deleteDatasetSession,
   previewDatasetSessionDeletion,
   renameDatasetSession,
@@ -31,9 +35,35 @@ import {
 } from "@/features/datasets/dataset-state";
 import { getAgentSession, listAgentSessions } from "@/features/agent-workspace/agent-api";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
+import { getSessionQuota } from "@/features/image/image-api";
+import { formatBytes, shortId } from "../../lib/shared.ts";
 import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
+import { DatasetVersionsImportsPanel } from "@/features/datasets/dataset-versions-imports-panel";
+import type { DatasetImportJobInfo } from "@/features/datasets/dataset-api";
+import { buildAsyncImportRequest } from "@/features/datasets/dataset-lifecycle-state";
+import { ImportJobStatus } from "@/features/datasets/import-job-status";
+import {
+  ImageDatasetPanel,
+  ImageTrainingPanel,
+  ModalitySwitch,
+} from "@/features/image/image-panels";
+import {
+  createImageSample,
+  importImageFromKaggle,
+  importImageFromUci,
+  importImageFromUrl,
+  previewImageArchive,
+  uploadImageDataset,
+  type ImageArchivePreview,
+} from "@/features/image/image-api";
+import {
+  filterSessionsByModality,
+  sessionModality,
+  type ModalityFilter,
+} from "@/features/image/image-state";
+import type { ImageDatasetMeta } from "@/types/api";
 import {
   isDatasetDetailLoading,
   selectionAfterCancelledDetailRequest,
@@ -131,6 +161,8 @@ function DatasetDetails({
   onUnauthorized: () => void;
 }) {
   const metadata = session.dataset_meta ?? {};
+  const [imageMeta, setImageMeta] = useState<ImageDatasetMeta | null>(null);
+  const isImage = sessionModality(session) === "image";
   const columns = metadataColumns(metadata);
   const dtypes = typeof metadata.dtypes === "object" && metadata.dtypes !== null && !Array.isArray(metadata.dtypes)
     ? metadata.dtypes as Record<string, unknown>
@@ -152,6 +184,7 @@ function DatasetDetails({
           <h3>{session.name}</h3>
           <p>Created {formatDate(session.created_at)}</p>
         </div>
+        <Badge tone={isImage ? "brand" : "neutral"}>{isImage ? "Image classification" : "Tabular"}</Badge>
         <Badge tone={statusTone(session.status)}>{session.status.replaceAll("_", " ")}</Badge>
       </div>
 
@@ -160,7 +193,7 @@ function DatasetDetails({
         <dl className="dataset-detail-list">
           {originalFileName && <div><dt>Source file</dt><dd title={originalFileName}>{originalFileName}</dd></div>}
           <div><dt>Source type</dt><dd>{session.source_type}</dd></div>
-          <div><dt>Session ID</dt><dd><code>{session.id}</code></dd></div>
+          <div><dt>Session reference</dt><dd><code title={session.id}>{shortId(session.id)}</code></dd></div>
           {session.updated_at && <div><dt>Last updated</dt><dd>{formatDate(session.updated_at)}</dd></div>}
           {session.target_column && <div><dt>Target column</dt><dd>{session.target_column}</dd></div>}
           {session.task_type && <div><dt>Task type</dt><dd>{session.task_type}</dd></div>}
@@ -198,11 +231,32 @@ function DatasetDetails({
         </section>
       )}
 
-      <FeatureExplorationPanel
-        key={session.id}
-        session={session}
+      {isImage ? (
+        <>
+          <ImageDatasetPanel
+            key={session.id}
+            token={token}
+            sessionId={session.id}
+            onSummary={setImageMeta}
+          />
+          {imageMeta && (
+            <ImageTrainingPanel key={session.id} token={token} sessionId={session.id} meta={imageMeta} />
+          )}
+        </>
+      ) : (
+        <FeatureExplorationPanel
+          key={session.id}
+          session={session}
+          token={token}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+
+      <DatasetVersionsImportsPanel
+        key={`versions-${session.id}`}
         token={token}
-        onUnauthorized={onUnauthorized}
+        sessionId={session.id}
+        modality={isImage ? "image" : "tabular"}
       />
     </div>
   );
@@ -216,14 +270,41 @@ function DatasetsPageContent() {
   const [hasMore, setHasMore] = useState(true);
   const [nextOffset, setNextOffset] = useState(0);
   const [listError, setListError] = useState("");
+  const [listErrorRaw, setListErrorRaw] = useState<unknown>(null);
   const [errorOffset, setErrorOffset] = useState<number | null>(null);
   const [pageRequest, setPageRequest] = useState<SessionPageRequest>({ offset: 0, generation: 0 });
   const requestGeneration = useRef(0);
   const createdSessions = useRef<SessionListItem[]>([]);
   const [search, setSearch] = useState("");
+  const [serverSearch, setServerSearch] = useState("");
+  const [quota, setQuota] = useState<Awaited<ReturnType<typeof getSessionQuota>> | null>(null);
   const [sort, setSort] = useState<DatasetSortOrder>("newest");
   const [archivedView, setArchivedView] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [modalityFilter, setModalityFilter] = useState<ModalityFilter>("all");
+  const [imageUploadOpenState, setImageUploadOpenState] = useState(false);
+  const [imageDialogDismissed, setImageDialogDismissed] = useState(false);
+  // PUX-03: /workspace/datasets?add=image lands in the image dialog.
+  const addImageParam = useSyncExternalStore(
+    () => () => undefined,
+    () => new URLSearchParams(window.location.search).get("add") === "image",
+    () => false,
+  );
+  const imageUploadOpen = imageUploadOpenState || (addImageParam && !imageDialogDismissed);
+  const setImageUploadOpen = (open: boolean) => {
+    setImageUploadOpenState(open);
+    setImageDialogDismissed(!open);
+  };
+  const [imageName, setImageName] = useState("");
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imageUploadBusy, setImageUploadBusy] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState("");
+  const [imageSource, setImageSource] = useState<"upload" | "url" | "kaggle" | "uci" | "sample">("upload");
+  const [imageReference, setImageReference] = useState("");
+  const [imageNotes, setImageNotes] = useState("");
+  const [imagePreview, setImagePreview] = useState<ImageArchivePreview | null>(null);
+  const [imageAsyncImport, setImageAsyncImport] = useState(false);
+  const [imageImportJob, setImageImportJob] = useState<DatasetImportJobInfo | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -259,7 +340,7 @@ function DatasetsPageContent() {
     if (!accessToken) return;
     const controller = new AbortController();
     const { offset } = pageRequest;
-    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal, archivedView)
+    listAgentSessions(accessToken, SESSION_PAGE_SIZE, offset, controller.signal, archivedView, serverSearch)
       .then((page) => {
         if (controller.signal.aborted) return;
         setSessions((current) => {
@@ -289,17 +370,18 @@ function DatasetsPageContent() {
           setLoadingMore(false);
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
         setListError(datasetErrorMessage(error));
+        setListErrorRaw(error);
         setErrorOffset(offset);
         setInitialLoading(false);
         setLoadingMore(false);
       });
     return () => controller.abort();
-  }, [accessToken, archivedView, logout, pageRequest]);
+  }, [accessToken, archivedView, logout, pageRequest, serverSearch]);
 
   useEffect(() => {
     if (!accessToken || !selectedSessionId) return;
@@ -318,7 +400,7 @@ function DatasetsPageContent() {
           );
           return;
         }
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        if (error instanceof ApiError && (error.status === 401)) {
           logout();
           return;
         }
@@ -331,9 +413,88 @@ function DatasetsPageContent() {
   }, [accessToken, detailRetry, logout, selectedSessionId]);
 
   const filteredSessions = useMemo(
-    () => filterAndSortSessions(datasetsForLifecycleView(sessions, archivedView), search, sort),
-    [archivedView, search, sessions, sort],
+    () => filterSessionsByModality(
+      filterAndSortSessions(datasetsForLifecycleView(sessions, archivedView), search, sort),
+      modalityFilter,
+    ),
+    [archivedView, modalityFilter, search, sessions, sort],
   );
+
+  async function submitImageUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!accessToken || !imageName.trim()) return;
+    if (imageSource === "upload" && !imageFile) return;
+    if (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim()) return;
+    setImageUploadBusy(true);
+    setImageUploadError("");
+    try {
+      const name = imageName.trim();
+      const notes = imageNotes.trim() || undefined;
+      if (imageAsyncImport) {
+        const job = imageSource === "upload"
+          ? await createDatasetImportUploadJob(accessToken, {
+              modality: "image", name, file: imageFile as File, notes,
+            })
+          : await (async () => {
+              const built = buildAsyncImportRequest({
+                modality: "image",
+                sourceKind: imageSource,
+                name,
+                reference: imageReference,
+                notes,
+              });
+              if ("error" in built) throw new Error(built.error);
+              return createDatasetImportJob(accessToken, {
+                modality: "image", source_kind: imageSource, request: built.request,
+              });
+            })();
+        setImageImportJob(job);
+        setModalityFilter("image");
+        requestPage(0);
+        return;
+      }
+      const created =
+        imageSource === "upload"
+          ? await uploadImageDataset(accessToken, { name, file: imageFile as File, notes })
+          : imageSource === "url"
+            ? await importImageFromUrl(accessToken, { name, url: imageReference.trim(), notes })
+            : imageSource === "kaggle"
+              ? await importImageFromKaggle(accessToken, { name, kaggle_ref: imageReference.trim(), notes })
+              : imageSource === "uci"
+                ? await importImageFromUci(accessToken, { name, reference: imageReference.trim(), notes })
+                : await createImageSample(accessToken, { name, notes });
+      setImageUploadOpen(false);
+      setImageName("");
+      setImageFile(null);
+      setImageReference("");
+      setImageNotes("");
+      setImagePreview(null);
+      setModalityFilter("image");
+      handleSessionCreated(created);
+    } catch (error) {
+      setImageUploadError(
+        error instanceof ApiError
+          ? error.message
+          : "The image dataset could not be imported. Check the source and ZIP layout (class folders, split/class folders, or labels.csv) and try again.",
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function previewImageFile() {
+    if (!accessToken || !imageFile) return;
+    setImageUploadBusy(true);
+    setImageUploadError("");
+    try {
+      setImagePreview(await previewImageArchive(accessToken, imageFile));
+    } catch (error) {
+      setImagePreview(null);
+      setImageUploadError(error instanceof ApiError ? error.message : "The archive could not be previewed.");
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
 
   const requestPage = useCallback((offset: number) => {
     setListError("");
@@ -349,6 +510,28 @@ function DatasetsPageContent() {
     }
     setPageRequest({ offset, generation: ++requestGeneration.current });
   }, []);
+
+  // CR4-28: search runs on the server across all sessions, not only
+  // the loaded page.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setServerSearch((current) => {
+        if (current === search.trim()) return current;
+        requestPage(0);
+        return search.trim();
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search, requestPage]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    const controller = new AbortController();
+    getSessionQuota(accessToken, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setQuota(result); })
+      .catch(() => { /* quota is informational */ });
+    return () => controller.abort();
+  }, [accessToken, uploadNotice]);
 
   function handleLoadMore() {
     if (!hasMore || initialLoading || loadingMore) return;
@@ -380,7 +563,7 @@ function DatasetsPageContent() {
     event.preventDefault();
     if (!renameTarget || !accessToken || !actionGate.current.tryStart()) return;
     const normalizedName = renameValue.trim();
-    if (!normalizedName || normalizedName.length > 255 || /[\u0000-\u001f\u007f]/.test(normalizedName)) {
+    if (!normalizedName || normalizedName.length > DATASET_NAME_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(normalizedName)) {
       setRenameError("Enter a name with 1 to 255 printable characters.");
       actionGate.current.release();
       return;
@@ -399,7 +582,7 @@ function DatasetsPageContent() {
       setRenameTarget(null);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setRenameError(datasetRenameFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;
@@ -430,7 +613,7 @@ function DatasetsPageContent() {
       setDeleteConfirmation("");
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setDeleteError(datasetDeleteFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;
@@ -467,7 +650,7 @@ function DatasetsPageContent() {
       requestPage(0);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setLifecycleError(error instanceof ApiError && error.status === 404
         ? "This dataset session is no longer available to your account."
         : "The dataset status could not be changed. Refresh the library and try again.");
@@ -512,7 +695,7 @@ function DatasetsPageContent() {
       requestPage(0);
     } catch (error) {
       if (!mounted.current || isApiCancelled(error)) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) logout();
+      if (error instanceof ApiError && (error.status === 401)) logout();
       setDeleteError(datasetDeleteFailureMessage(error));
     } finally {
       if (actionController.current === controller) actionController.current = null;
@@ -556,18 +739,32 @@ function DatasetsPageContent() {
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Datasets" }]}
         activeItem="Datasets"
         homeHref="/workspace"
-        statusLabel="Private workspace"
         actions={(
-          <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
-            Import dataset
-          </Button>
+          <>
+            <Button variant="outline" onClick={() => { setUploadNotice(""); setImageUploadError(""); setImageUploadOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
+              Add image dataset
+            </Button>
+            <Button onClick={() => { setUploadNotice(""); setImportDialogOpen(true); }} leadingIcon={<Plus size={15} aria-hidden="true" />}>
+              Import dataset
+            </Button>
+          </>
         )}
       >
         <div className="datasets-page">
           {uploadNotice && <Alert tone="success" title="Dataset library updated">{uploadNotice}</Alert>}
+          {quota && (
+            <Alert tone={quota.datasets_used >= quota.datasets_limit ? "warning" : "info"} title="Dataset quota">
+              {quota.datasets_used} of {quota.datasets_limit} datasets used
+              ({quota.tabular_datasets} tabular, {quota.image_datasets} image) ·{" "}
+              {formatBytes(quota.storage_bytes_used)} of {formatBytes(quota.storage_bytes_limit)} storage.
+              {quota.datasets_used >= quota.datasets_limit
+                ? " Delete or archive a dataset before adding another."
+                : ""}
+            </Alert>
+          )}
           {listError && (
             <div className="datasets-list-error">
-              <Alert tone="error" title="Dataset sessions unavailable">{listError}</Alert>
+              <Alert tone="error" title="Dataset sessions unavailable">{listError}<ErrorSupportDetails error={listErrorRaw} /></Alert>
               {errorOffset !== null && <Button className="datasets-inline-retry" variant="outline" onClick={handleRetry}>Retry</Button>}
             </div>
           )}
@@ -576,14 +773,15 @@ function DatasetsPageContent() {
             <div className="datasets-search-wrap">
               <Search size={15} aria-hidden="true" />
               <TextInput
-                label={`Search loaded ${archivedView ? "archived" : "active"} datasets`}
+                label={`Search ${archivedView ? "archived" : "active"} datasets`}
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
                 placeholder="Search datasets"
-                hint="Search covers loaded names, IDs, and sources. Load more to include older sessions."
+                hint="Searches all your dataset sessions on the server by name, ID, or source."
               />
             </div>
+            <ModalitySwitch value={modalityFilter} onChange={setModalityFilter} />
             <div className="datasets-lifecycle-switch" role="group" aria-label="Dataset lifecycle filter">
               <button
                 type="button"
@@ -611,7 +809,7 @@ function DatasetsPageContent() {
               </button>
             </div>
             <SelectField
-              label="Sort loaded sessions"
+              label="Sort sessions"
               value={sort}
               onChange={(event) => setSort(event.currentTarget.value as DatasetSortOrder)}
               options={[
@@ -660,13 +858,18 @@ function DatasetsPageContent() {
                       {filteredSessions.map((session) => (
                         <tr key={session.id}>
                           <th scope="row">
-                            <span className="datasets-name" title={session.name}>{session.name}</span>
-                            <code className="datasets-session-id" title={session.id}>{session.id}</code>
+                            <span className="datasets-name bidi-isolate" dir="auto" title={session.name}>{session.name}</span>
+                            <code className="datasets-session-id" title={session.id}>Session {shortId(session.id)}</code>
                           </th>
-                          <td><Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge></td>
+                          <td>
+                            <Badge className="datasets-source-badge" tone={sessionModality(session) === "image" ? "brand" : "neutral"}>
+                              {sessionModality(session) === "image" ? "Image" : "Tabular"}
+                            </Badge>{" "}
+                            <Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge>
+                          </td>
                           <td><Badge tone={statusTone(session.status)} marker="dot">{session.status.replaceAll("_", " ")}</Badge></td>
                           <td>{session.target_column || <span className="datasets-muted">—</span>}</td>
-                          <td>{session.task_type || <span className="datasets-muted">—</span>}</td>
+                          <td>{sessionModality(session) === "image" ? "image classification" : session.task_type || <span className="datasets-muted">—</span>}</td>
                           <td><time dateTime={session.created_at}>{formatDate(session.created_at)}</time></td>
                           <td>
                             <div className="datasets-row-actions">
@@ -719,7 +922,7 @@ function DatasetsPageContent() {
               <Card className="datasets-empty-card">
                 <EmptyState
                   title={`No matching ${archivedView ? "archived" : "active"} datasets`}
-                  description="Try a different name or load another server page to search older sessions."
+                  description="Search runs on the server across all your sessions. Try a different name, ID, or source."
                   action={<Button type="button" variant="outline" onClick={() => setSearch("")}>Clear search</Button>}
                 />
               </Card>
@@ -739,7 +942,7 @@ function DatasetsPageContent() {
             <div className="datasets-pagination" aria-live="polite">
               <p>
                 {hasMore
-                  ? `Search is limited to the ${sessions.length.toLocaleString()} sessions loaded so far.`
+                  ? `${sessions.length.toLocaleString()} matching sessions loaded; more are available.`
                   : `The server returned ${sessions.length.toLocaleString()} sessions across the loaded pages.`}
               </p>
               {hasMore && sessions.length > 0 && (
@@ -761,6 +964,7 @@ function DatasetsPageContent() {
           onUpload={() => { setUploadNotice(""); setUploadOpen(true); }}
           onCreated={handleSessionCreated}
           onUnauthorized={logout}
+          onJobsChanged={() => requestPage(0)}
         />
       )}
 
@@ -770,6 +974,7 @@ function DatasetsPageContent() {
           token={accessToken}
           onClose={() => setUploadOpen(false)}
           onCreated={handleSessionCreated}
+          onJobsChanged={() => requestPage(0)}
         />
       )}
 
@@ -787,6 +992,121 @@ function DatasetsPageContent() {
       </Modal>
 
       <Modal
+        open={imageUploadOpen}
+        onClose={() => { if (!imageUploadBusy) setImageUploadOpen(false); }}
+        title="Add image classification dataset"
+        description="Class folders, train/val/test split folders, or images with labels.csv (jpg, png, webp, bmp). Import from a local ZIP, public URL, Kaggle, UCI archive, or the built-in sample."
+      >
+        <form className="dataset-management-form" onSubmit={submitImageUpload}>
+          <TextInput
+            label="Dataset name"
+            value={imageName}
+            maxLength={DATASET_NAME_MAX_LENGTH}
+            required
+            disabled={imageUploadBusy}
+            onChange={(event) => setImageName(event.currentTarget.value)}
+          />
+          <div role="group" aria-label="Image dataset source" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {([
+              ["upload", "Local ZIP"],
+              ["url", "Public URL"],
+              ["kaggle", "Kaggle"],
+              ["uci", "UCI"],
+              ["sample", "Sample"],
+            ] as const).map(([value, label]) => (
+              <Button
+                key={value}
+                type="button"
+                variant={imageSource === value ? "primary" : "outline"}
+                aria-pressed={imageSource === value}
+                disabled={imageUploadBusy}
+                onClick={() => { setImageSource(value); setImagePreview(null); setImageUploadError(""); }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          {imageSource === "upload" && (
+            <TextInput
+              label="Image ZIP archive"
+              type="file"
+              accept=".zip,application/zip"
+              required
+              disabled={imageUploadBusy}
+              onChange={(event) => { setImageFile(event.currentTarget.files?.[0] ?? null); setImagePreview(null); }}
+              hint="ZIP up to 500 MB, up to 20,000 images and 200 classes (jpg, png, webp, bmp). Unsafe archives (traversal, symlinks, zip bombs, disguised files) are rejected."
+            />
+          )}
+          {imageSource === "url" && (
+            <TextInput label="Public ZIP URL" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="Direct HTTPS link to an image ZIP. Private/internal addresses are blocked." />
+          )}
+          {imageSource === "kaggle" && (
+            <TextInput label="Kaggle dataset" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="owner/dataset or a Kaggle dataset URL. Uses the server-configured Kaggle credentials." />
+          )}
+          {imageSource === "uci" && (
+            <TextInput label="UCI dataset ID, name, or URL" value={imageReference} required disabled={imageUploadBusy}
+              onChange={(event) => setImageReference(event.currentTarget.value)}
+              hint="Supported where UCI exposes an official ZIP archive of images; otherwise use URL/ZIP import." />
+          )}
+          {imageSource === "sample" && (
+            <p>Creates a synthetic shapes dataset (circles, squares, triangles) so you can try the full image workflow immediately.</p>
+          )}
+          <TextInput label="Notes (optional)" value={imageNotes} maxLength={DATASET_NOTES_MAX_LENGTH} disabled={imageUploadBusy}
+            onChange={(event) => setImageNotes(event.currentTarget.value)} />
+          {imagePreview && (
+            <Alert tone={imagePreview.importable ? "success" : "warning"} title="Archive preview">
+              {imagePreview.total_images} images · {imagePreview.classes.map((c) => `${c.name} ${c.count}`).join(", ")}
+              {Object.keys(imagePreview.source_splits).length > 0
+                ? ` · splits ${Object.entries(imagePreview.source_splits).map(([k, v]) => `${k} ${v}`).join(", ")}`
+                : ""}
+              {imagePreview.importable ? "" : " · some classes are below the minimum per class"}
+            </Alert>
+          )}
+          <CheckboxField
+            label="Import in the background so I can keep working"
+            checked={imageAsyncImport}
+            disabled={imageUploadBusy}
+            onChange={(event) => { setImageAsyncImport(event.currentTarget.checked); setImageUploadError(""); }}
+          />
+          {imageAsyncImport && (
+            <p>
+              Creates an import job you can track, cancel, or retry here and in
+              dataset details. You may close this dialog while it runs.
+            </p>
+          )}
+          {imageImportJob && accessToken && (
+            <ImportJobStatus
+              key={imageImportJob.id}
+              token={accessToken}
+              job={imageImportJob}
+              onJobChange={(job) => {
+                setImageImportJob(job);
+                if (job.status === "succeeded") requestPage(0);
+              }}
+            />
+          )}
+          {imageUploadError && <Alert tone="error" title="Import failed">{imageUploadError}</Alert>}
+          <div className="dataset-management-actions">
+            <Button type="button" variant="ghost" disabled={imageUploadBusy} onClick={() => setImageUploadOpen(false)}>Cancel</Button>
+            {imageSource === "upload" && (
+              <Button type="button" variant="outline" disabled={imageUploadBusy || !imageFile}
+                onClick={() => void previewImageFile()}>
+                Preview layout
+              </Button>
+            )}
+            <Button type="submit" loading={imageUploadBusy}
+              disabled={imageUploadBusy || !imageName.trim() || (imageSource === "upload" && !imageFile) || (imageSource !== "upload" && imageSource !== "sample" && !imageReference.trim())}>
+              Add image dataset
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
         open={Boolean(renameTarget)}
         onClose={() => { if (!actionBusy) setRenameTarget(null); }}
         title={`Rename ${renameTarget?.name ?? "dataset"}`}
@@ -795,7 +1115,7 @@ function DatasetsPageContent() {
           <TextInput
             label="Dataset name"
             value={renameValue}
-            maxLength={255}
+            maxLength={DATASET_NAME_MAX_LENGTH}
             disabled={actionBusy}
             onChange={(event) => setRenameValue(event.currentTarget.value)}
             hint="Renaming changes the session label only; the imported data and session ID stay the same."
@@ -839,7 +1159,7 @@ function DatasetsPageContent() {
                   <h3 id="delete-preview-runs">Runs and states</h3>
                   <ul>
                     {deletePreview.runs.map((run) => (
-                      <li key={run.id}><code>{run.id}</code> · {run.status}{run.current_step ? ` · ${run.current_step}` : ""}</li>
+                      <li key={run.id}><code title={run.id}>{shortId(run.id)}</code> · {run.status}{run.current_step ? ` · ${run.current_step}` : ""}</li>
                     ))}
                   </ul>
                 </section>
@@ -849,7 +1169,7 @@ function DatasetsPageContent() {
                   <h3 id="delete-preview-experiments">Experiments</h3>
                   <ul>
                     {deletePreview.experiments.map((experiment) => (
-                      <li key={experiment.id}>{experiment.name} · Run <code>{experiment.run_id}</code></li>
+                      <li key={experiment.id}>{experiment.name} · Run <code title={experiment.run_id}>{shortId(experiment.run_id)}</code></li>
                     ))}
                   </ul>
                 </section>
@@ -898,7 +1218,7 @@ function DatasetsPageContent() {
               )}
               {deletePreview.blocking_runs.length > 0 && (
                 <Alert tone="error" title="Active Runs block deletion">
-                  {deletePreview.blocking_runs.map((run) => `${run.id} (${run.status})`).join(", ")}. Use the existing safe cancellation flow, wait for a terminal state, then refresh this preview.
+                  {deletePreview.blocking_runs.map((run) => `Run ${shortId(run.id)} (${run.status})`).join(", ")}. Use the existing safe cancellation flow, wait for a terminal state, then refresh this preview.
                 </Alert>
               )}
               {deletePreview.active_session_status && deletePreview.blocking_runs.length === 0 && (

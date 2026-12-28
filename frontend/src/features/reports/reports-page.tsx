@@ -1,5 +1,7 @@
 "use client";
 
+import { dateTimeLabel } from "../../lib/shared.ts";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
@@ -29,6 +31,7 @@ import {
   downloadSessionReport,
   generateSessionReport,
   getLatestSessionReport,
+  getLatestSessionReports,
   isHtmlFile,
   isPdfFile,
 } from "@/features/reports/reports-api";
@@ -39,11 +42,11 @@ import type {
 import { reportGenerationState } from "@/features/reports/report-state";
 import type { ReportGenerationState } from "@/features/reports/report-state";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
+import { createPollLoop } from "@/lib/polling";
 import type { SessionListItem } from "@/types/api";
 import styles from "./reports-page.module.css";
 
 const SESSION_PAGE_SIZE = 20;
-const ARTIFACT_CONCURRENCY = 4;
 const REPORT_IMAGE = "/images/automl-agent-illustrations/05-reports.webp";
 
 interface PageRequest {
@@ -59,7 +62,7 @@ interface SessionInspection {
 }
 
 function isAuthorizationError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+  return error instanceof ApiError && (error.status === 401);
 }
 
 function safeLoadError(error: unknown, directSession: boolean): string {
@@ -122,46 +125,26 @@ function reportTitle(generator: string | null): string {
   return generator === "standard_report_generator" ? "Standard Report" : "Report";
 }
 
-function dateLabel(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
+const dateLabel = dateTimeLabel;
 
 async function inspectSessionPage(
   token: string,
   sessions: Awaited<ReturnType<typeof listAgentSessions>>,
   signal: AbortSignal,
 ): Promise<SessionInspection> {
-  const reports: ReportRecord[] = [];
-  let failures = 0;
-
-  for (let start = 0; start < sessions.length; start += ARTIFACT_CONCURRENCY) {
-    const batch = sessions.slice(start, start + ARTIFACT_CONCURRENCY);
-    const results = await Promise.all(batch.map(async (session) => {
-      try {
-        return { report: await getLatestSessionReport(token, session, signal), error: null as unknown };
-      } catch (error) {
-        return { report: null, error };
-      }
-    }));
-
-    if (signal.aborted) return { reports, failures, authorizationError: null };
-    for (const result of results) {
-      if (result.error) {
-        if (isApiCancelled(result.error)) continue;
-        if (isAuthorizationError(result.error)) {
-          return { reports, failures, authorizationError: result.error };
-        }
-        failures += 1;
-      } else if (result.report) {
-        reports.push(result.report);
-      }
+  // CR4-15: a single aggregated latest-reports request per page.
+  try {
+    const reports = await getLatestSessionReports(token, sessions, signal);
+    return { reports, failures: 0, authorizationError: null };
+  } catch (error) {
+    if (isApiCancelled(error) || signal.aborted) {
+      return { reports: [], failures: 0, authorizationError: null };
     }
+    if (isAuthorizationError(error)) {
+      return { reports: [], failures: 0, authorizationError: error };
+    }
+    return { reports: [], failures: sessions.length, authorizationError: null };
   }
-
-  return { reports, failures, authorizationError: null };
 }
 
 function mergeReportPages(current: ReportRecord[], incoming: ReportRecord[]): ReportRecord[] {
@@ -360,7 +343,6 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
     const token = accessToken;
     const runId = contextRunId;
     const controller = new AbortController();
-    let timer: number | undefined;
     let cursor: string | undefined;
     let events: Array<{ event_type: string; sequence: number }> = [];
     let latestState: ReturnType<typeof reportGenerationState> = null;
@@ -368,18 +350,18 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
     async function pollReportProgress() {
       try {
         const run = await getAgentRun(token, runId, controller.signal);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) return false;
         const expectedSessionId = pageRequest.sessionId ?? initialSessionId ?? sessionFilter;
         if (expectedSessionId && run.session_id !== expectedSessionId) {
           setReportProgress({ state: "unavailable", message: "The selected run does not belong to this dataset session." });
-          return;
+          return false;
         }
 
         let hasMore = true;
         let pagesRead = 0;
         while (hasMore && pagesRead < 5) {
           const page = await getAgentRunEventPage(token, runId, cursor, controller.signal);
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted) return false;
           events = [...events, ...page.items.map(({ event_type, sequence }) => ({ event_type, sequence }))];
           cursor = page.items.at(-1)?.id ?? cursor;
           hasMore = page.has_more;
@@ -402,23 +384,44 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
           setReportProgress({ state: "checking", message: "Waiting for a report-generation event on this run." });
         }
 
-        if (!isTerminalRunStatus(run.status) || hasMore) {
-          timer = window.setTimeout(() => { void pollReportProgress(); }, 3000);
-        }
+        return !isTerminalRunStatus(run.status) || hasMore;
       } catch (error) {
-        if (controller.signal.aborted || isApiCancelled(error)) return;
-        if (isAuthorizationError(error)) logout();
+        if (controller.signal.aborted || isApiCancelled(error)) return false;
+        if (isAuthorizationError(error)) {
+          logout();
+          setReportProgress({
+            state: "unavailable",
+            message: "Report-generation progress could not be loaded. Open the Agent Workspace to inspect the run.",
+          });
+          return false;
+        }
+        // CR4-06: transient errors retry with backoff via the loop.
+        throw error;
+      }
+    }
+
+    const loop = createPollLoop({
+      intervalMs: 3000,
+      run: pollReportProgress,
+      onError: () => {
+        setReportProgress({
+          state: "unavailable",
+          message: "Report-generation progress could not be loaded. Retrying…",
+        });
+      },
+      onGiveUp: () => {
         setReportProgress({
           state: "unavailable",
           message: "Report-generation progress could not be loaded. Open the Agent Workspace to inspect the run.",
         });
-      }
-    }
-
-    void pollReportProgress();
+      },
+    });
+    void pollReportProgress().then((keepGoing) => {
+      if (keepGoing) loop.start();
+    }).catch(() => loop.start());
     return () => {
       controller.abort();
-      if (timer !== undefined) window.clearTimeout(timer);
+      loop.stop();
     };
   }, [accessToken, contextRunId, initialSessionId, logout, pageRequest.sessionId, sessionFilter]);
 
@@ -674,10 +677,9 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
         eyebrow="ANALYSIS LIBRARY"
         description="Browse and securely retrieve the PDF and HTML reports registered for your dataset sessions."
         breadcrumbs={[{ label: "Workspace", href: "/workspace" }, { label: "Results" }]}
-        activeItem="Results"
+        activeItem="Results & reports"
         homeHref="/workspace"
-        statusLabel="Private workspace"
-        embedded={embedded}
+                embedded={embedded}
       >
         <div className={`reports-page ${styles.page}`}>
           {selectionError && <Alert tone="warning" title="Invalid report link">{selectionError}</Alert>}

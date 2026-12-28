@@ -278,6 +278,13 @@ def test_advanced_agent_tool_uses_shared_contract_and_never_applies_manual_confi
     monkeypatch.setattr(executor, "get_run", lambda _db, _run_id: fake_run)
     monkeypatch.setattr(executor, "get_session", lambda _db, _session_id: fake_session)
     monkeypatch.setattr(executor, "_load_raw", lambda _db, _session_id: frame)
+    monkeypatch.setattr(
+        recommendation_service,
+        "create_persisted_recommendation",
+        lambda _db, **kwargs: recommendation_service.generate_feature_selection_recommendation(
+            kwargs["request"], kwargs["frame"], stored_target=kwargs["stored_target"]
+        ),
+    )
 
     result = executor._tool_recommend_feature_selection(
         session_id,
@@ -290,6 +297,8 @@ def test_advanced_agent_tool_uses_shared_contract_and_never_applies_manual_confi
     assert result["request_mode"] == "auto"
     assert result["proposal_status"] == "proposal_only"
     assert result["execution_status"] == "not_executed"
+    assert result["lifecycle_status"] == "pending"
+    assert result["recommendation_id"]
     assert result["proposed_configuration"]["method"] == "univariate_test"
 
 
@@ -370,6 +379,13 @@ def test_recommendation_endpoint_returns_proposal_without_creating_run(monkeypat
     monkeypatch.setattr(
         recommendation_route, "load_dataset", lambda _db, _session_id: frame
     )
+    monkeypatch.setattr(
+        recommendation_route,
+        "create_persisted_recommendation",
+        lambda _db, **kwargs: recommendation_service.generate_feature_selection_recommendation(
+            kwargs["request"], kwargs["frame"], stored_target=kwargs["stored_target"]
+        ),
+    )
 
     response = recommendation_route.recommend_feature_selection(
         make_request(session_id=session_id),
@@ -380,3 +396,4 @@ def test_recommendation_endpoint_returns_proposal_without_creating_run(monkeypat
     assert response.proposal_status == "proposal_only"
     assert response.execution_status == "not_executed"
     assert response.request_mode == "auto"
+    assert response.lifecycle_status == "pending"

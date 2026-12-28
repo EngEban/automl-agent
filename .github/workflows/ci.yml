@@ -1,0 +1,228 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: melyron
+          POSTGRES_PASSWORD: melyron-ci-only
+          POSTGRES_DB: melyron_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U melyron -d melyron_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.lock.txt
+      - run: pip install --require-hashes -r backend/requirements-dev.lock.txt
+      - run: python -m ruff check app tests
+        working-directory: backend
+      - run: python -m pyright
+        working-directory: backend
+      - run: python scripts/check_api_docs.py
+        working-directory: backend
+      - run: python -m pytest -q -p no:cacheprovider --cov=app --cov-report=xml --cov-report=term
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg2://melyron:melyron-ci-only@localhost:5432/melyron_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: node --test
+        working-directory: frontend
+      - run: npm run lint
+        working-directory: frontend
+      - run: npm run typecheck
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_BASE_URL: https://api.example.com
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f docker/backend.Dockerfile --target runtime -t melyron-backend:ci .
+      - run: docker build -f docker/backend.Dockerfile --target runtime-worker -t melyron-worker:ci .
+      - run: docker build -f docker/frontend.Dockerfile -t melyron-frontend:ci .
+      - run: docker build -f docker/migrate.Dockerfile -t melyron-migrate:ci .
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          {
+            echo "MELYRON_E2E_POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "MELYRON_E2E_REDIS_PASSWORD=$(openssl rand -hex 16)"
+            echo "MELYRON_E2E_SECRET_KEY=$(openssl rand -hex 32)"
+            echo "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+            echo "MELYRON_E2E_ARTIFACT_DIR=$RUNNER_TEMP/melyron-e2e-artifacts"
+          } >> "$GITHUB_ENV"
+          # docker-compose.e2e.yml puts every service on an
+          # internal:true network. On Linux Docker silently does not
+          # publish ports for containers whose only network is
+          # internal, so 127.0.0.1:18100 refused connections while
+          # the API was healthy inside its container (Docker Desktop
+          # on Windows publishes anyway, which hid this locally).
+          # CI-only override: same stack, non-internal default net.
+          printf 'networks:\n  default:\n    internal: false\n' > docker/docker-compose.e2e.ci.yml
+          mkdir -p "$RUNNER_TEMP/melyron-e2e-artifacts"
+          # The API/worker containers run as uid 10001 and must create
+          # subdirectories inside this bind-mounted runner directory.
+          chmod 777 "$RUNNER_TEMP/melyron-e2e-artifacts"
+      - run: docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml up -d --build
+      - name: Wait for E2E API and worker readiness
+        run: |
+          compose="docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml"
+          $compose ps -a
+          ready=""
+          last_ready="no response yet"
+          for i in $(seq 1 96); do
+            # Capture status+body (not just -f) so a 503 names the
+            # failing dependency check, and bound each attempt so a
+            # hung check cannot eat the whole wait. 96x5s = 8 minutes:
+            # first boot imports the full ML stack on a cold runner.
+            last_ready="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/ready 2>&1 || true)"
+            case "$last_ready" in
+              *'"status":"ready"'*'[http:200]'*)
+                echo "$last_ready"
+                ready=1
+                break
+                ;;
+            esac
+            if [ $((i % 12)) -eq 0 ]; then
+              echo "waiting for /ready ($i): $last_ready"
+              $compose ps -a --format '{{.Service}} {{.State}} {{.Status}}'
+            fi
+            # Fail fast with diagnostics if a required long-running
+            # container died instead of waiting five minutes blindly.
+            # e2e-migrate is one-shot: exiting 0 is success, so only a
+            # non-zero exit code is a failure.
+            if $compose ps -a --format '{{.Service}} {{.State}}' | grep -E '^(e2e-api|e2e-mock-provider) (exited|dead)'; then
+              echo "::error::A required E2E container exited before API readiness"
+              $compose ps -a
+              $compose logs --tail=200 e2e-migrate e2e-api e2e-worker e2e-mock-provider
+              exit 1
+            fi
+            migrate_exit="$($compose ps -a --format '{{.Service}} {{.ExitCode}}' | awk '$1 == "e2e-migrate" {print $2}')"
+            if [ -n "$migrate_exit" ] && [ "$migrate_exit" != "0" ]; then
+              echo "::error::E2E migration failed with exit code $migrate_exit"
+              $compose ps -a
+              $compose logs --tail=200 e2e-migrate e2e-api e2e-worker e2e-mock-provider
+              exit 1
+            fi
+            sleep 5
+          done
+          if [ -z "$ready" ]; then
+            # Flatten everything to ONE line: a raw newline inside an
+            # ::error:: annotation truncates it at the first line, which
+            # hid the container states on the previous run. Job logs
+            # need admin rights; annotations are readable without them,
+            # so the diagnosis (incl. API log tail + in-container
+            # process/socket/DNS state) must live in the annotation.
+            flat() { tr '\n' '~' | tr -s ' ' | cut -c1-3500; }
+            health="$(curl -sS --max-time 5 -w ' [http:%{http_code}]' http://127.0.0.1:18100/health 2>&1 | flat || true)"
+            states="$($compose ps -a --format '{{.Service}}={{.State}}' | flat)"
+            api_logs="$($compose logs --no-color --tail=40 e2e-api 2>&1 | flat)"
+            inside="$($compose exec -T e2e-api sh -c 'ps aux; echo ---; cat /proc/net/tcp; echo ---; getent hosts e2e-postgres e2e-redis; echo ---; curl -sS --max-time 3 http://127.0.0.1:8000/health' 2>&1 | flat || true)"
+            echo "::error::E2E API not ready. health: $health | ready: $(echo "$last_ready" | flat) | containers: $states | api_logs: $api_logs | inside_api: $inside"
+            $compose ps -a
+            $compose logs --tail=200
+            exit 1
+          fi
+          for i in $(seq 1 30); do
+            if docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
+              break
+            fi
+            sleep 5
+          done
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Run Playwright E2E
+        working-directory: frontend
+        run: |
+          set +e
+          npm run e2e 2>&1 | tee "$RUNNER_TEMP/playwright-e2e.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Job logs need admin rights; annotations are readable
+            # without them, so surface the failing tests + errors in
+            # a flattened one-line annotation (raw newlines truncate).
+            tail -c 3500 "$RUNNER_TEMP/playwright-e2e.log" | tr '\n' '~' | tr -s ' ' > "$RUNNER_TEMP/playwright-e2e.flat"
+            echo "::error::Playwright E2E failed (exit $status): $(cat "$RUNNER_TEMP/playwright-e2e.flat")"
+          fi
+          exit "$status"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: frontend/test-results/e2e
+          if-no-files-found: ignore
+      - if: failure()
+        run: |
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml ps -a
+          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml logs
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r backend/requirements-dev.lock.txt
+      # CVE-2026-137940 (Pillow ImageMath INT32_MIN overflow) has no fixed
+      # Pillow release yet and the app does not use PIL.ImageMath; remove
+      # this ignore as soon as a fixed Pillow version is available.
+      - run: pip-audit -r backend/requirements.lock.txt --ignore-vuln CVE-2026-137940
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm audit --audit-level=moderate
+        working-directory: frontend

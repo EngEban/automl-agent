@@ -1,6 +1,6 @@
-AutoML Agent - Generated illustration set
+Melyron - Generated illustration set
 
-This package contains six individual crops from one coherent generated illustration sheet.
+This package contains five individual crops from one coherent generated illustration sheet.
 All files use a light blue/purple 3D illustration style and a pale background (not transparent).
 
 Recommended web assets: use the .webp versions for smaller downloads.
@@ -12,7 +12,6 @@ Files:
 03-ai-workspace       -> AI Workspace decorative illustration
 04-results-analytics  -> Results page / analytics empty state
 05-reports            -> Reports page / report empty state
-06-authentication     -> Login and registration pages
 
 Note: Text and interface-like details visible inside the artwork are part of the image, not live UI.
 Keep them decorative; do not use them as functional controls or product copy.

@@ -1,8 +1,8 @@
 export const RESULTS_REPORTS_PATH = "/workspace/results";
+import { UUID_PATTERN } from "../../lib/shared.ts";
 
 export type ResultsReportsSearchParams = Record<string, string | string[] | undefined>;
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function validResultsReportsId(value: string | null): string | null {
   return value && UUID_PATTERN.test(value) ? value : null;

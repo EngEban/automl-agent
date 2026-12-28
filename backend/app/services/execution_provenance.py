@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from jose import JWTError, jwt
+import jwt
 from pydantic import ValidationError
 from sqlalchemy.orm import Session as DBSession
 
@@ -89,7 +89,7 @@ def verify_planning_approval_receipt(
             token,
             settings.SECRET_KEY,
             algorithms=[settings.ALGORITHM],
-            options={"require_exp": True, "require_iat": True, "require_sub": True},
+            options={"require": ["exp", "iat", "sub"]},
         )
         if (
             claims.get("purpose") != _PLAN_RECEIPT_PURPOSE
@@ -110,7 +110,7 @@ def verify_planning_approval_receipt(
         return PlanningAttribution(plan_id=claims["plan_id"], provider=provider)
     except PlanningReceiptError:
         raise
-    except (JWTError, ValidationError, KeyError, TypeError, ValueError):
+    except (jwt.PyJWTError, ValidationError, KeyError, TypeError, ValueError):
         raise PlanningReceiptError(
             "The planning approval is invalid or expired. Generate a new plan before approving it."
         ) from None

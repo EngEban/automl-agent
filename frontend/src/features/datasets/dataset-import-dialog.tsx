@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
 import type { FormEvent } from "react";
 import { BookOpen, FileUp, Link2, Database } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
@@ -8,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { CheckboxField, SelectField, TextInput } from "@/components/ui/form-controls";
 import { Modal } from "@/components/ui/modal";
 import {
+  createDatasetImportJob,
   createSessionFromKaggle,
   createSessionFromUrl,
   createSessionFromUCI,
@@ -22,6 +24,9 @@ import {
   hasReusableDatasetURLPreview,
   type DatasetImportSource,
 } from "@/features/datasets/dataset-state";
+import type { DatasetImportJobInfo } from "@/features/datasets/dataset-api";
+import { buildAsyncImportRequest, supportsAsyncImport } from "@/features/datasets/dataset-lifecycle-state";
+import { ImportJobStatus } from "@/features/datasets/import-job-status";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { SessionDetails } from "@/types/api";
 
@@ -32,6 +37,7 @@ export function DatasetImportDialog({
   onUpload,
   onCreated,
   onUnauthorized,
+  onJobsChanged,
 }: {
   open: boolean;
   token: string;
@@ -39,6 +45,7 @@ export function DatasetImportDialog({
   onUpload: () => void;
   onCreated: (session: SessionDetails) => void;
   onUnauthorized: () => void;
+  onJobsChanged?: () => void;
 }) {
   const [source, setSource] = useState<"choose" | DatasetImportSource>("choose");
   const [urlStep, setUrlStep] = useState<"source" | "preview">("source");
@@ -55,6 +62,8 @@ export function DatasetImportDialog({
   const [uciPreview, setUciPreview] = useState<Awaited<ReturnType<typeof previewUCIImport>> | null>(null);
   const [kaggleReference, setKaggleReference] = useState("");
   const [error, setError] = useState("");
+  const [asyncImport, setAsyncImport] = useState(false);
+  const [importJob, setImportJob] = useState<DatasetImportJobInfo | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const gate = useRef(new DatasetActionGate());
@@ -85,6 +94,8 @@ export function DatasetImportDialog({
     setUciReference("");
     setUciPreview(null);
     setKaggleReference("");
+    setAsyncImport(false);
+    setImportJob(null);
     setError("");
   }
 
@@ -107,7 +118,7 @@ export function DatasetImportDialog({
       datasetURLPreviewKey(url, { delimiter, hasHeader, archiveMember }),
     );
     const activeURLPreviewId = preview?.preview_id ?? undefined;
-    if (!normalizedName || normalizedName.length > 255) {
+    if (!normalizedName || normalizedName.length > DATASET_NAME_MAX_LENGTH) {
       setError("Enter a dataset name with 1 to 255 characters.");
       gate.current.release();
       return;
@@ -119,7 +130,8 @@ export function DatasetImportDialog({
       gate.current.release();
       return;
     }
-    if (source === "url") {
+    const useAsyncImport = asyncImport && supportsAsyncImport("tabular", source);
+    if (source === "url" && !useAsyncImport) {
       if (!activeURLPreview || !activeURLPreviewId) {
         setError("Preview this URL and select a ZIP member before importing.");
         gate.current.release();
@@ -140,6 +152,28 @@ export function DatasetImportDialog({
     setError("");
     setSubmitting(true);
     try {
+      if (useAsyncImport && source !== "uci") {
+        const built = buildAsyncImportRequest({
+          modality: "tabular",
+          sourceKind: source,
+          name: normalizedName,
+          reference,
+          targetColumn,
+        });
+        if ("error" in built) {
+          setError(built.error);
+          return;
+        }
+        const job = await createDatasetImportJob(
+          token,
+          { modality: "tabular", source_kind: source, request: built.request },
+          requestController.signal,
+        );
+        if (!mounted.current || requestController.signal.aborted) return;
+        setImportJob(job);
+        onJobsChanged?.();
+        return;
+      }
       const fields = {
         name: normalizedName,
         ...(targetColumn.trim() ? { target_column: targetColumn.trim() } : {}),
@@ -177,7 +211,7 @@ export function DatasetImportDialog({
       onClose();
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       if (source === "uci" && requestError instanceof ApiError && requestError.status === 409) {
@@ -237,7 +271,7 @@ export function DatasetImportDialog({
       if (result.preview_id) setUrlStep("preview");
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       setError(datasetImportFailureMessage(requestError, "url"));
@@ -272,7 +306,7 @@ export function DatasetImportDialog({
       }
     } catch (requestError) {
       if (!mounted.current || isApiCancelled(requestError)) return;
-      if (requestError instanceof ApiError && (requestError.status === 401 || requestError.status === 403)) {
+      if (requestError instanceof ApiError && (requestError.status === 401)) {
         onUnauthorized();
       }
       setError(requestError instanceof ApiError && requestError.status === 404
@@ -328,9 +362,10 @@ export function DatasetImportDialog({
       {source === "choose" ? (
         <div className="dataset-import-file-panel">
           <span className="section-overline">LOCAL FILE</span>
-          <h3>Select a tabular dataset</h3>
-          <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX to create a dataset session. This step does not start a run.</p>
-          <p className="dataset-import-idempotency">Uploads use an idempotency key so a retry can safely reuse the same operation.</p>
+          <h3>Import a tabular dataset</h3>
+          <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX (up to 200 MB) to create a dataset session. This step does not start a run.</p>
+          <p className="dataset-import-idempotency">Retries are safe: if an upload is interrupted, retrying reuses the same operation instead of duplicating your dataset.</p>
+          <p>Training images instead? <a href="/workspace/datasets?add=image">Add an image dataset</a> — class folders or labels.csv inside a ZIP.</p>
           <Button type="button" leadingIcon={<FileUp size={15} aria-hidden="true" />} onClick={openFileUpload}>
             Continue to file upload
           </Button>
@@ -340,7 +375,7 @@ export function DatasetImportDialog({
           <TextInput
             label="Dataset name"
             value={name}
-            maxLength={255}
+            maxLength={DATASET_NAME_MAX_LENGTH}
             required
             disabled={submitting}
             onChange={(event) => setName(event.currentTarget.value)}
@@ -595,10 +630,44 @@ export function DatasetImportDialog({
             <TextInput
               label="Target column (optional)"
               value={targetColumn}
-              maxLength={255}
+              maxLength={DATASET_NAME_MAX_LENGTH}
               disabled={submitting}
               onChange={(event) => setTargetColumn(event.currentTarget.value)}
               placeholder="e.g. churned"
+            />
+          )}
+          {supportsAsyncImport("tabular", source) ? (
+            <>
+              <CheckboxField
+                label="Run in background (asynchronous import job)"
+                checked={asyncImport}
+                disabled={busy}
+                onChange={(event) => { setAsyncImport(event.currentTarget.checked); setError(""); }}
+              />
+              {asyncImport && (
+                <p className="dataset-import-progress">
+                  Creates an import job you can track, cancel, or retry here and in
+                  dataset details. Background URL import uses default parsing;
+                  delimiter, header, ZIP-member, and preview options apply only to
+                  the synchronous import. You may close this dialog while it runs.
+                </p>
+              )}
+            </>
+          ) : (
+            <p className="dataset-import-progress">
+              Background import is not supported for tabular UCI datasets; this
+              source stays synchronous.
+            </p>
+          )}
+          {importJob && (
+            <ImportJobStatus
+              key={importJob.id}
+              token={token}
+              job={importJob}
+              onJobChange={(job) => {
+                setImportJob(job);
+                if (job.status === "succeeded") onJobsChanged?.();
+              }}
             />
           )}
           {busy && (
@@ -618,13 +687,15 @@ export function DatasetImportDialog({
           {error && <Alert tone="error" title={`${sourceLabel} import status`}>{error}</Alert>}
           <div className="dataset-import-actions">
             <Button type="button" variant="ghost" disabled={busy} onClick={closeDialog}>Close</Button>
-            {(source !== "url" || showURLImportButton) && (
+            {(source !== "url" || showURLImportButton || asyncImport) && (
               <Button type="submit" loading={submitting} disabled={busy}>
                 {submitting
                   ? "Importing dataset"
-                  : source === "url" ? "Import Dataset"
-                    : source === "uci" ? "Import UCI dataset"
-                      : "Import from Kaggle"}
+                  : asyncImport && supportsAsyncImport("tabular", source)
+                    ? "Start background import"
+                    : source === "url" ? "Import Dataset"
+                      : source === "uci" ? "Import UCI dataset"
+                        : "Import from Kaggle"}
               </Button>
             )}
           </div>

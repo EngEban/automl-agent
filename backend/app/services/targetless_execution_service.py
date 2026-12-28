@@ -19,6 +19,7 @@ from scipy import sparse
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.core.artifact_signing import sign_artifact
 from app.core import model_catalog
 from app.core.artifact_manifest import (
     build_dimensionality_reduction_manifest,
@@ -387,6 +388,12 @@ def _persist_dimensionality_reduction_artifacts(
             getattr(preprocessor, "effective_nonnegative_numeric_", False)
         ),
         "dropped_features": [dict(item) for item in prepared.dropped_features[:500]],
+        "dropped_features_total_count": len(prepared.dropped_features),
+        "dropped_features_truncated_count": max(
+            0, len(prepared.dropped_features) - 500
+        ),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
+        "excluded_session_target_column": validated.excluded_session_target_column,
     }
     manifest = build_dimensionality_reduction_manifest(
         spec,
@@ -426,6 +433,13 @@ def _persist_dimensionality_reduction_artifacts(
         "source_row_mapping_sha256": source_mapping_digest,
         "dimensionality_reduction_summary": summary,
         "effective_parameters": dict(validated.estimator_parameters),
+        "feature_selection": (
+            validated.feature_selection.model_dump(mode="json")
+            if validated.feature_selection is not None
+            else None
+        ),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
+        "excluded_session_target_column": validated.excluded_session_target_column,
     }
     bundle = {
         "artifact_format_version": 1,
@@ -485,6 +499,7 @@ def _persist_dimensionality_reduction_artifacts(
             os.replace(temporary_path, final_path)
             published_paths.append(final_path)
 
+        sign_artifact(model_path, kind="targetless_artifact")
         model_sha256 = _sha256_file(model_path)
         result_sha256 = _sha256_file(result_path)
         mapping_file_sha256 = _sha256_file(mapping_path)
@@ -569,6 +584,7 @@ def _persist_dimensionality_reduction_artifacts(
             for path in published_paths + temporary_paths:
                 try:
                     path.unlink(missing_ok=True)
+                    path.with_name(path.name + ".sig.json").unlink(missing_ok=True)
                 except OSError:
                     logger.exception("Could not clean an unpublished dimensionality reduction artifact")
         raise
@@ -637,7 +653,10 @@ def execute_targetless_configuration(
 
     try:
         validated = validate_targetless_execution_configuration(
-            str(session.id), configuration, frame
+            str(session.id),
+            configuration,
+            frame,
+            stored_target_column=getattr(session, "target_column", None),
         )
     except (TypeError, ValueError) as exc:
         raise TargetlessExecutionError(str(exc)) from exc
@@ -669,6 +688,7 @@ def execute_targetless_configuration(
             frame,
             validated,
             defer_dense_conversion=validated.task_type == "dimensionality_reduction",
+            stored_target_column=getattr(session, "target_column", None),
         )
     except FeaturePreparationError:
         raise
@@ -806,6 +826,7 @@ def execute_targetless_configuration(
                     "source_row_mapping_artifact_sha256"
                 ],
                 "resource_estimate_semantics": "conservative_estimate_not_exact_peak_memory",
+                "feature_selection": prepared.feature_selection_tracking,
             },
             "artifact_id": artifact_result["artifact_id"],
             "model_artifact_id": artifact_result["model_artifact_id"],
@@ -1088,6 +1109,18 @@ def execute_targetless_configuration(
         ),
         "source_row_mapping_sha256": source_mapping_digest,
         "output_summary": output_summary,
+        "feature_selection": (
+            validated.feature_selection.model_dump(mode="json")
+            if validated.feature_selection is not None
+            else None
+        ),
+        "feature_selection_tracking": prepared.feature_selection_tracking,
+        "excluded_session_target_column": validated.excluded_session_target_column,
+        "dropped_features": [dict(item) for item in prepared.dropped_features[:500]],
+        "dropped_features_total_count": len(prepared.dropped_features),
+        "dropped_features_truncated_count": max(
+            0, len(prepared.dropped_features) - 500
+        ),
         **(
             {
                 "estimator_parameters": dict(validated.estimator_parameters),
@@ -1112,6 +1145,7 @@ def execute_targetless_configuration(
         "targetless_metadata": targetless_metadata,
     }
     joblib.dump(artifact_bundle, artifact_path)
+    sign_artifact(artifact_path, kind="targetless_artifact")
     checkpoint("artifact registration")
     artifact_sha256 = _sha256_file(artifact_path)
     checkpoint("artifact registration")
@@ -1175,6 +1209,7 @@ def execute_targetless_configuration(
             "source_row_id_kind": prepared.source_row_id_kind,
         }
     joblib.dump(result_bundle, result_path)
+    sign_artifact(result_path, kind="targetless_artifact")
     checkpoint("artifact registration")
     result_sha256 = _sha256_file(result_path)
     checkpoint("artifact registration")
@@ -1332,6 +1367,9 @@ def execute_targetless_configuration(
             "artifact_sha256": artifact_sha256,
             "model_artifact_sha256": artifact_sha256,
             "result_artifact_sha256": result_sha256,
+            "feature_selection": prepared.feature_selection_tracking,
+            "report_artifact_id": deliverable_result.get("report_artifact_id"),
+            "notebook_artifact_id": deliverable_result.get("notebook_artifact_id"),
         },
         "artifact_id": str(model_artifact.id),
         "model_artifact_id": str(model_artifact.id),

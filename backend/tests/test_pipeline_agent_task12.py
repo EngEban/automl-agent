@@ -53,6 +53,8 @@ def _call(name: str, arguments=None, call_id: str = "call_1"):
 
 def _run_immediate(coroutine):
     """Resolve mocked Agent turns without creating a Windows socket event loop."""
+    if not hasattr(coroutine, "send"):
+        return coroutine
     try:
         coroutine.send(None)
     except StopIteration as completed:
@@ -168,7 +170,7 @@ def test_tool_registry_matches_dispatch_and_has_closed_schemas():
     ("name", "arguments", "message"),
     [
         ("run_preprocessing", {}, "Missing required"),
-        ("inspect_dataset", {"include_sample_rows": "yes"}, "must be boolean"),
+        ("inspect_dataset", {"include_sample_rows": True}, "Unsupported argument"),
         ("inspect_dataset", {"surprise": True}, "Unsupported argument"),
         ("train_models", {"task_type": "clustering"}, "must be one of"),
     ],
@@ -761,9 +763,14 @@ def test_ambiguous_target_returns_needs_input_and_never_trains(monkeypatch):
 
 def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     from app.api.routes import chat as chat_route
+    from app.services import session_service
 
     db = SimpleNamespace(commit=Mock())
     account_lock = Mock()
+    # H-04 storage quota gate runs before dispatch; the db double has
+    # no query surface, so stub the gate and assert it was consulted.
+    storage_gate = Mock(return_value=0)
+    monkeypatch.setattr(session_service, "assert_storage_headroom", storage_gate)
     run = SimpleNamespace(id="run-1", task_id=None)
     monkeypatch.setattr(chat_route, "lock_active_user", account_lock)
     monkeypatch.setattr(chat_route.crud, "reconcile_orphaned_queued_runs", lambda *_args: [])
@@ -775,6 +782,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
         ),
     )
     monkeypatch.setattr(chat_route.crud, "get_active_run_for_session", lambda *_args: None)
+    monkeypatch.setattr(chat_route.crud, "count_active_runs_for_user", lambda *_args: 0)
     monkeypatch.setattr(chat_route.crud, "update_run", lambda *_args, **_kwargs: run)
     create_run = Mock(return_value=run)
     monkeypatch.setattr(chat_route.crud, "create_run", create_run)
@@ -798,6 +806,7 @@ def test_chat_endpoint_persists_mode_and_validated_options(monkeypatch):
     )
 
     account_lock.assert_called_once_with(db, "user-1")
+    storage_gate.assert_called_once_with(db, "user-1")
     queued.assert_called_once_with(
         args=[
             "run-1",
@@ -834,7 +843,18 @@ def test_chat_idempotency_reuses_existing_run_and_blocks_active_duplicate(monkey
     dispatch = Mock()
     monkeypatch.setattr(chat_route.run_agent_task, "apply_async", dispatch)
 
-    existing = SimpleNamespace(id="existing-run", status="queued")
+    existing = SimpleNamespace(
+        id="existing-run",
+        status="queued",
+        session_id="session-1",
+        config_json={
+            "execution_kind": "agent",
+            "message": "Analyze the dataset.",
+            "mode": "simple",
+            "analysis_options": {},
+            "report_mode": "standard",
+        },
+    )
     monkeypatch.setattr(
         chat_route.crud,
         "get_run_by_idempotency_key",
@@ -990,8 +1010,11 @@ def test_executor_passes_only_saved_standard_report_mode_to_report_tool(monkeypa
         return {"status": "success", "artifact_registered": True}
 
     monkeypatch.setitem(executor._DISPATCH, "generate_report", fake_report)
+    # A stub session whose lookups find nothing; crud no longer
+    # swallows programming errors from a non-DB object (CR2-09).
+    stub_db = SimpleNamespace(get=lambda *_a: None, rollback=lambda: None)
     result = executor.execute_tool(
-        "session-1", "generate_report", {}, object(), report_mode="standard"
+        "session-1", "generate_report", {}, stub_db, report_mode="standard"
     )
 
     assert result["ok"] is True
@@ -1187,3 +1210,55 @@ def test_advanced_feature_selection_recommendation_is_explicit_and_read_only():
     assert advanced.requires_expensive_execution is False
     assert "recommend_feature_selection" not in simple.allowed_tools
     assert arabic.intent == "recommend_feature_selection"
+
+
+@pytest.mark.parametrize(
+    "message,forbidden",
+    [
+        ("Do not train a model, just explain.", "train_models"),
+        ("لا تدرب نموذج الآن.", "train_models"),
+        ("Never run clustering on this dataset.", "run_clustering"),
+        ("لا تعمل تجميع للبيانات.", "run_clustering"),
+        ("Do not detect anomalies.", "run_anomaly_detection"),
+        ("لا تكشف الشذوذ الآن.", "run_anomaly_detection"),
+        ("Do not run the full pipeline.", "rerun_pipeline"),
+        ('What does "train a model" mean?', "train_models"),
+        ("اشرح معنى «درب نموذج» بدون تنفيذ.", "train_models"),
+    ],
+)
+def test_explicit_denial_and_quoted_commands_do_not_authorize_tools(message, forbidden):
+    plan = prepare_request_plan(
+        session_id="session-1", user_message=message, current_target="churn"
+    )
+    assert forbidden not in plan.allowed_tools
+    assert plan.requires_expensive_execution is False
+
+
+def test_denial_of_one_action_still_allows_another_explicit_action():
+    plan = prepare_request_plan(
+        session_id="session-1",
+        user_message="Do not train a model; cluster these customers into groups.",
+        current_target="churn",
+    )
+    assert plan.intent == "run_clustering"
+    assert "train_models" not in plan.allowed_tools
+    assert "run_clustering" in plan.allowed_tools
+
+
+def test_model_cannot_authorize_raw_sample_row_disclosure():
+    from app.agents.pipeline_agent.memory import format_tool_result
+    from app.agents.pipeline_agent.tools import get_tool_schemas
+
+    inspect_schema = next(
+        item for item in get_tool_schemas({"inspect_dataset"})
+        if item["function"]["name"] == "inspect_dataset"
+    )
+    assert inspect_schema["function"]["parameters"]["properties"] == {}
+    with pytest.raises(ToolValidationError, match="Unsupported argument"):
+        validate_tool_arguments("inspect_dataset", {"include_sample_rows": True})
+    formatted = format_tool_result(
+        "inspect_dataset",
+        {"shape": 2, "sample_rows": [{"secret": "raw-value"}]},
+    )
+    assert "raw-value" not in formatted
+    assert "sample_rows" not in formatted

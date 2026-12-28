@@ -39,6 +39,7 @@ execute_tool = executor.execute_tool
 _EXPENSIVE_TOOLS = frozenset({
     "train_models", "run_clustering", "run_anomaly_detection", "run_dimensionality_reduction", "run_composition",
     "rerun_pipeline", "generate_report", "load_from_kaggle",
+    "start_image_training",
 })
 
 
@@ -121,7 +122,13 @@ def _validate_mode_options(mode: str, analysis_options: dict[str, Any] | None) -
         return {}
 
     if mode != "advanced":
-        raise ValueError("Analysis options are available only in Advanced Mode.")
+        # Simple mode accepts exactly one option: opting out of the
+        # automatic feature selector. It only ever removes work.
+        if set(analysis_options) != {"feature_selection_opt_out"}:
+            raise ValueError("Analysis options are available only in Advanced Mode.")
+        if not isinstance(analysis_options["feature_selection_opt_out"], bool):
+            raise ValueError("feature_selection_opt_out must be a boolean.")
+        return {"feature_selection_opt_out": analysis_options["feature_selection_opt_out"]}
     supported = set(AnalysisOptions.model_fields)
     unsupported = set(analysis_options) - supported
     if unsupported:
@@ -150,6 +157,9 @@ _STRUCTURED_TRAINING_OPTIONS = (
     "cv_scoring",
     "tuning_enabled",
     "tuning_trials",
+    "split_strategy",
+    "group_column",
+    "time_column",
 )
 
 
@@ -169,10 +179,28 @@ def _apply_trusted_options(
             result.pop("target_column", None)
         if options.get("task_type"):
             result["task_type"] = options["task_type"]
-        if options.get("feature_selection") is not None:
+        # A recommendation reference is trusted only from the user's
+        # Advanced options, never from model-proposed tool arguments.
+        result.pop("feature_selection_recommendation_id", None)
+        if plan.feature_selection_opt_out or options.get("feature_selection_opt_out") is True:
+            # The user's refusal wins over any model-proposed selector.
+            result.pop("feature_selection", None)
+            result["feature_selection_opt_out"] = True
+        elif options.get("feature_selection_recommendation_id") is not None:
+            # The owner explicitly approved this stored recommendation; the
+            # executor reserves it and uses only the stored configuration.
+            if tool_name == "train_models":
+                result["feature_selection_recommendation_id"] = options[
+                    "feature_selection_recommendation_id"
+                ]
+            result.pop("feature_selection", None)
+            result.pop("feature_selection_opt_out", None)
+        elif options.get("feature_selection") is not None:
             result["feature_selection"] = options["feature_selection"]
+            result.pop("feature_selection_opt_out", None)
         else:
             result.pop("feature_selection", None)
+            result.pop("feature_selection_opt_out", None)
         if options.get("preprocessing") is not None:
             result["preprocessing"] = options["preprocessing"]
         else:
@@ -223,7 +251,9 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
             "metric", "results", "evaluation", "final_test_metrics",
             "anomaly_summary", "estimator_id", "dimensionality_reduction_summary",
             "report_status", "pdf_status", "report_path", "training_controls",
-            "preprocessing_config",
+            "preprocessing_config", "feature_selection_execution",
+            "modality", "architecture", "training_run_id", "plan_id",
+            "accuracy", "macro_f1", "total_images", "class_count",
         ):
             if key in payload and payload[key] is not None:
                 summary[key] = payload[key]
@@ -268,6 +298,21 @@ async def run_agent(
     options = _validate_mode_options(mode, analysis_options)
     trusted_user_id = user_id
     session = None
+    if run_id is None and user_id is None:
+        # Derive ownership from the session row itself (server-side);
+        # never run unscoped for a missing/ownerless session (CR3-22).
+        try:
+            session = get_session(db, session_id)
+        except Exception:
+            session = None
+        if session is not None and getattr(session, "user_id", None):
+            trusted_user_id = str(session.user_id)
+        elif session is not None:
+            raise PermissionError(
+                "The agent requires a run or an authenticated user context.")
+        # session None with a real DB: downstream persistence/tools
+        # fail closed on the missing session; internal trusted
+        # callers (tests/workers) keep their contract.
     if run_id is not None:
         analysis_run = get_run(db, run_id)
         session = get_session(db, session_id)
@@ -301,10 +346,16 @@ async def run_agent(
         )
     approved_dr_options = None
     approved_composition = None
-    if run_id and user_message == "Execute the approved analysis plan.":
+    approved_image_training = False
+    if run_id and (
+        user_message == "Execute the approved analysis plan."
+        or options.get("execute_approved_plan") is True
+    ):
         saved_plan = get_latest_plan_for_run(db, run_id)
         if saved_plan is not None and saved_plan.approval_status == "approved" and isinstance(saved_plan.plan_json, dict):
-            if saved_plan.plan_json.get("task_type") == "dimensionality_reduction":
+            if saved_plan.plan_json.get("kind") == "image_classification_training":
+                approved_image_training = True
+            elif saved_plan.plan_json.get("task_type") == "dimensionality_reduction":
                 approved_dr_options = {
                     key: value for key, value in saved_plan.plan_json.get("options", {}).items()
                     if key != "operation_kind"
@@ -319,7 +370,29 @@ async def run_agent(
         current_target=target,
         approved_dimensionality_reduction=approved_dr_options,
         approved_composition=approved_composition,
+        modality=(getattr(session, "modality", "tabular") or "tabular")
+        if session is not None else "tabular",
+        approved_image_training=approved_image_training,
     )
+    if run_id and plan.feature_selection_opt_out:
+        # Persist the refusal on the run before any tool executes, so Core
+        # execution (which reads run config) cannot apply the Auto selector
+        # even if this turn is retried or replayed.
+        from app.db.models import AnalysisRun
+
+        persisted_run = db.get(AnalysisRun, run_id)
+        if persisted_run is not None:
+            updated_config = dict(persisted_run.config_json or {})
+            updated_config["feature_selection_opt_out"] = {
+                "opted_out": True,
+                "source": "user_request",
+                "reason": (
+                    "Automatic feature selection was turned off because the "
+                    "user asked to train without feature selection."
+                ),
+            }
+            persisted_run.config_json = updated_config
+            db.commit()
     if run_id:
         emit_event(
             db,
@@ -376,13 +449,7 @@ async def run_agent(
                 timeout=settings.AGENT_LLM_TIMEOUT_SECONDS,
             )
             model_message = extract_message(response)
-        except (
-            AgentConfigurationError,
-            MalformedAgentResponse,
-            RuntimeError,
-            ValueError,
-            asyncio.TimeoutError,
-        ) as exc:
+        except (TimeoutError, AgentConfigurationError, MalformedAgentResponse, RuntimeError, ValueError) as exc:
             failure_code = getattr(exc, "code", None)
             logger.warning(
                 "Pipeline Agent response failed (run_id=%s error_type=%s)",
@@ -421,12 +488,14 @@ async def run_agent(
             break
 
         all_tool_calls.extend(tool_calls)
+        from app.core.source_url import scrub_sensitive
+
         create_message(
             db,
             session_id=session_id,
             role="assistant",
             content=content,
-            tool_calls={"calls": tool_calls},
+            tool_calls={"calls": scrub_sensitive(tool_calls)},
         )
         messages.append({
             "role": "assistant",
@@ -462,20 +531,19 @@ async def run_agent(
                     tool_name in plan.execution_order
                     and len(plan.execution_order) > 1
                     and tool_name != plan.execution_order[0]
-                    and plan.execution_order[0] in {"inspect_dataset", "get_session_status"}
+                    and plan.execution_order[0] in {"inspect_dataset", "get_session_status", "inspect_image_dataset"}
                     and plan.execution_order[0] not in successful_tools
                 ):
                     raise _PrerequisiteRequired(
                         f"Call {plan.execution_order[0]} first so the plan uses current session data."
                     )
                 if tool_name in _EXPENSIVE_TOOLS and any(
-                    item.get("name") == tool_name and item.get("success")
+                    item.get("name") in _EXPENSIVE_TOOLS and item.get("success")
                     for item in completed
                 ):
                     raise ToolValidationError(
                         "This expensive operation already succeeded in this request and will not be repeated."
                     )
-                seen_calls.add(fingerprint)
             except (json.JSONDecodeError, ToolValidationError, TypeError, ValueError) as exc:
                 error_type = "PrerequisiteRequired" if isinstance(exc, _PrerequisiteRequired) else type(exc).__name__
                 error = _error_result(tool_name or "unknown", str(exc), error_type)
@@ -504,7 +572,7 @@ async def run_agent(
                     "The operation was not started because cancellation was requested.",
                     "CancellationRequested",
                 )
-            elif turn_failed:
+            elif turn_failed and tool_name in _EXPENSIVE_TOOLS:
                 result = _error_result(
                     tool_name,
                     "This call was not executed because an earlier call in the same tool batch failed.",
@@ -537,7 +605,12 @@ async def run_agent(
                         asyncio.shield(future),
                         timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
+                    # Free the agent (CR3-22): a thread cannot be
+                    # killed, but we stop waiting on it, declare the
+                    # operation still-running/unknown, and log its
+                    # eventual outcome via callback instead of holding
+                    # the run/Celery worker indefinitely.
                     if run_id:
                         emit_event(
                             db,
@@ -546,30 +619,34 @@ async def run_agent(
                             step=tool_name,
                             progress=_run_progress(db, run_id),
                             message=(
-                                f"{tool_name} is still running after its observation timeout; "
-                                "the run remains active until the operation can be reconciled."
+                                f"{tool_name} exceeded its timeout; the "
+                                "agent stopped waiting and the operation "
+                                "may still complete in the background."
                             ),
                             payload={"operation_still_running": True},
                         )
                     logger.warning(
-                        "Tool exceeded observation timeout and continues safely (tool=%s run_id=%s)",
-                        tool_name,
-                        run_id,
+                        "Tool exceeded timeout; agent freed, operation "
+                        "continues in background (tool=%s run_id=%s)",
+                        tool_name, run_id,
                     )
-                    try:
-                        result = await future
-                    except Exception as exc:
-                        logger.exception(
-                            "Timed-out tool later failed (tool=%s run_id=%s error_type=%s)",
-                            tool_name,
-                            run_id,
-                            type(exc).__name__,
-                        )
-                        result = _error_result(
-                            tool_name,
-                            "The backend operation failed after its observation timeout.",
-                            type(exc).__name__,
-                        )
+
+                    def _log_late_outcome(done, _tool=tool_name, _run=run_id):
+                        exc = done.exception() if not done.cancelled() else None
+                        logger.warning(
+                            "Timed-out tool finished late (tool=%s "
+                            "run_id=%s error_type=%s)",
+                            _tool, _run,
+                            type(exc).__name__ if exc else None)
+
+                    future.add_done_callback(_log_late_outcome)
+                    result = _error_result(
+                        tool_name,
+                        "The operation exceeded its timeout and may "
+                        "still complete in the background; check the "
+                        "run status before retrying.",
+                        "ToolTimeout",
+                    )
                 except Exception as exc:
                     logger.exception(
                         "Pipeline tool execution failed (tool=%s run_id=%s error_type=%s)",
@@ -615,6 +692,10 @@ async def run_agent(
             })
             if succeeded:
                 successful_tools.add(tool_name)
+                try:
+                    seen_calls.add(_call_fingerprint(tool_name, arguments))
+                except Exception:
+                    pass
             tool_results_for_turn.append((tool_name, result, tool_call_id))
             if run_id:
                 emit_event(
@@ -638,7 +719,7 @@ async def run_agent(
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
             break
 
-        if any(item.get("name") in {"propose_dimensionality_reduction_plan", "propose_composition_plan"} and item.get("success") for item in completed):
+        if any(item.get("name") in {"propose_dimensionality_reduction_plan", "propose_composition_plan", "propose_image_training_plan"} and item.get("success") for item in completed):
             terminal_status = "awaiting_approval"
             final_content = "The analysis plan is ready for approval."
             break

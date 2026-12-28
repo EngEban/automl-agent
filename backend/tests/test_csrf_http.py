@@ -162,12 +162,12 @@ async def test_cookie_post_requires_matching_token_and_trusted_origin_and_reache
         path,
         headers={"X-CSRF-Token": csrf, "Origin": "http://attacker.example"},
     )
-    client.cookies.delete(CSRF_COOKIE)
+    client.cookies.delete(CSRF_COOKIE, domain="testserver.local")
     header_without_cookie = await client.post(
         path,
         headers={"X-CSRF-Token": csrf, "Origin": TRUSTED_ORIGIN},
     )
-    client.cookies.set(CSRF_COOKIE, csrf)
+    client.cookies.set(CSRF_COOKIE, csrf, domain="testserver.local")
     form_attack = await client.post(
         path,
         data={"archive": "true"},
@@ -210,8 +210,8 @@ async def test_cookie_mutation_accepts_trusted_referer_when_origin_is_absent(csr
 async def test_bearer_mutation_without_csrf_keeps_existing_authentication(csrf_client) -> None:
     client, db, user = csrf_client
     access_token = await _login(client)
-    client.cookies.delete(ACCESS_COOKIE)
-    client.cookies.delete(CSRF_COOKIE)
+    client.cookies.delete(ACCESS_COOKIE, domain="testserver.local")
+    client.cookies.delete(CSRF_COOKIE, domain="testserver.local")
     dataset = _add_session(db, user)
 
     response = await client.post(

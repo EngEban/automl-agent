@@ -39,7 +39,7 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+        if (reason instanceof ApiError && (reason.status === 401)) {
           setQueryState({ key: queryKey, status: "error", error: "Sign in again to load this anomaly visualization." });
           onUnauthorized?.();
           return;

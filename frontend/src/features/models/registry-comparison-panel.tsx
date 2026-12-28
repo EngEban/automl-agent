@@ -181,7 +181,7 @@ export function RegistryComparisonPanel({
       }
     } catch (error) {
       if (isApiCancelled(error) || currentGeneration !== generation.current) return;
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      if (error instanceof ApiError && (error.status === 401)) {
         void logout();
       }
       setResult({

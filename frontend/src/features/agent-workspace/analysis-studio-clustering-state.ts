@@ -1,4 +1,5 @@
-import type { ModelCatalogEntry, TargetlessExecutionOptions } from "@/types/api";
+import type { ModelCatalogEntry, TargetlessExecutionOptions, TargetlessFeatureSelectionConfig } from "@/types/api";
+import { validateTargetlessFeatureSelectionConfig } from "./analysis-studio-targetless-feature-selection-state.ts";
 
 type ClusteringCatalogEntry = Pick<ModelCatalogEntry, "id" | "task_type" | "parameter_schemas">;
 
@@ -8,6 +9,7 @@ export function buildClusteringExecutionOptions(
   featureColumns: string[],
   evaluationTargetColumn: string,
   parameterValues: Record<string, string>,
+  featureSelection?: TargetlessFeatureSelectionConfig | null,
 ): TargetlessExecutionOptions | null {
   if (!model || model.task_type !== "clustering" || !model.id.startsWith("clustering.")) return null;
   if (!featureColumns.length || featureColumns.some((name) => !name.trim())
@@ -38,6 +40,10 @@ export function buildClusteringExecutionOptions(
     parameters[parameter.name] = value;
   }
 
+  const selection = featureSelection == null
+    ? null
+    : validateTargetlessFeatureSelectionConfig(featureSelection);
+  if (featureSelection != null && !selection) return null;
   return {
     operation_kind: "targetless",
     task_type: "clustering",
@@ -45,5 +51,6 @@ export function buildClusteringExecutionOptions(
     feature_columns: [...featureColumns],
     ...(evaluationTargetColumn ? { evaluation_target_column: evaluationTargetColumn } : {}),
     estimator_parameters: parameters,
+    ...(selection ? { feature_selection: selection } : {}),
   };
 }

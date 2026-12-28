@@ -10,7 +10,7 @@ const styles = read("../src/app/globals.css");
 const datasetStyles = styles.slice(styles.lastIndexOf("/* UI-04.1 — Dataset library"));
 
 test("dataset library uses the prototype's search, lifecycle switch, table, and loaded-result hierarchy", () => {
-  assert.match(page, /label={`Search loaded \$\{archivedView \? "archived" : "active"\} datasets`}/);
+  assert.match(page, /label={`Search \$\{archivedView \? "archived" : "active"\} datasets`}/);
   assert.match(page, /role="group" aria-label="Dataset lifecycle filter"/);
   assert.match(page, /aria-pressed={!archivedView}/);
   assert.match(page, /aria-pressed={archivedView}/);
@@ -43,7 +43,7 @@ test("import source tabs keep the four existing paths and feature analysis uses 
   assert.match(importer, /selectSource\("url"\)/);
   assert.match(importer, /selectSource\("uci"\)/);
   assert.match(importer, /selectSource\("kaggle"\)/);
-  assert.match(importer, /Uploads use an idempotency key/);
+  assert.match(importer, /Retries are safe/);
   assert.match(featurePanel, /\/sessions\/\$\{encodeURIComponent\(session\.id\)\}\/feature-analysis/);
   assert.match(featurePanel, /var\(--chart-1\)/);
   assert.match(featurePanel, /var\(--chart-2\)/);

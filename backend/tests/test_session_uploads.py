@@ -26,6 +26,18 @@ class MemoryUpload:
     def __init__(self, filename: str | None, content: bytes, *, size: int | None = None) -> None:
         self.filename = filename
         self.content = io.BytesIO(content)
+        outer = self
+
+        class _File:
+            def read(self, size=-1):
+                outer.read_count += 1
+                return outer.content.read(size)
+
+            def close(self):
+                outer.closed = True
+                outer.content.close()
+
+        self.file = _File()
         self.size = size
         self.read_count = 0
         self.closed = False
@@ -40,6 +52,8 @@ class MemoryUpload:
 
 
 def run_immediate(coroutine):
+    if not hasattr(coroutine, "send"):
+        return coroutine
     while True:
         try:
             yielded = coroutine.send(None)

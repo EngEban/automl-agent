@@ -50,7 +50,7 @@ def test_concurrent_identical_refresh_is_idempotent() -> None:
     User.__table__.drop(engine, checkfirst=True)
     User.__table__.create(engine)
     RefreshSession.__table__.create(engine)
-    Session = sessionmaker(bind=engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
 
     setup = Session()
     user = User(
@@ -118,7 +118,7 @@ def test_concurrent_different_refresh_operation_reuses_and_revokes() -> None:
     User.__table__.drop(engine, checkfirst=True)
     User.__table__.create(engine)
     RefreshSession.__table__.create(engine)
-    Session = sessionmaker(bind=engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
 
     setup = Session()
     user = User(

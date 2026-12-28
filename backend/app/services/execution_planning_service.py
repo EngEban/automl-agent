@@ -186,13 +186,22 @@ def generate_execution_plan(
     frame: pd.DataFrame,
 ) -> ExecutionPlanResponse:
     """Return a validated suggestion without creating or dispatching a run."""
+    # Snapshot plain fields first: the caller must not hold row locks
+    # (or even an open transaction) across the LLM call (CR2-02).
+    session_id = str(session.id)
+    stored_target = session.target_column
+    stored_task_type = session.task_type
     try:
         provider = provider_runtime.resolve_assigned_provider(
             db,
-            session_id=str(session.id),
+            session_id=session_id,
             expected_user_id=str(user_id),
             agent_role="pipeline_agent",
         )
+        # Provider resolution is a frozen snapshot; end the read
+        # transaction so no pooled connection is held during the
+        # potentially minutes-long provider call.
+        db.rollback()
         raw_response = provider_runtime.complete_sync(
             provider,
             role="pipeline_agent",
@@ -200,8 +209,8 @@ def generate_execution_plan(
                 request_text,
                 _dataset_metadata(
                     frame,
-                    stored_target=session.target_column,
-                    stored_task_type=session.task_type,
+                    stored_target=stored_target,
+                    stored_task_type=stored_task_type,
                 ),
             ),
             tools=None,
@@ -232,10 +241,10 @@ def generate_execution_plan(
     suggestion = _parse_suggestion(raw_response)
     try:
         configuration = validate_execution_configuration(
-            str(session.id),
+            session_id,
             suggestion.options,
             frame,
-            stored_target=session.target_column,
+            stored_target=stored_target,
             report_mode="standard",
         )
     except (TypeError, ValueError) as exc:
@@ -265,7 +274,7 @@ def generate_execution_plan(
     approval_token, _signed_plan_id = issue_planning_approval_receipt(
         plan_id=plan_id,
         user_id=str(user_id),
-        session_id=str(session.id),
+        session_id=session_id,
         configuration=configuration,
         provider_attribution=provider_snapshot,
     )

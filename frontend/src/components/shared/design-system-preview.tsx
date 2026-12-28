@@ -47,14 +47,14 @@ export function DesignSystemPreview() {
         </section>
 
         <section className="preview-section" aria-labelledby="tokens-title">
-          <div className="section-heading"><div><p className="section-overline">01 · FOUNDATIONS</p><h2 id="tokens-title">Color & typography</h2></div><p>Quiet neutrals create focus; blue and violet mark key actions.</p></div>
+          <div className="section-heading"><div><p className="section-overline">01 · FOUNDATIONS</p><h2 id="tokens-title">Color & typography</h2></div><p>Carbon neutrals create focus; lemon and orange mark key actions.</p></div>
           <Card className="token-card">
             <div className="token-swatches">
-              <TokenSwatch name="Workspace" hex="#F8FAFC" className="swatch-workspace" />
-              <TokenSwatch name="Surface" hex="#FFFFFF" className="swatch-surface" />
-              <TokenSwatch name="Ink" hex="#0F172A" className="swatch-ink" />
-              <TokenSwatch name="Primary blue" hex="#3B82F6" className="swatch-blue" />
-              <TokenSwatch name="Secondary purple" hex="#8B5CF6" className="swatch-purple" />
+              <TokenSwatch name="Canvas" hex="#F3F1EA" className="swatch-workspace" />
+              <TokenSwatch name="Carbon" hex="#0A0A09" className="swatch-surface" />
+              <TokenSwatch name="Ink" hex="#171612" className="swatch-ink" />
+              <TokenSwatch name="Lemon" hex="#F5E24A" className="swatch-blue" />
+              <TokenSwatch name="Orange" hex="#FF7A1A" className="swatch-purple" />
             </div>
             <Divider />
             <div className="type-scale">
@@ -171,7 +171,7 @@ export function DesignSystemPreview() {
           </div>
         </section>
 
-        <footer className="preview-footer"><span>AutoML Agent</span><span>Intelligent Data Science Workspace</span><span>Foundation · 01</span></footer>
+        <footer className="preview-footer"><span>Melyron</span><span>Intelligent Data Science Workspace</span><span>Foundation · 01</span></footer>
       </div>
 
       <Modal open={dialogOpen} onClose={() => setDialogOpen(false)} title="About this preview">

@@ -1,19 +1,49 @@
-/* eslint-disable @next/next/no-page-custom-font -- The App Router root layout loads these fonts for every route. */
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
+import { Bricolage_Grotesque, Geist, Geist_Mono, IBM_Plex_Sans_Arabic } from "next/font/google";
 import { AuthProvider } from "@/features/auth/auth-provider";
 import { NeuralBackground } from "@/components/layout/neural-background";
 import { ThemeProvider } from "@/features/theme/theme-provider";
 import { THEME_BOOTSTRAP_SCRIPT } from "@/features/theme/theme-preference";
+import { LocaleProvider } from "@/features/i18n/locale-provider";
+import { LOCALE_BOOTSTRAP_SCRIPT } from "@/features/i18n/locale";
 import "./globals.css";
-import "./dashboard-visuals.css";
+
+// PUX-26: fonts are self-hosted through next/font (fetched at build
+// time, served from our origin at runtime) instead of a Google CDN
+// request on every load. IBM Plex Sans Arabic covers the Arabic UI.
+const displayFont = Bricolage_Grotesque({
+  subsets: ["latin"],
+  weight: ["700", "800"],
+  variable: "--font-display-loaded",
+  display: "swap",
+});
+const sansFont = Geist({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+  variable: "--font-sans-loaded",
+  display: "swap",
+});
+const monoFont = Geist_Mono({
+  subsets: ["latin"],
+  weight: ["500", "600"],
+  variable: "--font-mono-loaded",
+  display: "swap",
+});
+const arabicFont = IBM_Plex_Sans_Arabic({
+  subsets: ["arabic"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-arabic-loaded",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   title: {
     default: "Melyron — From Data to Intelligence",
     template: "%s · Melyron",
   },
-  description: "A thoughtful workspace for dataset exploration, model evaluation, and reliable analysis runs.",
+  description:
+    "Tabular and image-classification AutoML: import a table or an image ZIP, train with Standard AutoML (no AI key needed), compare models, and predict.",
   applicationName: "Melyron",
 };
 
@@ -24,18 +54,27 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
   return (
-    <html lang="en" data-theme="dark" data-scroll-behavior="smooth" suppressHydrationWarning>
+    <html
+      lang="en"
+      dir="ltr"
+      data-theme="system"
+      data-scroll-behavior="smooth"
+      suppressHydrationWarning
+      className={`${displayFont.variable} ${sansFont.variable} ${monoFont.variable} ${arabicFont.variable}`}
+    >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }} />
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&display=swap" />
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@500;600&display=swap" />
+        <script dangerouslySetInnerHTML={{ __html: LOCALE_BOOTSTRAP_SCRIPT }} />
       </head>
       <body className="min-h-screen bg-workspace font-sans text-ink antialiased">
         <ThemeProvider>
-          <NeuralBackground />
-          <AuthProvider>{children}</AuthProvider>
+          <LocaleProvider>
+            <NeuralBackground />
+            <a className="skip-link" href="#main-content">Skip to main content</a>
+            <AuthProvider>
+              <div id="main-content" tabIndex={-1}>{children}</div>
+            </AuthProvider>
+          </LocaleProvider>
         </ThemeProvider>
       </body>
     </html>

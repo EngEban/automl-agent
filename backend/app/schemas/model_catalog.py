@@ -74,6 +74,7 @@ class ModelCatalogEntryRead(BaseModel):
         "clustering",
         "anomaly_detection",
         "dimensionality_reduction",
+        "image_classification",
     ]
     family: str
     legacy_name: str

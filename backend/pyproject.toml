@@ -1,13 +1,98 @@
+[project]
+name = "melyron-backend"
+version = "0.2.0"
+description = "Melyron AutoML platform backend (FastAPI + Celery)"
+# CI and Docker run Python 3.12; the lockfiles are generated on 3.12.
+requires-python = ">=3.12"
+
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 extend-exclude = [
     "storage",
 ]
 
 [tool.ruff.lint]
+# T-07: bugbear (B) joined the original minimal set in phase 9 and
+# its findings were fixed (late-binding closures, mutable defaults,
+# duplicate except, zip strictness). Import sorting (I) and the
+# full pyupgrade (UP) set remain deferred: they touch hundreds of
+# files mechanically and are scheduled as their own change; the
+# safe UP subset below is already enforced.
 select = [
     "E4",
     "E7",
     "E9",
     "F",
+    "B",
+    "UP012",
+    "UP034",
+    "UP041",
 ]
+ignore = [
+    # B008: FastAPI parameter declarations (File/Form/Query/Depends)
+    # are function calls in argument defaults by framework design.
+    "B008",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# B017: tests asserting broad failure modes intentionally use
+# pytest.raises(Exception) where the exact type is not the contract.
+"tests/**" = ["B017"]
+
+[tool.pytest.ini_options]
+# T-06: deprecation warnings fail the suite; third-party warnings
+# are listed explicitly so a new one is a deliberate decision, not
+# silent accumulation.
+filterwarnings = [
+    "error::DeprecationWarning",
+    # PydanticDeprecatedSince20 (Field exclude_if) originates in a
+    # third-party dependency, not app code (verified phase 9: no
+    # exclude_if in app/). Remove when the dependency updates.
+    "ignore:Using extra keyword arguments on `Field` is deprecated.*:DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+]
+markers = [
+    "perf: performance/load budget checks (deselected by default; run with -m perf)",
+    "postgres: requires a disposable PostgreSQL TEST_DATABASE_URL",
+    "slow: long-running tests",
+]
+# Performance budgets are opt-in so the default suite stays fast
+# and deterministic on shared CI runners (T-05).
+addopts = "-m 'not perf'"
+
+[tool.coverage.run]
+# T-01: coverage is measured and reported; the gate is diff
+# coverage on changed code (see docs/operations/CI_MANUAL_CHANGES.md),
+# not a whole-repo threshold that would invite gaming.
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+show_missing = false
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+[tool.pyright]
+# T-07: basic type checking over the service layer first. The
+# codebase carries many Any-typed JSON payloads, so strict mode
+# would drown signal; basic mode catches undefined names, bad
+# calls and obvious type mismatches. Expand include/ as modules
+# are cleaned up.
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+# Enforced-clean modules (phase 9). Whole app/services basic-mode
+# baseline measured 286 errors on 2026-12-26 (mostly Any-typed JSON
+# payloads); expand this list module by module as they are cleaned,
+# never by lowering the mode.
+include = [
+    "app/services/storage_backend.py",
+    "app/services/rate_limit.py",
+    "app/core/model_catalog.py",
+    "app/db/crud.py",
+]
+reportMissingImports = "warning"
+reportMissingTypeStubs = "none"

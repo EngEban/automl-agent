@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  analysisModeForOptions,
   analysisTaskLabel,
   analysisTargetLabel,
   buildAdvancedAnalysisOptions,
@@ -370,4 +371,28 @@ test("SFS UI cost estimate matches one-step candidate and retry bounds", () => {
   assert.equal(highCost.candidateFeatureSets, 599);
   assert.equal(highCost.maxEstimatorFitsWithRetries, 35_940);
   assert.equal(highCost.overBudget, true);
+});
+
+test("automatic feature-selection opt-out stays in Simple mode", () => {
+  const options = buildAdvancedAnalysisOptions({
+    targetColumn: "",
+    taskType: "",
+    featureSelection: { ...baseFeatureSelection, enabled: false, autoOptOut: true },
+  });
+  assert.deepEqual(options, { feature_selection_opt_out: true });
+  assert.equal(analysisModeForOptions(options), "simple");
+  assert.equal(analysisModeForOptions({}), "simple");
+  assert.equal(analysisModeForOptions({ cv_folds: 3 }), "advanced");
+  assert.equal(
+    analysisModeForOptions({ feature_selection_opt_out: true, cv_folds: 3 }),
+    "advanced",
+  );
+  // A manual selector wins over the opt-out toggle.
+  const manual = buildAdvancedAnalysisOptions({
+    targetColumn: "",
+    taskType: "",
+    featureSelection: { ...baseFeatureSelection, enabled: true, autoOptOut: true },
+  });
+  assert.equal(manual.feature_selection_opt_out, undefined);
+  assert.equal(manual.feature_selection.method, "mutual_information");
 });

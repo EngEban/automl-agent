@@ -85,6 +85,18 @@ def test_connector_contains_sdk_system_exit_and_sanitizes_invalid_authentication
     assert "private-secret" not in str(exc_info.value)
 
 
+def test_connector_contains_sdk_attribute_error_without_credentials(monkeypatch):
+    """kaggle>=2.2 authenticate() without credentials raises AttributeError."""
+
+    class UnauthenticatedKaggleApi:
+        def authenticate(self):
+            raise AttributeError("'NoneType' object has no attribute 'send'")
+
+    _patch_kaggle_import(monkeypatch, UnauthenticatedKaggleApi)
+    with pytest.raises(KaggleConfigurationError, match="credentials"):
+        KaggleConnector()
+
+
 def test_kaggle_archive_path_traversal_is_rejected(tmp_path):
     archive_path = tmp_path / "unsafe.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:

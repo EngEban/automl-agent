@@ -18,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.config.settings import settings
 
 UCI_HOST = "archive.ics.uci.edu"
@@ -148,6 +149,11 @@ def normalize_uci_dataset(dataset: Any, requested_reference: UCIReference) -> UC
     ids = _as_frame(getattr(data, "ids", None))
     original = _as_frame(getattr(data, "original", None))
 
+    for _frame in (features, targets, ids, original):
+        if len(_frame.columns) > 2000 or len(_frame) > 2_000_000:
+            raise UCIImportTooLarge
+        if len(_frame) * max(1, len(_frame.columns)) > 50_000_000:
+            raise UCIImportTooLarge
     source_size = _frame_size(original) if not original.empty else (
         _frame_size(features) + _frame_size(targets) + _frame_size(ids)
     )
@@ -203,7 +209,7 @@ def normalize_uci_dataset(dataset: Any, requested_reference: UCIReference) -> UC
         uci_id = int(raw_uci_id)
     except (TypeError, ValueError):
         if requested_reference.kind != "id":
-            raise UCIImportFailure
+            raise UCIImportFailure from None
         uci_id = int(requested_reference.value)
     if uci_id <= 0:
         raise UCIImportFailure
@@ -249,6 +255,33 @@ def normalize_uci_dataset(dataset: Any, requested_reference: UCIReference) -> UC
     )
 
 
+def fetch_uci_metadata(reference: UCIReference) -> dict[str, Any]:
+    """Metadata-only UCI API lookup (no dataset download, CR3-04)."""
+    import json as _json
+    import urllib.parse as _parse
+    import urllib.request as _request
+
+    param = "id" if reference.kind == "id" else "name"
+    url = f"https://{UCI_HOST}/api/dataset?{_parse.urlencode({param: reference.value})}"
+    _validate_library_url(url)
+    request = _request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with _request.urlopen(request, timeout=30) as response:
+            payload = response.read(1024 * 1024 + 1)
+    except Exception as exc:
+        raise UCIDatasetUnsupported from exc
+    if len(payload) > 1024 * 1024:
+        raise UCIImportTooLarge
+    try:
+        body = _json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise UCIDatasetUnsupported from exc
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or not data.get("data_url"):
+        raise UCIDatasetUnsupported
+    return data
+
+
 def fetch_uci_dataset(reference: UCIReference) -> UCIImportResult:
     max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     with tempfile.TemporaryDirectory(prefix="melyron-uci-") as directory:
@@ -288,6 +321,7 @@ def fetch_uci_dataset(reference: UCIReference) -> UCIImportResult:
         if not output_path.is_file() or output_path.stat().st_size > max_bytes:
             raise UCIImportTooLarge
         try:
+            verify_artifact(output_path, kind="uci_worker_result")
             with output_path.open("rb") as source:
                 result = pickle.load(source)
         except (OSError, EOFError, pickle.PickleError) as exc:
@@ -323,6 +357,13 @@ def _uci_fetch_worker(
     connection: Any,
 ) -> None:
     try:
+        import resource
+
+        _limit = max(1024**3, max_bytes * 8)
+        resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
+    except Exception:
+        pass
+    try:
         download_state = _install_bounded_uci_transport(max_bytes)
     except Exception:
         connection.send({"status": "failure"})
@@ -357,7 +398,7 @@ def _uci_fetch_worker(
         connection.send({"status": status})
         connection.close()
         return
-    except (TimeoutError, socket.timeout):
+    except TimeoutError:
         connection.send({"status": "timeout"})
         connection.close()
         return
@@ -390,6 +431,7 @@ def _uci_fetch_worker(
         )
         with Path(output_path).open("wb") as output:
             pickle.dump(result, output, protocol=pickle.HIGHEST_PROTOCOL)
+        sign_artifact(Path(output_path), kind="uci_worker_result")
         if Path(output_path).stat().st_size > max_bytes:
             Path(output_path).unlink(missing_ok=True)
             connection.send({"status": "too_large"})
@@ -413,6 +455,7 @@ def _install_bounded_uci_transport(max_bytes: int) -> dict[str, Any]:
         "data_requested": False,
         "file_status": None,
         "file_error": None,
+        "aggregate_remaining": max_bytes,
     }
 
     class UCIOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -464,7 +507,7 @@ def _install_bounded_uci_transport(max_bytes: int) -> dict[str, Any]:
                     else "connection"
                 )
             raise
-        return _BoundedResponse(response, max_bytes)
+        return _BoundedResponse(response, max_bytes, download_state)
 
     urllib.request.urlopen = bounded_urlopen
     return download_state
@@ -497,16 +540,25 @@ def _validate_library_url(url: str) -> None:
 
 
 class _BoundedResponse:
-    def __init__(self, response: Any, max_bytes: int):
+    def __init__(self, response: Any, max_bytes: int, state: dict | None = None):
         self._response = response
         self._max_bytes = max_bytes
         self._bytes_read = 0
+        self._state = state
+
+    def _account(self, count: int) -> None:
+        # Aggregate budget across metadata+data+redirects (CR3-11).
+        if self._state is not None:
+            self._state["aggregate_remaining"] -= count
+            if self._state["aggregate_remaining"] < 0:
+                raise UCIImportTooLarge
 
     def read(self, size: int = -1) -> bytes:
         remaining = self._max_bytes - self._bytes_read
         read_size = remaining + 1 if size < 0 else min(size, remaining + 1)
         content = self._response.read(read_size)
         self._bytes_read += len(content)
+        self._account(len(content))
         if self._bytes_read > self._max_bytes:
             raise UCIImportTooLarge
         return content
@@ -521,6 +573,7 @@ class _BoundedResponse:
         read_size = remaining + 1 if size < 0 else min(size, remaining + 1)
         content = self._response.readline(read_size)
         self._bytes_read += len(content)
+        self._account(len(content))
         if self._bytes_read > self._max_bytes:
             raise UCIImportTooLarge
         return content

@@ -76,6 +76,15 @@ def test_playwright_resources_close_when_rendering_raises(tmp_path, monkeypatch)
     closed = []
 
     class Page:
+        def set_default_timeout(self, *_args, **_kwargs):
+            pass
+
+        def set_default_navigation_timeout(self, *_args, **_kwargs):
+            pass
+
+        async def route(self, *_args, **_kwargs):
+            pass
+
         async def set_content(self, *_args, **_kwargs):
             raise playwright.async_api.Error("render failed")
 
@@ -90,7 +99,7 @@ def test_playwright_resources_close_when_rendering_raises(tmp_path, monkeypatch)
             closed.append("browser")
 
     class Chromium:
-        async def launch(self):
+        async def launch(self, *_args, **_kwargs):
             return Browser()
 
     class Playwright:

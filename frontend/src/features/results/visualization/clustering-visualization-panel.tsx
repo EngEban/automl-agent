@@ -84,7 +84,7 @@ export function ClusteringVisualizationPanel({
           setVisualizationState({ key: requestKey, state: "cancelled" });
           return;
         }
-        if (reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+        if (reason instanceof ApiError && (reason.status === 401)) {
           setVisualizationState({ key: requestKey, state: "cancelled" });
           onUnauthorized();
         } else {

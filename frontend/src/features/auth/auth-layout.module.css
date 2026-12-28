@@ -98,7 +98,7 @@
   gap: 9px;
   color: color-mix(in srgb, var(--sidebar-heading) 72%, transparent);
   font-family: var(--font-family-mono);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: .105em;
 }
@@ -161,7 +161,7 @@
   gap: 9px;
   color: color-mix(in srgb, var(--sidebar-heading) 66%, transparent);
   font-family: var(--font-family-mono);
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: .015em;
 }
 
@@ -177,7 +177,7 @@
 .formContent :global(.auth-form-eyebrow) {
   color: var(--accent-text);
   font-family: var(--font-family-mono);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: .09em;
 }
@@ -204,7 +204,7 @@
 .formContent :global(.auth-form .field-label) {
   color: var(--text-secondary);
   font-family: var(--font-family-mono);
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: .035em;
 }
 
@@ -245,6 +245,13 @@
   content: "";
 }
 
+.formContent :global(.auth-recovery-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+}
+
 .formContent :global(.auth-switch-copy) {
   margin: 0;
   color: var(--text-secondary);
@@ -276,19 +283,26 @@
 .preview .formContent { padding-block: 10px; }
 .preview .visualPanel { padding: 20px 20px 14px; }
 .preview .visualCopy h2 { margin: 10px 0 5px; font-size: 22px; }
-.preview .visualCopy p { font-size: 10px; }
+.preview .visualCopy p { font-size: 12px; }
 .preview .artwork { margin-top: 4px; }
-.preview .visualFootnote { font-size: 8px; }
+.preview .visualFootnote { font-size: 11px; }
 .preview .formContent :global(.auth-form-content-inner) { gap: 10px; animation: none; }
 .preview .formContent :global(.auth-page-heading h1) { font-size: 22px; }
 .preview .formContent :global(.auth-page-heading p),
-.preview .formContent :global(.auth-switch-copy) { font-size: 9px; }
+.preview .formContent :global(.auth-recovery-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+}
+
+.formContent :global(.auth-switch-copy) { font-size: 11px; }
 .preview .formContent :global(.auth-form) { gap: 8px; }
 .preview .formContent :global(.auth-form .input),
 .preview .formContent :global(.auth-submit),
-.preview .formContent :global(.google-auth-submit) { min-height: 32px; font-size: 9px; }
+.preview .formContent :global(.google-auth-submit) { min-height: 32px; font-size: 11px; }
 .preview .formContent :global(.auth-form-eyebrow),
-.preview .formContent :global(.auth-form .field-label) { font-size: 8px; }
+.preview .formContent :global(.auth-form .field-label) { font-size: 11px; }
 .preview .formContent :global(.password-strength p) { display: none; }
 
 @keyframes auth-layout-enter {

@@ -6,23 +6,22 @@ import {
   navigationGroups,
 } from "../src/components/layout/navigation.ts";
 
-test("primary product navigation puts Overview first and preserves the requested section order", () => {
-  const firstProductItems = navigationGroups
-    .slice(0, 2)
-    .flatMap((group) => group.items.map(({ label }) => label));
-
-  assert.deepEqual(firstProductItems, [
+test("PUX-12: navigation follows the journey with Settings last", () => {
+  assert.deepEqual(navigationGroups[0].items.map(({ label }) => label), [
     "Overview",
     "Datasets",
     "Agent Workspace",
-    "Results",
+    "Results & reports",
     "Models",
+    "Playground",
+    "Runs",
   ]);
-  assert.equal(navigationGroups[2].label, "Settings");
-  assert.deepEqual(navigationGroups[2].items.map(({ label }) => label), [
+  assert.equal(navigationGroups[1].label, "Settings");
+  assert.deepEqual(navigationGroups[1].items.map(({ label }) => label), [
     "Account & Security",
     "AI Providers",
   ]);
+  assert.equal(navigationGroups.some((group) => group.label === "More"), false);
 });
 
 test("all existing workspace destinations remain in the shared navigation definition", () => {
@@ -34,10 +33,10 @@ test("all existing workspace destinations remain in the shared navigation defini
     "/workspace/agent",
     "/workspace/results",
     "/workspace/models",
+    "/workspace/playground",
+    "/workspace/runs",
     "/workspace/settings/account",
     "/workspace/settings/ai-providers",
-    "/workspace/runs",
-    "/workspace/playground",
   ]);
 });
 

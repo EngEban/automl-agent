@@ -22,18 +22,32 @@ from app.core.report_generator import CHART_PALETTE, report_chart_style
 
 logger = logging.getLogger(__name__)
 
-sns.set_style("whitegrid")
-plt.rcParams.update(report_chart_style())
-plt.rcParams["figure.dpi"] = 100
-plt.rcParams["savefig.bbox"] = "tight"
+# CR35: no global matplotlib/seaborn state mutation at import; figures
+# are built inside local style contexts (see _styled below).
+MAX_CORRELATION_COLUMNS = 40
+MAX_MISSING_COLUMNS = 40
 
 
 def _to_b64(fig: plt.Figure) -> str:
     buf = BytesIO()
-    fig.savefig(buf, format="png", bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(buf, format="png", bbox_inches="tight")
+    finally:
+        plt.close(fig)
     buf.seek(0)
     return base64.b64encode(buf.read()).decode("ascii")
+
+
+def _styled(function):
+    from functools import wraps
+
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        style = {**report_chart_style(), "figure.dpi": 100, "savefig.bbox": "tight"}
+        with sns.axes_style("whitegrid"), matplotlib.rc_context(style):
+            return function(*args, **kwargs)
+
+    return wrapper
 
 
 # ---------- Figure generators ----------
@@ -42,9 +56,15 @@ def _plot_missing(df: pd.DataFrame) -> str | None:
     m = m[m > 0].sort_values(ascending=False)
     if m.empty:
         return None
+    omitted = max(0, len(m) - MAX_MISSING_COLUMNS)
+    m = m.head(MAX_MISSING_COLUMNS)
     fig, ax = plt.subplots(figsize=(10, max(3, len(m) * 0.35)))
     sns.barplot(x=m.values, y=m.index, ax=ax, color=CHART_PALETTE[0], saturation=1)
-    ax.set_title("Missing values per column", fontsize=13)
+    ax.set_title(
+        "Missing values per column"
+        + (f" (top {MAX_MISSING_COLUMNS}; {omitted} more omitted)" if omitted else ""),
+        fontsize=13,
+    )
     ax.set_xlabel("Count")
     return _to_b64(fig)
 
@@ -57,10 +77,10 @@ def _plot_numeric(df: pd.DataFrame, max_cols: int = 12) -> str | None:
     rows = int(np.ceil(n / cols_per_row))
     fig, axes = plt.subplots(rows, cols_per_row, figsize=(5 * cols_per_row, 3.5 * rows))
     axes = np.array(axes).reshape(-1)
-    for ax, col in zip(axes, cols):
+    for ax, col in zip(axes, cols, strict=False):
         values = df[col].replace([np.inf, -np.inf], np.nan).dropna()
         if not values.empty:
-            sns.histplot(values, kde=True, ax=ax, color=CHART_PALETTE[1])
+            sns.histplot(values, kde=values.nunique() > 1 and float(values.std()) > 0, ax=ax, color=CHART_PALETTE[1])
         ax.set_title(f"Distribution of {col}")
     for ax in axes[n:]:
         ax.set_visible(False)
@@ -77,7 +97,7 @@ def _plot_categorical(df: pd.DataFrame, max_cols: int = 9) -> str | None:
     rows = int(np.ceil(n / cols_per_row))
     fig, axes = plt.subplots(rows, cols_per_row, figsize=(5 * cols_per_row, 3.5 * rows))
     axes = np.array(axes).reshape(-1)
-    for ax, col in zip(axes, cols):
+    for ax, col in zip(axes, cols, strict=False):
         vc = df[col].value_counts().head(10)
         sns.barplot(
             x=vc.values,
@@ -98,6 +118,11 @@ def _plot_correlation(df: pd.DataFrame) -> str | None:
     numeric = df.select_dtypes(include="number").replace([np.inf, -np.inf], np.nan)
     if numeric.shape[1] < 2:
         return None
+    # CR22: bounded correlation matrix (highest-variance columns).
+    omitted = max(0, numeric.shape[1] - MAX_CORRELATION_COLUMNS)
+    if omitted:
+        variances = numeric.var(numeric_only=True).sort_values(ascending=False)
+        numeric = numeric[list(variances.head(MAX_CORRELATION_COLUMNS).index)]
     corr = numeric.corr()
     size = min(12, 2 + corr.shape[0] * 0.6)
     fig, ax = plt.subplots(figsize=(size, size * 0.85))
@@ -107,7 +132,11 @@ def _plot_correlation(df: pd.DataFrame) -> str | None:
     )
     sns.heatmap(corr, annot=corr.shape[0] <= 15, fmt=".2f",
                 cmap=correlation_palette, center=0, ax=ax, square=True)
-    ax.set_title("Correlation matrix", fontsize=13)
+    ax.set_title(
+        "Correlation matrix"
+        + (f" (top {MAX_CORRELATION_COLUMNS} by variance; {omitted} omitted)" if omitted else ""),
+        fontsize=13,
+    )
     return _to_b64(fig)
 
 
@@ -119,7 +148,7 @@ def _plot_outliers(df: pd.DataFrame, max_cols: int = 9) -> str | None:
     rows = int(np.ceil(n / cols_per_row))
     fig, axes = plt.subplots(rows, cols_per_row, figsize=(5 * cols_per_row, 3 * rows))
     axes = np.array(axes).reshape(-1)
-    for ax, col in zip(axes, cols):
+    for ax, col in zip(axes, cols, strict=False):
         values = df[col].replace([np.inf, -np.inf], np.nan).dropna()
         if not values.empty:
             sns.boxplot(x=values, ax=ax, color=CHART_PALETTE[3], saturation=1)
@@ -160,7 +189,8 @@ def _plot_target(
         values = df[target]
         if pd.api.types.is_numeric_dtype(values.dtype):
             values = values.replace([np.inf, -np.inf], np.nan)
-        sns.histplot(values.dropna(), kde=True, ax=ax, color=CHART_PALETTE[1])
+        clean = values.dropna()
+        sns.histplot(clean, kde=clean.nunique() > 1 and float(clean.std() or 0) > 0, ax=ax, color=CHART_PALETTE[1])
         ax.set_title(f"Target distribution: {target}", fontsize=13)
     return _to_b64(fig)
 
@@ -174,15 +204,26 @@ def run_eda(
     """Run EDA and return {summary, figures}."""
     logger.info("EDA start: shape=%s", df.shape)
 
-    figures = {
-        "missing": _plot_missing(df),
-        "numeric_dist": _plot_numeric(df),
-        "categorical_dist": _plot_categorical(df),
-        "correlation": _plot_correlation(df),
-        "outliers": _plot_outliers(df),
-        "target": _plot_target(df, target, task_type),
+    # CR22: isolate each figure; one bad plot must not kill all of EDA.
+    figure_builders = {
+        "missing": lambda: _plot_missing(df),
+        "numeric_dist": lambda: _plot_numeric(df),
+        "categorical_dist": lambda: _plot_categorical(df),
+        "correlation": lambda: _plot_correlation(df),
+        "outliers": lambda: _plot_outliers(df),
+        "target": lambda: _plot_target(df, target, task_type),
     }
-    figures = {k: v for k, v in figures.items() if v}
+    figures: dict[str, str] = {}
+    figure_errors: dict[str, str] = {}
+    for name, builder in figure_builders.items():
+        try:
+            rendered = builder()
+        except Exception as exc:  # partial EDA with declared failures
+            logger.warning("EDA figure %s failed (error_type=%s)", name, type(exc).__name__)
+            figure_errors[name] = type(exc).__name__
+            continue
+        if rendered:
+            figures[name] = rendered
 
     numeric = df.select_dtypes(include="number").replace([np.inf, -np.inf], np.nan)
     profile = profile_dataset(df, target=target, task_type=task_type)
@@ -197,7 +238,20 @@ def run_eda(
             c: int(v) for c, v in df.isna().sum().items() if v > 0
         },
         "duplicate_rows": int(df.duplicated().sum()),
-        "numeric_stats": numeric.describe().round(3).to_dict() if not numeric.empty else {},
+        "numeric_stats": (
+            {
+                str(column): {
+                    str(stat): (float(value) if pd.notna(value) and np.isfinite(value) else None)
+                    for stat, value in stats.items()
+                }
+                for column, stats in numeric.describe().round(3).to_dict().items()
+            }
+            if not numeric.empty else {}
+        ),
+        "figure_errors": figure_errors,
+        "correlation_columns_omitted": max(
+            0, int(numeric.shape[1]) - MAX_CORRELATION_COLUMNS
+        ),
         "readiness": _assess_readiness(df),
         "target": target,
         "task_type": task_type,
@@ -227,3 +281,12 @@ def _assess_readiness(df: pd.DataFrame) -> dict[str, Any]:
         "date_columns_present": date_count > 0,
         "needs_scaling": needs_scaling,
     }
+
+
+# CR35: local styles only.
+_plot_missing = _styled(_plot_missing)
+_plot_numeric = _styled(_plot_numeric)
+_plot_categorical = _styled(_plot_categorical)
+_plot_correlation = _styled(_plot_correlation)
+_plot_outliers = _styled(_plot_outliers)
+_plot_target = _styled(_plot_target)

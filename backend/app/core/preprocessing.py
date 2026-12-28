@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,7 @@ from sklearn.preprocessing import (
     StandardScaler,
 )
 
-from app.core.data_profiler import is_date_like_series
+from app.core.data_profiler import date_parse_rate, is_date_like_series
 from app.core.model_selector import (
     model_requires_nonnegative_input,
     model_requires_scaling,
@@ -101,7 +102,11 @@ def _categorical_strings(values):
 def prepare_xy(
     df: pd.DataFrame, target: str
 ) -> tuple[pd.DataFrame, pd.Series, list[dict[str, Any]]]:
-    """Legacy helper returning X/y and cleaning operations."""
+    """Legacy helper returning X/y and cleaning operations.
+
+    Deprecated (CR36): it encodes the target on all rows, which leaks if
+    used before a split. Training code must use prepare_xy_for_training.
+    """
     X, y, operations, _ = prepare_xy_with_target_encoder(df, target)
     return X, y, operations
 
@@ -109,7 +114,17 @@ def prepare_xy(
 def prepare_xy_with_target_encoder(
     df: pd.DataFrame, target: str
 ) -> tuple[pd.DataFrame, pd.Series, list[dict[str, Any]], LabelEncoder | None]:
-    """Legacy eager-encoding helper; model training uses the split-safe helper."""
+    """Legacy eager-encoding helper; model training uses the split-safe helper.
+
+    Deprecated (CR36): the target encoder is fitted on every row, so using
+    the result across a train/holdout split leaks holdout label mapping.
+    """
+    warnings.warn(
+        "prepare_xy_with_target_encoder fits the target encoder on all rows "
+        "and can leak across a split; use prepare_xy_for_training and fit "
+        "the encoder on training rows only.",
+        DeprecationWarning, stacklevel=2,
+    )
     X, y, operations = prepare_xy_for_training(df, target)
     target_encoder: LabelEncoder | None = None
     if y.dtype == "object" or y.dtype.name == "category" or pd.api.types.is_string_dtype(y.dtype):
@@ -123,9 +138,16 @@ def prepare_xy_with_target_encoder(
 
 
 def prepare_xy_for_training(
-    df: pd.DataFrame, target: str
+    df: pd.DataFrame, target: str, *, drop_duplicate_rows: bool = True
 ) -> tuple[pd.DataFrame, pd.Series, list[dict[str, Any]]]:
-    """Prepare rows without fitting a target-label mapping before the split."""
+    """Prepare rows without fitting a target-label mapping before the split.
+
+    Exact-duplicate removal (CR11) defaults on so identical rows cannot
+    straddle train/holdout, but it changes the evaluated population and
+    the decision sees all rows; the operation record states this plainly
+    and callers with legitimate repeated measurements can opt out with
+    ``drop_duplicate_rows=False``.
+    """
     validate_target_column(df, target)
     operations: list[dict[str, Any]] = []
     before = len(df)
@@ -134,9 +156,30 @@ def prepare_xy_for_training(
     if dropped:
         operations.append({"type": "drop_missing_target", "count": dropped})
     duplicates = int(cleaned.duplicated().sum())
-    if duplicates:
+    if duplicates and drop_duplicate_rows:
+        rows_before = len(cleaned)
         cleaned = cleaned.drop_duplicates().reset_index(drop=True)
-        operations.append({"type": "drop_duplicates", "count": duplicates})
+        operations.append({
+            "type": "drop_duplicates",
+            "count": duplicates,
+            "rows_before": rows_before,
+            "rows_after": int(len(cleaned)),
+            "duplicate_fraction": round(duplicates / max(1, rows_before), 6),
+            "warning": (
+                "Exact duplicate rows were removed before splitting, so "
+                "metrics describe the deduplicated population, not the raw "
+                "dataset; repeated legitimate measurements are removed too."
+            ),
+        })
+    elif duplicates:
+        operations.append({
+            "type": "duplicate_rows_retained",
+            "count": duplicates,
+            "warning": (
+                "Exact duplicate rows were retained by explicit choice; "
+                "identical rows may appear in both training and holdout."
+            ),
+        })
     return cleaned.drop(columns=[target]), cleaned[target], operations
 
 
@@ -191,6 +234,8 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         scaling: str = "automatic",
         categorical_unknown_handling: str = "infrequent_if_exist",
         requires_nonnegative_input: bool = False,
+        keep_identifier_columns: bool = False,
+        dense_limit_mb: float | None = None,
     ):
         self.feature_columns = feature_columns
         self.max_categories = max_categories
@@ -205,6 +250,8 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         self.scaling = scaling
         self.categorical_unknown_handling = categorical_unknown_handling
         self.requires_nonnegative_input = requires_nonnegative_input
+        self.keep_identifier_columns = keep_identifier_columns
+        self.dense_limit_mb = dense_limit_mb
 
     def _as_frame(self, X) -> pd.DataFrame:
         if isinstance(X, pd.DataFrame):
@@ -219,23 +266,48 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         return frame.loc[:, self.feature_columns]
 
     def _expand_dates(self, frame: pd.DataFrame) -> pd.DataFrame:
+        # CR4: expanded keys must be unique even when distinct source
+        # columns stringify identically (``1`` vs ``"1"``) or a user
+        # column squats on the internal ``__automl_date_`` prefix.
+        # ``expanded_feature_sources_`` is the authoritative mapping
+        # back to source columns; names are never parsed for meaning.
         output: dict[str, Any] = {}
+        sources: dict[str, Any] = {}
+        date_keys: set[str] = set()
+        feature_names = {str(column) for column in self.feature_columns}
+
+        def unique_key(base: str) -> str:
+            candidate = base
+            suffix = 2
+            while candidate in output:
+                candidate = f"{base}__{suffix}"
+                suffix += 1
+            return candidate
+
         for index, column in enumerate(self.kept_columns_):
             values = frame[column]
             if column in self.date_columns_:
                 parsed = pd.to_datetime(values, errors="coerce", format="mixed", utc=True)
                 for part in _DATE_PARTS:
                     key = f"__automl_date_{index}_{part}"
-                    while key in self.feature_columns:
+                    while key in feature_names or key in output:
                         key = f"_{key}"
+                    sources[key] = column
+                    date_keys.add(key)
                     if part == "day_of_week":
                         output[key] = parsed.dt.dayofweek.astype(float)
                     else:
                         output[key] = getattr(parsed.dt, part).astype(float)
             elif column in self.numeric_source_columns_:
-                output[str(column)] = pd.to_numeric(values, errors="coerce")
+                key = unique_key(str(column))
+                sources[key] = column
+                output[key] = pd.to_numeric(values, errors="coerce")
             else:
-                output[str(column)] = values
+                key = unique_key(str(column))
+                sources[key] = column
+                output[key] = values
+        self.expanded_feature_sources_ = sources
+        self.date_feature_keys_ = date_keys
         return pd.DataFrame(output, index=frame.index)
 
     def _fit_transform_state(self, X, y=None, **fit_params):
@@ -262,6 +334,8 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         self.n_features_in_ = len(self.feature_columns)
         self.feature_names_in_ = np.asarray(self.feature_columns, dtype=object)
         self.removed_constant_columns_ = []
+        self.removed_identifier_columns_ = []
+        self.retained_identifier_columns_ = []
         self.removed_duplicate_columns_ = []
         self.near_constant_columns_ = []
         self.kept_columns_ = []
@@ -282,6 +356,19 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
             if duplicate_of is not None:
                 self.removed_duplicate_columns_.append({"column": column, "duplicate_of": duplicate_of})
                 continue
+            # CR6: clear identifiers (id/uuid/key-like name with more
+            # distinct values than the one-hot cap, or near-unique) are
+            # dropped by default instead of one-hot memorization; a
+            # low-cardinality id-like column (e.g. group_id with few
+            # groups) is retained with a recorded warning. Explicit
+            # keep_identifier_columns=True overrides the drop.
+            if _looks_like_identifier(column):
+                unique_count = int(values.nunique(dropna=True))
+                near_unique = len(values) >= 20 and unique_count / max(1, len(values)) >= 0.9
+                if not self.keep_identifier_columns and (near_unique or unique_count > self.max_categories):
+                    self.removed_identifier_columns_.append(column)
+                    continue
+                self.retained_identifier_columns_.append(column)
             seen_series.append((column, values))
             self.kept_columns_.append(column)
             counts = values.value_counts(dropna=True)
@@ -311,9 +398,10 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         expanded = self._expand_dates(frame)
         self.numeric_features_ = [
             column for column in expanded.columns
-            if column.startswith("__automl_date_")
+            if column in self.date_feature_keys_
             or (
-                column not in {str(value) for value in self.numeric_identifier_columns_}
+                self.expanded_feature_sources_.get(column)
+                not in self.numeric_identifier_columns_
                 and not _is_categorical(expanded[column])
             )
         ]
@@ -369,6 +457,28 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
         self.column_transformer_ = ColumnTransformer(
             transformers, remainder="drop", sparse_threshold=1.0
         )
+        # CR25: numeric-only output is dense (density 1.0) and would be
+        # allocated before any downstream dense guard sees it. Estimate
+        # and refuse above the dense limit before fit_transform.
+        if not self.categorical_features_:
+            if self.dense_limit_mb is not None:
+                limit_mb = float(self.dense_limit_mb)
+            else:
+                from app.config.settings import settings as _settings
+                limit_mb = float(_settings.MAX_DENSE_CONVERSION_MB)
+            width = len(self.numeric_features_) + (
+                len(self.numeric_features_) if self.numeric_missing_indicator else 0
+            )
+            estimated_bytes = int(len(expanded)) * int(width) * 8
+            if estimated_bytes > limit_mb * 1024 * 1024:
+                raise ValueError(
+                    "Preprocessing would produce a dense matrix estimated at "
+                    f"{estimated_bytes / (1024 ** 2):.1f} MiB "
+                    f"({len(expanded):,} rows x {width:,} numeric features), "
+                    f"above the configured {limit_mb:g} MiB dense limit. "
+                    "Reduce rows/features or raise MAX_DENSE_CONVERSION_MB "
+                    "after checking available memory."
+                )
         transformed = self.column_transformer_.fit_transform(expanded, y, **fit_params)
         self.operations_ = self._fitted_operations(frame)
         self.operations_.append({
@@ -467,11 +577,44 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
                 "columns": [str(column) for column in self.near_constant_columns_],
                 "reason": "Retained because low-frequency values can still be informative.",
             })
+        if getattr(self, "removed_identifier_columns_", None):
+            operations.append({
+                "type": "drop_identifier_features",
+                "columns": [str(c) for c in self.removed_identifier_columns_],
+                "reason": (
+                    "Identifier-like columns with many distinct values were "
+                    "dropped instead of one-hot encoded, to avoid identity "
+                    "memorization. Set keep_identifier_columns to retain them."
+                ),
+            })
+        if getattr(self, "retained_identifier_columns_", None):
+            operations.append({
+                "type": "identifier_features_retained",
+                "columns": [str(c) for c in self.retained_identifier_columns_],
+                "warning": (
+                    "Identifier-like columns were retained (low cardinality "
+                    "or explicit keep_identifier_columns); repeated identities "
+                    "can inflate random-split metrics."
+                ),
+            })
         if self.date_columns_:
+            parse_rates = {
+                str(column): (
+                    round(rate, 6) if (rate := date_parse_rate(frame[column])) is not None else None
+                )
+                for column in self.date_columns_
+            }
             operations.append({
                 "type": "date_feature_extraction",
                 "columns": [str(column) for column in self.date_columns_],
                 "features": list(_DATE_PARTS),
+                "parse_rates": parse_rates,
+                "warning": (
+                    "Values that do not parse as dates become missing in the "
+                    "extracted date features; see parse_rates per column."
+                    if any(rate is not None and rate < 0.999 for rate in parse_rates.values())
+                    else None
+                ),
                 "reason": "Reliable date parsing was confirmed using this fitted training partition.",
             })
 
@@ -553,5 +696,6 @@ def build_preprocessor(
         categorical_missing_indicator=categorical_missing_indicator,
         scaling=scaling,
         categorical_unknown_handling=categorical_unknown_handling,
+        keep_identifier_columns=bool(normalized.get("keep_identifier_columns", False)),
     )
     return preprocessor, operations

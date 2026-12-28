@@ -22,6 +22,12 @@ export default defineConfig({
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
     },
+    {
+      // PUX-27: public-surface accessibility/mobile checks on a phone.
+      name: "mobile-chromium",
+      testMatch: /accessibility\.spec\.ts/,
+      use: { ...devices["Pixel 7"] },
+    },
   ],
   webServer: {
     command: `${npmCommand} run dev -- --hostname 127.0.0.1 --port 13000`,

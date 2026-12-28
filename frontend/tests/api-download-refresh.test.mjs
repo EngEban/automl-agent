@@ -18,7 +18,9 @@ registerHooks({
 const {
   ApiError,
   apiDownloadFile,
+  apiRequest,
   clearRefreshCoordinatorForTests,
+  refreshApiSession,
 } = await import("../src/lib/api/client.ts");
 
 class MemoryStorage {
@@ -129,7 +131,7 @@ test("a 401 refreshes once, retries with a fresh request, and preserves the file
   assert.equal(await file.blob.text(), "report bytes");
 });
 
-test("a failed refresh returns the original download 401 without retrying", async () => {
+test("CR4-01: an unavailable refresh surfaces retryable 503, not a logout 401", async () => {
   let calls = 0;
   globalThis.fetch = async () => {
     calls += 1;
@@ -138,7 +140,7 @@ test("a failed refresh returns the original download 401 without retrying", asyn
 
   await assert.rejects(
     () => apiDownloadFile("/reports/latest", { token: "expired-token" }),
-    assertApiStatus(401),
+    assertApiStatus(503),
   );
   assert.equal(calls, 2);
 });
@@ -219,4 +221,30 @@ test("concurrent downloads share one refresh and each retry once", async () => {
   const retryCalls = calls.filter(({ init }) =>
     new Headers(init.headers).get("Authorization") === "Bearer shared-renewed-token");
   assert.equal(retryCalls.length, 2);
+});
+
+test("CR4-02: explicit token wins after a refresh; tokenless requests send no bearer", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/refresh")) return refreshedSession("user-a-token");
+    return response(200, JSON.stringify({ ok: true }), {
+      "Content-Type": "application/json",
+    });
+  };
+
+  const refreshed = await refreshApiSession();
+  assert.equal(refreshed.status, "authenticated");
+
+  // A request carrying a different explicit token must use that token,
+  // never the previously refreshed one.
+  await apiRequest("/auth/me", { token: "user-b-token" });
+  assert.equal(
+    new Headers(calls.at(-1).init.headers).get("Authorization"),
+    "Bearer user-b-token",
+  );
+
+  // Public auth requests (no token) must not inherit a stale bearer.
+  await apiRequest("/auth/login", { method: "POST", body: { email: "b@example.test" } });
+  assert.equal(new Headers(calls.at(-1).init.headers).get("Authorization"), null);
 });

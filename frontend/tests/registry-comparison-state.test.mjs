@@ -167,3 +167,49 @@ test("missing metrics and incomplete evaluation context stay unavailable", () =>
   assert.equal(registryEvaluationContextKey(missing, "holdout"), null);
   assert.equal(registryEvaluationContextsMatch([missing, missing], "cross_validation"), false);
 });
+
+
+test("image registry comparison uses image evaluation and class context", () => {
+  const image = (overrides = {}) => detail({
+    modality: "image",
+    task_type: "image_classification",
+    target_column: null,
+    image_architecture: "resnet18",
+    image_class_names: ["cats", "dogs"],
+    image_config: {
+      dataset_fingerprint: "a".repeat(64),
+      seed: 42,
+      splits: { train_ratio: 0.7, val_ratio: 0.15, test_ratio: 0.15, seed: 42 },
+    },
+    image_evaluation: {
+      evaluated_on: "test",
+      sample_count: 20,
+      class_names: ["cats", "dogs"],
+      accuracy: 0.9,
+      macro_precision: 0.88,
+      macro_recall: 0.87,
+      macro_f1: 0.875,
+      weighted_f1: 0.89,
+      roc_auc: 0.95,
+      pr_auc: 0.94,
+    },
+    ...overrides,
+  });
+  const first = image();
+  const second = image({ id: "version-2", version: 2 });
+  assert.equal(registryComparisonCompatibility([first, second]).taskAndTargetMatch, true);
+  assert.deepEqual(registryEvaluationMetrics(first, "holdout"), {
+    Accuracy: 0.9,
+    Precision: 0.88,
+    Recall: 0.87,
+    F1_Weighted: 0.89,
+    F1_Macro: 0.875,
+    ROC_AUC: 0.95,
+    PR_AUC: 0.94,
+  });
+  assert.equal(registryEvaluationContextsMatch([first, second], "holdout"), true);
+  assert.equal(registryComparisonCompatibility([
+    first,
+    image({ id: "version-3", image_class_names: ["dogs", "cats"] }),
+  ]).taskAndTargetMatch, false);
+});

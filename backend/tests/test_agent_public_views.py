@@ -145,3 +145,47 @@ def test_public_chat_messages_hide_internal_tool_records_and_sanitize_assistant_
     assert [message.id for message in public] == ["u", "a"]
     assert all(not hasattr(message, "tool_calls") for message in public)
     assert "C:\\private" not in public[-1].content
+
+
+def test_public_image_epoch_event_exposes_only_allowlisted_history():
+    persisted = SimpleNamespace(
+        id="event-2",
+        run_id="run-1",
+        sequence=4,
+        event_type="image.epoch",
+        step="image_training",
+        progress_percent=50,
+        message="Epoch 1/2: train_loss=0.5000",
+        payload={
+            "history": {
+                "epoch": 0,
+                "train_loss": 0.5,
+                "train_accuracy": 0.75,
+                "val_loss": None,
+                "val_accuracy": "not-a-number",
+                "learning_rate": 0.001,
+                "backbone_frozen": True,
+                "duration_seconds": 1.25,
+                "is_best": False,
+                "checkpoint_path": "/srv/private/model.pt",
+            },
+            "resources": {"rss_bytes": 123, "hostname": "private-host"},
+        },
+        created_at=datetime.now(timezone.utc),
+    )
+
+    public = to_public_run_event(persisted)
+
+    assert public.event_type == "image.epoch"
+    assert public.step == "training"
+    assert public.payload == {
+        "history": {
+            "epoch": 0,
+            "train_loss": 0.5,
+            "train_accuracy": 0.75,
+            "learning_rate": 0.001,
+            "backbone_frozen": True,
+            "duration_seconds": 1.25,
+            "is_best": False,
+        }
+    }

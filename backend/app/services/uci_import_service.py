@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import pickle
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from app.core.artifact_signing import sign_artifact, verify_artifact
 from app.config.settings import settings
 from app.core.uci_import import (
     UCIDatasetUnsupported,
@@ -21,7 +25,10 @@ from app.core.uci_import import (
 )
 
 UCI_PREVIEW_TTL_SECONDS = 600
-UCI_PREVIEW_MAX_ENTRIES = 10
+# Global caps bound total disk use; per-user caps stop one account from
+# exhausting the shared preview store and blocking everyone else.
+UCI_PREVIEW_MAX_ENTRIES = 50
+UCI_PREVIEW_MAX_ENTRIES_PER_USER = 3
 _PREVIEW_DIRECTORY_NAME = ".uci-import-previews"
 
 
@@ -120,16 +127,65 @@ class URLPreviewNotFound(Exception):
     pass
 
 
+def _owner_prefix(user_id: str) -> str:
+    return hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
+
+
+_preview_thread_lock = threading.Lock()
+
+
+@contextmanager
+def _preview_lock(directory: Path):
+    """Serialize cap-check + publish across threads and processes."""
+    with _preview_thread_lock:
+        lock_path = directory / ".preview-store.lock"
+        handle = lock_path.open("a+b")
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            yield
+        finally:
+            try:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            handle.close()
+
+
 def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
     directory = _preview_directory()
+    with _preview_lock(directory):
+        return _store_preview_locked(
+            user_id=user_id, result=result, max_bytes=max_bytes,
+            directory=directory,
+        )
+
+
+def _store_preview_locked(
+    *, user_id: str, result: Any, max_bytes: int, directory: Path
+) -> str:
     _remove_expired(directory)
-    current_entries = list(directory.glob("*.pkl"))
-    current_size = sum(
-        entry.stat().st_size
-        for entry in current_entries
+    prefix = _owner_prefix(user_id)
+    current_entries = [
+        entry
+        for entry in directory.glob("*.pkl")
         if not entry.is_symlink() and entry.is_file()
-    )
-    if len(current_entries) >= UCI_PREVIEW_MAX_ENTRIES:
+    ]
+    own_entries = [
+        entry for entry in current_entries if entry.name.startswith(f"{prefix}-")
+    ]
+    current_size = sum(entry.stat().st_size for entry in current_entries)
+    own_size = sum(entry.stat().st_size for entry in own_entries)
+    if (
+        len(current_entries) >= UCI_PREVIEW_MAX_ENTRIES
+        or len(own_entries) >= UCI_PREVIEW_MAX_ENTRIES_PER_USER
+    ):
         raise UCIImportTooLarge
 
     preview_id = uuid.uuid4().hex
@@ -143,17 +199,46 @@ def _store_preview(*, user_id: str, result: Any, max_bytes: int) -> str:
             delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
+            # Bounded writer: abort during serialization instead of
+            # materialising an oversized pickle first (CR3-11).
+            budget = min(max_bytes - own_size, 2 * max_bytes - current_size)
+            if budget <= 0:
+                raise UCIImportTooLarge
+
+            class _BoundedWriter:
+                def __init__(self, raw):
+                    self._raw = raw
+                    self.written = 0
+
+                def write(self, data):
+                    self.written += len(data)
+                    if self.written > budget:
+                        raise UCIImportTooLarge
+                    return self._raw.write(data)
+
+                def flush(self):
+                    return self._raw.flush()
+
             pickle.dump(
                 (user_id, time.time() + UCI_PREVIEW_TTL_SECONDS, result),
-                temporary,
+                _BoundedWriter(temporary),
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
             temporary.flush()
             os.fsync(temporary.fileno())
-            if current_size + temporary.tell() > max_bytes:
-                raise UCIImportTooLarge
         os.chmod(temporary_path, 0o600)
-        os.replace(temporary_path, directory / f"{preview_id}.pkl")
+        final_path = directory / f"{prefix}-{preview_id}.pkl"
+        os.replace(temporary_path, final_path)
+        temporary_path = None
+        try:
+            sign_artifact(final_path, kind="uci_preview")
+        except Exception:
+            # Never leave an unsigned orphan counting against the cap.
+            final_path.unlink(missing_ok=True)
+            final_path.with_name(final_path.name + ".sig.json").unlink(
+                missing_ok=True
+            )
+            raise
     except Exception:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -172,9 +257,26 @@ def _consume_preview(
     ):
         raise UCIPreviewNotFound
     directory = _preview_directory()
-    path = directory / f"{preview_id}.pkl"
-    if path.is_symlink() or not path.is_file():
+    matches = [
+        entry
+        for entry in directory.glob(f"*-{preview_id}.pkl")
+        if not entry.is_symlink() and entry.is_file()
+    ]
+    if len(matches) != 1:
         raise UCIPreviewNotFound
+    path = matches[0]
+    try:
+        verify_artifact(path, kind="uci_preview")
+    except Exception as exc:
+        raise UCIPreviewNotFound from exc
+    # Expiry from mtime before unpickling anything (CR3-11).
+    try:
+        if time.time() - path.stat().st_mtime > UCI_PREVIEW_TTL_SECONDS:
+            path.unlink(missing_ok=True)
+            (directory / f"{path.name}.sig.json").unlink(missing_ok=True)
+            raise UCIPreviewNotFound
+    except OSError as exc:
+        raise UCIPreviewNotFound from exc
     claimed_path = directory / f".{preview_id}.{uuid.uuid4().hex}.consuming"
     try:
         os.replace(path, claimed_path)
@@ -190,14 +292,39 @@ def _consume_preview(
         claimed_path.unlink(missing_ok=True)
         raise UCIPreviewNotFound
     if stored_user_id != user_id:
-        os.replace(claimed_path, path)
+        # Wrong owner: restore for the owner but bound probing
+        # attempts; after 3 the preview is destroyed (CR3-11).
+        attempts_path = directory / f".{preview_id}.attempts"
+        try:
+            attempts = int(attempts_path.read_text()) + 1
+        except (OSError, ValueError):
+            attempts = 1
+        if attempts > 3:
+            claimed_path.unlink(missing_ok=True)
+            attempts_path.unlink(missing_ok=True)
+            (directory / f"{path.name}.sig.json").unlink(missing_ok=True)
+        else:
+            attempts_path.write_text(str(attempts))
+            os.replace(claimed_path, path)
         raise UCIPreviewNotFound
     try:
         validate(result)
     except Exception:
-        os.replace(claimed_path, path)
+        attempts_path = directory / f".{preview_id}.attempts"
+        try:
+            attempts = int(attempts_path.read_text()) + 1
+        except (OSError, ValueError):
+            attempts = 1
+        if attempts > 3:
+            claimed_path.unlink(missing_ok=True)
+            attempts_path.unlink(missing_ok=True)
+            (directory / f"{path.name}.sig.json").unlink(missing_ok=True)
+        else:
+            attempts_path.write_text(str(attempts))
+            os.replace(claimed_path, path)
         raise
     claimed_path.unlink(missing_ok=True)
+    (directory / f"{path.name}.sig.json").unlink(missing_ok=True)
     return result
 
 
@@ -216,6 +343,9 @@ def _preview_directory() -> Path:
 
 
 def _remove_expired(directory: Path) -> None:
+    for sig in directory.glob("*.sig.json"):
+        if not (directory / sig.name.removesuffix(".sig.json")).exists():
+            sig.unlink(missing_ok=True)
     for path in directory.glob("*.pkl"):
         if path.is_symlink():
             path.unlink(missing_ok=True)
@@ -223,6 +353,7 @@ def _remove_expired(directory: Path) -> None:
         try:
             if time.time() - path.stat().st_mtime > UCI_PREVIEW_TTL_SECONDS:
                 path.unlink(missing_ok=True)
+                (path.parent / f"{path.name}.sig.json").unlink(missing_ok=True)
         except OSError:
             continue
 

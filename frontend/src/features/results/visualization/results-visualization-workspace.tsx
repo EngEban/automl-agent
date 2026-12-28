@@ -18,6 +18,8 @@ import {
   parsePositiveBinWidth,
   toggleCorrelationFeature,
   visualizationReadouts,
+  chartDataTable,
+  chartTextSummary,
 } from "./visualization-state";
 import type { VisualizationChartType, VisualizationColumn, VisualizationResponse } from "./visualization-types";
 import styles from "./visualization-workspace.module.css";
@@ -257,6 +259,24 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
                 {readouts.map((item) => <div key={`${item.label}:${item.value}`}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}
               </dl>}
               {response.data.length > 0 ? <VisualizationChart ref={svgRef} response={response} /> : <p className="results-unavailable-copy">{typeof response.meta.message === "string" ? response.meta.message : "No chart values were returned for this selection."}</p>}
+              {response.data.length > 0 && (() => {
+                const table = chartDataTable(response);
+                return (
+                  <details className="chart-data-details">
+                    <summary>Chart data as a table</summary>
+                    <p>{chartTextSummary(response)}</p>
+                    <div className="chart-data-scroll" role="region" aria-label="Chart data table" tabIndex={0}>
+                      <table className="chart-data-table">
+                        <thead><tr>{table.columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
+                        <tbody>{table.rows.map((row, index) => (
+                          <tr key={index}>{row.map((cell, cellIndex) => <td key={cellIndex}>{cell}</td>)}</tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    {table.truncated && <p>Showing the first {table.rows.length} rows. Download the Chart CSV for all values.</p>}
+                  </details>
+                );
+              })()}
               {response.limitations.map((limitation) => <p className="visualization-limitation" key={limitation}>{limitation}</p>)}
               {chart === "evaluation" && response.data.length === 0 && <p className="results-unavailable-copy">Evaluation charts are shown only when the selected run persisted structured holdout metrics.</p>}
             </>

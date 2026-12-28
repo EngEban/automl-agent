@@ -14,7 +14,7 @@ function loadModule(path) {
   }).outputText;
   const loaded = { exports: {} };
   const localRequire = (name) => name.startsWith(".")
-    ? loadModule(resolve(dirname(file), name + ".ts")) : require(name);
+    ? loadModule(resolve(dirname(file), name.endsWith(".ts") ? name : name + ".ts")) : require(name);
   runInNewContext(source, { module: loaded, exports: loaded.exports, require: localRequire });
   return loaded.exports;
 }

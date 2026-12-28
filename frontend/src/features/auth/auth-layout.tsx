@@ -1,23 +1,27 @@
+"use client";
+
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { cn } from "@/lib/utils";
 import styles from "./auth-layout.module.css";
+import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 
 export function AuthLayout({ children, preview = false }: { children: ReactNode; preview?: boolean }) {
+  const { t } = useLocale();
   return (
     <div className={cn(styles.layout, preview && styles.preview)}>
       <section className={styles.formPanel} aria-label="Authentication form layout">
-        <Link className={styles.brand} href="/" aria-label="Melyron home"><BrandMark /></Link>
+        <Link className={styles.brand} href="/"><BrandMark /></Link>
         <div className={styles.formContent}>{children}</div>
-        <p className={styles.footer}>Melyron · From Data to Intelligence</p>
+        <div className={styles.footer}><span>Melyron · From Data to Intelligence</span><LanguageSwitcher compact /></div>
       </section>
       <aside className={styles.visualPanel} aria-label="Melyron workspace overview">
         <div className={styles.visualGlow} aria-hidden="true" />
         <div className={styles.visualCopy}>
-          <span className={styles.eyebrow}><span aria-hidden="true" /> TABULAR DATA, MADE CLEAR</span>
-          <h2>From raw data<br />to clear decisions.</h2>
-          <p>Explore your data, review model results, and follow each analysis from setup to outcome.</p>
+          <span className={styles.eyebrow}><span aria-hidden="true" /> {t("auth.eyebrow")}</span>
+          <h2>{t("auth.title")}</h2>
+          <p>{t("auth.description")}</p>
         </div>
         <div className={styles.artwork} aria-hidden="true">
           <svg viewBox="0 0 640 360" role="presentation" focusable="false">
@@ -49,7 +53,7 @@ export function AuthLayout({ children, preview = false }: { children: ReactNode;
         </div>
         <div className={styles.visualFootnote}>
           <span aria-hidden="true" />
-          <span>Built for careful, reproducible analysis</span>
+          <span>{t("auth.footnote")}</span>
         </div>
       </aside>
     </div>
