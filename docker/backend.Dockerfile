@@ -51,6 +51,11 @@ COPY --from=builder /opt/venv /opt/venv
 RUN rm -f /opt/venv/lib/python3.12/site-packages/PIL/ImageMath.py \
         /opt/venv/lib/python3.12/site-packages/PIL/_imagingmath*.so \
         /opt/venv/lib/python3.12/site-packages/PIL/__pycache__/ImageMath.*
+# Build-time proof: fail the image build if ImageMath is importable
+# again or if Pillow/Image/ImageOps broke. Runs in runtime-base, so
+# both final targets (runtime, runtime-worker) inherit the proof.
+COPY scripts/security/verify_pillow_imagemath_absent.py /tmp/verify_pillow_imagemath_absent.py
+RUN python /tmp/verify_pillow_imagemath_absent.py && rm /tmp/verify_pillow_imagemath_absent.py
 COPY backend/ ./
 
 RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models \

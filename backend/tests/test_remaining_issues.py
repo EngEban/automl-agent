@@ -1,4 +1,3 @@
-import os
 import pytest
 from app.config.settings import Settings, validate_security_settings
 from app.services.image_training import ImageTrainingError, build_model, KNOWN_PRETRAINED_WEIGHTS

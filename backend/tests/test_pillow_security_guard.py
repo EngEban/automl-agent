@@ -33,7 +33,8 @@ def test_pillow_pin_and_advisory_documented():
 
 
 def _run(code):
-    import subprocess, sys
+    import subprocess
+    import sys
     return subprocess.run([sys.executable, "-c", code], capture_output=True,
                           text=True, cwd=ROOT / "backend", timeout=60)
 

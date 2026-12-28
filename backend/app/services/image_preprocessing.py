@@ -299,7 +299,8 @@ def parse_group_manifest_csv(text: str) -> dict[str, str]:
     the manifest is rejected as ambiguous/malformed rather than
     guessed. UTF-8 BOM and quoted fields are supported.
     """
-    import csv, io
+    import csv
+    import io
     text = text.lstrip("\ufeff")
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if not lines:
