@@ -136,7 +136,7 @@ def test_body_limit_rejects_oversized_json(monkeypatch):
 def test_body_limit_upload_ceiling_is_larger():
     from app.api.body_limit import body_limit_bytes
 
-    assert body_limit_bytes("/api/sessions/upload") > body_limit_bytes("/api/chat")
+    assert body_limit_bytes("/api/sessions/upload", "POST", "multipart/form-data") > body_limit_bytes("/api/chat")
     assert body_limit_bytes("/api/v1/chat") == body_limit_bytes("/api/chat")
 
 

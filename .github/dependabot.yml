@@ -5,6 +5,12 @@ updates:
   - package-ecosystem: pip
     directory: /backend
     schedule: {interval: weekly}
+    # torch/torchvision are paired +cpu builds from the PyTorch CPU
+    # index; Dependabot cannot resolve them from PyPI and must not
+    # bump one without the other. Update them manually as a pair.
+    ignore:
+      - dependency-name: torch
+      - dependency-name: torchvision
   - package-ecosystem: npm
     directory: /frontend
     schedule: {interval: weekly}

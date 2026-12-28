@@ -474,7 +474,16 @@ def google_login_start(db: DB, next: str | None = None):
     return response
 
 
-@router.api_route("/google/callback", methods=["GET", "POST"])
+@router.get("/google/callback", operation_id="google_callback_get")
+async def google_callback_get(request: Request, db: DB):
+    return await google_callback(request, db)
+
+
+@router.post("/google/callback", operation_id="google_callback_post")
+async def google_callback_post(request: Request, db: DB):
+    return await google_callback(request, db)
+
+
 async def google_callback(request: Request, db: DB):
     if request.method == "POST":
         params = await request.form()

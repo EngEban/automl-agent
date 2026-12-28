@@ -62,12 +62,12 @@ test("class distribution shares and quality notes", () => {
   assert.match(notes, /more than one class/);
 });
 
-test("recommended config mirrors backend heuristics without pretrained", () => {
+test("recommended config uses pretrained weights for small datasets", () => {
   const config = recommendedImageConfig(meta);
   assert.equal(config.architecture, "mobilenet_v3_small");
   assert.equal(config.class_weighting, "balanced");
-  assert.equal(config.pretrained, false);
-  assert.equal(config.pretrained_weights, null);
+  assert.equal(config.pretrained, true);
+  assert.equal(config.pretrained_weights, "MobileNet_V3_Small_Weights.IMAGENET1K_V1");
   assert.deepEqual(validateImageConfig(config), []);
 
   const large = recommendedImageConfig({

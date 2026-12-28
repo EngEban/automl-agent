@@ -80,11 +80,17 @@ async def lifespan(app: FastAPI):
                 )
             await asyncio.sleep(settings.MAINTENANCE_INTERVAL_SECONDS)
 
-    maintenance_task = asyncio.create_task(_maintenance_loop())
+    # Production: Celery Beat is the single maintenance scheduler;
+    # every API worker starting its own loop would duplicate passes.
+    # Local development without Beat keeps the lifespan loop.
+    maintenance_task = None
+    if not is_remote_deployment(settings):
+        maintenance_task = asyncio.create_task(_maintenance_loop())
     try:
         yield
     finally:
-        maintenance_task.cancel()
+        if maintenance_task is not None:
+            maintenance_task.cancel()
     logger.info("Application shutting down.")
 
 

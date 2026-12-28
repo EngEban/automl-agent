@@ -89,7 +89,8 @@ class Settings(BaseSettings):
     # open: anyone may register. invite: a code from
     # REGISTRATION_INVITE_CODES is required. closed: no new accounts
     # (existing users, including Google-linked, still sign in).
-    REGISTRATION_MODE: str = "open"
+    REGISTRATION_MODE: str = "closed"  # secure default; set open explicitly for local dev
+    ALLOW_PUBLIC_REGISTRATION: bool = False  # extra opt-in required for open mode remotely
     REGISTRATION_INVITE_CODES: list[str] = []
 
     # ---------- Data limits ----------
@@ -451,6 +452,8 @@ def validate_security_settings(config: Settings) -> None:
     if algorithm not in _ALLOWED_JWT_ALGORITHMS:
         raise RuntimeError("ALGORITHM must be one of HS256, HS384, or HS512.")
 
+    if remote and config.REGISTRATION_MODE.strip().lower() == "open" and not config.ALLOW_PUBLIC_REGISTRATION:
+        raise RuntimeError("Open registration remotely requires ALLOW_PUBLIC_REGISTRATION=true as an explicit opt-in.")
     if remote:
         secret_key = config.SECRET_KEY.strip()
         if len(secret_key) < 32 or _PLACEHOLDER_SECRET.search(secret_key):

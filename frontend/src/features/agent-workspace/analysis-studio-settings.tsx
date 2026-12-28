@@ -1020,7 +1020,7 @@ export function AnalysisStudioSettings({
                 );
               })}
             </fieldset>
-            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
+            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares a bounded shortlist of compatible candidates (default up to 5), not every catalog model."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
           </Section>
 
           <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final held-out test set stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
@@ -1078,7 +1078,7 @@ export function AnalysisStudioSettings({
               : <p className="analysis-studio-note">If the same entity repeats across rows or the data is time-ordered, a random split can leak and overstate performance — consider group or time splitting.</p>}
             <p className="analysis-studio-note">The independent held-out test set is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
-          <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Hyperparameter tuning" description="Optuna tunes only the winning candidate after comparison, using training-partition cross-validation; the holdout test set never steers trials." icon={<Gauge size={15} aria-hidden="true" />}>
             <SelectField
               label="Tuning behavior"
               hint="Automatic follows Melyron's existing dataset-size policy."

@@ -290,6 +290,20 @@ def build_model(
                 f"Unknown pretrained weights {pretrained_weights!r} for {architecture}."
             )
         weights = getattr(models, enum_name).IMAGENET1K_V1
+        # No silent large download: only load from local cache unless
+        # the operator explicitly allows downloads.
+        import os
+        from pathlib import Path as _P
+        try:
+            import torch as _t
+            cache = _P(_t.hub.get_dir()) / "checkpoints" / _P(weights.url).name
+        except Exception:
+            cache = None
+        info["weights_cached"] = bool(cache and cache.exists())
+        if not info["weights_cached"] and os.environ.get("MELYRON_PRETRAINED_DOWNLOAD", "").lower() != "allow":
+            raise ImageTrainingError(
+                "Pretrained weights are not in the local cache and downloads are not enabled "
+                "(set MELYRON_PRETRAINED_DOWNLOAD=allow to permit, or train from scratch explicitly).")
 
     builders = {
         "resnet18": models.resnet18,

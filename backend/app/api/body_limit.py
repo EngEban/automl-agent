@@ -10,25 +10,38 @@ else gets the small JSON ceiling.
 from __future__ import annotations
 
 import json
+import re
 
 from app.config.settings import settings
 
-_UPLOAD_MARKERS = (
-    "/upload",
-    "/image-upload",
-    "/image-preview",
-    "/import-jobs/upload",
-    "/analyze/upload",
-    "/predict",  # batch CSV / image predict uploads
-    "/gradcam",
+# Exact multipart upload routes only. Broad substrings such as
+# "/predict" previously granted the upload ceiling to ordinary JSON
+# prediction, prediction-history and Grad-CAM requests.
+_UPLOAD_PATHS = frozenset({
+    "/api/analysis/analyze/upload",
+    "/api/sessions/upload",
+    "/api/sessions/image-upload",
+    "/api/sessions/image-preview",
+    "/api/sessions/import-jobs/upload",
+})
+_UPLOAD_PATTERNS = (
+    re.compile(r"^/api/predict/image/[^/]+/(?:single|batch)$"),
+    re.compile(r"^/api/predict/[^/]+/batch-csv$"),
 )
 
 
-def body_limit_bytes(path: str) -> int:
+def body_limit_bytes(path: str, method: str = "POST", content_type: str = "") -> int:
     normalized = path
     if normalized.startswith("/api/v1/"):
         normalized = "/api/" + normalized[len("/api/v1/"):]
-    if any(marker in normalized for marker in _UPLOAD_MARKERS):
+    is_upload_route = normalized in _UPLOAD_PATHS or any(
+        pattern.match(normalized) for pattern in _UPLOAD_PATTERNS
+    )
+    if (
+        is_upload_route
+        and method.upper() == "POST"
+        and content_type.lower().startswith("multipart/form-data")
+    ):
         return settings.MAX_UPLOAD_REQUEST_BODY_MB * 1024 * 1024
     return settings.MAX_REQUEST_BODY_MB * 1024 * 1024
 
@@ -49,11 +62,15 @@ class BodyLimitMiddleware:
         if scope.get("type") != "http" or scope.get("method") in {"GET", "HEAD", "DELETE"}:
             await self.app(scope, receive, send)
             return
-        limit = body_limit_bytes(scope.get("path", ""))
         headers = {
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in scope.get("headers", [])
         }
+        limit = body_limit_bytes(
+            scope.get("path", ""),
+            scope.get("method", ""),
+            headers.get("content-type", ""),
+        )
         declared = headers.get("content-length")
         if declared is not None:
             try:
@@ -85,17 +102,20 @@ class BodyLimitMiddleware:
                 if not message.get("more_body"):
                     break
             spool.seek(0)
-            sent = False
+            remaining = received
 
             async def replay_receive():
-                nonlocal sent
-                if sent:
+                # Bounded-memory replay: never materialize the whole
+                # (potentially 560 MB) body as one bytes object.
+                nonlocal remaining
+                if remaining <= 0:
                     return {"type": "http.request", "body": b"", "more_body": False}
-                sent = True
+                chunk = spool.read(min(1024 * 1024, remaining))
+                remaining -= len(chunk)
                 return {
                     "type": "http.request",
-                    "body": spool.read(),
-                    "more_body": False,
+                    "body": chunk,
+                    "more_body": remaining > 0,
                 }
 
             await self.app(scope, replay_receive, send)

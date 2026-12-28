@@ -92,8 +92,11 @@ export function recommendedImageConfig(
         : 224;
   return {
     architecture,
-    pretrained: false,
-    pretrained_weights: null,
+    // Transfer learning is recommended below 5,000 images: training
+    // from scratch on small data usually underperforms. The user can
+    // switch it off; weights download only when this config runs.
+    pretrained: total < 5000,
+    pretrained_weights: total < 5000 ? PRETRAINED_WEIGHTS[architecture] : null,
     epochs: total < 500 ? 15 : total < 5000 ? 12 : 10,
     batch_size: 32,
     learning_rate: 0.001,

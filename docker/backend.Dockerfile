@@ -46,6 +46,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
+# CVE-2026-137940 boundary: strip vulnerable ImageMath from runtime
+# (app also blocks its import); Melyron decodes JPEG/PNG/WEBP/BMP only.
+RUN rm -f /opt/venv/lib/python3.12/site-packages/PIL/ImageMath.py \
+        /opt/venv/lib/python3.12/site-packages/PIL/_imagingmath*.so \
+        /opt/venv/lib/python3.12/site-packages/PIL/__pycache__/ImageMath.*
 COPY backend/ ./
 
 RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models \

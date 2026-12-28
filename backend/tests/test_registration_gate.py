@@ -47,3 +47,8 @@ def test_terms_consent_is_required(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         auth.register(_payload(terms_accepted=False), db=None)
     assert exc.value.status_code == 400
+
+
+def test_default_registration_mode_is_closed():
+    from app.config.settings import Settings
+    assert Settings.model_fields["REGISTRATION_MODE"].default == "closed"

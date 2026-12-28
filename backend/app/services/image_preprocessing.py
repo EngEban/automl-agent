@@ -55,6 +55,7 @@ class ManifestImage:
     # Optional perceptual (average) hash recorded at ingestion; used to
     # keep near-duplicates in one split (CR3-14).  Older manifests omit it.
     phash: str | None = None
+    group_id: str | None = None
 
 
 @dataclass
@@ -86,6 +87,7 @@ class SplitResult:
             "stratify": self.config.stratify,
             "strategy": self.config.strategy,
             "group_by": self.config.group_by,
+            "explicit_group_count": len(set(self.config.group_manifest.values())) if self.config.group_by == "explicit" else None,
             "group_duplicates": self.config.group_duplicates,
             "duplicate_grouping": (
                 "union_find_exact_hash" if self.config.group_duplicates
@@ -128,6 +130,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
         source_split = entry.get("source_split")
         original_path = entry.get("original_path")
         phash = entry.get("phash")
+        group_id = entry.get("group_id")
         if (
             not isinstance(relative_path, str) or not relative_path
             or relative_path.startswith("/") or "\\" in relative_path
@@ -138,6 +141,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
             or (original_path is not None and not isinstance(original_path, str))
             or (phash is not None
                 and not (isinstance(phash, str) and _PHASH_RE.match(phash)))
+            or (group_id is not None and not (isinstance(group_id, str) and group_id.strip()))
         ):
             raise ValueError(f"Image manifest entry is invalid: {relative_path!r}")
         if relative_path in seen_paths:
@@ -148,7 +152,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
             ManifestImage(
                 relative_path=relative_path, class_name=class_name,
                 sha256=sha256, source_split=source_split,
-                original_path=original_path, phash=phash,
+                original_path=original_path, phash=phash, group_id=group_id,
             )
         )
     if not items:
@@ -286,7 +290,67 @@ def _union_find_components(keys: list, links: Iterable[tuple]) -> dict:
     return components
 
 
+def parse_group_manifest_csv(text: str) -> dict[str, str]:
+    """Parse a group manifest CSV ('filename,group_id' or
+    'filename;group_id'); duplicates/conflicts are errors.
+
+    The delimiter is detected from the header only: exactly one of
+    comma/semicolon must yield the expected two headers, otherwise
+    the manifest is rejected as ambiguous/malformed rather than
+    guessed. UTF-8 BOM and quoted fields are supported.
+    """
+    import csv, io
+    text = text.lstrip("\ufeff")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("Group manifest is empty.")
+    matches = []
+    for delim in (",", ";"):
+        header = next(csv.reader(io.StringIO(lines[0]), delimiter=delim))
+        if [c.strip().lstrip("\ufeff").lower() for c in header] == ["filename", "group_id"]:
+            matches.append(delim)
+    if len(matches) != 1:
+        raise ValueError(
+            "Group manifest CSV must start with header 'filename,group_id' "
+            "or 'filename;group_id' (exactly one delimiter)."
+        )
+    delim = matches[0]
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    result: dict[str, str] = {}
+    for row in rows[1:]:
+        if not row or all(not c.strip() for c in row):
+            continue
+        if len(row) != 2 or not row[0].strip() or not row[1].strip():
+            raise ValueError(f"Group manifest rows must be 'filename{delim}group_id'.")
+        name, gid = row[0].strip(), row[1].strip()
+        if name in result:
+            raise ValueError(f"Group manifest lists {name!r} more than once (duplicate/conflicting).")
+        result[name] = gid
+    if not result:
+        raise ValueError("Group manifest is empty.")
+    return result
+
+
+def _explicit_group_id(item, config) -> str:
+    manifest = config.group_manifest
+    gid = manifest.get(item.relative_path) or manifest.get(Path(item.relative_path).name) or item.group_id
+    if not gid:
+        raise ValueError(f"Explicit group split: no group_id for {item.relative_path!r}.")
+    return f"explicit:{gid}"
+
+
+def _validate_explicit_manifest(items, config) -> None:
+    known = {i.relative_path for i in items} | {Path(i.relative_path).name for i in items}
+    unknown = [k for k in config.group_manifest if k not in known]
+    if unknown:
+        raise ValueError(f"Group manifest has {len(unknown)} entr(ies) not in the dataset: {unknown[:3]}")
+    for item in items:
+        _explicit_group_id(item, config)
+
+
 def _group_key(item, config):
+    if config.group_by == "explicit":
+        return _explicit_group_id(item, config)
     if config.group_by == "duplicate":
         return item.sha256
     if config.group_by == "source_split":
@@ -297,6 +361,8 @@ def _group_key(item, config):
 
 
 def _split_group(items, classes, config, ratios):
+    if config.group_by == "explicit":
+        _validate_explicit_manifest(items, config)
     groups: dict[str, list[ManifestImage]] = {}
     for item in items:
         groups.setdefault(_group_key(item, config), []).append(item)

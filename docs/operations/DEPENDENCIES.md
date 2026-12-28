@@ -13,7 +13,44 @@
   --ignore-vuln CVE-2026-137940`. The Pillow ignore exists because
   no fixed Pillow release is available and the app does not use
   `PIL.ImageMath`; remove it as soon as a fixed release exists and
-  re-audit. torch/torchvision `+cpu` builds are not published on
+  re-audit.
+- Pillow advisory detail (verified 2026-12-28): CVE-2026-137940 /
+  GHSA-rr9w-vmjp-9cg9, integer overflow in ImageMath divide/modulo
+  (`INT32_MIN / -1` crashes with SIGFPE). Affected: Pillow
+  <= 13.0.0 (the current pin, direct dependency). Fixed in 13.1.0
+  per the advisory, but 13.1.0 was not yet published on PyPI on
+  2026-12-28 (expected around 2027-01-02 on Pillow's quarterly
+  schedule), so no safe upgrade exists yet. Exposure: only code
+  calling `PIL.ImageMath` divide/modulo on a crafted image can
+  trigger it; Melyron's image upload/decode/preprocessing paths use
+  `PIL.Image`/`ImageOps` only. Mitigation until 13.1.0 ships (Gate 1, 2026-12-28): a runtime
+  import guard (`backend/app/pillow_guard.py`, installed from
+  `app/__init__`) makes PIL.ImageMath/PIL._imagingmath unimportable
+  in every entry point, the Docker runtime deletes those modules
+  from the venv, uploads accept JPEG/PNG/WEBP/BMP only (TIFF/GIF
+  rejected by magic bytes before decode), and
+  `backend/tests/test_pillow_security_guard.py` proves the boundary
+  in subprocesses. A source pin to upstream fix f1d7ae17 was
+  evaluated and rejected: building Pillow from source needs native
+  jpeg headers (absent here, breaks Windows installs) and cannot
+  join the hashed lockfiles; pip-audit would still flag the version.
+  Gate 1 isolation proof: `scripts/security/verify_pillow_imagemath_absent.py`
+  runs inside each final backend runtime image in CI (docker job,
+  targets runtime and runtime-worker; migrate image has no Pillow)
+  and fails if ImageMath is physically present/importable or if
+  Pillow/Image/ImageOps are broken; negative controls in
+  `backend/tests/test_pillow_checker_negative_controls.py`. This is
+  application-level mitigation only; the CVE remains an outstanding
+  dependency-level risk until a fixed Pillow release is adopted, at
+  which point remove the runtime deletion/guard only after verifying
+  the fixed release and re-running image/security tests.
+  The advisory itself remains an unresolved dependency risk, time-
+  bounded to the 13.1.0 release; exposure in the app is eliminated,
+  the dependency is not claimed fixed. Upgrade procedure when 13.1.0 is
+  published: bump the pin in `backend/requirements.txt`, regenerate
+  both hash lockfiles, remove every `--ignore-vuln CVE-2026-137940`,
+  run image tests and a clean pip-audit. Python >= 3.12 here, so
+  Pillow 13.x dropping Python 3.10 is not a blocker. torch/torchvision `+cpu` builds are not published on
   PyPI, so pip-audit skips them; their hashes in the lock are the
   supply-chain control.
 - Dependabot (`.github/dependabot.yml`) proposes weekly pip, npm,

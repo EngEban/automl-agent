@@ -153,7 +153,10 @@ class ImageSplitConfig(BaseModel):
     # groups stay together; time: chronological by filename date;
     # source_split: honour recorded train/val/test folders.
     strategy: Literal["stratified", "group", "time", "source_split"] = "stratified"
-    group_by: Literal["filename_prefix", "source_split", "duplicate"] = "filename_prefix"
+    group_by: Literal["filename_prefix", "source_split", "duplicate", "explicit"] = "filename_prefix"
+    # Explicit group manifest: relative_path (or filename) -> group_id.
+    # Required when group_by="explicit"; raw IDs are never logged/reported.
+    group_manifest: dict[str, str] = Field(default_factory=dict, max_length=100000)
     # Exact-duplicate images (same content hash) are kept in one split so
     # they can never leak across train/val/test.
     group_duplicates: bool = True
@@ -163,6 +166,13 @@ class ImageSplitConfig(BaseModel):
         total = self.train_ratio + self.val_ratio + self.test_ratio
         if abs(total - 1.0) > 1e-6:
             raise ValueError("Split ratios must sum to 1.0.")
+        if self.group_by == "explicit" and not self.group_manifest:
+            raise ValueError("Explicit group split requires a group_manifest mapping filename to group_id.")
+        if self.group_manifest and self.group_by != "explicit":
+            raise ValueError("group_manifest is only valid with group_by='explicit'.")
+        for name, gid in self.group_manifest.items():
+            if not name.strip() or not gid.strip() or len(gid) > 200:
+                raise ValueError("Group manifest entries need a filename and a non-empty group_id (max 200 chars).")
         if self.val_ratio == 0 and self.test_ratio == 0 and self.strategy != "source_split":
             raise ValueError(
                 "At least one of val_ratio/test_ratio must be positive; "
