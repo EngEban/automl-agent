@@ -78,6 +78,11 @@ jobs:
       - run: docker build -f docker/backend.Dockerfile --target runtime-worker -t melyron-worker:ci .
       - run: docker build -f docker/frontend.Dockerfile -t melyron-frontend:ci .
       - run: docker build -f docker/migrate.Dockerfile -t melyron-migrate:ci .
+      # CVE-2026-137940: ImageMath must be physically absent from
+      # every final backend runtime image (runtime + runtime-worker;
+      # migrate image has no Pillow). Checker fails if Pillow broken.
+      - run: docker run --rm -v "$PWD/scripts/security/verify_pillow_imagemath_absent.py:/tmp/verify.py:ro" --entrypoint python melyron-backend:ci /tmp/verify.py
+      - run: docker run --rm -v "$PWD/scripts/security/verify_pillow_imagemath_absent.py:/tmp/verify.py:ro" --entrypoint python melyron-worker:ci /tmp/verify.py
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
