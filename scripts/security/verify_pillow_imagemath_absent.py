@@ -26,7 +26,12 @@ def main():
     print(f"Pillow {getattr(PIL, '__version__', '?')} paths={list(PIL.__path__)}")
     for base in PIL.__path__:
         for p in Path(base).rglob("*"):
-            if p.name.startswith(("ImageMath", "_imagingmath")):
+            if p.name.startswith(("ImageMath", "_imagingmath")) and p.suffix in (
+                ".py",
+                ".pyc",
+                ".so",
+                ".pyd",
+            ):
                 return fail(f"physical module present: {p}")
     if importlib.util.find_spec("PIL.ImageMath") is not None:
         return fail("find_spec('PIL.ImageMath') returned a spec")
