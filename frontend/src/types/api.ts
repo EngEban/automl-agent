@@ -1286,6 +1286,7 @@ export interface ImageTrainingConfig {
     strategy?: "stratified" | "group" | "time" | "source_split";
     group_by?: "filename_prefix" | "source_split" | "duplicate" | "explicit";
     group_manifest?: Record<string, string>;
+    group_manifest_csv?: string | null;
   };
   class_names?: string[];
   dataset_fingerprint?: string | null;

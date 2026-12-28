@@ -22,6 +22,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.core.group_manifest import parse_group_manifest_csv
+
 Modality = Literal["tabular", "image"]
 
 # V1 architectures only.  Vision Transformer is out of scope for V1.
@@ -157,6 +159,11 @@ class ImageSplitConfig(BaseModel):
     # Explicit group manifest: relative_path (or filename) -> group_id.
     # Required when group_by="explicit"; raw IDs are never logged/reported.
     group_manifest: dict[str, str] = Field(default_factory=dict, max_length=100000)
+    # Alternative input: the manifest as CSV text ('filename,group_id'
+    # or 'filename;group_id'), as uploaded/pasted in the UI. Parsed by
+    # the shared parser at validation time into group_manifest and
+    # then cleared, so stored configs hold one canonical mapping.
+    group_manifest_csv: Optional[str] = Field(default=None, max_length=5_000_000)
     # Exact-duplicate images (same content hash) are kept in one split so
     # they can never leak across train/val/test.
     group_duplicates: bool = True
@@ -166,6 +173,20 @@ class ImageSplitConfig(BaseModel):
         total = self.train_ratio + self.val_ratio + self.test_ratio
         if abs(total - 1.0) > 1e-6:
             raise ValueError("Split ratios must sum to 1.0.")
+        if self.group_manifest_csv is not None:
+            if self.group_by != "explicit":
+                raise ValueError(
+                    "group_manifest_csv is only valid with group_by='explicit'."
+                )
+            parsed = parse_group_manifest_csv(self.group_manifest_csv)
+            for name, gid in parsed.items():
+                existing = self.group_manifest.get(name)
+                if existing is not None and existing != gid:
+                    raise ValueError(
+                        f"Group manifest assigns conflicting groups to {name!r}."
+                    )
+                self.group_manifest[name] = gid
+            self.group_manifest_csv = None
         if self.group_by == "explicit" and not self.group_manifest:
             raise ValueError("Explicit group split requires a group_manifest mapping filename to group_id.")
         if self.group_manifest and self.group_by != "explicit":

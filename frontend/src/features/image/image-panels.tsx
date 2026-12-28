@@ -897,7 +897,24 @@ export function ImageTrainingPanel({
         <TextInput label="Validation ratio" type="number" step="0.05" min={0} max={0.95} value={config.splits.val_ratio} onChange={(event)=>update({splits:{...config.splits,val_ratio:Number(event.currentTarget.value)}})} />
         <TextInput label="Test ratio" type="number" step="0.05" min={0} max={0.95} value={config.splits.test_ratio} onChange={(event)=>update({splits:{...config.splits,test_ratio:Number(event.currentTarget.value)}})} />
         <CheckboxField label="Stratify split by class" checked={config.splits.stratify ?? true} onChange={(event)=>update({splits:{...config.splits,stratify:event.currentTarget.checked}})} />
-        <SelectField label="Group split by" value={config.splits.group_by ?? "filename_prefix"} options={[{label:"Filename prefix",value:"filename_prefix"},{label:"Recorded source split",value:"source_split"},{label:"Exact duplicate",value:"duplicate"},{label:"Explicit group manifest (filename → group_id)",value:"explicit"}]} onChange={(event)=>update({splits:{...config.splits,group_by:event.currentTarget.value as NonNullable<ImageTrainingConfig["splits"]["group_by"]>}})} />
+        <SelectField label="Group split by" value={config.splits.group_by ?? "filename_prefix"} options={[{label:"Filename prefix",value:"filename_prefix"},{label:"Recorded source split",value:"source_split"},{label:"Exact duplicate",value:"duplicate"},{label:"Explicit group manifest (filename → group_id)",value:"explicit"}]} onChange={(event)=>{const groupBy=event.currentTarget.value as NonNullable<ImageTrainingConfig["splits"]["group_by"]>;update({splits:{...config.splits,group_by:groupBy,strategy:groupBy==="explicit"?"group":config.splits.strategy,group_manifest_csv:groupBy==="explicit"?config.splits.group_manifest_csv:null}});}} />
+        {config.splits.group_by === "explicit" && (
+          <>
+            <TextInput
+              label="Group manifest CSV (filename,group_id or filename;group_id)"
+              type="file"
+              accept=".csv,text/csv"
+              hint={config.splits.group_manifest_csv ? "Manifest loaded; it is parsed and validated by the server before training starts." : "One row per image: dataset-relative path or filename, and its group_id. Every image needs a group; groups never cross splits."}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (!file) return;
+                void file.text().then((text) => update({
+                  splits: { ...config.splits, strategy: "group", group_by: "explicit", group_manifest_csv: text },
+                }));
+              }}
+            />
+          </>
+        )}
         <p className="image-note">Group split keeps each filename-prefix group in one split. A filename prefix is not a verified patient/entity ID — for medical data, name files so the prefix is the patient ID, or leakage can still occur.</p>
         <TextInput label="Horizontal flip probability" type="number" step="0.05" min={0} max={1} value={config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:Number(event.currentTarget.value),rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
         <TextInput label="Rotation degrees" type="number" step="1" min={0} max={180} value={config.preprocessing.augmentation?.rotation_degrees ?? 15} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:Number(event.currentTarget.value),color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
