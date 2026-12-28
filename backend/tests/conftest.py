@@ -29,6 +29,9 @@ os.environ["RESEND_API_KEY"] = ""
 # when Redis is absent; the suite makes far more auth calls per minute
 # from one test-client IP than a real user, so raise the ceilings here
 # (rate-limit tests monkeypatch their own small limits).
+# Secure production default is closed; the suite exercises open
+# registration explicitly (gate tests monkeypatch their own modes).
+os.environ["REGISTRATION_MODE"] = "open"
 os.environ["RATE_LIMIT_AUTH_PER_MINUTE"] = "10000"
 os.environ["RATE_LIMIT_EXPENSIVE_PER_MINUTE"] = "10000"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"

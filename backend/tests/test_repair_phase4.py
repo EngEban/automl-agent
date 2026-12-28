@@ -330,6 +330,7 @@ def test_every_handler_has_response_model_or_is_file_redirect_sse():
         "download_notebook", "export_portable_notebook", "download_dataset",
         "download_cleaned_dataset", "verify_email", "verify_email_change",
         "google_login_start", "google_callback",
+        "google_callback_get", "google_callback_post",
         "reject_legacy_google_code_exchange", "export_data",
         "download_registered_model_artifact", "download_image_model_onnx",
         "export_image_dataset", "get_image_dataset_preview",

@@ -8,7 +8,8 @@ def test_remote_open_registration_requires_opt_in():
         validate_security_settings(cfg)
 
 def test_default_registration_closed():
-    assert Settings().REGISTRATION_MODE == "closed"
+    # Field default (test env explicitly opens registration in conftest).
+    assert Settings.model_fields["REGISTRATION_MODE"].default == "closed"
 
 def test_pretrained_missing_cache_no_silent_download(monkeypatch, tmp_path):
     monkeypatch.delenv("MELYRON_PRETRAINED_DOWNLOAD", raising=False)
