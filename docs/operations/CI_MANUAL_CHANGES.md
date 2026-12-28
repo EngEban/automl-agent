@@ -13,11 +13,15 @@ https://github.com/EngEban/automl-agent/actions/runs/52160924399
 
 | Job | What it runs |
 | --- | --- |
-| `backend` | Hash-locked install, Ruff, Pyright, API-docs completeness check, full pytest suite with coverage against PostgreSQL 16 and Redis services; coverage XML uploaded as the `backend-coverage` artifact |
+| `backend` | `pip install --require-hashes -r backend/requirements-dev.lock.txt`, Ruff, Pyright, API-docs completeness check, full pytest suite (`--cov=app`) against PostgreSQL 16 and Redis services; coverage XML uploaded as the `backend-coverage` artifact |
 | `frontend` | `npm ci`, Node tests, ESLint, TypeScript typecheck, production build |
-| `docker` | Builds the backend runtime, backend worker, frontend, and migrate images |
-| `security` | gitleaks, `pip-audit` on the full backend lockfile (documented Pillow CVE-2026-137940 ignore until a fixed release exists), `npm audit --audit-level=moderate` |
-| `e2e` | Boots the isolated e2e Compose stack, waits for API `/ready` and Celery worker ping, then runs the Playwright suite (desktop + mobile); test results are uploaded on failure |
+| `docker` | Builds the backend images (`--target runtime` and `--target runtime-worker`), frontend, and migrate images |
+| `security` | gitleaks, `pip-audit -r backend/requirements.lock.txt` (documented Pillow CVE-2026-137940 ignore until a fixed release exists), `npm audit --audit-level=moderate` |
+| `e2e` | Boots the isolated stack from `docker/docker-compose.e2e.yml`, waits for API `/ready` and Celery worker ping, then runs the Playwright suite (desktop + mobile); test results are uploaded on failure |
+
+Every job sets `timeout-minutes`, and the workflow concurrency group
+uses `cancel-in-progress: true` so a newer push supersedes a stale run
+on the same ref.
 
 Notes from bringing E2E green:
 
@@ -48,7 +52,9 @@ for session/data/API compatibility.
 - A diff-coverage gate on changed lines; coverage is currently
   measured and uploaded, with no whole-repo threshold.
 - Nightly flaky-test and performance-budget runs
-  (`scripts/check_flaky.py`, `-m perf`); both remain opt-in locally.
+  (`backend/scripts/check_flaky.py` and
+  `backend/tests/test_performance_budgets.py` via `-m perf`); both
+  remain opt-in locally.
 - `pytest-xdist` is not adopted: the suite shares storage/DB fixtures
   and parallel isolation is unverified.
 
