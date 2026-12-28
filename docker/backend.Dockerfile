@@ -10,7 +10,7 @@
 # Base images are tag-pinned; pin by digest in your deployment
 # overlay (Dependabot proposes digest updates, see
 # .github/dependabot.yml and docs/operations/SCALING.md).
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -28,7 +28,7 @@ RUN pip install --upgrade "pip==24.3.1" \
     && pip install --require-hashes -r requirements.lock.txt \
     && playwright install chromium
 
-FROM python:3.12-slim AS runtime-base
+FROM python:3.15-slim AS runtime-base
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 # Runtime libraries only — no compiler, no headers.
