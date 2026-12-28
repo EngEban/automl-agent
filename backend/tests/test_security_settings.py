@@ -26,6 +26,7 @@ WRONG_LENGTH_FERNET_KEY = base64.urlsafe_b64encode(b"x" * 16).decode("ascii")
 def isolated_settings(tmp_path, **overrides) -> Settings:
     values = {
         "ENVIRONMENT": "development",
+        "REGISTRATION_MODE": "closed",
         "SECRET_KEY": VALID_SECRET,
         "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": VALID_ENCRYPTION_KEY,
         "ARTIFACT_SIGNING_KEY": "k" * 48,

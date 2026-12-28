@@ -69,6 +69,7 @@ def _remote_config(**overrides):
 
     values = dict(
         ENVIRONMENT="production",
+        REGISTRATION_MODE="closed",
         APP_BASE_URL="https://app.example.com",
         FRONTEND_URL="https://app.example.com",
         CORS_ORIGINS=["https://app.example.com"],

@@ -126,6 +126,7 @@ def test_remote_deployment_without_email_is_refused():
 
     config = Settings(
         ENVIRONMENT="production",
+        REGISTRATION_MODE="closed",
         SECRET_KEY="s" * 40,
         DATABASE_URL="postgresql+psycopg2://u:p@db:5432/app",
         CORS_ORIGINS=["https://app.example.test"],
