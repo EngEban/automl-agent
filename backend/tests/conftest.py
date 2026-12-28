@@ -139,6 +139,18 @@ else:
     ):
         os.environ.pop(_name, None)
 
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Surface failing nodeids as CI annotations (log access is limited)."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for report in terminalreporter.stats.get("failed", []):
+        nodeid = report.nodeid.replace("%", "%25")
+        print(f"::error title=pytest failure::{nodeid}")
+    for report in terminalreporter.stats.get("error", []):
+        nodeid = report.nodeid.replace("%", "%25")
+        print(f"::error title=pytest error::{nodeid}")
+
+
 for _name in (
     "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
     "REFRESH_RESPONSE_ENCRYPTION_KEY",
