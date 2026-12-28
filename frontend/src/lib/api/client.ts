@@ -181,6 +181,22 @@ export function resolveCurrentAccessToken(token: string): string {
   return token;
 }
 
+/**
+ * Gate 4: a refresh mints a token for whoever the refresh cookie now
+ * belongs to. If the account was switched (e.g. in another tab) after
+ * the caller's token expired, retrying would silently act as the other
+ * account — for account-scoped downloads it would even return that
+ * account's export. Only retry when the refreshed token is provably
+ * for the same subject, or when either token is not a parseable JWT
+ * (the backend remains the authority for opaque credentials).
+ */
+function refreshedTokenMatchesCaller(original: string, refreshed: string): boolean {
+  const caller = jwtSubjectAndExpiry(original);
+  const candidate = jwtSubjectAndExpiry(refreshed);
+  if (!caller || !candidate) return true;
+  return caller.subject === candidate.subject;
+}
+
 /** Milliseconds until the token expires, or null when unknown. */
 export function accessTokenExpiryDelayMs(
   token: string,
@@ -384,7 +400,10 @@ export async function apiRequest<TResponse, TBody = never>(
       const route = path.replace(/^\/+/, "").replace(/^api(?:\/|$)/, "");
       if (!route.startsWith("auth/") && canRetryAfterAuthRefresh(method, headers)) {
         const refreshed = await refreshApiSession();
-        if (refreshed.status === "authenticated") {
+        if (
+          refreshed.status === "authenticated"
+          && refreshedTokenMatchesCaller(token, refreshed.access_token)
+        ) {
           return apiRequest<TResponse, TBody>(path, {
             ...options,
             token: refreshed.access_token,
@@ -462,7 +481,7 @@ export async function apiDownloadFile(
   } = options;
   const controller = new AbortController();
   let didTimeout = false;
-  const timeout = setTimeout(() => {
+  let timeout = setTimeout(() => {
     didTimeout = true;
     controller.abort();
   }, timeoutMs);
@@ -493,11 +512,22 @@ export async function apiDownloadFile(
       // uses the token that refresh returned, never a stored global.
       let retryToken: string | null = null;
       const refreshed = await refreshApiSession();
-      if (refreshed.status === "authenticated") {
+      if (
+        refreshed.status === "authenticated"
+        && refreshedTokenMatchesCaller(token, refreshed.access_token)
+      ) {
         retryToken = refreshed.access_token;
       }
 
       if (retryToken) {
+        // Release the 401 body and give the retry its own timeout
+        // window: session renewal must not eat the download budget.
+        await response.body?.cancel().catch(() => undefined);
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          didTimeout = true;
+          controller.abort();
+        }, timeoutMs);
         response = await sendDownloadRequest(retryToken);
       } else if (
         refreshed.status === "blocked" || refreshed.status === "unavailable"
