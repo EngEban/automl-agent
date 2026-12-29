@@ -259,47 +259,97 @@ async def health() -> dict:
     return {"status": "healthy", "version": __version__}
 
 
+# Readiness must stay cheap under probe load (Gate 7): each dependency
+# check is bounded, checks run concurrently, and results are cached
+# briefly behind a single-flight lock so a probe storm cannot amplify
+# into database/Redis load.
+_READINESS_CHECK_TIMEOUT_SECONDS = 2.0
+_READINESS_CACHE_TTL_SECONDS = 2.0
+_readiness_cache: dict = {"expires_at": 0.0, "checks": None}
+_readiness_lock = asyncio.Lock()
+
+
+async def _bounded_readiness_check(check, timeout: float) -> bool:
+    """Run one sync dependency check in a thread, bounded by timeout.
+
+    A hung dependency reports not-ready instead of hanging the probe;
+    the worker thread itself is left to finish on its own.
+    """
+    try:
+        return bool(await asyncio.wait_for(asyncio.to_thread(check), timeout))
+    except Exception:
+        return False
+
+
+def _readiness_check_functions() -> dict:
+    from sqlalchemy import text
+
+    def check_db() -> bool:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+        return True
+
+    def check_redis() -> bool:
+        from app.worker.worker import celery_app
+
+        return bool(celery_app.backend.client.ping())
+
+    def check_storage() -> bool:
+        from app.services.storage_backend import get_storage_backend
+
+        return get_storage_backend().ensure_ready()
+
+    return {
+        "database": check_db,
+        "redis": check_redis,
+        "storage": check_storage,
+    }
+
+
+async def _run_readiness_checks(checks: dict | None = None,
+                                timeout: float = _READINESS_CHECK_TIMEOUT_SECONDS
+                                ) -> dict[str, bool]:
+    if checks is None:
+        checks = _readiness_check_functions()
+    names = list(checks)
+    results = await asyncio.gather(
+        *(_bounded_readiness_check(checks[name], timeout) for name in names)
+    )
+    return dict(zip(names, results, strict=True))
+
+
+async def _cached_readiness_checks() -> dict[str, bool]:
+    import time
+
+    now = time.monotonic()
+    cached = _readiness_cache["checks"]
+    if cached is not None and now < _readiness_cache["expires_at"]:
+        return dict(cached)
+    async with _readiness_lock:
+        # Re-check inside the lock: concurrent probes coalesce onto
+        # the single run that filled the cache.
+        now = time.monotonic()
+        cached = _readiness_cache["checks"]
+        if cached is not None and now < _readiness_cache["expires_at"]:
+            return dict(cached)
+        checks = await _run_readiness_checks()
+        _readiness_cache["checks"] = checks
+        _readiness_cache["expires_at"] = (
+            time.monotonic() + _READINESS_CACHE_TTL_SECONDS
+        )
+        return dict(checks)
+
+
 @app.get("/ready")
 async def readiness() -> dict:
     """Readiness: database, Redis lease store, and storage writability."""
-    import asyncio
-
     from fastapi.responses import JSONResponse
-    from sqlalchemy import text
 
-    checks: dict[str, bool] = {}
-
-    def check_db() -> bool:
-        try:
-            with SessionLocal() as db:
-                db.execute(text("SELECT 1"))
-            return True
-        except Exception:
-            return False
-
-    def check_redis() -> bool:
-        try:
-            from app.worker.worker import celery_app
-
-            return bool(celery_app.backend.client.ping())
-        except Exception:
-            return False
-
-    checks["database"] = await asyncio.to_thread(check_db)
-    checks["redis"] = await asyncio.to_thread(check_redis)
+    checks = await _cached_readiness_checks()
     if is_remote_deployment(settings):
         # Open registration depends on email verification/reset; a
         # remote deployment without mail is not ready (CR2-20).
         checks["email"] = bool((settings.RESEND_API_KEY or "").strip())
-    def check_storage() -> bool:
-        try:
-            from app.services.storage_backend import get_storage_backend
-
-            return get_storage_backend().ensure_ready()
-        except Exception:
-            return False
-
-    checks["storage"] = await asyncio.to_thread(check_storage)
     ready = all(checks.values())
     return JSONResponse(
         status_code=200 if ready else 503,

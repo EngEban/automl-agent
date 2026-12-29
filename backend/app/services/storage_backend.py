@@ -36,7 +36,7 @@ class StorageBackend(Protocol):
         ...
 
     def ensure_ready(self) -> bool:
-        """Create/verify the primary root; True when writable-ready."""
+        """Create/verify every root; True only when all are writable."""
         ...
 
 
@@ -61,10 +61,23 @@ class LocalStorageBackend:
         raise ValueError("Path is outside configured storage roots.")
 
     def ensure_ready(self) -> bool:
+        """True only when every storage root exists and is writable.
+
+        Existence alone is not readiness: a read-only mount or a root
+        blocked by a regular file must report not-ready (Gate 7).
+        """
+        import os
+        import uuid
+
         try:
-            root = Path(settings.STORAGE_DIR)
-            root.mkdir(parents=True, exist_ok=True)
-            return root.is_dir()
+            for root in self.roots():
+                root.mkdir(parents=True, exist_ok=True)
+                probe = root / f".ready-probe-{os.getpid()}-{uuid.uuid4().hex}"
+                try:
+                    probe.write_bytes(b"ready")
+                finally:
+                    probe.unlink(missing_ok=True)
+            return True
         except OSError:
             return False
 
