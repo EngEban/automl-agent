@@ -290,7 +290,7 @@ class RateLimitClient(Protocol):
 
     def eval(self, *args: Any) -> Any: ...
 
-    def delete(self, key: str) -> Any: ...
+    def delete(self, *names: str) -> Any: ...
 
 
 _state_client_cache: dict[str, RateLimitClient] = {}
@@ -305,15 +305,15 @@ def _state_client() -> RateLimitClient:
         if client is None:
             import redis as redis_lib
 
-            client = redis_lib.Redis.from_url(
+            client = cast(RateLimitClient, redis_lib.Redis.from_url(
                 url,
                 socket_timeout=2.0,
                 socket_connect_timeout=2.0,
                 decode_responses=True,
                 max_connections=16,
-            )
+            ))
             _state_client_cache.clear()
-            _state_client_cache[url] = cast(RateLimitClient, client)
+            _state_client_cache[url] = client
         return client
 
 

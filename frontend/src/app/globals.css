@@ -1088,7 +1088,7 @@ textarea.input { height: auto; min-height: 72px; padding: 10px 13px; line-height
 .agent-inline-alert .alert .alert-message { font-size: 11px; }
 .agent-conversation-scroll { display: flex; min-height: 280px; max-height: min(68vh, 780px); flex-direction: column; gap: 16px; overflow: auto; padding: 20px clamp(14px, 3vw, 30px); overscroll-behavior: contain; }
 .agent-welcome { display: grid; align-content: center; justify-items: center; gap: 10px; width: min(100%, 550px); min-height: 290px; margin: auto; text-align: center; }
-.agent-welcome-illustration { display: block; width: min(100%, 280px); height: auto; max-height: 104px; object-fit: contain; }
+.agent-welcome-illustration { display: block; width: min(100%, 340px); }
 .agent-welcome-icon { display: grid; width: 43px; height: 43px; place-items: center; margin-bottom: 2px; border: 1px solid color-mix(in srgb, var(--accent-text) 22%, var(--border)); border-radius: 14px; background: var(--brand-soft); color: var(--accent-text); }
 .agent-welcome .section-overline { color: var(--accent-text); font-size: 11px; }
 .agent-welcome h2 { margin: 0; color: var(--ink); font-size: clamp(18px, 2vw, 23px); font-weight: 700; letter-spacing: -0.045em; }
@@ -2333,7 +2333,7 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
 .landing-actions .button, .landing-header .button { min-height: 44px; }
 .landing-note { margin-top: 16px; color: var(--text-muted); font-size: 13px; }
 .landing-note a, .landing-footer a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 3px; }
-.landing-hero-image { width: 100%; height: auto; border-radius: var(--radius-container); border: 1px solid var(--border); }
+.landing-hero-image { width: 100%; border-radius: var(--radius-container); border: 1px solid var(--border); background: radial-gradient(ellipse at 78% 12%, color-mix(in srgb, var(--brand-lemon) 22%, transparent), transparent 46%), radial-gradient(ellipse at 8% 96%, color-mix(in srgb, var(--brand-orange) 16%, transparent), transparent 42%), var(--canvas); padding: clamp(8px, 2vw, 20px); }
 .landing-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; }
 .landing-card h2 { font-size: 17px; margin: 0 0 8px; }
 .landing-card p { margin: 0; color: var(--text-secondary); line-height: 1.6; }

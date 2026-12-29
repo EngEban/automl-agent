@@ -275,18 +275,30 @@ test("FE-15: contextual button minimums are at least 40px", () => {
   assert.match(read("src/app/globals.css"), /\.switch::after \{ position: absolute; inset: -8px 0;/);
 });
 
-test("FE-16: heavy panels are dynamic; illustrations are WebP; no C2PA metadata", () => {
+test("FE-16: heavy panels are dynamic; animated robot replaces stock illustrations; no C2PA metadata", () => {
   assert.match(read("src/features/datasets/datasets-page.tsx"), /dynamic\(\s*\n?\s*\(\) => import\("@\/features\/image\/image-panels"\)/);
   assert.match(read("src/features/models/model-playground-page.tsx"), /model-comparison-panel/);
   assert.doesNotMatch(read("src/features/models/model-playground-page.tsx"), /import \{ ModelComparisonPanel \}/);
   assert.doesNotMatch(read("src/features/models/model-registry-page.tsx"), /image-panels/);
+  // Generic blue/purple stock illustrations replaced by the animated
+  // Carbon & Citrus robot component; no webp/png hero assets remain.
   for (const name of ["01-hero-ai-agent", "03-ai-workspace"]) {
-    assert.ok(existsSync(join(rootDir, `public/images/automl-agent-illustrations/${name}.webp`)), name);
+    assert.ok(!existsSync(join(rootDir, `public/images/automl-agent-illustrations/${name}.webp`)), name);
     assert.ok(!existsSync(join(rootDir, `public/images/automl-agent-illustrations/${name}.png`)), name);
   }
   assert.ok(!existsSync(join(rootDir, "public/images/automl-agent-illustrations/06-authentication.png")));
-  assert.match(read("src/features/onboarding/landing-page.tsx"), /sizes=/);
-  assert.match(read("src/features/agent-workspace/agent-workspace-page.tsx"), /sizes=/);
+  assert.match(read("src/features/onboarding/landing-page.tsx"), /MelyronRobot variant="hero"/);
+  assert.match(read("src/features/agent-workspace/agent-workspace-page.tsx"), /MelyronRobot variant="workspace"/);
+  const robotCss = read("src/components/shared/melyron-robot.module.css");
+  const robotTsx = read("src/components/shared/melyron-robot.tsx");
+  // v2: no text/words on or around the robot, pointer-follow + tap bounce.
+  assert.doesNotMatch(robotTsx, /<text[\s>]/);
+  assert.match(robotTsx, /--look-x/);
+  assert.match(robotCss, /robot-bounce/);
+  assert.match(robotCss, /prefers-reduced-motion/);
+  assert.match(robotCss, /--brand-lemon/);
+  assert.deepEqual(robotCss.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], []);
+  assert.ok(existsSync(join(rootDir, "public/images/og-melyron.png")));
   for (const path of ["public/assets/brand/brand-mark.svg", "src/app/icon.svg"]) {
     assert.doesNotMatch(read(path), /c2pa/i, path);
   }

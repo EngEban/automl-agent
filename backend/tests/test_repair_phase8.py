@@ -160,9 +160,10 @@ class FakeRedis:
         self.buckets[key] = bucket
         return [1, 0]
 
-    def delete(self, key):
-        self.buckets.pop(key, None)
-        return 1
+    def delete(self, *names):
+        for name in names:
+            self.buckets.pop(name, None)
+        return len(names)
 
 
 def test_rate_limit_coverage_and_sliding_window(monkeypatch):

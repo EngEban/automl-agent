@@ -54,14 +54,14 @@ export const metadata: Metadata = {
     title: "Melyron — From Data to Intelligence",
     description:
       "Tabular and image-classification AutoML: import a table or an image ZIP, train with Standard AutoML (no AI key needed), compare models, and predict.",
-    images: [{ url: "/images/automl-agent-illustrations/01-hero-ai-agent.webp" }],
+    images: [{ url: "/images/og-melyron.png" }],
   },
   twitter: {
     card: "summary_large_image",
     title: "Melyron — From Data to Intelligence",
     description:
       "Tabular and image-classification AutoML with Standard AutoML, model comparison, and prediction.",
-    images: ["/images/automl-agent-illustrations/01-hero-ai-agent.webp"],
+    images: ["/images/og-melyron.png"],
   },
   robots: { index: true, follow: true },
 };

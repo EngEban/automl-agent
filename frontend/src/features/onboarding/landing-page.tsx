@@ -3,9 +3,9 @@
 // PUX-05: a public landing page instead of an instant redirect, so a
 // Beta visitor learns what Melyron is, that the free path needs no AI
 // key, and what V1 does not do — before creating an account.
-import Image from "next/image";
 import Link from "next/link";
 import { BrandMark } from "@/components/shared/brand-mark";
+import { MelyronRobot } from "@/components/shared/melyron-robot";
 import { useAuth } from "@/features/auth/auth-provider";
 import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 
@@ -55,16 +55,9 @@ export function LandingPage() {
               <Link href="/support">Support</Link>
             </p>
           </div>
-          <Image
-            src="/images/automl-agent-illustrations/01-hero-ai-agent.webp"
-            width={815}
-            height={306}
-            sizes="(max-width: 900px) 100vw, 560px"
-            alt=""
-            aria-hidden="true"
-            priority
-            className="landing-hero-image"
-          />
+          <div className="landing-hero-image">
+            <MelyronRobot variant="hero" />
+          </div>
         </section>
         <section className="landing-cards" aria-label="What Melyron does">
           {cards.map((card) => (
