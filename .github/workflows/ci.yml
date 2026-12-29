@@ -193,7 +193,9 @@ jobs:
           # container user); the runner keeps group access, others
           # get nothing (INF-18, was chmod -R a+rwX).
           sudo chown -R "10001:$(id -g)" backend/storage
-          chmod -R g+rwX,o-rwx backend/storage
+          # sudo: after the chown the runner no longer owns the tree,
+          # so a plain chmod fails with Operation not permitted.
+          sudo chmod -R g+rwX,o-rwx backend/storage
           $compose --profile migrate run --rm autodata-migrate
           $compose up -d
           ready=""
@@ -261,7 +263,9 @@ jobs:
           # INF-18: owner=container uid, group=runner, others none
           # (was chmod 777).
           sudo chown "10001:$(id -g)" "$RUNNER_TEMP/melyron-e2e-artifacts"
-          chmod 770 "$RUNNER_TEMP/melyron-e2e-artifacts"
+          # sudo: the chown above makes uid 10001 the owner, so the
+          # runner cannot chmod it afterwards (Operation not permitted).
+          sudo chmod 770 "$RUNNER_TEMP/melyron-e2e-artifacts"
       - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
       - name: Wait for E2E API and worker readiness
         run: |
@@ -413,4 +417,3 @@ jobs:
           node-version: "24"
       - run: npm audit --audit-level=moderate
         working-directory: frontend
-
