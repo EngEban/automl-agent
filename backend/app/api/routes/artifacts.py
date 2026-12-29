@@ -18,7 +18,7 @@ import numpy as np
 from scipy import sparse
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
@@ -30,6 +30,7 @@ from app.db.models import AnalysisRun
 from app.schemas.reports import (
     ReportGenerationRequest,
     ReportGenerationResponse,
+    ReportGenerationStatus,
     StoredReportMode,
 )
 from app.schemas.anomaly_detection import (
@@ -234,7 +235,7 @@ class ArtifactOut(BaseModel):
     report_mode: StoredReportMode | None = None
     report_type: str | None = None
     generator: str | None = None
-    generation_status: str | None = None
+    generation_status: ReportGenerationStatus | None = None
     run_id: str | None = None
     download_filenames: dict[str, str] = Field(default_factory=dict)
     artifact_kind: str | None = None
@@ -322,7 +323,12 @@ def latest_reports(
     db: DB,
     current_user: CurrentUser,
     session_ids: Annotated[
-        list[str], Query(max_length=20, default_factory=list)
+        list[
+            Annotated[
+                str, StringConstraints(min_length=1, max_length=128)
+            ]
+        ],
+        Query(max_length=20, default_factory=list),
     ],
 ) -> LatestReportsResponse:
     """CR4-15: latest report per session in one request.
@@ -331,6 +337,12 @@ def latest_reports(
     -> 20 requests). Reuses list_artifacts so ownership, targetless
     filtering and format projection stay identical; sessions the user
     does not own are reported as having no report.
+
+    Gate 5: pages are read from the newest end of the creation-ordered
+    list. Reading only the first page and taking its last row returned
+    a stale "latest" report for sessions with more reports than the
+    page size, disagreeing with the download route, which resolves the
+    true newest artifact.
     """
     items: list[LatestReportItem] = []
     seen: set[str] = set()
@@ -339,18 +351,32 @@ def latest_reports(
             continue
         seen.add(session_id)
         try:
-            rows = list_artifacts(
-                session_id, db, current_user,
-                limit=500, offset=0, artifact_type="report",
-            )
+            _owned_session(session_id, db, current_user)
         except HTTPException:
             items.append(LatestReportItem(session_id=session_id, report=None))
             continue
-        reports = [row for row in rows if row.artifact_type == "report"]
-        items.append(LatestReportItem(
-            session_id=session_id,
-            report=reports[-1] if reports else None,
-        ))
+        total = crud.count_artifacts(
+            db, session_id, artifact_type="report"
+        )
+        report = None
+        # Walk newest-first in bounded pages until a report survives
+        # list_artifacts' projection (targetless reports without a
+        # verified owned run are omitted there).
+        remaining = total
+        while remaining > 0 and report is None:
+            page_size = min(50, remaining)
+            offset = remaining - page_size
+            rows = list_artifacts(
+                session_id, db, current_user,
+                limit=page_size, offset=offset, artifact_type="report",
+            )
+            reports = [
+                row for row in rows if row.artifact_type == "report"
+            ]
+            if reports:
+                report = reports[-1]
+            remaining = offset
+        items.append(LatestReportItem(session_id=session_id, report=report))
     return LatestReportsResponse(items=items)
 
 
@@ -569,7 +595,8 @@ def list_artifacts(
             generator=meta.get("generator") if isinstance(meta.get("generator"), str) else None,
             generation_status=(
                 meta.get("generation_status")
-                if isinstance(meta.get("generation_status"), str)
+                if meta.get("generation_status")
+                in {"success", "html_only", "failed"}
                 else None
             ),
             run_id=candidate_run_id if candidate_run_id in valid_run_ids else None,
@@ -1662,6 +1689,10 @@ def create_report(
             report_run_id = str(latest_run.id)
     # Idempotent replay: a previous generation with this key returns
     # its artifact instead of generating a duplicate (CR2-07).
+    if idempotency_key is not None and not idempotency_key.strip():
+        # Same contract as the chat/run routes: a blank key is a client
+        # error, not a silently unkeyed generation.
+        raise HTTPException(400, "Idempotency-Key cannot be blank")
     clean_key = idempotency_key.strip() if idempotency_key else None
     if clean_key:
         from app.db.models import Artifact as _Artifact
@@ -1675,26 +1706,68 @@ def create_report(
         ).first()
         if existing is not None:
             meta = existing.meta if isinstance(existing.meta, dict) else {}
-            formats = []
-            if meta.get("pdf_available") is not False and str(
-                existing.file_path
-            ).casefold().endswith(".pdf"):
-                formats.append("pdf")
-            html_path = meta.get("html_path")
-            if isinstance(html_path, str) and html_path.casefold().endswith(".html"):
-                formats.append("html")
+            stored_run_id = (
+                meta.get("run_id")
+                if isinstance(meta.get("run_id"), str)
+                else None
+            )
+            if (
+                payload.run_id is not None
+                and stored_run_id is not None
+                and stored_run_id != payload.run_id
+            ):
+                # Same convention as the run routes: one key names one
+                # request; reusing it for another run is a conflict,
+                # not a replay of the other run's report.
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "idempotency_key_reused",
+                        "message": (
+                            "This idempotency key was already used for "
+                            "a different report request."
+                        ),
+                    },
+                )
+            # Gate 5: replay must agree with the list/download routes.
+            # Formats come from files that still resolve under storage
+            # (not from recorded suffixes), and the status is derived
+            # from those formats instead of always claiming success.
+            formats = [
+                report_format
+                for report_format in ("pdf", "html")
+                if _report_format_path(existing, report_format) is not None
+            ]
+            if "pdf" in formats:
+                replay_status = "success"
+            elif formats == ["html"]:
+                replay_status = "html_only"
+            else:
+                replay_status = "failed"
+                response.status_code = 502
             return ReportGenerationResponse(
                 report_id=session_id,
-                run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else report_run_id,
+                run_id=stored_run_id or report_run_id,
                 artifact_id=str(existing.id),
                 report_mode=payload.report_mode,
-                status="success",
+                status=replay_status,
                 formats=formats,
                 download_filenames={
                     fmt: dataset_artifact_filename(session.name, "report", fmt)
                     for fmt in formats
                 },
                 generated_at=existing.created_at,
+                error_code=(
+                    "report_artifact_missing"
+                    if replay_status == "failed"
+                    else None
+                ),
+                message=(
+                    "The previously generated report file is no longer "
+                    "available."
+                    if replay_status == "failed"
+                    else None
+                ),
             )
 
     lock = _acquire_report_lock(
@@ -1801,14 +1874,33 @@ def _generate_report(
     status_value = result.get("status")
     if status_value not in {"success", "html_only", "failed"}:
         raise RuntimeError("Report generation returned an invalid status.")
-    if status_value == "failed":
-        response.status_code = 502
     formats = []
     if result.get("artifact_registered"):
         if result.get("pdf_path"):
             formats.append("pdf")
         if result.get("html_path"):
             formats.append("html")
+
+    # Gate 5: normalize the internal generator result into the public
+    # contract. Status is derived from the registered formats so the
+    # response can never claim success with nothing downloadable (or
+    # html_only while advertising a PDF); a generator outcome without
+    # a registered artifact is a 502 failure with a stable code.
+    error_code = result.get("error_code")
+    message = result.get("message")
+    if status_value == "failed" or not formats:
+        status_value = "failed"
+        formats = []
+        response.status_code = 502
+        if not isinstance(error_code, str) or not error_code:
+            error_code = "report_generation_failed"
+        if not isinstance(message, str) or not message:
+            message = "The report could not be generated."
+    else:
+        status_value = "success" if "pdf" in formats else "html_only"
+        error_code = None
+        if not isinstance(message, str):
+            message = None
 
     response_run_id = report_run_id
     analysis_id = result.get("analysis_id")
@@ -1830,17 +1922,29 @@ def _generate_report(
             "notebook",
         )
 
+    artifact_id = result.get("artifact_id")
+    generated_at = result.get("generated_at")
+    if isinstance(generated_at, str):
+        try:
+            generated_at = datetime.fromisoformat(
+                generated_at.replace("Z", "+00:00")
+            )
+        except ValueError:
+            generated_at = None
+    elif not isinstance(generated_at, datetime):
+        generated_at = None
+
     return ReportGenerationResponse(
         report_id=session_id,
         run_id=response_run_id,
-        artifact_id=result.get("artifact_id"),
+        artifact_id=str(artifact_id) if artifact_id is not None else None,
         report_mode=payload.report_mode,
         status=status_value,
         formats=formats,
         download_filenames=download_filenames,
-        generated_at=result.get("generated_at"),
-        error_code=result.get("error_code"),
-        message=result.get("message"),
+        generated_at=generated_at,
+        error_code=error_code,
+        message=message,
     )
 
 
@@ -1849,7 +1953,9 @@ def download_report(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
-    run_id: str | None = None,
+    run_id: Annotated[
+        str | None, Query(min_length=1, max_length=128)
+    ] = None,
 ) -> FileResponse:
     """Download the PDF report of a session."""
     session = _owned_session(session_id, db, current_user)
@@ -1868,7 +1974,9 @@ def download_report_html(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
-    run_id: str | None = None,
+    run_id: Annotated[
+        str | None, Query(min_length=1, max_length=128)
+    ] = None,
 ) -> FileResponse:
     """Download the registered HTML report for an owned session."""
     session = _owned_session(session_id, db, current_user)

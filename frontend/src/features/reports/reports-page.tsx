@@ -114,7 +114,16 @@ function safeGenerationError(error: unknown): string {
       }
       return "The report request is invalid. Review the selected session and try again.";
     }
-    if (error.status === 502) return "The Standard Report PDF could not be generated. Your analysis results remain available; try again.";
+    if (error.status === 409) {
+      return error.code === "report_generation_in_progress"
+        ? "A report is already being generated for this session. Wait for it to finish, then refresh."
+        : "The analysis is not ready for a report yet. Wait for the run to finish, then try again.";
+    }
+    if (error.status === 429) {
+      return error.code === "storage_quota_reached"
+        ? "Your storage quota is full. Delete an existing dataset before generating another report."
+        : error.message;
+    }
     if (error.status >= 500) return "Report generation is temporarily unavailable. Your analysis results remain available.";
   }
   if (error instanceof ApiNetworkError) return error.message;

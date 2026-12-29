@@ -1356,7 +1356,8 @@ export interface SessionArtifact {
   report_mode?: "standard" | "ai" | null;
   report_type?: string | null;
   generator?: string | null;
-  generation_status?: string | null;
+  /** Same vocabulary as ReportGenerationResponse.status (Gate 5). */
+  generation_status?: "success" | "html_only" | "failed" | null;
   run_id?: string | null;
   download_filenames?: Record<string, string>;
   /** Present for targetless artifacts and their run-scoped deliverables; these are not supervised ModelVersions. */

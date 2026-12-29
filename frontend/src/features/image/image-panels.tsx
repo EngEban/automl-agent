@@ -1344,6 +1344,14 @@ export function ImageResultsPanel({
     setReportNotice("");
     try {
       const generated = await generateSessionReport(token, sessionId, runId ?? undefined);
+      if (generated.status === "failed" || generated.formats.length === 0) {
+        // A failed generation has no file to download; do not fall
+        // through to an HTML download that can only 404 (Gate 5).
+        setError(
+          generated.message || "The image report could not be generated.",
+        );
+        return;
+      }
       const format = generated.formats.includes("pdf") ? "pdf" : "html";
       const file = await downloadSessionReport(
         token, sessionId, format, undefined, runId ?? undefined,
