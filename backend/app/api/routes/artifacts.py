@@ -23,6 +23,7 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
+from app.utils.csv_safety import safe_cell
 from app.core import model_catalog
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.db import crud
@@ -1593,11 +1594,6 @@ def export_dimensionality_reduction_csv(
     contract = loaded["manifest"]["dimensionality_reduction"]
     matrix = loaded["matrix"]
     mapping = loaded["source_row_mapping"]
-
-    def safe_cell(value: Any) -> Any:
-        if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
-            return "'" + value
-        return value
 
     def stream_rows():
         buffer = io.StringIO(newline="")

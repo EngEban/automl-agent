@@ -73,6 +73,29 @@ npm run typecheck
 
 See [Setup](docs/SETUP.md) for the complete commands and working directories.
 
+## Quality and security posture
+
+- Dependencies install only from hash-pinned lockfiles
+  (`--require-hashes`, pip itself included); CI runs the backend
+  suite with a coverage floor, frontend tests/lint/typecheck/build,
+  Docker image builds with a compose boot smoke, Playwright E2E,
+  gitleaks, `pip-audit` on both lockfiles, and `npm audit`.
+  Dependabot proposes weekly updates; nothing auto-merges.
+- Compose services run non-root with read-only filesystems,
+  dropped capabilities, and loopback-only published ports; public
+  exposure goes through a TLS reverse proxy you operate.
+  Registration is gated (`open`/`invite`/`closed`, per-code invite
+  quota) and scheduled backups are encrypted (format v2) with the
+  passphrase held only in the environment.
+- Model comparisons include a dummy baseline (majority class /
+  mean) and probability calibration metrics, so a candidate has to
+  beat the trivial reference visibly, not just rank first.
+- Known outstanding item: Pillow CVE-2026-137940 has no fixed
+  release yet; the vulnerable `ImageMath` module is removed from
+  runtime images and blocked at import until the fixed release is
+  adopted (procedure and calendar in
+  [Dependencies](docs/operations/DEPENDENCIES.md)).
+
 ## Project scope and status
 
 This repository implements supervised tabular classification and regression, five targetless clustering estimators, and four targetless anomaly detectors: Isolation Forest, Local Outlier Factor, One-Class SVM, and Elliptic Envelope. Anomaly detection uses the targetless worker, versioned manifest schema 2 inside format-1 artifacts, bounded fitted-row results, and manifest-verified new-row scoring where the selected mode allows it. LOF novelty mode scores unseen rows only. The Pipeline Agent exposes explicit anomaly detection through the same targetless execution service. Analysis Studio, dedicated Results and Visualization views, generated reports and reproduction notebooks, Registry metadata, and Playground scoring are integrated. Targetless artifacts remain separate from supervised ModelVersions. Standard AutoML, image training, and direct targetless runs do not require an AI provider; Agent orchestration remains provider-backed. Image classification is fully integrated (import, training, evaluation, explainability, export, prediction); image regression and Vision Transformers are explicitly outside V1. Registration is gated for the private Beta (`REGISTRATION_MODE=open|invite|closed`) with Beta terms/privacy consent, and a Desktop edition is studied but deliberately sequenced after the web Beta (see `docs/hardening/DESKTOP_APP_STUDY_AR.md`).

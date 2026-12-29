@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { CheckboxField, focusFirstInvalidField, PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { AuthError, PasswordStrength } from "@/features/auth/auth-form-parts";
 import { useAuth } from "@/features/auth/auth-provider";
-import { authErrorMessage } from "@/features/auth/auth-utils";
+import { authErrorMessage, registrationModeFromError } from "@/features/auth/auth-utils";
 import { isValidEmail, validatePassword } from "@/lib/validation";
 import { ApiError } from "@/lib/api/errors";
 import { apiRequest } from "@/lib/api/client";
@@ -29,17 +29,25 @@ export function RegisterForm({ destination }: { destination: string }) {
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [inviteCode, setInviteCode] = useState("");
   const [registrationMode, setRegistrationMode] = useState<"open" | "invite" | "closed" | "unknown">("unknown");
+  const [modeAttempt, setModeAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
     apiRequest<{ mode: string }>("/auth/registration")
       .then((result) => {
         if (!active) return;
-        setRegistrationMode(result.mode === "invite" || result.mode === "closed" ? result.mode : "open");
+        // FE-25: map the backend mode strictly.  Anything unrecognized
+        // stays "unknown" (submit disabled) instead of defaulting to
+        // open and letting the user submit into a closed/invite gate.
+        setRegistrationMode(
+          result.mode === "open" || result.mode === "invite" || result.mode === "closed"
+            ? result.mode
+            : "unknown",
+        );
       })
       .catch(() => { if (active) setRegistrationMode("unknown"); });
     return () => { active = false; };
-  }, []);
+  }, [modeAttempt]);
   const submitLock = useRef(false);
 
   useEffect(() => {
@@ -50,6 +58,8 @@ export function RegisterForm({ destination }: { destination: string }) {
     event.preventDefault();
     const form = event.currentTarget;
     if (submitLock.current) return;
+    // FE-25: never submit while the registration gate is unresolved.
+    if (registrationMode === "unknown" || registrationMode === "closed") return;
     const normalizedEmail = email.trim();
     const nextErrors: { email?: string; password?: string; confirmation?: string; invite?: string; terms?: string } = {};
     if (!isValidEmail(normalizedEmail)) nextErrors.email = t("auth.common.validEmail");
@@ -85,6 +95,8 @@ export function RegisterForm({ destination }: { destination: string }) {
       }
       router.replace(`/login?registered=1&next=${encodeURIComponent(destination)}`);
     } catch (error) {
+      const gate = registrationModeFromError(error);
+      if (gate) setRegistrationMode(gate);
       if (error instanceof ApiError && error.fieldErrors.length) {
         const map = error.fieldErrorMap();
         setFieldErrors((current) => ({
@@ -185,6 +197,16 @@ export function RegisterForm({ destination }: { destination: string }) {
         </p>
         {registrationMode === "closed" ? (
           <p role="status">{t("auth.register.closed")}</p>
+        ) : registrationMode === "unknown" ? (
+          <>
+            <p role="status">{t("auth.register.modeUnknown")}</p>
+            <Button className="auth-submit" type="submit" loading={submitting} disabled>
+              {t("auth.common.createAccount")}
+            </Button>
+            <Button type="button" variant="outline" onClick={() => setModeAttempt((value) => value + 1)}>
+              {t("auth.register.modeRetry")}
+            </Button>
+          </>
         ) : (
           <Button className="auth-submit" type="submit" loading={submitting}>{t("auth.common.createAccount")}</Button>
         )}

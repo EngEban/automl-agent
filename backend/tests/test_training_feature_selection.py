@@ -50,10 +50,12 @@ def _dataset(rows: int = 60, task_type: str = "classification"):
 
 
 def _quiet_training(monkeypatch):
-    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_: "confusion")
-    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_: ("actual", "residual"))
-    monkeypatch.setattr(trainer, "_importance_chart", lambda *_: "importance")
-    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_: "comparison")
+    # Chart helpers may receive keyword arguments (e.g. the ML-21
+    # effective random_state passed to _plot_regression_eval).
+    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_, **_kw: "confusion")
+    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_, **_kw: ("actual", "residual"))
+    monkeypatch.setattr(trainer, "_importance_chart", lambda *_, **_kw: "importance")
+    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_, **_kw: "comparison")
     monkeypatch.setattr(
         trainer,
         "permutation_importance",
@@ -205,6 +207,9 @@ def test_cv_controls_and_metric_direction_are_applied_without_changing_holdout_b
         "split_strategy": "random",
         "group_column": None,
         "time_column": None,
+        # ML-21 provenance: effective seed + where it came from.
+        "random_state": trainer.settings.RANDOM_STATE,
+        "random_state_source": "settings_default",
     }
     assert result["evaluation"]["method"] == "stratified_holdout"
     assert result["evaluation"]["test_rows"] < len(X)

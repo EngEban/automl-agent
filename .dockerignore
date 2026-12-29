@@ -12,3 +12,8 @@ frontend/node_modules/
 frontend/.next/
 frontend/test-results/
 frontend/playwright-report/
+# INF-17: test suites and dev-only material never enter an image;
+# the backend Dockerfile copies app/alembic/selected scripts only.
+backend/tests/
+frontend/tests/
+frontend/e2e/

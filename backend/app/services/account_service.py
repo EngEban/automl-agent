@@ -30,6 +30,7 @@ from app.services import auth_service
 from app.services.model_registry import _owner_scoped_query, _serialize_item
 from app.config.settings import settings
 from app.utils.artifact_paths import resolve_artifact_path
+from app.core.source_url import sanitize_source_path
 from app.utils.emails import normalize_email
 
 
@@ -107,8 +108,18 @@ def update_profile(db: DBSession, user_id: str, email: str, current_password: st
     return user
 
 
-def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> User:
-    """Apply a staged email change after new-address confirmation."""
+def confirm_email_change(
+    db: DBSession, user_id: str, pending_email: str,
+    *, one_time_payload: dict | None = None,
+) -> User:
+    """Apply a staged email change after new-address confirmation.
+
+    BE-35: when ``one_time_payload`` is given, the confirmation
+    token is consumed in this same transaction, before commit — a
+    replayed or racing confirmation can never apply the change
+    without winning consumption, and consumption never persists
+    without the change (or vice versa).
+    """
     user = _locked_user(db, user_id)
     normalized = normalize_email(pending_email)
     if not user.pending_email or normalize_email(user.pending_email) != normalized:
@@ -123,6 +134,11 @@ def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> Use
         user.pending_email = None
         db.commit()
         raise AccountServiceError(409, "That email address is already in use.")
+    if one_time_payload is not None and not auth_service.consume_one_time_token(
+        db, one_time_payload, "email_change"
+    ):
+        db.rollback()
+        raise AccountServiceError(400, "Invalid or expired email change confirmation.")
     user.email = normalized
     user.pending_email = None
     # Email is the recovery identity; force re-login everywhere.
@@ -176,7 +192,14 @@ def change_password(
     db.commit()
 
 
-def list_active_sessions(db: DBSession, user_id: str, current_session_id: str) -> list[dict[str, Any]]:
+def list_active_sessions(
+    db: DBSession, user_id: str, current_session_id: str,
+    *, limit: int = 50, offset: int = 0,
+) -> list[dict[str, Any]]:
+    # BE-37: bounded page (the per-user session cap keeps this small,
+    # but the list must never be unbounded by construction).
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
     now = datetime.now(timezone.utc)
     rows = db.scalars(
         select(RefreshSession)
@@ -186,6 +209,8 @@ def list_active_sessions(db: DBSession, user_id: str, current_session_id: str) -
             RefreshSession.expires_at > now,
         )
         .order_by(RefreshSession.created_at.desc(), RefreshSession.id.asc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return [
         {
@@ -251,6 +276,22 @@ def _file_available(path: str, session_id: str) -> bool:
 # reported explicitly in the payload instead of silently dropping
 # rows or growing without bound.
 EXPORT_MAX_ROWS_PER_SECTION = 10_000
+
+
+# BE-42: explicit export allowlist. The registry serializer is a UI
+# projection and may grow internal fields; the account export must
+# only ever emit these keys, whatever the serializer adds later.
+_EXPORT_MODEL_FIELDS = (
+    "id", "model_name", "version", "lifecycle_status", "modality",
+    "experiment_id", "experiment_name", "experiment_created_at",
+    "run_id", "session_id", "dataset_name", "task_type",
+    "target_column", "created_at", "metrics", "version_count",
+    "artifact_available",
+)
+
+
+def _export_model_projection(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: item.get(key) for key in _EXPORT_MODEL_FIELDS}
 
 
 def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
@@ -347,7 +388,13 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             {
                 "dataset_id": str(session.id),
                 "provider": _safe_export_label(source.provider, 50),
-                "source_id": _safe_export_label(source.source_id),
+                # A URL-shaped source id gets the same path-secret
+                # redaction as stored provenance (BE-39/BE-42).
+                "source_id": _safe_export_label(
+                    sanitize_source_path(source.source_id)
+                    if isinstance(source.source_id, str)
+                    else source.source_id
+                ),
                 "revision": _safe_export_label(source.revision, 100),
                 "license": _safe_export_label(source.license, 100),
                 "checksum": _safe_export_label(source.checksum),
@@ -365,9 +412,13 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "execution_kind": _safe_export_label(
                     (row.config_json or {}).get("execution_kind") if isinstance(row.config_json, dict) else None, 50
                 ),
-                "status": row.status,
+                "status": _safe_export_label(row.status, 50),
                 "current_step": _safe_export_label(row.current_step, 100),
-                "progress_percent": row.progress_percent,
+                "progress_percent": (
+                    max(0, min(100, row.progress_percent))
+                    if isinstance(row.progress_percent, (int, float))
+                    else None
+                ),
                 "created_at": row.created_at,
                 "started_at": row.started_at,
                 "finished_at": row.finished_at,
@@ -375,7 +426,10 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             }
             for row in runs if str(row.session_id) in session_owner
         ],
-        "models": [_serialize_item(*row) for row in model_rows],
+        "models": [
+            _export_model_projection(_serialize_item(*row))
+            for row in model_rows
+        ],
         "artifacts": [
             {
                 "id": str(artifact.id),

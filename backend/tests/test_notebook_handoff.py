@@ -418,14 +418,17 @@ def test_google_disconnect_revokes_and_deletes(
 ):
     _connect_google(client)
     response = client.delete("/api/notebook-handoff/google")
-    assert response.status_code == 204
+    # BE-44: revocation outcome is surfaced, not hidden behind 204.
+    assert response.status_code == 200
+    assert response.json()["revoked"] is True
+    assert response.json()["revocation_unconfirmed"] is False
     assert fake.revoked is True
     assert client.get("/api/notebook-handoff/status").json()[
         "google_drive"
     ]["connected"] is False
     assert db_session.scalars(select(NotebookProviderConnection)).all() == []
     # Idempotent: disconnecting again still succeeds.
-    assert client.delete("/api/notebook-handoff/google").status_code == 204
+    assert client.delete("/api/notebook-handoff/google").status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -444,11 +447,14 @@ def test_kaggle_connect_valid_encrypted_and_no_token_echo(
     assert KAGGLE_TOKEN not in row.secret_ciphertext
     assert row.account_hint == "kaggleuser"
 
-    assert client.delete("/api/notebook-handoff/kaggle").status_code == 204
+    kaggle_disconnect = client.delete("/api/notebook-handoff/kaggle")
+    assert kaggle_disconnect.status_code == 200
+    # Kaggle tokens cannot be revoked via API (BE-44).
+    assert kaggle_disconnect.json()["revocation_unconfirmed"] is True
     assert client.get("/api/notebook-handoff/status").json()["kaggle"] == {
         "configured": True, "connected": False, "username": None,
     }
-    assert client.delete("/api/notebook-handoff/kaggle").status_code == 204
+    assert client.delete("/api/notebook-handoff/kaggle").status_code == 200
 
 
 def test_kaggle_connect_invalid_token(client, db_session, configured, fake):

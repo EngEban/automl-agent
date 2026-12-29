@@ -1261,8 +1261,8 @@ export function ResultsPage({
                             </tr></thead>
                             <tbody>{filteredComparison.map((row, index) => (
                               <tr key={`${row.model}-${row.originalIndex}`}>
-                                {activeSortMetric && <td>{index + 1}</td>}
-                                <th scope="row">{row.model}</th>
+                                {activeSortMetric && <td>{row.isBaseline ? "—" : index + 1}</td>}
+                                <th scope="row">{row.model}{row.isBaseline ? " (baseline — not selectable)" : ""}</th>
                                 {commonMetrics.map((metric) => <td key={metric}>{metricValueLabel(metric, row.values[metric])}</td>)}
                               </tr>
                             ))}</tbody>

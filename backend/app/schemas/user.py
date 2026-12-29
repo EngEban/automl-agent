@@ -29,7 +29,18 @@ class UserCreate(UserBase):
         return value
 
 class UserLogin(UserBase):
-    password: str
+    # BE-38: bound before bcrypt. A >72-byte password can never match
+    # a stored hash (registration rejects them), so reject at schema
+    # level instead of spending bcrypt time / surfacing a generic
+    # credential error for an unbounded input.
+    password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def bcrypt_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
 
 class UserRead(UserBase):
     id: str

@@ -288,7 +288,7 @@ export interface ModelCatalogParameter {
   allow_none: boolean;
 }
 
-export type CvScoring = "Accuracy" | "F1_Weighted" | "F1_Macro" | "R2" | "RMSE" | "MAE";
+export type CvScoring = "Accuracy" | "F1_Weighted" | "F1_Macro" | "Balanced_Accuracy" | "R2" | "RMSE" | "MAE";
 
 export interface FeatureSelectionConfig {
   method:
@@ -1262,6 +1262,7 @@ export interface ImageTrainingConfig {
   early_stopping_min_delta?: number;
   device: "auto" | "cpu" | "cuda";
   seed: number;
+  deterministic_algorithms?: boolean;
   preprocessing: {
     image_size: number;
     normalize_mean?: [number, number, number];

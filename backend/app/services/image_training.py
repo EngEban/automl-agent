@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import random
@@ -63,6 +64,8 @@ from app.services.image_preprocessing import (
     split_images,
 )
 
+logger = logging.getLogger(__name__)
+
 # The only pretrained identifiers V1 will ever resolve.  Anything else is
 # rejected instead of being passed through to a downloader.
 KNOWN_PRETRAINED_WEIGHTS: dict[str, dict[str, str]] = {
@@ -76,6 +79,56 @@ KNOWN_PRETRAINED_WEIGHTS: dict[str, dict[str, str]] = {
         "EfficientNet_B0_Weights.IMAGENET1K_V1": "EfficientNet_B0_Weights",
     },
 }
+
+
+# ML-20: every known pretrained identifier is an ImageNet1K weight
+# set, whose expected input normalization is the ImageNet mean/std
+# (the schema defaults).  A different normalization silently shifts
+# the input distribution the backbone was trained on.
+IMAGENET_NORMALIZE_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_NORMALIZE_STD = (0.229, 0.224, 0.225)
+
+
+def training_config_warnings(config: ImageTrainingConfig) -> list[str]:
+    """Non-blocking config warnings recorded in run provenance (ML-20)."""
+    warnings: list[str] = []
+    if config.pretrained:
+        mean = tuple(config.preprocessing.normalize_mean)
+        std = tuple(config.preprocessing.normalize_std)
+        if any(
+            abs(actual - expected) > 1e-6
+            for actual, expected in zip(mean, IMAGENET_NORMALIZE_MEAN, strict=True)
+        ) or any(
+            abs(actual - expected) > 1e-6
+            for actual, expected in zip(std, IMAGENET_NORMALIZE_STD, strict=True)
+        ):
+            warnings.append(
+                "Pretrained ImageNet weights are combined with a "
+                "non-ImageNet normalization "
+                f"(mean={list(mean)}, std={list(std)}); the backbone "
+                "was trained with mean="
+                f"{list(IMAGENET_NORMALIZE_MEAN)}, std="
+                f"{list(IMAGENET_NORMALIZE_STD)}, so features may be "
+                "shifted. Keep the ImageNet normalization unless the "
+                "change is deliberate."
+            )
+    if config.training_mode == "transfer" and config.freeze_backbone_epochs == 0:
+        warnings.append(
+            "training_mode='transfer' with freeze_backbone_epochs=0 "
+            "never freezes the backbone, so this run is fine-tuning "
+            "in effect. Set freeze_backbone_epochs above 0 for a "
+            "frozen-backbone warm-up, or choose fine_tuning to name "
+            "the behaviour directly."
+        )
+    if (
+        config.training_mode == "feature_extraction"
+        and config.freeze_backbone_epochs
+    ):
+        warnings.append(
+            "freeze_backbone_epochs is ignored in feature_extraction "
+            "mode; the backbone stays frozen for the whole run."
+        )
+    return warnings
 
 
 class ImageTrainingError(RuntimeError):
@@ -762,12 +815,34 @@ def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
         raise ImageTrainingError("Resume checkpoint class mapping does not match the dataset.")
     if payload.get("dataset_fingerprint") != config.dataset_fingerprint:
         raise ImageTrainingError("Resume checkpoint dataset fingerprint does not match.")
+    # ML-18: compare the full config dump, not a hand-picked subset.
+    # Learning rate, batch size, freeze epochs, splits, augmentation
+    # etc. all shape the resumed run; silently resuming under changed
+    # values would produce a run that matches neither config.  The
+    # saved dump is re-validated first so fields added since the
+    # checkpoint was written take their defaults instead of failing
+    # every older resume.  Only differing key names are reported —
+    # values (e.g. a group manifest) never leak into the error.
     saved = payload.get("config") or {}
-    for key in ("architecture", "optimizer", "training_mode", "seed"):
-        if saved.get(key) != getattr(config, key):
-            raise ImageTrainingError(f"Resume checkpoint {key} does not match the run config.")
-    if saved.get("preprocessing") != config.preprocessing.model_dump(mode="json"):
-        raise ImageTrainingError("Resume checkpoint preprocessing does not match the run config.")
+    try:
+        saved_dump = ImageTrainingConfig.model_validate(saved).model_dump(
+            mode="json"
+        )
+    except Exception as exc:
+        raise ImageTrainingError(
+            "Resume checkpoint config is invalid; resume is refused."
+        ) from exc
+    current_dump = config.model_dump(mode="json")
+    if saved_dump != current_dump:
+        differing = sorted(
+            key for key in set(saved_dump) | set(current_dump)
+            if saved_dump.get(key) != current_dump.get(key)
+        )
+        raise ImageTrainingError(
+            "Resume checkpoint config does not match the run config "
+            f"(differing fields: {', '.join(differing)}); resume with "
+            "the original config or start a new run."
+        )
     # Payload shape validation (CR3-16): history/next_epoch/stopper
     # drive the resumed run and must be sane.
     next_epoch = payload.get("next_epoch")
@@ -821,9 +896,34 @@ def train_drop_last(train_size: int, batch_size: int) -> bool:
     )
 
 
+def seed_worker(worker_id: int, base_seed: int = 0) -> None:
+    """ML-19: seed every RNG a DataLoader worker might draw from.
+
+    Augmentation transforms run inside workers; without an explicit
+    ``worker_init_fn`` their randomness depends on fork timing and
+    worker count, so the same seed does not reproduce the same run.
+    """
+    worker_seed = (int(base_seed) + int(worker_id)) % (2**31 - 1)
+    random.seed(worker_seed)
+    try:
+        import numpy as np
+
+        np.random.seed(worker_seed % (2**32))
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(worker_seed)
+    except ImportError:
+        pass
+
+
 def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
                  num_workers: int, drop_last: bool = False):
     torch = _require_torch()
+    from functools import partial
+
     from torch.utils.data import DataLoader
 
     generator = torch.Generator()
@@ -835,6 +935,7 @@ def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
         num_workers=effective_dataloader_workers(num_workers),
         generator=generator if shuffle else None,
         drop_last=drop_last,
+        worker_init_fn=partial(seed_worker, base_seed=int(seed)),
     )
 
 
@@ -958,7 +1059,12 @@ def train_image_classifier(
         max(0, min(num_workers, limits.max_dataloader_workers))
     )
 
-    seeded = seed_everything(config.seed)
+    seeded = seed_everything(
+        config.seed, deterministic=config.deterministic_algorithms
+    )
+    config_warnings = training_config_warnings(config)
+    for warning in config_warnings:
+        logger.warning("Image training config warning: %s", warning)
     splits = split_result or split_images(items, config.splits, class_names)
     if not splits.splits["train"]:
         raise ImageTrainingError("Training split is empty.")
@@ -1183,6 +1289,14 @@ def train_image_classifier(
         "requested_batch_size": config.batch_size,
         "effective_batch_size": batch_size,
         "batch_size_adjusted": batch_size != config.batch_size,
+        # ML-19 disclosure: effective batch size and learning rate
+        # are first-class provenance, not only buried in the config
+        # dump, because both change what a seed reproduces.
+        "batch_size": batch_size,
+        "learning_rate": config.learning_rate,
+        "deterministic_algorithms": bool(config.deterministic_algorithms),
+        "dataloader_worker_seeding": "seed_plus_worker_id",
+        "warnings": config_warnings,
         "dataloader_workers": workers,
         "monitor_metric": monitor_name,
         "checkpoint_selection": {

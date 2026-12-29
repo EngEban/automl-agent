@@ -20,6 +20,7 @@ PlanSetting = Literal[
     "cv_scoring",
     "tuning_enabled",
     "tuning_trials",
+    "random_state",
 ]
 
 

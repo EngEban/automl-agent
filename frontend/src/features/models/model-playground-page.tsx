@@ -844,7 +844,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           <AnomalyScoringPanel token={accessToken ?? ""} sessionId={selectedSessionId} onUnauthorized={logout} />
         ) : playgroundMode === "composite" ? (
           <CompositePlaygroundPanel key={selectedSessionId ?? initialCompositeSessionId}
-            token={accessToken ?? ""} sessionId={selectedSessionId ?? (initialCompositeSessionId || null)}
+            token={accessToken ?? ""} userId={user?.id ?? ""} sessionId={selectedSessionId ?? (initialCompositeSessionId || null)}
             initialRunId={!selectedSessionId || selectedSessionId === initialCompositeSessionId ? initialCompositeRunId : ""}
             onUnauthorized={logout} />
         ) : playgroundMode === "dimensionality-reduction" ? (

@@ -5,6 +5,28 @@ export function visibleAgentMessages(messages: AgentMessageRead[]): AgentMessage
   return messages.filter((message) => message.role === "user" || message.role === "assistant");
 }
 
+/**
+ * FE-20: text for the polite live region — only the newest visible
+ * message, and only when it is newer than ``previousId`` (the last
+ * message already announced or present on first render).  Returns
+ * null when there is nothing new to announce, so history loads and
+ * re-renders never re-announce the whole conversation.
+ */
+export function latestAgentAnnouncement(
+  messages: AgentMessageRead[],
+  previousId: string | null | undefined,
+): { id: string; text: string } | null {
+  const visible = visibleAgentMessages(messages);
+  const latest = visible[visible.length - 1];
+  if (!latest || previousId === undefined || latest.id === previousId) {
+    return null;
+  }
+  const content = (latest.content ?? "").trim();
+  const speaker = latest.role === "user" ? "You" : "Agent";
+  const body = content.length > 500 ? `${content.slice(0, 500)}…` : content;
+  return { id: latest.id, text: body ? `${speaker}: ${body}` : `${speaker} sent a message.` };
+}
+
 export const AGENT_MESSAGE_PAGE_SIZE = 200;
 
 /**

@@ -143,6 +143,57 @@ The retained legacy `/api/analysis` task-ID routes share the worker, session, ru
 - Provider credentials are stored encrypted using the backend-only `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`. Provider profiles return a configured flag, not the stored secret.
 - Optional planning sends request text and bounded dataset metadata to the assigned provider. Standard manual execution makes no provider request. Pipeline Agent prompts and tool calls use the configured provider; dataset sample values are excluded from profiling unless explicitly requested through the tool.
 
+## Hardening and resource bounds
+
+Summary of the full-review H/M/L behaviour now in the code; the
+settings themselves (defaults and ceilings) live in
+`backend/app/config/settings.py` and [SETUP.md](SETUP.md).
+
+- **Deployment posture (`DEPLOYMENT_MODE`)**: `auto` infers local vs
+  remote from `ENVIRONMENT` and the public URLs, `remote` forces the
+  hardened posture, and `local` forces the local posture only with
+  `DEPLOYMENT_LOCAL_ACKNOWLEDGED=true`. Remote posture refuses
+  loopback provider endpoints and unsigned legacy artifacts at
+  startup.
+- **Request-body spool budget**: per-request body ceilings are
+  backed by a per-process global budget
+  (`MAX_BODY_SPOOL_TOTAL_MB`, `MAX_CONCURRENT_BODY_SPOOLS`) so many
+  concurrent unauthenticated bodies cannot fill RAM/disk before
+  auth runs; credential-less requests are capped at the small JSON
+  ceiling even on upload routes. Excess is rejected, never queued.
+- **Rate-limit identity**: limits key on the authenticated identity
+  where available, login failures key on the account (email hash,
+  so IP rotation does not reset the budget), every authenticated
+  mutation has a ceiling (`RATE_LIMIT_MUTATION_PER_MINUTE`), and
+  `X-Forwarded-For` is parsed from the right only behind configured
+  trusted proxies (`TRUSTED_PROXY_IPS`/`TRUSTED_PROXY_HOPS`).
+- **Registration invites**: invite mode enforces a per-code use
+  quota (`REGISTRATION_INVITE_MAX_USES`, default 1) counted from
+  the audit log by hashed code id; Google sign-up cannot present a
+  code, so new Google accounts stay closed in invite mode.
+- **Inference caps**: API-process model loading is bounded by
+  artifact size (`INFERENCE_MAX_ARTIFACT_MB`), concurrent loads
+  (`INFERENCE_MAX_CONCURRENT_LOADS`) and a byte-bounded model cache
+  (`INFERENCE_MODEL_CACHE_ENTRIES`/`_MAX_MB`); signature and
+  dependency verification still run on every request.
+- **Agent token budget**: each Pipeline Agent turn has a token
+  budget (`AGENT_TURN_TOKEN_BUDGET`) accounted after every provider
+  response (estimated when the provider reports no usage); the turn
+  stops before further LLM/tool work once crossed.
+- **Backups (format v2)**: scheduled encrypted backups stream the
+  archive in sequence-numbered Fernet chunks (peak memory is one
+  chunk; truncation/reordering is detected), still read legacy v1
+  archives, and never include secrets/keys. See
+  [operations/RUNBOOKS.md](operations/RUNBOOKS.md).
+- **Calibration metrics**: tabular and image classification report
+  the same probability-quality quantities — Brier score, log loss,
+  10-bin expected calibration error and macro PR AUC — when the
+  fitted model exposes valid probabilities.
+- **Dummy baseline**: every supervised comparison includes a dummy
+  reference row (majority class / mean). If all real candidates
+  fail cross-validation, the dummy is delivered as an explicitly
+  labelled fallback instead of failing the run silently.
+
 ## Verification and brand
 
 The product brand is **Melyron** ("From Data to Intelligence").
@@ -174,7 +225,7 @@ The current SQLAlchemy model metadata defines **30 tables**:
 | Provider profiles | `ai_provider_profiles`, `user_agent_provider_assignments` |
 | Notebook handoff | `notebook_provider_connections`, `notebook_handoff_records`, `notebook_oauth_states` |
 
-The on-disk revision history contains 27 linear revisions, from `0001_initial_schema` through `f9a2c7d41b03`. Do not trust this prose for the head during operations: run `alembic -c backend/alembic.ini heads` (DOC-02). The chain at the time of writing:
+The on-disk revision history contains 29 linear revisions, from `0001_initial_schema` through `b7e1c9a04d52`. Do not trust this prose for the head during operations: run `alembic -c backend/alembic.ini heads` (DOC-02). The chain at the time of writing:
 
 ~~~text
 0001_initial_schema
@@ -204,6 +255,8 @@ The on-disk revision history contains 27 linear revisions, from `0001_initial_sc
   -> d4b6f8a2c913_model_family_identity_and_indexes
   -> e8a1c4f07b52_repair_phase8_ops_security
   -> f9a2c7d41b03_repair_phase9_path_indexes
+  -> a7c3e91b4d20_refresh_response_expiry
+  -> b7e1c9a04d52_users_email_lower_unique
 ~~~
 
-The current head is `f9a2c7d41b03` in the checked-in revision chain. Apply migrations only through Alembic, as the explicit compose `migrate` profile step after a verified backup. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.
+The current head is `b7e1c9a04d52` in the checked-in revision chain. Apply migrations only through Alembic, as the explicit compose `migrate` profile step after a verified backup. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.

@@ -60,20 +60,66 @@ class DataSourceChanged(DataLoadError):
     """Raised when a source changes between preview and confirmed import."""
 
 
-def _detect_format(source: str) -> str:
-    """Detect file format from extension or URL path."""
+def _detect_format(source: str) -> str | None:
+    """Detect format from the URL *path* suffix only (BE-39).
+
+    Host and query text must never decide the parser: a URL like
+    ``https://csv.example.test/download?format=json`` previously
+    sniffed as CSV/JSON from attacker-controlled substrings. Returns
+    None when the path has no supported suffix; the caller then
+    sniffs the downloaded bytes (magic / text shape) instead.
+    """
     path = urlparse(source).path if source.startswith(("http://", "https://")) else source
     ext = Path(path).suffix.lower()
-    if ext in URL_SUPPORTED_EXTENSIONS:
-        return ext
-    lower = source.lower()
-    if "csv" in lower:
-        return ".csv"
-    if "json" in lower:
+    return ext if ext in URL_SUPPORTED_EXTENSIONS else None
+
+
+def _sniff_format(content) -> str:
+    """Format from downloaded bytes when the URL path has no suffix.
+
+    Requires magic bytes (ZIP/XLSX, legacy XLS OLE header) or a
+    recognizable text shape (JSON opener, delimited text). Anything
+    else is rejected rather than guessed as CSV (BE-39).
+    """
+    position = content.tell()
+    try:
+        content.seek(0)
+        head = content.read(65_536)
+    finally:
+        content.seek(position)
+    if head.startswith(b"PK\x03\x04"):
+        # XLSX is a ZIP with a workbook part; a plain archive stays
+        # a ZIP so member selection still applies.
+        try:
+            content.seek(0)
+            with zipfile.ZipFile(content) as archive:
+                names = set(archive.namelist())
+            if "xl/workbook.xml" in names:
+                return ".xlsx"
+        except zipfile.BadZipFile:
+            raise DataLoadError("The remote ZIP archive is invalid.") from None
+        finally:
+            content.seek(position)
+        return ".zip"
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return ".xls"
+    text = head.decode("utf-8-sig", errors="replace").lstrip()
+    if text.startswith("["):
         return ".json"
-    if "xls" in lower:
-        return ".xlsx"
-    return ".csv"
+    if text.startswith("{"):
+        lines = [line for line in text.splitlines() if line.strip()]
+        if len(lines) > 1 and lines[1].lstrip().startswith("{"):
+            return ".jsonl"
+        return ".json"
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    if "\t" in first_line:
+        return ".tsv"
+    if "," in first_line or ";" in first_line or "|" in first_line:
+        return ".csv"
+    raise DataLoadError(
+        "The remote dataset file type could not be determined; "
+        "use a URL ending in a supported extension."
+    )
 
 
 def _positive_integer_setting(name: str, value: Any) -> int:
@@ -850,7 +896,7 @@ def _zip_dataset_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
             or path.is_absolute()
             or any(part in {"", ".", ".."} for part in path_name.split("/"))
             or (path.parts and ":" in path.parts[0])
-            or stat.S_ISLNK(mode)
+            or (stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)))
         ):
             raise DataLoadError("ZIP archive contains an unsafe entry.")
         if info.is_dir():
@@ -898,7 +944,8 @@ def _load_url_frame(
             raise DataSourceChanged(
                 "The remote dataset changed after preview. Preview it again before importing."
             )
-        fmt = _detect_format(final_url)
+        fmt = _detect_format(final_url) or _sniff_format(content)
+        content.seek(0)
         if fmt != ".zip":
             return _post_process(
                 _read_source(

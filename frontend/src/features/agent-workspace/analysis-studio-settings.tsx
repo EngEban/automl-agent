@@ -1038,8 +1038,8 @@ export function AnalysisStudioSettings({
                   ...(selectedTask === "regression"
                     ? [{ label: "R² (maximize)", value: "R2" }, { label: "RMSE (minimize)", value: "RMSE" }, { label: "MAE (minimize)", value: "MAE" }]
                     : selectedTask === "classification"
-                      ? [{ label: "Accuracy (maximize)", value: "Accuracy" }, { label: "F1 weighted (maximize)", value: "F1_Weighted" }, { label: "F1 macro (maximize)", value: "F1_Macro" }]
-                      : [{ label: "Accuracy", value: "Accuracy" }, { label: "F1 weighted", value: "F1_Weighted" }, { label: "F1 macro", value: "F1_Macro" }, { label: "R²", value: "R2" }, { label: "RMSE", value: "RMSE" }, { label: "MAE", value: "MAE" }]),
+                      ? [{ label: "Accuracy (maximize)", value: "Accuracy" }, { label: "F1 weighted (maximize)", value: "F1_Weighted" }, { label: "F1 macro (maximize)", value: "F1_Macro" }, { label: "Balanced accuracy (maximize)", value: "Balanced_Accuracy" }]
+                      : [{ label: "Accuracy", value: "Accuracy" }, { label: "F1 weighted", value: "F1_Weighted" }, { label: "F1 macro", value: "F1_Macro" }, { label: "Balanced accuracy", value: "Balanced_Accuracy" }, { label: "R²", value: "R2" }, { label: "RMSE", value: "RMSE" }, { label: "MAE", value: "MAE" }]),
                 ]}
                 onChange={(event) => onTrainingControlsChange({ cvScoring: event.currentTarget.value as TrainingControlsDraft["cvScoring"] })}
               />

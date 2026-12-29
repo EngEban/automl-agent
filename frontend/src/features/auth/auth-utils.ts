@@ -10,6 +10,32 @@ export function firstAuthSearchParam(value: string | string[] | undefined): stri
   return Array.isArray(value) ? value[0] ?? null : value ?? null;
 }
 
+/**
+ * FE-25: map a register failure back to the gate that caused it, so
+ * the form can switch to the closed/invite state instead of leaving
+ * an enabled submit that will keep failing the same way.  Matches
+ * the backend's stable detail strings (and a future machine code).
+ */
+export function registrationModeFromError(
+  error: unknown,
+): "closed" | "invite" | null {
+  if (!(error instanceof Error) || error.name !== "ApiError") return null;
+  const code = "code" in error ? String((error as Error & { code: unknown }).code) : "";
+  const body = "body" in error ? (error as Error & { body: unknown }).body : null;
+  const detail = body && typeof body === "object" && "detail" in body
+    ? String((body as { detail: unknown }).detail)
+    : "";
+  if (code === "registration_closed"
+    || detail === "Registration is currently closed. Melyron is in private Beta.") {
+    return "closed";
+  }
+  if (code === "invite_code_required"
+    || detail === "A valid Beta invite code is required to register.") {
+    return "invite";
+  }
+  return null;
+}
+
 export function authErrorMessage(error: unknown, action: "login" | "register", locale: Locale = "en"): string {
   if (error instanceof Error && error.name === "ApiTimeoutError") {
     return translate(locale, "auth.error.timeout");
@@ -35,6 +61,11 @@ export function authErrorMessage(error: unknown, action: "login" | "register", l
     if (code === "email_already_registered"
       || (action === "register" && status === 400 && detail === "Email already registered")) {
       return translate(locale, "auth.error.emailRegistered");
+    }
+    if (action === "register") {
+      const gate = registrationModeFromError(error);
+      if (gate === "closed") return translate(locale, "auth.register.closed");
+      if (gate === "invite") return translate(locale, "auth.register.inviteRequiredError");
     }
     if (action === "login" && status === 401) return translate(locale, "auth.error.incorrectCredentials");
     if (status === 429) return error.message;

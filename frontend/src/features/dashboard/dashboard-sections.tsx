@@ -181,12 +181,14 @@ export function RunsByStatus({ counts, state }: { counts: Record<string, number>
           <text x="70" y="86" textAnchor="middle" className="dashboard-donut-label">RUNS</text>
         </svg>
         {entries.length ? <ul className="dashboard-legend">{entries.map((entry) => <li key={entry.key}>
-          <button type="button" className="dashboard-legend-item" onMouseEnter={(event) => showTooltip(entry, event.clientX, event.clientY)}
-            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip}
-            onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); showTooltip(entry, rect.left, rect.bottom); }} onBlur={clearTooltip}>
+          {/* FE-23: legend entries are not filters, so they are not
+              buttons.  Hover still highlights the donut segment; the
+              label and count are plain text for every input mode. */}
+          <span className="dashboard-legend-item" onMouseEnter={(event) => showTooltip(entry, event.clientX, event.clientY)}
+            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip}>
             <span className={"dashboard-legend-dot dashboard-status-" + entry.tone} aria-hidden="true" />
             <span>{entry.label}</span><b>{entry.count === null ? "—" : formatNumber(currentLocale(), entry.count)}</b>
-          </button>
+          </span>
         </li>)}</ul> : <p className="dashboard-muted">No run statuses yet.</p>}
       </div>}
     {tooltip && createPortal(<div className="dashboard-chart-tooltip" role="tooltip"

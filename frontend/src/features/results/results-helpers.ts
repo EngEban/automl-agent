@@ -6,10 +6,12 @@ export interface ComparisonRow {
   model: string;
   values: Record<string, number>;
   originalIndex: number;
+  // ML-16: dummy baseline reference row; never a selectable winner.
+  isBaseline: boolean;
 }
 
 export const METRIC_DIRECTIONS: Record<string, "higher" | "lower"> = {
-  Accuracy: "higher", F1_Weighted: "higher", F1_Macro: "higher",
+  Accuracy: "higher", F1_Weighted: "higher", F1_Macro: "higher", Balanced_Accuracy: "higher",
   ROC_AUC: "higher", PR_AUC: "higher", PR_AUC_Macro: "higher",
   Brier_Score: "lower", Log_Loss: "lower",
   Expected_Calibration_Error: "lower",
@@ -45,7 +47,12 @@ export function readComparisonRows(metrics: Record<string, unknown>): Comparison
   if (!Array.isArray(metrics.results)) return [];
   return metrics.results.flatMap((item, originalIndex) => {
     if (!isRecord(item) || typeof item.model !== "string") return [];
-    return [{ model: item.model, values: finiteNumbers(item), originalIndex }];
+    return [{
+      model: item.model,
+      values: finiteNumbers(item),
+      originalIndex,
+      isBaseline: item.is_baseline === true,
+    }];
   });
 }
 
@@ -80,6 +87,7 @@ export function metricLabel(metric: string): string {
   const names: Record<string, string> = {
     F1_Weighted: "F1 weighted",
     F1_Macro: "F1 macro",
+    Balanced_Accuracy: "Balanced accuracy",
     ROC_AUC: "ROC AUC",
     PR_AUC: "PR AUC",
     PR_AUC_Macro: "PR AUC macro",
@@ -92,7 +100,7 @@ export function metricLabel(metric: string): string {
 }
 
 export function metricValueLabel(metric: string, value: number): string {
-  if (["Accuracy", "F1_Weighted", "F1_Macro"].includes(metric) && value >= 0 && value <= 1) {
+  if (["Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"].includes(metric) && value >= 0 && value <= 1) {
     return `${(value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}%`;
   }
   return formatNumber(currentLocale(), value, { maximumFractionDigits: 4 });
@@ -119,6 +127,9 @@ export function sortComparisonRows(rows: ComparisonRow[], metric: string): Compa
   const direction = METRIC_DIRECTIONS[metric];
   if (!direction) return rows;
   return [...rows].sort((left, right) => {
+    // ML-16: the dummy baseline is a reference, not a candidate, so
+    // it never takes a rank above a real model.
+    if (left.isBaseline !== right.isBaseline) return left.isBaseline ? 1 : -1;
     const delta = left.values[metric] - right.values[metric];
     return (direction === "higher" ? -delta : delta) || left.originalIndex - right.originalIndex;
   });

@@ -405,11 +405,17 @@ def _validation_detail(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     safe_errors: list[dict[str, Any]] = []
     for error in errors:
         location = error.get("loc", ())
+        # BE-44: retain camelCase field names (e.g. expirationTime);
+        # the charset/length bound still keeps attacker-controlled
+        # extra-field keys from echoing arbitrary text.
         safe_location = [
             part
             for part in location
             if part in {"body", "query", "path", "header", "cookie"}
-            or (isinstance(part, str) and _SAFE_CODE.fullmatch(part))
+            or (
+                isinstance(part, str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", part)
+            )
             or (isinstance(part, int) and not isinstance(part, bool) and 0 <= part <= 10_000)
         ]
         error_type = error.get("type")
@@ -440,7 +446,13 @@ _LEGACY_DETAIL_CODES: dict[str, str] = {
 
 
 def install_error_handlers(app: FastAPI) -> None:
-    """Register API error handlers without exposing exception text or inputs."""
+    """Register API error handlers without exposing exception text or inputs.
+
+    BE-44 remainder: routes still raise HTTPException with free-text
+    details that this module allowlists; a typed domain-error
+    hierarchy (one exception type per failure, mapped here) is the
+    documented follow-up, not done in this bounded batch.
+    """
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(
@@ -467,22 +479,33 @@ def install_error_handlers(app: FastAPI) -> None:
             content={"detail": detail, "error": {"code": code, "message": message}},
         )
 
-    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
     @app.exception_handler(SQLAlchemyError)
     async def handle_database_error(request: Request, exc: Exception) -> JSONResponse:
-        # A database outage is 503, not 404/500 (CR2-09).
+        # BE-44 mapping: integrity conflicts are the client's 409, a
+        # database outage is 503 (CR2-09), anything else is a plain
+        # 500. Exception text/SQL never reaches the client.
+        if isinstance(exc, IntegrityError):
+            status_code = 409
+        elif isinstance(exc, OperationalError):
+            status_code = 503
+        else:
+            status_code = 500
         route = request.scope.get("route")
         logger.error(
-            "Database error (method=%s route=%s error_type=%s)",
+            "Database error (method=%s route=%s error_type=%s status=%s)",
             request.method,
             getattr(route, "path", "unknown"),
             type(exc).__name__,
+            status_code,
         )
-        code, message = _error_for_status(503)
+        code, message = _error_for_status(status_code)
+        headers = {"Retry-After": "5"} if status_code == 503 else None
         return JSONResponse(
-            status_code=503,
+            status_code=status_code,
             content={"detail": message, "error": {"code": code, "message": message}},
+            headers=headers,
         )
 
     @app.exception_handler(Exception)

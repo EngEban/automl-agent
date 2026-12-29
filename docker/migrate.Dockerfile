@@ -21,7 +21,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY docker/migrate-requirements.lock.txt ./migrate-requirements.lock.txt
-RUN pip install --upgrade "pip==24.3.1" \
+# INF-17: pip itself is hash-pinned (version+hashes copied verbatim
+# from the pip entry in backend/requirements-dev.lock.txt; keep in
+# sync with docker/backend.Dockerfile). Hashes only work in a
+# requirements file, hence the printf to a temp file.
+RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb --hash=sha256:ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79' > /tmp/pip-requirement.txt \
+    && pip install --require-hashes -r /tmp/pip-requirement.txt \
+    && rm /tmp/pip-requirement.txt \
     && pip install --require-hashes -r migrate-requirements.lock.txt \
     && rm migrate-requirements.lock.txt
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import threading
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
@@ -238,6 +239,43 @@ def _destination_is_allowed(
     return normalized.is_global
 
 
+def _getaddrinfo_with_deadline(host: str, port: int):
+    """socket.getaddrinfo with a caller-side deadline (BE-40).
+
+    getaddrinfo itself takes no timeout and can block on a wedged
+    resolver far past the provider test budget. It runs on a daemon
+    thread joined with a deadline; on timeout the caller fails with
+    endpoint_dns_timeout while the abandoned thread finishes whenever
+    the OS resolver returns (it holds no locks or state). Repeated
+    timeouts can accumulate such threads until the resolver answers,
+    bounded in practice by the expensive-route rate limit.
+    """
+    timeout = min(5.0, float(settings.PROVIDER_TEST_TIMEOUT_SECONDS))
+    outcome: dict = {}
+
+    def _resolve() -> None:
+        try:
+            outcome["results"] = socket.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM,
+            )
+        except BaseException as exc:  # re-raised on the caller thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(
+        target=_resolve, name="provider-dns-resolve", daemon=True,
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise ProviderManagementError(
+            "endpoint_dns_timeout",
+            "Endpoint DNS resolution exceeded its timeout.", 422,
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("results") or []
+
+
 def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpoint:
     """Resolve once, reject unsafe answers, and return a numeric-IP endpoint.
 
@@ -254,9 +292,9 @@ def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpo
         addresses = [literal_address]
     else:
         try:
-            results = socket.getaddrinfo(
-                host, effective_port, type=socket.SOCK_STREAM,
-            )
+            results = _getaddrinfo_with_deadline(host, effective_port)
+        except ProviderManagementError:
+            raise
         except (OSError, socket.gaierror):
             raise ProviderManagementError(
                 "endpoint_dns_failed", "The endpoint hostname could not be resolved.", 422,

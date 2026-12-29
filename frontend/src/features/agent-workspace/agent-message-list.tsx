@@ -1,9 +1,9 @@
 "use client";
 
-import { memo } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Bot, UserRound } from "lucide-react";
 import type { AgentMessageRead } from "@/types/api";
-import { visibleAgentMessages } from "./agent-message-state";
+import { latestAgentAnnouncement, visibleAgentMessages } from "./agent-message-state";
 import { currentLocale, formatDate } from "../i18n/locale.ts";
 
 function timestampLabel(value: string): string {
@@ -34,12 +34,38 @@ const AgentMessageItem = memo(function AgentMessageItem({ message }: { message: 
 
 // CR4-16: typing in the composer re-renders the page; the message
 // list (and each message) only re-renders when messages change.
+// FE-20: the list is a log; announcements go through a separate
+// polite status region carrying only the newest message, instead of
+// aria-live on the whole list re-announcing history on every update.
 export const AgentMessageList = memo(function AgentMessageList({ messages }: { messages: AgentMessageRead[] }) {
+  const visible = visibleAgentMessages(messages);
+  const latestId = visible[visible.length - 1]?.id ?? null;
+  const announcedId = useRef<string | null | undefined>(undefined);
+  const [announcement, setAnnouncement] = useState("");
+  useEffect(() => {
+    if (announcedId.current === undefined) {
+      // First non-empty render is the baseline: history loading in
+      // after an empty first render must not announce its newest
+      // message as if it just arrived.
+      if (latestId !== null) announcedId.current = latestId;
+      return;
+    }
+    const next = latestAgentAnnouncement(messages, announcedId.current);
+    if (next) {
+      announcedId.current = next.id;
+      setAnnouncement(next.text);
+    }
+  }, [messages, latestId]);
   return (
-    <div className="agent-message-list" aria-live="polite">
-      {visibleAgentMessages(messages).map((message) => (
-        <AgentMessageItem key={message.id} message={message} />
-      ))}
-    </div>
+    <>
+      <div className="agent-message-list" role="log" aria-label="Agent conversation" aria-live="off">
+        {visible.map((message) => (
+          <AgentMessageItem key={message.id} message={message} />
+        ))}
+      </div>
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </span>
+    </>
   );
 });

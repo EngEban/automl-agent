@@ -10,6 +10,39 @@ Public routes are registration, email verification, login, Google sign-in start/
 
 Unauthenticated or invalid access normally returns `401`; inactive/deactivated accounts can return `403`. Owner-scoped resources return `404` when they are not available to the caller.
 
+## Cross-cutting limits and errors
+
+These apply across route groups and are not repeated per row below;
+defaults/ceilings are the settings in
+`backend/app/config/settings.py` (see [SETUP.md](SETUP.md)).
+
+- **Rate limiting (`429`)**: auth, expensive and general mutation
+  routes have per-minute ceilings keyed on the authenticated
+  identity where available; repeated login failures are limited
+  per account, so rotating IPs does not reset the budget.
+  `X-Forwarded-For` is honoured only behind configured trusted
+  proxies.
+- **Request-body limits (`413`/`429`)**: JSON and upload bodies
+  have per-request ceilings enforced before parsing, backed by a
+  global per-process spool budget; requests without credentials
+  are held to the small JSON ceiling even on upload routes.
+- **Registration invites (`403`)**: in invite mode each code has a
+  use quota (`REGISTRATION_INVITE_MAX_USES`, default 1); an
+  exhausted code is indistinguishable from an invalid one. See the
+  register row below.
+- **Inference bounds**: Playground/Registry prediction loads are
+  capped by artifact size and concurrent loads
+  (`INFERENCE_MAX_ARTIFACT_MB`, `INFERENCE_MAX_CONCURRENT_LOADS`);
+  oversized or dependency-incompatible artifacts return the
+  structured compatibility error instead of loading.
+- **Agent turns**: a Pipeline Agent turn stops with a budget
+  message once `AGENT_TURN_TOKEN_BUDGET` is crossed, rather than
+  continuing to call the provider.
+- **Model comparison payloads** include a dummy baseline row
+  (majority class / mean) and, for probabilistic classifiers,
+  calibration metrics (Brier, log loss, expected calibration
+  error, macro PR AUC) alongside the accuracy-style metrics.
+
 ## Process health and agent configuration
 
 `GET /` returns `name`, `version`, `status`, and `docs`. Current source returns version `0.2.0` and `status: "ok"`. `GET /health` returns `status: "healthy"`.
@@ -30,7 +63,7 @@ Unauthenticated or invalid access normally returns `401`; inactive/deactivated a
 | Method and path | Access | Main request | Response and important errors |
 | --- | --- | --- | --- |
 | `GET /api/auth/registration` | Public | — | `{mode, terms_required}` for the Beta gate (`open`/`invite`/`closed`, from `REGISTRATION_MODE`). |
-| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Message confirming registration and verification email attempt. `400` if the email already exists or terms were not accepted; `403` when registration is closed or the invite code is invalid; `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open. |
+| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Identical neutral message (`message`, `email_sent`, `email_queued`) whether the email is new or already registered. `400` if terms were not accepted; `403` when registration is closed or the invite code is invalid/exhausted (per-code quota `REGISTRATION_INVITE_MAX_USES`, default 1); `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open (invite codes cannot be presented through Google). |
 | `GET /api/auth/verify-email` | Public | Query `token`. | Redirects to the frontend login page after verification. `400` for invalid/expired token, `403` for deactivated account, `404` if the account is missing. |
 | `POST /api/auth/resend-verification` | Public | JSON `{email}`. | Generic message whether or not an unverified account exists; sends a fresh verification email when one does. |
 | `POST /api/auth/password-reset/request` | Public | JSON `{email}`. | Generic message whether or not an account exists; sends a reset email linking to the frontend login page with `reset_token` when one does. |
@@ -55,7 +88,7 @@ All routes below require an access session. State-changing routes also validate 
 | `GET /api/auth/account/profile` | None | `id`, `email`, `is_active`, `created_at`. |
 | `PATCH /api/auth/account/profile` | JSON `{email, current_password}`. | Updated profile. Validation/password conflicts are returned as HTTP errors. |
 | `POST /api/auth/account/password` | JSON `{current_password, new_password}`; new password is at least eight characters and at most 72 UTF-8 bytes. | Message; other active sessions are signed out. |
-| `GET /api/auth/account/sessions` | None | Active session IDs, created/last-activity/expiry timestamps, and current-session flag. |
+| `GET /api/auth/account/sessions` | Optional bounded pagination query (`limit` default 50, max 100; `offset`). | Active session IDs, created/last-activity/expiry timestamps, and current-session flag. Active refresh sessions per user are capped (`MAX_ACTIVE_REFRESH_SESSIONS_PER_USER`, oldest revoked first). |
 | `DELETE /api/auth/account/sessions/{session_id}` | Path ID. | `revoked` boolean; `404` if not owned/found. |
 | `POST /api/auth/account/sessions/revoke-others` | No body. | `revoked_count`. |
 | `GET /api/auth/account/export` | None | JSON metadata export as a downloadable file. |
@@ -213,9 +246,9 @@ Optional one-time account linking lets **Open in Colab/Kaggle** transfer the gen
 | `GET /api/notebook-handoff/status` | None. | `{google_drive: {configured, connected, account_hint}, kaggle: {configured, connected, username}}`; hints are display labels only, never credentials. |
 | `POST /api/notebook-handoff/google/connect` | None. | `{authorization_url}` for the Google consent screen (`drive.file`, offline access, PKCE S256). `503` with code `not_configured` when Google/encryption settings are missing. |
 | `GET /api/notebook-handoff/google/callback` | Google `code`/`state` (or `error`) query. | `302` redirect to `FRONTEND_URL` with `?notebook_handoff=google_connected` or `google_error`; replayed/expired state is rejected. |
-| `DELETE /api/notebook-handoff/google` | None. | `204`; deletes the stored connection and best-effort revokes the token at Google. Idempotent. |
+| `DELETE /api/notebook-handoff/google` | None. | `{disconnected, revoked, revocation_unconfirmed, note}`; deletes the stored connection and best-effort revokes the token at Google, surfacing when revocation could not be confirmed. Idempotent. |
 | `POST /api/notebook-handoff/kaggle` | JSON `{username, token}`. | Kaggle status object as in `status.kaggle`; the token is verified against the Kaggle API, stored encrypted, and never echoed. `422` code `invalid_kaggle_token` for a rejected token, `503` code `not_configured` without an encryption key. |
-| `DELETE /api/notebook-handoff/kaggle` | None. | `204`; deletes the stored token. Idempotent. |
+| `DELETE /api/notebook-handoff/kaggle` | None. | `{disconnected, revoked, revocation_unconfirmed, note}`; deletes the stored token. Kaggle tokens cannot be revoked via API, so `revocation_unconfirmed` is true when a connection existed. Idempotent. |
 | `POST /api/notebook-handoff/sessions/{session_id}/runs/{run_id}/open/{provider}` | `provider` = `colab` or `kaggle`. | `{url, provider, reused}` with the provider notebook URL. Structured `detail {code, message}` errors: `404` for another user's session/run, `409` `run_not_completed`, `409` `not_connected`, `503` `not_configured`, `409` `provider_auth_expired` (revoked/expired provider credential), `502` `provider_unavailable`, `422` `missing_reproducibility_metadata` when the run lacks recorded configuration. |
 
 ## Model Registry and prediction

@@ -42,6 +42,13 @@ updates:
       npm-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+  # INF-21: the docker ecosystem watches FROM lines in
+  # /docker/*.Dockerfile only. It does NOT propose updates for the
+  # digest-pinned compose service images (postgres/redis in
+  # docker/docker-compose.yml and docker-compose.e2e.yml) or the
+  # service images in .github/workflows/ci.yml — those digests are
+  # updated manually (keep all three files on the same digest), or
+  # by deliberately adding the separate docker-compose ecosystem.
   - package-ecosystem: docker
     directory: /docker
     schedule: {interval: weekly}

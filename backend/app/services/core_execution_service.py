@@ -1051,6 +1051,7 @@ def _execute_training(
             "split_strategy",
             "group_column",
             "time_column",
+            "random_state",
         )
         if getattr(configuration, key) is not None
     }
@@ -1709,6 +1710,10 @@ def _execute_training(
     state["memory_summary"] = memory_summary
     state["training_failures"] = training.get("failures", [])
     state["training_controls"] = training.get("training_controls", training_controls)
+    # ML-17: permutation importance mean + std persist with the run.
+    state["feature_importances"] = training.get("feature_importances", {})
+    state["feature_importance_std"] = training.get("feature_importance_std", {})
+    state["baseline_fallback"] = bool(training.get("baseline_fallback"))
     state["preprocessing_config"] = training.get(
         "preprocessing_config", preprocessing_config
     )

@@ -158,7 +158,11 @@ def test_docs_know_image_modality():
         assert "image classification" in text, relative
     architecture = _read("docs/ARCHITECTURE.md")
     assert "30 tables" in architecture
-    assert "27 linear revisions" in architecture
+    # Derived, not hard-coded: the doc must state the real number of
+    # on-disk revisions (it went stale at 27 when later batches added
+    # migrations without updating this assertion).
+    revision_count = len(list((BACKEND / "alembic" / "versions").glob("*.py")))
+    assert f"{revision_count} linear revisions" in architecture
     assert "f9a2c7d41b03" in architecture
     assert "alembic.ini heads" in architecture
 

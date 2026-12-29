@@ -995,11 +995,21 @@ class ImageClassificationDataset:
         return loaded, self.class_to_index[item.class_name]
 
 
-def seed_everything(seed: int) -> dict[str, Any]:
-    """Seed python/numpy/torch RNGs; report what was actually seeded."""
+def seed_everything(seed: int, deterministic: bool = False) -> dict[str, Any]:
+    """Seed python/numpy/torch RNGs; report what was actually seeded.
+
+    ML-19: ``deterministic`` additionally requests torch deterministic
+    algorithms (warn-only, so an op without a deterministic kernel
+    warns instead of crashing the run) and disables cuDNN benchmark
+    autotuning.  The flag is applied on every call so a previous
+    deterministic run in the same worker process cannot leak its
+    global state into a later non-deterministic one.
+    """
     random.seed(seed)
     seeded: dict[str, Any] = {"seed": seed, "python": True, "numpy": False,
-                              "torch": False, "cuda": False}
+                              "torch": False, "cuda": False,
+                              "deterministic_algorithms": bool(deterministic),
+                              "deterministic_applied": False}
     try:
         import numpy as np
 
@@ -1013,6 +1023,13 @@ def seed_everything(seed: int) -> dict[str, Any]:
         torch.manual_seed(seed)
         seeded["torch"] = True
         seeded["torch_version"] = torch.__version__
+        try:
+            torch.use_deterministic_algorithms(
+                bool(deterministic), warn_only=True
+            )
+            seeded["deterministic_applied"] = bool(deterministic)
+        except Exception:
+            seeded["deterministic_applied"] = False
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
             torch.backends.cudnn.deterministic = True

@@ -59,6 +59,7 @@ def test_shared_analysis_options_keep_the_public_fields_and_defaults():
         "split_strategy",
         "group_column",
         "time_column",
+        "random_state",
     }
     assert AnalysisOptions().model_dump() == {
         "target_column": None,
@@ -75,6 +76,7 @@ def test_shared_analysis_options_keep_the_public_fields_and_defaults():
         "split_strategy": None,
         "group_column": None,
         "time_column": None,
+        "random_state": None,
     }
 
 

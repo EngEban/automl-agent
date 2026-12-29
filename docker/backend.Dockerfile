@@ -10,6 +10,12 @@
 # Base images are tag-pinned; pin by digest in your deployment
 # overlay (Dependabot proposes digest updates, see
 # .github/dependabot.yml and docs/operations/SCALING.md).
+# INF-17: apt packages are deliberately NOT version-pinned. Debian
+# point releases remove superseded package versions from the pool,
+# so an exact apt pin breaks rebuilds of an unchanged Dockerfile;
+# the controls are the pinned base image, HTTPS-only sources and
+# --no-install-recommends. Reproducible apt would need a
+# snapshot.debian.org source pin (see docs/operations/DEPENDENCIES.md).
 FROM python:3.12-slim AS builder
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
@@ -24,9 +30,21 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY backend/requirements.lock.txt ./requirements.lock.txt
 # --require-hashes pins every package (including torch from the
 # PyTorch CPU extra index, D-05) to an exact reviewed artifact.
-RUN pip install --upgrade "pip==24.3.1" \
-    && pip install --require-hashes -r requirements.lock.txt \
-    && playwright install chromium
+# INF-17: pip itself is hash-pinned too. The version+hashes are
+# copied verbatim from the pip entry in
+# backend/requirements-dev.lock.txt (via pip-api); when that entry
+# moves, update this line in the same change. Hashes only work in
+# a requirements file, hence the printf to a temp file.
+RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb --hash=sha256:ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79' > /tmp/pip-requirement.txt \
+    && pip install --require-hashes -r /tmp/pip-requirement.txt \
+    && rm /tmp/pip-requirement.txt \
+    && pip install --require-hashes -r requirements.lock.txt
+
+# INF-17: Chromium downloads only in this stage, which only the
+# runtime-worker target copies from; building the slim API target
+# (runtime) no longer downloads a browser it never ships.
+FROM builder AS browser
+RUN playwright install chromium
 
 FROM python:3.12-slim AS runtime-base
 
@@ -62,7 +80,22 @@ RUN rm -f /opt/venv/lib/python3.12/site-packages/PIL/ImageMath.py \
 # both final targets (runtime, runtime-worker) inherit the proof.
 COPY scripts/security/verify_pillow_imagemath_absent.py /tmp/verify_pillow_imagemath_absent.py
 RUN python /tmp/verify_pillow_imagemath_absent.py && rm /tmp/verify_pillow_imagemath_absent.py
-COPY backend/ ./
+# INF-17: narrow runtime copy. The old `COPY backend/ ./` shipped
+# the test suite (11 MB), dev scripts, lockfiles and pyproject into
+# every runtime image. Entrypoints verified: uvicorn app.main:app
+# (CMD below), celery -A app.worker.worker:celery_app (compose
+# worker/beat), alembic -c /app/alembic.ini (e2e migrate uses this
+# image), and the scripts compose/operations actually invoke in a
+# container: e2e guard/mock/seed (docker-compose.e2e.yml),
+# backup_restore_drill (RUNBOOKS) and scrub_legacy_source_paths
+# (one-time stored-secret scrub against the production DB).
+# Dev-only scripts (check_*, load_simulation, smoke_*) stay out.
+COPY backend/app/ ./app/
+COPY backend/alembic/ ./alembic/
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/scripts/e2e_guard.py backend/scripts/e2e_mock_provider.py \
+     backend/scripts/e2e_seed_user.py backend/scripts/backup_restore_drill.py \
+     backend/scripts/scrub_legacy_source_paths.py ./scripts/
 
 # INF-4: /backups exists in the image owned by uid 10001 so a fresh
 # named volume mounted there inherits that ownership instead of
@@ -89,7 +122,7 @@ FROM runtime-base AS runtime
 
 FROM runtime-base AS runtime-worker
 USER root
-COPY --from=builder /ms-playwright /ms-playwright
+COPY --from=browser /ms-playwright /ms-playwright
 # INF-3: Chromium's system libraries (libnss3, libatk, libdrm, libgbm,
 # libxkbcommon, libasound, ...) are not in the slim runtime base, so
 # the downloaded browser could not launch at all. Install the exact

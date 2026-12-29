@@ -63,6 +63,10 @@ httpx==0.28.1
 
 # Auth & Security
 pyjwt[crypto]==2.15.1
+# Direct runtime import (Fernet/HKDF in email outbox, refresh-response
+# and credential encryption); pinned to the lock version so it is not
+# an undeclared transitive dependency.
+cryptography==51.0.1
 
 # Email
 resend==2.0.0

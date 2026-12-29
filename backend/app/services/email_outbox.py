@@ -62,6 +62,30 @@ def enqueue_email(db: DBSession, kind: str, recipient: str, payload: dict) -> st
     return str(row.id)
 
 
+class _DummyEnqueueRollback(Exception):
+    """Sentinel forcing the dummy-enqueue savepoint to roll back."""
+
+
+def dummy_enqueue(db: DBSession, kind: str) -> None:
+    """Outbox-shaped work that never sends (BE-32).
+
+    Neutral auth responses (resend/reset for unknown or ineligible
+    accounts) must cost about the same as the real enqueue path or
+    timing enumerates accounts. This performs the same encryption +
+    insert inside a savepoint, then rolls the savepoint back: no row
+    persists and nothing is delivered. Best-effort: a failure here
+    must never change the neutral response.
+    """
+    try:
+        with db.begin_nested():
+            enqueue_email(db, kind, "nobody@invalid", {"token": "dummy"})
+            raise _DummyEnqueueRollback
+    except _DummyEnqueueRollback:
+        pass
+    except Exception:
+        logger.warning("Dummy email enqueue failed (kind=%s)", kind)
+
+
 def _deliver_snapshot(kind: str, recipient: str, payload_ciphertext: str) -> bool:
     from app.services import notification_service
 

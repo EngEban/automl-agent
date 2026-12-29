@@ -119,13 +119,18 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
         {clusters.length > 24 && <span> +{clusters.length - 24} groups; inspect points for their labels</span>}</div>}
       {display === "empty" ? <Alert tone="info" title="No fitted points">The projection has no available sample points.</Alert> : <>
         {display === "single" && <p className="results-ranking-note">One component is available. The strip plot shows its distribution along the horizontal axis.</p>}
-        <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 720 340" role="img" aria-label="Bounded fitted component scatter plot">
+        {/* FE-24: points are clickable, so the SVG cannot be a single
+            role="img" (which hides interactive children from AT).
+            It is a labelled group; points are a pointer enhancement
+            and the row-number input below is the keyboard/AT path to
+            the same inspection. */}
+        <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 720 340" role="group" aria-label={`Bounded fitted component scatter plot, ${renderedPoints.length} points. Use the fitted row number input below to inspect a point.`}>
           <path d="M 78 20 V 292 H 700" fill="none" stroke="currentColor" opacity=".55" />
           {[0, 0.25, 0.5, 0.75, 1].map((fraction) => <g key={fraction}>
             <text x={78 + fraction * 622} y="309" textAnchor="middle" fontSize="10">{format(minX + fraction * (maxX - minX))}</text>
             {data.y_index !== null && <text x="72" y={296 - fraction * 272} textAnchor="end" fontSize="10">{format(minY + fraction * (maxY - minY))}</text>}
           </g>)}
-          {renderedPoints.map((point) => <circle key={point.row_index} cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "var(--chart-1)"} fillOpacity=".7" onClick={() => { setSelectedRow({ key, index: point.row_index }); setRowInput(String(point.row_index + 1)); }}>
+          {renderedPoints.map((point) => <circle key={point.row_index} aria-hidden="true" focusable="false" cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "var(--chart-1)"} fillOpacity=".7" onClick={() => { setSelectedRow({ key, index: point.row_index }); setRowInput(String(point.row_index + 1)); }}>
             <title>{`Fitted row ${point.row_index + 1} · source ${String(point.source_row_id)} · X ${format(point.x)} · Y ${format(point.y)}${composition ? ` · cluster ${point.cluster_id}` : ""}`}</title>
           </circle>)}
           <text x="389" y="330" textAnchor="middle">{data.component_names[data.x_index]}</text>

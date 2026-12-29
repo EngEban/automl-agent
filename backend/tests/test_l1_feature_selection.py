@@ -863,7 +863,15 @@ def test_l1_telemetry_addition_does_not_change_cross_validation_results(monkeypa
         tuning_enabled=False,
     )
 
-    recorded = result["results"][0]
+    # ML-16: results[0] is the non-selectable dummy-baseline reference
+    # row; the candidate row is the one whose CV metrics telemetry must
+    # leave unchanged.
+    baseline_row = result["results"][0]
+    assert baseline_row["is_baseline"] is True
+    assert baseline_row["selectable"] is False
+    candidate_rows = [row for row in result["results"] if not row["is_baseline"]]
+    assert [row["model"] for row in candidate_rows] == ["DecisionTree"]
+    recorded = candidate_rows[0]
     for metric, value in reference_metrics.items():
         assert recorded[metric] == pytest.approx(value)
     assert [fold["selected_feature_signature"] for fold in reference_folds] == [

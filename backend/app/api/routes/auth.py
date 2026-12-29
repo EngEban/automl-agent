@@ -10,13 +10,13 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
-from app.db.crud import get_user_by_email, create_user
-from app.db.models import RefreshSession, User
+from app.db.crud import get_user_by_email
+from app.db.models import AuditLog, RefreshSession, User
 from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
@@ -71,8 +71,14 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
         **_cookie_options(),
     )
     refresh_options = _cookie_options()
-    # Refresh cookie is only sent to auth endpoints (M-02).
-    refresh_options["path"] = "/api/auth"
+    # BE-33: path=/api (not /api/auth) so the cookie is also sent to
+    # the versioned /api/v1/auth/* alias. Tradeoff: it now rides on
+    # every /api/* request instead of only auth endpoints; it stays
+    # HttpOnly + SameSite-bound and is never sent outside /api, and
+    # the alternative (a second cookie per prefix) doubles rotation
+    # state. SameSite=None still requires Secure (enforced in M1
+    # settings validation).
+    refresh_options["path"] = "/api"
     response.set_cookie(
         REFRESH_COOKIE,
         refresh_token,
@@ -93,7 +99,8 @@ def _clear_auth_cookies(response: Response) -> None:
     )
     for name, cookie_path in (
         (ACCESS_COOKIE, "/"),
-        (REFRESH_COOKIE, "/api/auth"),
+        (REFRESH_COOKIE, "/api"),
+        (REFRESH_COOKIE, "/api/auth"),  # legacy pre-BE-33 cookie
         (REFRESH_COOKIE, "/"),  # legacy pre-M-02 cookie
         (CSRF_COOKIE, "/"),
     ):
@@ -126,9 +133,47 @@ def _set_access_cookie(response: Response, access_token: str) -> None:
 def _issue_login_tokens(db, response: Response, user: User) -> tuple[str, str]:
     session_id = str(uuid.uuid4())
     jti = secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(
         minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES
     )
+    # BE-37: prune this user's expired sessions and cap active ones,
+    # revoking the oldest first, in the same transaction as issuance
+    # so the ceiling holds even under concurrent logins that
+    # serialize on the user row lock below.
+    db.execute(
+        select(User.id).where(User.id == str(user.id)).with_for_update()
+    )
+    db.execute(
+        delete(RefreshSession).where(
+            RefreshSession.user_id == str(user.id),
+            RefreshSession.expires_at <= now,
+        ),
+        execution_options={"synchronize_session": False},
+    )
+    active_ids = db.scalars(
+        select(RefreshSession.id)
+        .where(
+            RefreshSession.user_id == str(user.id),
+            RefreshSession.revoked_at.is_(None),
+            RefreshSession.expires_at > now,
+        )
+        .order_by(RefreshSession.created_at.asc(), RefreshSession.id.asc())
+        .with_for_update()
+    ).all()
+    excess = len(active_ids) + 1 - settings.MAX_ACTIVE_REFRESH_SESSIONS_PER_USER
+    if excess > 0:
+        db.execute(
+            update(RefreshSession)
+            .where(RefreshSession.id.in_(active_ids[:excess]))
+            .execution_options(synchronize_session=False)
+            .values(
+                revoked_at=now,
+                refresh_request_hash=None,
+                refresh_response_ciphertext=None,
+                refresh_response_expires_at=None,
+            )
+        )
     db.add(RefreshSession(
         id=session_id,
         user_id=str(user.id),
@@ -207,6 +252,39 @@ def _queue_email(db, kind: str, recipient: str, token: str) -> None:
         # Broker down: the maintenance/beat pass delivers later.
         logger.warning("Email outbox dispatch deferred (kind=%s)", kind)
 
+
+def _queue_dummy_email(db, kind: str) -> None:
+    """Equalize neutral-response work without sending (BE-32).
+
+    Same token minting, outbox-shaped insert (rolled back) and broker
+    nudge as the real path; nothing persists and no mail is sent.
+    """
+    auth_service.create_access_token(
+        {"sub": str(uuid.uuid4()), "type": "verify"},
+        expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
+    )
+    email_outbox.dummy_enqueue(db, kind)
+    try:
+        from app.tasks.maintenance_tasks import dispatch_email_outbox_task
+
+        dispatch_email_outbox_task.apply_async()
+    except Exception:
+        logger.warning("Email outbox dispatch deferred (kind=%s)", kind)
+
+
+# BE-36: invite-use audit identity. Only a hash of the code is stored.
+def _invite_code_id(code: str) -> str:
+    return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()[:32]
+
+
+def _invite_uses(db, code: str) -> int:
+    return int(db.scalar(
+        select(func.count()).select_from(AuditLog).where(
+            AuditLog.event == "auth.invite_used",
+            AuditLog.target == _invite_code_id(code),
+        )
+    ) or 0)
+
 @router.get("/registration", response_model=dict)
 def registration_status():
     """Public Beta gate state for the register page (no secrets)."""
@@ -221,6 +299,7 @@ def register(payload: UserCreate, db: DB):
     mode = settings.REGISTRATION_MODE.strip().lower()
     if mode == "closed" or mode not in {"open", "invite", "closed"}:
         raise HTTPException(403, "Registration is currently closed. Melyron is in private Beta.")
+    invite_code = None
     if mode == "invite":
         provided = (payload.invite_code or "").strip()
         valid = any(
@@ -230,46 +309,70 @@ def register(payload: UserCreate, db: DB):
         )
         if not provided or not valid:
             raise HTTPException(403, "A valid Beta invite code is required to register.")
+        invite_code = provided
+        # BE-36: per-code quota, counted from the invite-use audit
+        # log. On PostgreSQL an advisory transaction lock serializes
+        # concurrent uses of the same code so the quota cannot be
+        # raced; the audit row commits with the user + outbox below.
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"invite:{_invite_code_id(invite_code)}"},
+            )
+        if _invite_uses(db, invite_code) >= settings.REGISTRATION_INVITE_MAX_USES:
+            db.rollback()
+            raise HTTPException(403, "A valid Beta invite code is required to register.")
     if not payload.terms_accepted:
         raise HTTPException(400, "Please accept the Beta terms and privacy notice to register.")
-    if get_user_by_email(db, payload.email):
-        # Neutral response (M-01): never reveal that the email is
-        # registered. Spend comparable hashing time, send nothing;
-        # the owner can use resend-verification / password reset.
-        auth_service.get_password_hash(payload.password)
-        return {
-            "message": "Registration successful. Please check your email to verify.",
-            "email_sent": True,
-        }
-    
-    hashed_pw = auth_service.get_password_hash(payload.password)
-    try:
-        user = create_user(
-            db, 
-            email=payload.email, 
-            hashed_password=hashed_pw,
-            is_active=False
-        )
-    
-    except IntegrityError:
-        # Concurrent registration with the same email won the race;
-        # answer neutrally like the duplicate case above (M-01).
-        db.rollback()
-        return {
-            "message": "Registration successful. Please check your email to verify.",
-            "email_sent": True,
-        }
-    token = auth_service.create_access_token(
-        {"sub": user.id, "type": "verify"},
-        expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
-    )
-    _queue_email(db, "verification", user.email, token)
-    record_audit(db, "auth.register", actor_user_id=str(user.id), commit=True)
-    return {
+    # BE-31: one identical response shape for new, duplicate and
+    # raced registrations; nothing in it reveals which case occurred.
+    neutral = {
         "message": "Registration successful. Please check your email to verify.",
         "email_sent": True,
         "email_queued": True,
     }
+    if get_user_by_email(db, payload.email):
+        # Neutral response (M-01): never reveal that the email is
+        # registered. Spend comparable hashing + enqueue-shaped time
+        # (BE-32), send nothing, and do not burn an invite use; the
+        # owner can use resend-verification / password reset.
+        auth_service.get_password_hash(payload.password)
+        _queue_dummy_email(db, "verification")
+        db.rollback()
+        return neutral
+    hashed_pw = auth_service.get_password_hash(payload.password)
+    user = User(
+        email=payload.email,
+        hashed_password=hashed_pw,
+        is_active=False,
+    )
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        # Concurrent registration with the same email won the race;
+        # answer neutrally like the duplicate case above (M-01).
+        db.rollback()
+        _queue_dummy_email(db, "verification")
+        db.rollback()
+        return neutral
+    token = auth_service.create_access_token(
+        {"sub": user.id, "type": "verify"},
+        expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
+    )
+    if invite_code is not None:
+        # Direct insert (not best-effort record_audit): the quota
+        # count depends on this row existing iff the user commits.
+        db.add(AuditLog(
+            actor_user_id=str(user.id),
+            event="auth.invite_used",
+            target=_invite_code_id(invite_code),
+        ))
+        db.flush()
+    record_audit(db, "auth.register", actor_user_id=str(user.id))
+    # Commits user + audit rows + outbox row in one transaction.
+    _queue_email(db, "verification", user.email, token)
+    return neutral
 
 @router.get("/verify-email")
 def verify_email(token: str, db: DB):
@@ -282,14 +385,20 @@ def verify_email(token: str, db: DB):
     if not user:
         raise HTTPException(404, "User not found")
 
+    # BE-35: consume the one-time token in the same transaction as
+    # activation, and consume it even when the account is already
+    # active — a verification link must never stay replayable.
+    if not auth_service.consume_one_time_token(db, payload, "verify"):
+        db.rollback()
+        raise HTTPException(400, "Invalid or expired verification token")
     if user.deactivated_at is not None:
+        db.commit()  # persist consumption; link is dead either way
         raise HTTPException(403, "This account has been deactivated")
-    if not user.is_active:
-        if not auth_service.consume_one_time_token(db, payload, "verify"):
-            raise HTTPException(400, "Invalid or expired verification token")
-        user.is_active = True
-        db.commit()
-        record_audit(db, "auth.email_verified", actor_user_id=str(user.id), commit=True)
+    was_active = user.is_active
+    user.is_active = True
+    if not was_active:
+        record_audit(db, "auth.email_verified", actor_user_id=str(user.id))
+    db.commit()
         
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?verified=true")
 
@@ -305,12 +414,11 @@ def verify_email_change(token: str, db: DB):
         raise HTTPException(400, "Invalid or expired email change confirmation.")
     try:
         account_service.confirm_email_change(
-            db, str(payload.get("sub")), payload["email"]
+            db, str(payload.get("sub")), payload["email"],
+            one_time_payload=payload,
         )
     except account_service.AccountServiceError as exc:
         raise HTTPException(exc.status_code, exc.detail) from None
-    if not auth_service.consume_one_time_token(db, payload, "email_change"):
-        raise HTTPException(400, "Invalid or expired email change confirmation.")
     record_audit(db, "auth.email_changed", actor_user_id=str(payload.get("sub")), commit=True)
     return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?email_changed=true")
 
@@ -329,6 +437,9 @@ def resend_verification(payload: EmailRequest, db: DB):
         # The generic response must not reveal whether the account
         # exists; delivery failure is logged/counted by the service.
         _queue_email(db, "verification", user.email, token)
+    else:
+        _queue_dummy_email(db, "verification")
+        db.rollback()
     return {"message": "If an unverified account exists, a verification email has been sent."}
 
 
@@ -345,6 +456,9 @@ def request_password_reset(payload: EmailRequest, db: DB):
             expires_minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES,
         )
         _queue_email(db, "password_reset", user.email, token)
+    else:
+        _queue_dummy_email(db, "password_reset")
+        db.rollback()
     return {"message": "If an account exists, a password reset email has been sent."}
 
 
@@ -660,6 +774,25 @@ def refresh_session(request: Request, response: Response, db: DB):
 
     user_id = payload.get("sub")
     user = db.get(User, str(user_id)) if user_id else None
+    if user is not None and user.deactivated_at is not None:
+        # BE-34: deactivation revokes every session and clears the
+        # cookies; a still-unexpired refresh token must not rotate.
+        db.execute(
+            update(RefreshSession)
+            .where(
+                RefreshSession.user_id == str(user.id),
+                RefreshSession.revoked_at.is_(None),
+            )
+            .execution_options(synchronize_session=False)
+            .values(
+                revoked_at=datetime.now(timezone.utc),
+                refresh_request_hash=None,
+                refresh_response_ciphertext=None,
+                refresh_response_expires_at=None,
+            )
+        )
+        db.commit()
+        return _clearing_error(401, "Session has been revoked")
     if user is None or not user.is_active:
         return _clearing_error(401, "Session has been revoked")
     sid = payload.get("sid")

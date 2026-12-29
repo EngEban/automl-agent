@@ -25,6 +25,9 @@ export function CompositionStages({ run }: { run: AnalysisRunStatus }) {
 export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: { token: string; run: AnalysisRunStatus; artifacts: SessionArtifact[]; onUnauthorized: () => void }) {
   const composition = currentComposition(run, run.id);
   const [error, setError] = useState("");
+  // FE-19: one busy key per download so buttons show progress and
+  // cannot double-fire while a download is in flight.
+  const [busyDownload, setBusyDownload] = useState<string | null>(null);
   if (!composition) return null;
   const dr = composition.stages[0], cluster = composition.stages[1];
   const drArtifact = compositeStageArtifact(artifacts, run.id, dr.artifacts.result_artifact_id);
@@ -35,24 +38,42 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
   const metrics = typeof summary.metrics === "object" && summary.metrics !== null ? Object.entries(summary.metrics) : [];
   const drSummary = drArtifact?.dimensionality_reduction_summary;
   const duration = run.started_at && run.finished_at ? (Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000 : null;
+  async function runDownload(key: string, load: () => Promise<{ blob: Blob; filename?: string | null }>, fallbackName: string, failureMessage: string) {
+    if (busyDownload) return;
+    // FE-19: a new attempt clears the previous error instead of
+    // leaving a stale failure beside a successful retry.
+    setError("");
+    setBusyDownload(key);
+    try {
+      const file = await load();
+      const url = URL.createObjectURL(file.blob);
+      const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = file.filename || fallbackName; anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) onUnauthorized();
+      else setError(reason instanceof ApiError ? reason.message : failureMessage);
+    } finally {
+      setBusyDownload(null);
+    }
+  }
   async function exportCoordinates() {
     if (!dr.artifacts.result_artifact_id) return;
-    try {
-      const file = await downloadDimensionalityReductionResults(token, run.session_id, dr.artifacts.result_artifact_id);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = file.filename || "projection.csv"; anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (reason) { setError(reason instanceof ApiError ? reason.message : "Coordinate export failed."); }
+    const artifactId = dr.artifacts.result_artifact_id;
+    await runDownload(
+      "coordinates",
+      () => downloadDimensionalityReductionResults(token, run.session_id, artifactId),
+      "projection.csv",
+      "Coordinate export failed.",
+    );
   }
   async function downloadStage(artifactId: string) {
-    try {
-      const file = await downloadSessionArtifactById(token, run.session_id, artifactId);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = file.filename || "stage-result"; anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (reason) { setError(reason instanceof ApiError ? reason.message : "Stage artifact download failed."); }
+    await runDownload(
+      `stage:${artifactId}`,
+      () => downloadSessionArtifactById(token, run.session_id, artifactId),
+      "stage-result",
+      "Stage artifact download failed.",
+    );
   }
   const playground = `/workspace/playground?composite_session_id=${encodeURIComponent(run.session_id)}&composite_run_id=${encodeURIComponent(run.id)}`;
   const completed = run.status === "succeeded" && composition.status === "completed";
@@ -76,8 +97,8 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
       {index === 1 && completed && <><p>Clusters {String(summary.cluster_count ?? "Unavailable")}{cluster.estimator_id === "clustering.dbscan" || Number(summary.noise_count) > 0 ? ` · noise ${String(summary.noise_count ?? 0)}` : ""}</p>
         <p>{metrics.filter(([, value]) => typeof value === "number").map(([name, value]) => `${name}: ${Number(value).toFixed(4)}`).join(" · ")}</p></>}
       {(index ? clusterArtifact : drArtifact) && stage.artifacts.result_artifact_id ? <p>Result artifact <code>{stage.artifacts.result_artifact_id}</code>{" "}
-        <Button type="button" variant="outline" onClick={() => { if (stage.artifacts.result_artifact_id) void downloadStage(stage.artifacts.result_artifact_id); }}>Download artifact</Button></p> : <p>Result artifact unavailable.</p>}
-      {!index && completed && drArtifact && <Button type="button" variant="outline" onClick={() => { void exportCoordinates(); }}>Export coordinates CSV</Button>}
+        <Button type="button" variant="outline" loading={busyDownload === `stage:${stage.artifacts.result_artifact_id}`} disabled={busyDownload !== null} onClick={() => { if (stage.artifacts.result_artifact_id) void downloadStage(stage.artifacts.result_artifact_id); }}>{busyDownload === `stage:${stage.artifacts.result_artifact_id}` ? "Downloading…" : "Download artifact"}</Button></p> : <p>Result artifact unavailable.</p>}
+      {!index && completed && drArtifact && <Button type="button" variant="outline" loading={busyDownload === "coordinates"} disabled={busyDownload !== null} onClick={() => { void exportCoordinates(); }}>{busyDownload === "coordinates" ? "Exporting…" : "Export coordinates CSV"}</Button>}
     </section>)}
     {!completed && <Alert tone="info" title="Composite run did not complete">Stage statuses are shown above.</Alert>}
     {run.error_message && <Alert tone="error" title="Run failure">{run.error_message}</Alert>}

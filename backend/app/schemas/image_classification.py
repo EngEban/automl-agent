@@ -241,6 +241,9 @@ class ImageTrainingConfig(BaseModel):
     loss: Literal["cross_entropy", "focal"] = "cross_entropy"
     label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
     class_weighting: Literal["none", "balanced"] = "none"
+    # ML-20: bounded semantics — the field name/default stay for API
+    # compatibility, but transfer + 0 frozen epochs is fine-tuning in
+    # effect and carries an explicit warning in run provenance/UI.
     freeze_backbone_epochs: int = Field(default=0, ge=0, le=200)
     # ML-12: sane default patience (was None = never stop); explicit
     # null still disables early stopping.
@@ -248,6 +251,12 @@ class ImageTrainingConfig(BaseModel):
     early_stopping_min_delta: float = Field(default=0.0, ge=0.0, le=1000.0)
     device: Literal["auto", "cpu", "cuda"] = "auto"
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
+    # ML-19: opt-in deterministic algorithms (seeded workers plus
+    # torch deterministic mode).  Off by default because deterministic
+    # kernels can be slower or unavailable for some ops; the choice
+    # and the effective batch size / learning rate are recorded in
+    # run provenance either way.
+    deterministic_algorithms: bool = False
     preprocessing: ImagePreprocessingConfig = Field(
         default_factory=ImagePreprocessingConfig
     )

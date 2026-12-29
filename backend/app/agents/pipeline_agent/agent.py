@@ -47,6 +47,48 @@ _EXPENSIVE_TOOLS = frozenset({
     "start_image_training",
 })
 
+# ML-23: attempted expensive calls are recorded process-wide by
+# session while their worker thread may still be running.  A tool
+# timeout frees the agent but cannot kill the thread, so without this
+# record a retry (same turn or a later one) duplicates the expensive
+# work and races the still-running original on session state.  The
+# entry is dropped by the future's done callback; a retry is only
+# allowed once no expensive call for the session is in flight.
+_INFLIGHT_EXPENSIVE: dict[tuple[str, str], Any] = {}
+
+
+def _record_inflight_expensive(session_id: str, tool_name: str, future: Any) -> None:
+    if tool_name not in _EXPENSIVE_TOOLS:
+        return
+    if not hasattr(future, "add_done_callback") or not hasattr(future, "done"):
+        # Not a trackable future (e.g. a bare coroutine in tests);
+        # there is no background thread to guard against.
+        return
+    key = (str(session_id), tool_name)
+    _INFLIGHT_EXPENSIVE[key] = future
+
+    def _clear(done: Any, _key: tuple[str, str] = key) -> None:
+        if _INFLIGHT_EXPENSIVE.get(_key) is done:
+            _INFLIGHT_EXPENSIVE.pop(_key, None)
+
+    future.add_done_callback(_clear)
+
+
+def _inflight_expensive_tool(session_id: str) -> str | None:
+    """Name of an expensive tool still running for this session, if any.
+
+    Finished entries are pruned here too, so a completed background
+    operation never blocks a legitimate retry.
+    """
+    for (owner, tool_name), future in list(_INFLIGHT_EXPENSIVE.items()):
+        if owner != str(session_id):
+            continue
+        if future.done():
+            _INFLIGHT_EXPENSIVE.pop((owner, tool_name), None)
+            continue
+        return tool_name
+    return None
+
 
 class _PrerequisiteRequired(ToolValidationError):
     """A required low-cost planning step has not completed in this turn."""
@@ -165,6 +207,7 @@ _STRUCTURED_TRAINING_OPTIONS = (
     "split_strategy",
     "group_column",
     "time_column",
+    "random_state",
 )
 
 
@@ -430,6 +473,10 @@ async def run_agent(
     all_tool_calls: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
     seen_calls: set[str] = set()
+    # ML-23: fingerprints of expensive calls actually attempted this
+    # turn (success or not); the process-wide in-flight registry above
+    # is what blocks retries while one is still running.
+    attempted_expensive_calls: set[str] = set()
     successful_tools: set[str] = set()
     final_content = ""
     iterations = 0
@@ -617,6 +664,25 @@ async def run_agent(
                     raise ToolValidationError(
                         "This expensive operation already succeeded in this request and will not be repeated."
                     )
+                if tool_name in _EXPENSIVE_TOOLS:
+                    # ML-23: check for a still-running expensive call
+                    # (e.g. one that timed out earlier) before any
+                    # retry, instead of duplicating its work.
+                    inflight = _inflight_expensive_tool(session_id)
+                    if inflight is not None:
+                        run_status = None
+                        if run_id:
+                            active_run = get_run(db, run_id)
+                            run_status = getattr(active_run, "status", None)
+                        already = fingerprint in attempted_expensive_calls
+                        raise ToolValidationError(
+                            f"{inflight} is still running in the background "
+                            "for this session"
+                            + (" (already attempted in this request)" if already else "")
+                            + (f" (run status: {run_status})" if run_status else "")
+                            + "; check the run status and wait for it to "
+                            "finish before retrying an expensive operation."
+                        )
             except (json.JSONDecodeError, ToolValidationError, TypeError, ValueError) as exc:
                 error_type = "PrerequisiteRequired" if isinstance(exc, _PrerequisiteRequired) else type(exc).__name__
                 error = _error_result(tool_name or "unknown", str(exc), error_type)
@@ -638,6 +704,7 @@ async def run_agent(
                 turn_failed = True
                 continue
 
+            execution_attempted = False
             if run_id and is_cancellation_requested(run_id):
                 cancellation_observed = True
                 result = _error_result(
@@ -674,6 +741,15 @@ async def run_agent(
                             report_mode=report_mode,
                         )
                     )
+                    # ML-23: record the attempt before awaiting, so a
+                    # timeout leaves an in-flight record that blocks
+                    # duplicate expensive work until it finishes.
+                    execution_attempted = True
+                    if tool_name in _EXPENSIVE_TOOLS:
+                        attempted_expensive_calls.add(
+                            _call_fingerprint(tool_name, arguments)
+                        )
+                        _record_inflight_expensive(session_id, tool_name, future)
                     result = await asyncio.wait_for(
                         asyncio.shield(future),
                         timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
@@ -720,6 +796,7 @@ async def run_agent(
                         "run status before retrying.",
                         "ToolTimeout",
                     )
+                    result["operation_still_running"] = not future.done()
                 except Exception as exc:
                     logger.exception(
                         "Pipeline tool execution failed (tool=%s run_id=%s error_type=%s)",
@@ -761,7 +838,7 @@ async def run_agent(
                 "arguments": arguments,
                 "result": result,
                 "success": succeeded,
-                "attempted": not turn_failed,
+                "attempted": execution_attempted,
             })
             if succeeded:
                 successful_tools.add(tool_name)

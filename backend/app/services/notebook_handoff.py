@@ -630,7 +630,10 @@ def disconnect_google(
 ) -> dict[str, Any]:
     row = _connection(db, user_id, GOOGLE_PROVIDER)
     if row is None:
-        return {"disconnected": True, "revoked": True}
+        return {
+            "disconnected": True, "revoked": True,
+            "revocation_unconfirmed": False, "note": None,
+        }
     refresh_token = _decrypt_secret(
         row.secret_ciphertext, row.secret_key_version,
         context=f"{user_id}:{GOOGLE_PROVIDER}")
@@ -650,7 +653,10 @@ def disconnect_google(
         NotebookHandoffRecord.user_id == user_id,
         NotebookHandoffRecord.provider == "colab"))
     db.commit()
+    # BE-44: surface revocation-unconfirmed explicitly; the route
+    # returns this body instead of a bare 204 that hid it.
     return {"disconnected": True, "revoked": revoked,
+            "revocation_unconfirmed": not revoked,
             "note": None if revoked else
             "Local connection removed, but Google revocation could "
             "not be confirmed; revoke access in your Google account."}
@@ -702,14 +708,26 @@ def connect_kaggle(
     return _kaggle_status(db, user_id)
 
 
-def disconnect_kaggle(db: DBSession, user_id: str) -> None:
+def disconnect_kaggle(db: DBSession, user_id: str) -> dict[str, Any]:
     row = _connection(db, user_id, KAGGLE_PROVIDER)
+    had_connection = row is not None
     if row is not None:
         db.delete(row)
     db.execute(delete(NotebookHandoffRecord).where(
         NotebookHandoffRecord.user_id == user_id,
         NotebookHandoffRecord.provider == "kaggle"))
     db.commit()
+    # BE-44: Kaggle API tokens cannot be revoked through the API;
+    # say so instead of implying full revocation.
+    return {
+        "disconnected": True,
+        "revoked": not had_connection,
+        "revocation_unconfirmed": had_connection,
+        "note": None if not had_connection else
+        "Local connection removed. Kaggle tokens cannot be revoked "
+        "through the API; delete the token in your Kaggle settings "
+        "if you want it invalidated everywhere.",
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -144,9 +144,13 @@ async def rate_limit_sensitive_requests(request, call_next):
     if not allowed:
         from fastapi.responses import JSONResponse
 
+        message = "Too many requests. Please wait and try again."
         return JSONResponse(
             status_code=429,
-            content={"detail": "Too many requests. Please wait and try again."},
+            content={
+                "detail": message,
+                "error": {"code": "rate_limited", "message": message},
+            },
             headers={"Retry-After": str(max(1, retry_after))},
         )
     return await call_next(request)

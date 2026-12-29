@@ -373,7 +373,8 @@ def test_cookie_defaults_lax_and_refresh_path(monkeypatch):
     options = auth._cookie_options()
     assert options["samesite"] == "lax"
     source = (REPO / "backend/app/api/routes/auth.py").read_text()
-    assert 'refresh_options["path"] = "/api/auth"' in source
+    # BE-33: widened to /api so /api/v1/auth/refresh receives it.
+    assert 'refresh_options["path"] = "/api"' in source
     main_source = (REPO / "backend/app/main.py").read_text()
     assert 'allow_methods=["*"]' not in main_source
     assert 'allow_headers=["*"]' not in main_source

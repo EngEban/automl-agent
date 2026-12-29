@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     and_,
+    column,
     func,
     text,
 )
@@ -43,6 +44,12 @@ JsonTypeNoneAsNull = JSON(none_as_null=True).with_variant(
 
 class User(Base):
     __tablename__ = "users"
+    # BE-42: case-insensitive email uniqueness at the DB level
+    # (migration b7e1c9a04d52); application normalization alone was
+    # not a guarantee against direct/future writes.
+    __table_args__ = (
+        Index("ux_users_email_lower", func.lower(column("email")), unique=True),
+    )
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)

@@ -168,7 +168,12 @@ def _catalog_parameter_schema(specs) -> dict[str, Any]:
 
 _ANOMALY_PARAMETERS_SCHEMA = _catalog_parameter_schema(_ANOMALY_SPECS)
 _DR_PARAMETERS_SCHEMA = _catalog_parameter_schema(_DR_SPECS)
-_CV_SCORING_ITEMS = ["Accuracy", "F1_Weighted", "F1_Macro", "R2", "RMSE", "MAE"]
+# ML-22: Balanced_Accuracy is a supported classification selection
+# metric in the trainer; the agent enum must offer it too.
+_CV_SCORING_ITEMS = [
+    "Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy",
+    "R2", "RMSE", "MAE",
+]
 _PREPROCESSING_SCHEMA = {
     "type": "object",
     "properties": {
@@ -232,6 +237,10 @@ def _TRAINING_CONTROLS_SCHEMA() -> dict[str, object]:
         "time_column": {
             "type": "string",
             "description": "Sortable time column for split_strategy=time; holdout is strictly in the future.",
+        },
+        "random_state": {
+            "type": "integer", "minimum": 0, "maximum": 2147483647,
+            "description": "Optional per-run seed for splits, CV, and estimator randomness. Omit for the deployment default; the effective seed is recorded in run provenance.",
         },
     }
 

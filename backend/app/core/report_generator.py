@@ -2606,6 +2606,18 @@ def _normalize_training(training: Any) -> dict[str, Any]:
         normalized = {"model": _optional_text(row.get("model")) or "Unknown model"}
         for metric in normalized_metric_names:
             normalized[metric] = row.get(metric)
+        # ML-16/ML-17: keep the baseline marker and CV spread so the
+        # report never presents the dummy row as a candidate.
+        if isinstance(row.get("is_baseline"), bool):
+            normalized["is_baseline"] = row["is_baseline"]
+        if isinstance(row.get("selectable"), bool):
+            normalized["selectable"] = row["selectable"]
+        if isinstance(row.get("cv_metric_std"), dict):
+            normalized["cv_metric_std"] = {
+                str(name): value
+                for name, value in row["cv_metric_std"].items()
+                if _is_numeric_value(value)
+            }
         normalized_rows.append(normalized)
     result["results"] = normalized_rows
 

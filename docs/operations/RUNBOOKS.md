@@ -106,3 +106,18 @@ immediately and hard-deletes rows+files after
 `ACCOUNT_DELETION_RETENTION_DAYS` via maintenance.
 `GET /api/auth/account/export/archive` returns metadata + the
 user's dataset/artifact files (credentials excluded).
+
+## Migration recovery: concurrent indexes (BE-43/BE-42)
+`CREATE INDEX CONCURRENTLY` can fail or be interrupted, leaving an
+**invalid** index behind; a plain rerun with `IF NOT EXISTS` would
+skip it and the table would silently lack the index. The concurrent
+index migrations (`f9a2c7d41b03`, `b7e1c9a04d52`) now detect invalid
+indexes (`pg_index.indisvalid = false`), drop them concurrently, and
+rebuild — so the recovery procedure is simply: fix the cause (disk,
+lock timeout, duplicate data for the unique email index), then rerun
+the migrate step. To inspect manually:
+`SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`
+Never drop a *valid* index by hand to "retry" a migration; downgrade
+instead. The `ux_users_email_lower` upgrade refuses to run while
+case-insensitive duplicate emails exist and reports only the number
+of duplicate groups — resolve those accounts first, then rerun.

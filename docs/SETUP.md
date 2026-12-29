@@ -34,6 +34,9 @@ The main settings to configure are:
 | ML defaults and Agent limits | `RANDOM_STATE`, `TEST_SIZE`, `VALIDATION_SIZE`, `MAX_CANDIDATE_MODELS` (automatic shortlist only), `MAX_MANUAL_MODEL_RESOURCE_UNITS`, `MAX_DENSE_CONVERSION_MB`, `PREDICTION_BATCH_SIZE`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_TIMEOUT_SECONDS`, `AGENT_TOOL_TIMEOUT_SECONDS`, `LLM_TEMPERATURE`, and `LLM_MAX_TOKENS`. |
 | Image classification | `IMAGE_MAX_*` import ceilings (archive/uncompressed size, image count, classes, pixels/dimensions), `IMAGE_TRAIN_*` training bounds (epochs, image size, batch, dataloader workers, CPU threads, memory budget, CUDA allowance/fraction, checkpoint size, active runs per user), `IMAGE_PREDICT_*` Playground ceilings. Image classification is a first-class modality; image regression/ViT are outside V1. |
 | Performance & scale | `API_WORKERS`, `TRAINING_WORKER_CONCURRENCY`, `LIGHT_WORKER_CONCURRENCY`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT_SECONDS`, `DB_POOL_RECYCLE_SECONDS`, `API_THREADPOOL_TOKENS`, `ESTIMATOR_MAX_JOBS`, `INFERENCE_MODEL_CACHE_*`, `VISUALIZATION_FRAME_CACHE_*`, `SSE_POLL_*`, `REPORT_RENDER_MODE` (`local`/`worker`), `STORAGE_BACKEND` (only `local` today), Celery child recycling `CELERY_TRAINING_WORKER_MAX_*` / `CELERY_LIGHT_WORKER_MAX_*` (compose sets `CELERY_WORKER_PROFILE` per worker). See [operations/SCALING.md](operations/SCALING.md). |
+| Deployment posture and registration | `DEPLOYMENT_MODE` (`auto`/`local`/`remote`; `local` also needs `DEPLOYMENT_LOCAL_ACKNOWLEDGED=true`), `REGISTRATION_MODE` (`open`/`invite`/`closed`), `REGISTRATION_INVITE_CODES`, `REGISTRATION_INVITE_MAX_USES` (per-code quota, default 1), `MAX_ACTIVE_REFRESH_SESSIONS_PER_USER` (default 10) |
+| Body, rate-limit and inference bounds | `MAX_REQUEST_BODY_MB`, `MAX_UPLOAD_REQUEST_BODY_MB`, `MAX_BODY_SPOOL_TOTAL_MB` + `MAX_CONCURRENT_BODY_SPOOLS` (global spool budget), `MAX_UNAUTHENTICATED_BODY_MB`, `RATE_LIMIT_AUTH_PER_MINUTE` / `RATE_LIMIT_EXPENSIVE_PER_MINUTE` / `RATE_LIMIT_MUTATION_PER_MINUTE`, `RATE_LIMIT_LOGIN_FAILURE_LIMIT` + `RATE_LIMIT_LOGIN_FAILURE_WINDOW_SECONDS` (per account), `INFERENCE_MAX_ARTIFACT_MB` (default 512), `INFERENCE_MAX_CONCURRENT_LOADS` (default 2), `AGENT_TURN_TOKEN_BUDGET` (default 200000) |
+| Scheduled backups | `BACKUP_DIR` (empty disables scheduling; compose pins `/backups`), `BACKUP_PASSPHRASE` (required, environment only), `BACKUP_OFFSITE_DIR`, `BACKUP_RETENTION_DAYS`, `BACKUP_INTERVAL_HOURS`. Archives are format v2 (streamed encrypted chunks; v1 archives remain readable). |
 | Targetless execution ceilings | `TARGETLESS_MAX_ROWS`, `TARGETLESS_MAX_FEATURES`, `TARGETLESS_MAX_MEMORY_MB`, `TARGETLESS_MAX_EXECUTION_SECONDS`, and `TARGETLESS_MAX_ESTIMATOR_JOBS` are server-side limits for the explicit targetless API and worker. The request contract cannot override them. Clustering and anomaly estimators also have catalog row limits; pairwise/kernel work, Isolation Forest state, Elliptic Envelope dense dimensions, and estimator concurrency are checked before fitting. |
 
 The backend loads its settings from the environment or root `.env`. Configure the frontend with `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`; the API client appends `/api`. Use `frontend/.env.example` as the template. This variable is public configuration, not a secret.
@@ -186,5 +189,9 @@ installs only). `ALLOW_LOCAL_PROVIDER_ENDPOINTS` defaults to false and
 startup refuses it on any remotely accessible deployment; loopback
 provider endpoints are available only under the local posture.
 `ENABLE_API_DOCS` defaults to false and should only be enabled for
-isolated/single-tenant deployments.
+isolated/single-tenant deployments. The resource bounds above
+(spool budget, rate-limit identity, invite quota, inference caps,
+agent token budget) are safe at their defaults; raise them only
+with the sizing notes in [operations/SCALING.md](operations/SCALING.md)
+and [ARCHITECTURE.md](ARCHITECTURE.md).
 See `docs/hardening/EXECUTION_STATUS.md` and `docs/operations/RUNBOOKS.md`.

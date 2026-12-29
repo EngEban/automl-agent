@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 import re
+import stat
 import threading
 import requests
 import zipfile
@@ -125,6 +126,15 @@ def _safe_extract_zip(zip_path: Path, destination: Path, max_extracted_bytes: in
 
         # Extract entry-by-entry, validating path and re-checking against limits.
         for info in infos:
+            # BE-41: reject symlink/special entries outright. A symlink
+            # entry extracted as a regular file is inert here, but a
+            # later tool following it (or a FIFO/device node) must
+            # never be materialized from an untrusted archive.
+            mode = info.external_attr >> 16
+            if stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise KaggleDownloadError(
+                    "Dataset archive contains a link or special file entry."
+                )
             target = (dest_root / info.filename).resolve()
             try:
                 target.relative_to(dest_root)

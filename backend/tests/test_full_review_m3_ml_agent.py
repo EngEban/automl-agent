@@ -44,10 +44,10 @@ from app.services.image_training import (
 
 
 def _quiet(monkeypatch):
-    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_: "cm")
-    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_: ("a", "b"))
-    monkeypatch.setattr(trainer, "_importance_chart", lambda *_: "imp")
-    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_: "cmp")
+    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_, **_kw: "cm")
+    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_, **_kw: ("a", "b"))
+    monkeypatch.setattr(trainer, "_importance_chart", lambda *_, **_kw: "imp")
+    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_, **_kw: "cmp")
     monkeypatch.setattr(
         trainer, "permutation_importance",
         lambda _m, X, *_a, **_k: SimpleNamespace(

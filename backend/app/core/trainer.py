@@ -22,6 +22,7 @@ import numpy as np
 import optuna
 import pandas as pd
 from sklearn.base import clone
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score, average_precision_score, balanced_accuracy_score,
@@ -95,6 +96,92 @@ def _safe_candidate_error(exc: BaseException) -> str:
     if isinstance(exc, MemoryError):
         return "MemoryError: candidate exceeded available memory; details withheld."
     return f"{type(exc).__name__}: candidate failed during cross-validation; details withheld."
+
+
+def _resolve_random_state(random_state: int | None) -> tuple[int, str]:
+    """ML-21: per-run seed, defaulting to the deployment setting.
+
+    Returns ``(effective_seed, source)`` so provenance can record both
+    the value actually used and where it came from.
+    """
+    if random_state is None:
+        return int(settings.RANDOM_STATE), "settings_default"
+    if isinstance(random_state, bool) or not isinstance(random_state, int):
+        raise ValueError("random_state must be an integer seed.")
+    if not 0 <= random_state <= 2**31 - 1:
+        raise ValueError("random_state must be between 0 and 2**31 - 1.")
+    return int(random_state), "per_run"
+
+
+def _cv_fold_summary(fold_metrics, fold_sizes):
+    """ML-17: weighted fold means plus per-fold rows and spread.
+
+    Means keep the CR8 size weighting (RMSE pools as the square root of
+    the size-weighted mean of squared fold RMSEs).  The standard
+    deviation is the size-weighted spread of fold values around that
+    weighted mean, so unequal group/time folds stay consistent.
+    """
+    weights = np.asarray(fold_sizes, dtype=float)
+    weights = weights / weights.sum()
+    metrics: dict[str, float] = {}
+    std: dict[str, float] = {}
+    for metric in fold_metrics[0]:
+        values = np.asarray([fold[metric] for fold in fold_metrics], dtype=float)
+        if metric == "RMSE":
+            mean = float(np.sqrt(np.sum(weights * values ** 2)))
+        else:
+            mean = float(np.sum(weights * values))
+        metrics[metric] = mean
+        std[metric] = float(np.sqrt(np.sum(weights * (values - mean) ** 2)))
+    fold_rows = [
+        {
+            "fold": index + 1,
+            "validation_rows": int(fold_sizes[index]),
+            **{metric: float(value) for metric, value in fold.items()},
+        }
+        for index, fold in enumerate(fold_metrics)
+    ]
+    return metrics, {"cv_fold_metrics": fold_rows, "cv_metric_std": std}
+
+
+# ML-16: the dummy baseline is a reference row in every comparison.  It
+# is never selected while a real candidate succeeds; it only becomes
+# the delivered model when every candidate fails (non-memory) CV.
+BASELINE_MODEL_NAMES = {
+    "classification": "Dummy baseline (majority class)",
+    "regression": "Dummy baseline (mean)",
+}
+
+
+def _dummy_baseline_row(X, y, task_type, splitter, groups=None, cancel_check=None):
+    """Cross-validated dummy-baseline comparison row (ML-16/ML-17)."""
+    fold_metrics = []
+    fold_sizes = []
+    for train_indices, validation_indices in splitter.split(X, y, groups=groups):
+        _raise_if_cancelled(cancel_check)
+        y_fold_train = y.iloc[train_indices]
+        y_fold_validation = y.iloc[validation_indices]
+        if task_type == "classification":
+            dummy = DummyClassifier(strategy="most_frequent")
+        else:
+            dummy = DummyRegressor(strategy="mean")
+        dummy.fit(np.zeros((len(y_fold_train), 1)), y_fold_train)
+        predictions = dummy.predict(np.zeros((len(y_fold_validation), 1)))
+        fold_metrics.append(
+            _calculate_metrics(y_fold_validation, predictions, task_type)
+        )
+        fold_sizes.append(len(y_fold_validation))
+    metrics, details = _cv_fold_summary(fold_metrics, fold_sizes)
+    strategy = "majority_class" if task_type == "classification" else "mean"
+    row = {
+        "model": BASELINE_MODEL_NAMES[task_type],
+        **metrics,
+        "is_baseline": True,
+        "selectable": False,
+        "baseline_strategy": strategy,
+        **details,
+    }
+    return row, metrics
 
 
 class TrainingCancelled(RuntimeError):
@@ -327,6 +414,7 @@ def split_training_data_after_inference(
     *,
     target_is_categorical: bool | None = None,
     target_name: str | None = None,
+    random_state: int | None = None,
 ):
     """Public auto-task split (inference probe + holdout) for notebooks.
 
@@ -339,6 +427,7 @@ def split_training_data_after_inference(
         y,
         target_is_categorical=target_is_categorical,
         target_name=target_name,
+        random_state=random_state,
     )
 
 
@@ -415,7 +504,7 @@ def _infer_task_type_from_training_data(
     return result["task_type"]
 
 
-def _task_inference_training_partition(X, y):
+def _task_inference_training_partition(X, y, random_state=None):
     """Reserve a training-only inference probe before the final holdout split."""
     if not 0 < settings.TEST_SIZE < 1:
         raise ValueError("TEST_SIZE must be between 0 and 1 (exclusive).")
@@ -429,7 +518,9 @@ def _task_inference_training_partition(X, y):
         X,
         y,
         train_size=probe_count,
-        random_state=settings.RANDOM_STATE,
+        random_state=(
+            settings.RANDOM_STATE if random_state is None else random_state
+        ),
     )
     return X_probe, X_remainder, y_probe, y_remainder, final_test_count
 
@@ -439,10 +530,11 @@ def _split_data_after_training_inference(
     y,
     target_is_categorical=None,
     target_name=None,
+    random_state=None,
 ):
     """Infer from probe rows retained in training, then draw the final holdout."""
     X_probe, X_remainder, y_probe, y_remainder, test_count = (
-        _task_inference_training_partition(X, y)
+        _task_inference_training_partition(X, y, random_state=random_state)
     )
     task_type = _infer_task_type_from_training_data(
         y_probe,
@@ -469,7 +561,9 @@ def _split_data_after_training_inference(
         X_remainder,
         y_remainder,
         test_size=test_count,
-        random_state=settings.RANDOM_STATE,
+        random_state=(
+            settings.RANDOM_STATE if random_state is None else random_state
+        ),
         stratify=stratify,
     )
     X_train = pd.concat([X_probe, X_train_rest], axis=0)
@@ -694,7 +788,8 @@ def _per_class_evaluation(y_true, predictions) -> dict[str, Any] | None:
     }
 
 
-def _cv_configuration(y, task_type, requested_folds: int | None = None):
+def _cv_configuration(y, task_type, requested_folds: int | None = None, random_state: int | None = None):
+    effective_seed = settings.RANDOM_STATE if random_state is None else random_state
     if requested_folds is not None and not 2 <= int(requested_folds) <= 5:
         raise ValueError("cv_folds must be between 2 and 5.")
     if task_type == "classification":
@@ -709,7 +804,7 @@ def _cv_configuration(y, task_type, requested_folds: int | None = None):
             return StratifiedKFold(
                 n_splits=folds,
                 shuffle=True,
-                random_state=settings.RANDOM_STATE,
+                random_state=effective_seed,
             )
         # Keep at least two examples of every class in each fold's training
         # partition; otherwise even two-fold CV can reduce a class to a single
@@ -727,7 +822,7 @@ def _cv_configuration(y, task_type, requested_folds: int | None = None):
         return StratifiedKFold(
             n_splits=folds,
             shuffle=True,
-            random_state=settings.RANDOM_STATE,
+            random_state=effective_seed,
         )
     folds = int(requested_folds) if requested_folds is not None else min(5, len(y) // 2)
     if requested_folds is not None and folds > len(y) // 2:
@@ -736,7 +831,7 @@ def _cv_configuration(y, task_type, requested_folds: int | None = None):
         )
     if folds < 2:
         return None
-    return KFold(n_splits=folds, shuffle=True, random_state=settings.RANDOM_STATE)
+    return KFold(n_splits=folds, shuffle=True, random_state=effective_seed)
 
 
 _CLASSIFICATION_SCORING = {"Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"}
@@ -1323,6 +1418,7 @@ def _cross_validation_metrics(
     sfs_cache=None,
     auto_policy_feature_selection=False,
     groups=None,
+    return_details=False,
 ):
     if splitter is None:
         raise ValueError("No defensible training-only cross-validation split is available.")
@@ -1369,16 +1465,15 @@ def _cross_validation_metrics(
 
     # CR8: weight folds by validation size (group/time folds differ a lot);
     # RMSE pools as sqrt(size-weighted mean of squared fold RMSEs).
-    weights = np.asarray(fold_sizes, dtype=float)
-    weights = weights / weights.sum()
-    metrics = {}
-    for metric in fold_metrics[0]:
-        values = np.asarray([fold[metric] for fold in fold_metrics], dtype=float)
-        if metric == "RMSE":
-            metrics[metric] = float(np.sqrt(np.sum(weights * values ** 2)))
-        else:
-            metrics[metric] = float(np.sum(weights * values))
-    return (metrics, fold_selection) if return_feature_selection else metrics
+    # ML-17: fold rows + spread travel with the mean when requested.
+    metrics, details = _cv_fold_summary(fold_metrics, fold_sizes)
+    if return_feature_selection and return_details:
+        return metrics, fold_selection, details
+    if return_feature_selection:
+        return metrics, fold_selection
+    if return_details:
+        return metrics, details
+    return metrics
 
 
 def _fit_full_pipeline(
@@ -1411,6 +1506,7 @@ def _tune_with_optuna(
     projected_rows=None, cancel_check=None, feature_selection_config=None,
     requested_folds=None, n_trials=10, sfs_cache=None,
     auto_policy_feature_selection=False, splitter=None, groups=None,
+    random_state=None,
 ):
     """Tune selected models according to their catalog-supported parameters."""
     spec = get_estimator_spec_for_instance(model)
@@ -1418,7 +1514,7 @@ def _tune_with_optuna(
         return _clone_or_copy(model), {}
 
     if splitter is None:
-        splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds)
+        splitter = _cv_configuration(y_train, task_type, requested_folds=requested_folds, random_state=random_state)
     if splitter is None:
         raise ValueError(
             "Optuna tuning requires a defensible cross-validation split inside "
@@ -1478,7 +1574,7 @@ def _tune_with_optuna(
         # which made the first tuned trial masquerade as the default and
         # discarded genuine first-trial improvements.
         default_value = evaluate(_clone_or_copy(model))
-        study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings.RANDOM_STATE))
+        study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings.RANDOM_STATE if random_state is None else random_state))
         # Timeout scales with training size instead of a fixed 60s that a
         # single large trial could ignore entirely.
         timeout = int(min(600, max(60, 60 + len(X_train) // 500)))
@@ -1533,12 +1629,12 @@ def _plot_confusion_matrix(y_true, y_pred) -> str:
 MAX_CHART_POINTS = 2_000
 
 
-def _plot_regression_eval(y_true, y_pred) -> tuple[str, str]:
+def _plot_regression_eval(y_true, y_pred, random_state=None) -> tuple[str, str]:
     # CR34: deterministic bounded sample for scatter charts.
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
     if len(y_true) > MAX_CHART_POINTS:
-        rng = np.random.default_rng(int(settings.RANDOM_STATE))
+        rng = np.random.default_rng(int(settings.RANDOM_STATE if random_state is None else random_state))
         sample_idx = np.sort(rng.choice(len(y_true), MAX_CHART_POINTS, replace=False))
         plot_true, plot_pred = y_true[sample_idx], y_pred[sample_idx]
     else:
@@ -1590,8 +1686,15 @@ def train_and_evaluate(
     group_column: str | None = None,
     time_column: str | None = None,
     split_values: Any = None,
+    random_state: int | None = None,
 ) -> dict[str, Any]:
     _raise_if_cancelled(cancel_check)
+    # ML-21: optional per-run seed; settings.RANDOM_STATE is the
+    # default.  It drives the holdout/CV splits, candidate estimator
+    # seeds, tuning sampler, and permutation importance, and is
+    # recorded in training_controls/evaluation provenance below.
+    # (Feature-selection internals keep their own recorded seed.)
+    effective_seed, seed_source = _resolve_random_state(random_state)
     feature_selection_config = selector_config_dict(feature_selection_config)
     preprocessing_config = normalize_preprocessing_config(preprocessing_config)
     if not (
@@ -1667,7 +1770,7 @@ def train_and_evaluate(
             split_column=split_column,
             task_type=task_type,
             test_size=float(settings.TEST_SIZE),
-            random_state=int(settings.RANDOM_STATE),
+            random_state=effective_seed,
         )
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
         y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
@@ -1679,6 +1782,7 @@ def train_and_evaluate(
                 y,
                 target_is_categorical=target_is_categorical,
                 target_name=target_name,
+                random_state=effective_seed,
             )
         )
     else:
@@ -1686,7 +1790,7 @@ def train_and_evaluate(
         # same actionable error as all other inference entry points.
         infer_task_type(y, explicit_task_type=task_type)
         # Freeze the independent holdout before candidate selection or tuning.
-        X_train, X_test, y_train, y_test = _split_data(X, y, task_type)
+        X_train, X_test, y_train, y_test = _split_data(X, y, task_type, random_state=effective_seed)
 
     if task_type == "regression" and not pd.api.types.is_numeric_dtype(y.dtype):
         raise ValueError(
@@ -1792,7 +1896,7 @@ def train_and_evaluate(
             n_groups=int(cv_groups.nunique()),
             requested_folds=cv_folds,
             task_type=task_type,
-            random_state=int(settings.RANDOM_STATE),
+            random_state=effective_seed,
         )
         if task_type == "classification":
             from app.core.split_strategy import validate_group_cv_folds
@@ -1816,7 +1920,7 @@ def train_and_evaluate(
             requested_folds=cv_folds,
         )
     else:
-        splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds)
+        splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds, random_state=effective_seed)
     if splitter is None:
         raise ValueError(
             "The independent holdout was created, but the remaining training "
@@ -1834,6 +1938,16 @@ def train_and_evaluate(
     if model_selection is not None:
         candidate_kwargs["requested_models"] = model_selection
     candidates = get_candidate_models(task_type, **candidate_kwargs)
+    # ML-21: candidate factories resolve the deployment seed; a
+    # per-run seed overrides it on every estimator that accepts one.
+    for _name, _model in candidates:
+        try:
+            if "random_state" in _model.get_params():
+                _model.set_params(random_state=effective_seed)
+        except Exception:
+            logger.warning(
+                "Candidate %s does not accept a random_state seed", _name
+            )
     preprocessing_config = validate_preprocessing_compatibility(
         preprocessing_config,
         candidates,
@@ -1870,12 +1984,37 @@ def train_and_evaluate(
     best_score, best_comparison_score = -np.inf, -np.inf
     selected_model, best_name = None, ""
     best_fold_selection: list[dict[str, Any]] = []
+    baseline_fallback = False
+
+    # ML-16: dummy baseline (majority class / mean) as the first,
+    # non-selectable reference row on the same CV folds.  A baseline
+    # failure is recorded but never blocks real candidates.
+    baseline_row: dict[str, Any] | None = None
+    baseline_metrics: dict[str, float] | None = None
+    try:
+        baseline_row, baseline_metrics = _dummy_baseline_row(
+            X_train, y_train, task_type, splitter,
+            groups=cv_groups, cancel_check=cancel_check,
+        )
+        results.append(baseline_row)
+        _report_progress(
+            progress_callback,
+            "model_evaluated",
+            {"model": baseline_row["model"], "metrics": baseline_metrics},
+        )
+    except TrainingCancelled:
+        raise
+    except Exception as exc:
+        failures.append({
+            "model": BASELINE_MODEL_NAMES[task_type],
+            "error": _safe_candidate_error(exc),
+        })
 
     # Candidate comparison uses only CV folds within the training partition.
     for name, model in candidates:
         _raise_if_cancelled(cancel_check)
         try:
-            cv_options = {"projected_rows": len(X)}
+            cv_options = {"projected_rows": len(X), "return_details": True}
             if cancel_check is not None:
                 cv_options["cancel_check"] = cancel_check
             if feature_selection_config is not None:
@@ -1903,10 +2042,15 @@ def train_and_evaluate(
                 **cv_options,
             )
             if feature_selection_config is not None:
-                metrics, fold_selection = cv_result
+                metrics, fold_selection, cv_details = cv_result
             else:
-                metrics, fold_selection = cv_result, []
-            results.append({"model": name, **metrics})
+                metrics, cv_details = cv_result
+                fold_selection = []
+            results.append({
+                "model": name, **metrics,
+                "is_baseline": False, "selectable": True,
+                **cv_details,
+            })
             _report_progress(
                 progress_callback,
                 "model_evaluated",
@@ -1939,14 +2083,43 @@ def train_and_evaluate(
                 "No candidate could be trained safely within the configured dense-conversion "
                 f"memory limit. {details}"
             )
-        raise RuntimeError(
-            "All candidate models failed training-only cross-validation; no model was selected. "
-            + "; ".join(f"{item['model']}: {item['error']}" for item in failures[:3])
+        if baseline_row is None or baseline_metrics is None:
+            raise RuntimeError(
+                "All candidate models failed training-only cross-validation; no model was selected. "
+                + "; ".join(f"{item['model']}: {item['error']}" for item in failures[:3])
+            )
+        # ML-16: every real candidate failed, so the dummy baseline
+        # becomes the delivered model — explicitly, never silently.
+        # Dense/memory failures above still raise: a dummy would mask
+        # the actionable limit instead of surfacing it.
+        baseline_fallback = True
+        selected_model = (
+            DummyClassifier(strategy="most_frequent")
+            if task_type == "classification"
+            else DummyRegressor(strategy="mean")
+        )
+        best_name = baseline_row["model"]
+        best_score = float(baseline_metrics.get(primary_metric, 0.0))
+        best_comparison_score = _selection_score(baseline_metrics, primary_metric)
+        selection_metric_disclosure = {
+            **selection_metric_disclosure,
+            "baseline_fallback": True,
+            "note": (
+                selection_metric_disclosure.get("note", "")
+                + " Every candidate model failed cross-validation, so the "
+                "dummy baseline was delivered instead of a trained model; "
+                "see the recorded candidate failures."
+            ).strip(),
+        }
+        # The selector may be what failed; the dummy needs no features.
+        feature_selection_config = None
+        logger.warning(
+            "All candidates failed CV; delivering dummy baseline fallback"
         )
 
     # Tune only on the training partition; the holdout remains inaccessible.
     tuning_params = {}
-    should_tune = tuning_enabled is not False and (
+    should_tune = not baseline_fallback and tuning_enabled is not False and (
         tuning_enabled is True or tuning_trials is not None or len(X_train) > 50
     )
     if should_tune:
@@ -1969,10 +2142,11 @@ def train_and_evaluate(
             auto_policy_feature_selection=auto_policy_feature_selection,
             splitter=splitter if strategy != "random" else None,
             groups=cv_groups,
+            random_state=effective_seed,
         )
         if tuning_params:
             try:
-                cv_options = {"projected_rows": len(X)}
+                cv_options = {"projected_rows": len(X), "return_details": True}
                 if cancel_check is not None:
                     cv_options["cancel_check"] = cancel_check
                 if feature_selection_config is not None:
@@ -2012,9 +2186,10 @@ def train_and_evaluate(
                 tuning_params = {}
             else:
                 if feature_selection_config is not None:
-                    tuned_cv_metrics, tuned_fold_selection = tuned_cv_result
+                    tuned_cv_metrics, tuned_fold_selection, tuned_cv_details = tuned_cv_result
                 else:
-                    tuned_cv_metrics, tuned_fold_selection = tuned_cv_result, best_fold_selection
+                    tuned_cv_metrics, tuned_cv_details = tuned_cv_result
+                    tuned_fold_selection = best_fold_selection
                 # CR7: keep the tuned model only if it actually beats the
                 # untuned CV score it replaced.
                 if _selection_score(tuned_cv_metrics, primary_metric) <= best_comparison_score:
@@ -2025,8 +2200,9 @@ def train_and_evaluate(
                     best_score = float(tuned_cv_metrics[primary_metric])
                     best_comparison_score = _selection_score(tuned_cv_metrics, primary_metric)
                     for result in results:
-                        if result["model"] == best_name:
+                        if result["model"] == best_name and not result.get("is_baseline"):
                             result.update(tuned_cv_metrics)
+                            result.update(tuned_cv_details)
                             break
 
     # Evaluate exactly one training-fitted pipeline on the untouched holdout.
@@ -2130,19 +2306,20 @@ def train_and_evaluate(
         pva_chart, residual_chart = _plot_regression_eval(
             y_test,
             holdout_predictions,
+            random_state=effective_seed,
         )
         extra_charts["predicted_vs_actual"] = pva_chart
         extra_charts["residuals"] = residual_chart
 
     # The evaluation pipeline is still fitted on training rows here.
-    feature_importances, importance_chart = {}, ""
+    feature_importances, feature_importance_std, importance_chart = {}, {}, ""
     try:
         importance_X = X_test
         importance_y = y_test
         if len(importance_X) > MAX_PERMUTATION_IMPORTANCE_ROWS:
             sampled_index = importance_X.sample(
                 n=MAX_PERMUTATION_IMPORTANCE_ROWS,
-                random_state=settings.RANDOM_STATE,
+                random_state=effective_seed,
             ).index
             importance_X = importance_X.loc[sampled_index]
             importance_y = importance_y.loc[sampled_index]
@@ -2151,21 +2328,46 @@ def train_and_evaluate(
             importance_X,
             importance_y,
             n_repeats=5,
-            random_state=settings.RANDOM_STATE,
+            random_state=effective_seed,
             n_jobs=1,
         )
-        feature_importances = {
-            str(name): float(value)
-            for name, value in zip(X_test.columns, importance_result.importances_mean, strict=False)
+        # ML-17: persist the repeat-to-repeat std beside the mean;
+        # a mean without spread overstates ranking stability.
+        importance_pairs = {
+            str(name): (float(mean), float(std))
+            for name, mean, std in zip(
+                X_test.columns,
+                importance_result.importances_mean,
+                getattr(
+                    importance_result,
+                    "importances_std",
+                    [0.0] * len(importance_result.importances_mean),
+                ),
+                strict=False,
+            )
         }
-        feature_importances = dict(
-            sorted(feature_importances.items(), key=lambda item: item[1], reverse=True)[:15]
+        top_importances = sorted(
+            importance_pairs.items(), key=lambda item: item[1][0], reverse=True
+        )[:15]
+        feature_importances = {name: pair[0] for name, pair in top_importances}
+        feature_importance_std = {name: pair[1] for name, pair in top_importances}
+        importance_chart = _importance_chart(
+            feature_importances, feature_importance_std
         )
-        importance_chart = _importance_chart(feature_importances)
     except Exception:
         logger.exception("Holdout permutation importance could not be calculated")
 
-    metric_names = [k for k in results[0] if k != "model"]
+    # ML-16/ML-17: rows also carry baseline flags and fold details;
+    # metric_names stays the numeric metric columns only.
+    _known_metrics = (
+        ["Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"]
+        if task_type == "classification"
+        else ["R2", "RMSE", "MAE"]
+    )
+    metric_names = [
+        name for name in _known_metrics
+        if any(name in row for row in results)
+    ]
     comparison_chart = _comparison_chart(results, primary_metric)
 
     # CR10: one documented production policy for every run. Only after all
@@ -2288,7 +2490,9 @@ def train_and_evaluate(
         "test_size": float(settings.TEST_SIZE),
         "test_rows": int(len(X_test)),
         "test_fraction": float(len(X_test) / len(X)),
-        "random_state": int(settings.RANDOM_STATE),
+        "random_state": int(effective_seed),
+        "random_state_source": seed_source,
+        "baseline_fallback": bool(baseline_fallback),
         "metrics": final_test_metrics,
     }
     if split_metadata is not None:
@@ -2323,6 +2527,9 @@ def train_and_evaluate(
             "split_strategy": strategy,
             "group_column": group_column if strategy == "group" else None,
             "time_column": time_column if strategy == "time" else None,
+            # ML-21 provenance: effective seed + where it came from.
+            "random_state": int(effective_seed),
+            "random_state_source": seed_source,
         },
         "preprocessing_config": preprocessing_config,
         "target_encoder": target_encoder,
@@ -2342,6 +2549,10 @@ def train_and_evaluate(
         "comparison_chart": comparison_chart,
         "importance_chart": importance_chart,
         "feature_importances": feature_importances,
+        "feature_importance_std": feature_importance_std,
+        "baseline_fallback": bool(baseline_fallback),
+        "random_state": int(effective_seed),
+        "random_state_source": seed_source,
         "extra_charts": extra_charts,
         "tuning_params": tuning_params,
         "production_fit": production_fit,
@@ -2369,13 +2580,22 @@ def train_and_evaluate(
     return result
 
 
-def _importance_chart(importances: dict[str, float]) -> str:
+def _importance_chart(
+    importances: dict[str, float],
+    importance_std: dict[str, float] | None = None,
+) -> str:
     top_items = list(importances.items())[:10]
     names = [str(i[0]) for i in top_items][::-1]
     values = [float(i[1]) for i in top_items][::-1]
+    # ML-17: repeat-to-repeat spread as error bars, not just the mean.
+    errors = (
+        [float((importance_std or {}).get(name, 0.0)) for name in names]
+        if importance_std
+        else None
+    )
     fig, ax = plt.subplots(figsize=(9, 5))
-    ax.barh(names, values, color=CHART_PALETTE[1])
-    ax.set_xlabel("Mean decrease in model score")
+    ax.barh(names, values, color=CHART_PALETTE[1], xerr=errors)
+    ax.set_xlabel("Mean decrease in model score (± std across repeats)")
     ax.set_title("Permutation Importance (Independent Holdout)")
     for i, v in enumerate(values):
         ax.text(v, i, f" {v:.3f}", va="center")
@@ -2386,7 +2606,13 @@ def _comparison_chart(results: list[dict[str, Any]], metric: str) -> str:
     names = [str(r["model"]) for r in results]
     values = [float(r.get(metric, 0.0)) for r in results]
     fig, ax = plt.subplots(figsize=(9, 4))
-    colors = [CHART_PALETTE[index % len(CHART_PALETTE)] for index in range(len(names))]
+    # ML-16: the dummy baseline renders muted so it reads as a
+    # reference line, not as another candidate.
+    colors = [
+        BRAND["muted"] if result.get("is_baseline")
+        else CHART_PALETTE[index % len(CHART_PALETTE)]
+        for index, result in enumerate(results)
+    ]
     ax.barh(names, values, color=colors)
     ax.set_xlabel(metric)
     ax.set_title(f"Cross-validation model comparison by {metric}")

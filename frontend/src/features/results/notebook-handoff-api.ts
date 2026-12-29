@@ -40,8 +40,18 @@ export function connectGoogleDrive(
   );
 }
 
-export function disconnectGoogleDrive(token: string, signal?: AbortSignal): Promise<void> {
-  return apiRequest<void>("/notebook-handoff/google", {
+export interface NotebookDisconnectResult {
+  disconnected: boolean;
+  revoked: boolean;
+  revocation_unconfirmed: boolean;
+  note: string | null;
+}
+
+export function disconnectGoogleDrive(
+  token: string,
+  signal?: AbortSignal,
+): Promise<NotebookDisconnectResult> {
+  return apiRequest<NotebookDisconnectResult>("/notebook-handoff/google", {
     method: "DELETE",
     token,
     signal,
@@ -70,8 +80,11 @@ export function connectKaggle(
   );
 }
 
-export function disconnectKaggle(token: string, signal?: AbortSignal): Promise<void> {
-  return apiRequest<void>("/notebook-handoff/kaggle", {
+export function disconnectKaggle(
+  token: string,
+  signal?: AbortSignal,
+): Promise<NotebookDisconnectResult> {
+  return apiRequest<NotebookDisconnectResult>("/notebook-handoff/kaggle", {
     method: "DELETE",
     token,
     signal,

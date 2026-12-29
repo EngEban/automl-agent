@@ -211,17 +211,31 @@ class BodyLimitMiddleware:
             _SPOOL_BUDGET.release(reserved)
 
     async def _reject(self, send, limit: int, status: int = 413) -> None:
+        # BE-44: same {detail, error:{code,message}} shape as the
+        # exception handlers, even though middleware bypasses them.
+        if status == 413:
+            code = "payload_too_large"
+            message = "The uploaded content exceeds the allowed size."
+            detail = f"Request body exceeds the {limit // (1024 * 1024)} MB limit."
+        else:
+            code = "bad_request"
+            message = "The request could not be processed."
+            detail = message
         await self._send_json(
             send,
             status,
-            {"detail": f"Request body exceeds the {limit // (1024 * 1024)} MB limit."},
+            {"detail": detail, "error": {"code": code, "message": message}},
         )
 
     async def _reject_budget(self, send) -> None:
+        message = "Too many requests. Please wait and try again."
         await self._send_json(
             send,
             429,
-            {"detail": "Too many concurrent uploads. Please retry shortly."},
+            {
+                "detail": "Too many concurrent uploads. Please retry shortly.",
+                "error": {"code": "rate_limited", "message": message},
+            },
             extra_headers=[(b"retry-after", b"5")],
         )
 

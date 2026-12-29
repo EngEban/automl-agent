@@ -132,6 +132,18 @@ class Settings(BaseSettings):
     REGISTRATION_MODE: str = "closed"  # secure default; set open explicitly for local dev
     ALLOW_PUBLIC_REGISTRATION: bool = False  # extra opt-in required for open mode remotely
     REGISTRATION_INVITE_CODES: list[str] = []
+    # BE-36: per-code use quota. Each code is one invite by default;
+    # raise it only for a deliberately shared code. Uses are counted
+    # from the audit log (hashed code id only, never the code itself).
+    # Google sign-up cannot present an invite code, so in invite mode
+    # new Google accounts stay closed (existing linked users sign in);
+    # binding invites into the OAuth state is future work.
+    REGISTRATION_INVITE_MAX_USES: int = Field(default=1, gt=0, le=100_000)
+    # BE-37: active refresh-session ceiling per user; issuing beyond
+    # it revokes the oldest sessions first.
+    MAX_ACTIVE_REFRESH_SESSIONS_PER_USER: int = Field(
+        default=10, gt=0, le=1_000
+    )
 
     # ---------- Data limits ----------
     MAX_FILE_SIZE_MB: int = 200

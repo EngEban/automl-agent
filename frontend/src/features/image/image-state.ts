@@ -110,6 +110,7 @@ export function recommendedImageConfig(
     early_stopping_patience: 5,
     device: "auto",
     seed: 42,
+    deterministic_algorithms: false,
     preprocessing: { image_size: imageSize },
     splits: { train_ratio: 0.7, val_ratio: 0.15, test_ratio: 0.15, seed: 42 },
   };

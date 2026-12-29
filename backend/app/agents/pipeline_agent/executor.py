@@ -22,6 +22,7 @@ import pandas as pd
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.utils.csv_safety import sanitize_frame_for_csv
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.code_generator import generate_notebook
@@ -387,7 +388,11 @@ def _tool_run_preprocessing(
                 cleaned_features[column] = values.replace([np.inf, -np.inf], np.nan)
         cleaned_data = cleaned_features.reset_index(drop=True)
         cleaned_data[target] = y.reset_index(drop=True).to_numpy()
-        cleaned_data.to_csv(cleaned_path, index=False, encoding="utf-8-sig")
+        # BE-41: this CSV is a user download; escape formula-leading
+        # text cells (shared safe_cell) before writing.
+        sanitize_frame_for_csv(cleaned_data).to_csv(
+            cleaned_path, index=False, encoding="utf-8-sig"
+        )
 
     prepared = TabularWorkflow().prepare_training_data(
         df,
@@ -1450,7 +1455,7 @@ def _tool_propose_plan(
         for key in (
             "model_selection", "cv_folds", "cv_scoring",
             "tuning_enabled", "tuning_trials",
-            "split_strategy", "group_column", "time_column",
+            "split_strategy", "group_column", "time_column", "random_state",
         )
         if args.get(key) is not None
     }
@@ -1611,7 +1616,7 @@ def _tool_rerun_pipeline(
     for key in (
         "model_selection", "cv_folds", "cv_scoring",
         "tuning_enabled", "tuning_trials",
-            "split_strategy", "group_column", "time_column",
+            "split_strategy", "group_column", "time_column", "random_state",
     ):
         if key in args:
             training_controls[key] = args[key]
