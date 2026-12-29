@@ -5,6 +5,12 @@ concurrently with a bounded timeout, results are cached briefly with
 single-flight coalescing so probe storms cannot amplify into DB/Redis
 load, and the storage check proves writability of every root, not
 just existence of the primary one.
+
+PR #45 resolution note: the audit line (BE-M3) already implements
+the bounded/concurrent/cached/coalesced readiness probe, on a small
+dedicated executor with a stuck-thread guard and Redis socket
+timeouts, so those tests assert that implementation. The Gate 7
+storage-writability strengthening lands on top of it unchanged.
 """
 from __future__ import annotations
 
@@ -26,76 +32,66 @@ def test_ready_endpoint_reports_checks() -> None:
     assert {"database", "redis", "storage"} <= set(body["checks"])
 
 
-def test_bounded_check_times_out_slow_dependency() -> None:
-    def slow() -> bool:
-        time.sleep(5)
-        return True
-
-    async def measure() -> tuple[bool, float]:
-        started = time.monotonic()
-        result = await main_module._bounded_readiness_check(slow, timeout=0.2)
-        return result, time.monotonic() - started
-
-    # Measure inside the coroutine: asyncio.run also waits for the
-    # abandoned worker thread at executor shutdown, which the live
-    # server never does per-request.
-    result, elapsed = asyncio.run(measure())
-    assert result is False
-    assert elapsed < 2.0
+def _reset_readiness_state() -> None:
+    main_module._readiness_state.update(
+        {"task": None, "cached_at": 0.0, "cached": None, "pending": []}
+    )
 
 
-def test_bounded_check_passes_fast_dependency_and_swallows_errors() -> None:
-    assert asyncio.run(
-        main_module._bounded_readiness_check(lambda: True, timeout=1.0)
-    ) is True
+def test_readiness_probe_is_bounded_and_coalesced(monkeypatch) -> None:
+    calls = {"count": 0}
 
-    def boom() -> bool:
-        raise RuntimeError("dependency down")
-
-    assert asyncio.run(
-        main_module._bounded_readiness_check(boom, timeout=1.0)
-    ) is False
-
-
-def test_readiness_checks_run_concurrently() -> None:
-    def slow() -> bool:
+    def slow_ping() -> bool:
+        calls["count"] += 1
         time.sleep(0.6)
         return True
 
-    checks = {"a": slow, "b": slow, "c": slow}
-    started = time.monotonic()
-    results = asyncio.run(
-        main_module._run_readiness_checks(checks, timeout=2.0)
-    )
-    elapsed = time.monotonic() - started
-    assert results == {"a": True, "b": True, "c": True}
-    # Sequential execution would take >= 1.8s.
-    assert elapsed < 1.2
+    monkeypatch.setattr(main_module, "_readiness_redis_ping", slow_ping)
+    monkeypatch.setattr(main_module, "_READINESS_CHECK_TIMEOUT_SECONDS", 0.15)
+    _reset_readiness_state()
+    try:
+        async def probe_storm():
+            started = time.monotonic()
+            results = await asyncio.gather(
+                *(main_module.readiness() for _ in range(10))
+            )
+            return results, time.monotonic() - started
+
+        results, elapsed = asyncio.run(probe_storm())
+        # One shared probe, bounded by the check timeout rather than
+        # the hung dependency; the slow check reports not-ready.
+        assert calls["count"] == 1
+        assert elapsed < 0.55
+        assert all(r.status_code == 503 for r in results)
+    finally:
+        _reset_readiness_state()
 
 
-def test_readiness_cache_coalesces_probe_storm(monkeypatch) -> None:
+def test_readiness_uses_dedicated_bounded_executor() -> None:
+    # Probes must not orphan threads in the shared default pool that
+    # serves sync route handlers (BE-M3).
+    assert main_module._READINESS_EXECUTOR._max_workers == 3
+    assert 0 < main_module._READINESS_CHECK_TIMEOUT_SECONDS <= 5
+    assert 0 < main_module._READINESS_CACHE_SECONDS <= 5
+
+
+def test_readiness_cache_serves_within_ttl(monkeypatch) -> None:
     calls = {"count": 0}
 
-    async def fake_run() -> dict[str, bool]:
+    async def fake_probe() -> dict[str, bool]:
         calls["count"] += 1
-        await asyncio.sleep(0.05)
         return {"database": True, "redis": True, "storage": True}
 
-    monkeypatch.setattr(main_module, "_run_readiness_checks", fake_run)
-    monkeypatch.setattr(main_module, "_readiness_cache", {"expires_at": 0.0, "checks": None})
-
-    async def probe_storm() -> list[dict[str, bool]]:
-        return await asyncio.gather(
-            *(main_module._cached_readiness_checks() for _ in range(10))
-        )
-
-    results = asyncio.run(probe_storm())
-    assert all(r == {"database": True, "redis": True, "storage": True} for r in results)
-    assert calls["count"] == 1
-
-    # Within the TTL a later probe is served from cache, not re-run.
-    asyncio.run(main_module._cached_readiness_checks())
-    assert calls["count"] == 1
+    monkeypatch.setattr(main_module, "_run_readiness_probe", fake_probe)
+    _reset_readiness_state()
+    try:
+        first = asyncio.run(main_module.readiness())
+        second = asyncio.run(main_module.readiness())
+        assert first.status_code == 200 and second.status_code == 200
+        # Within the TTL the later probe is served from cache.
+        assert calls["count"] == 1
+    finally:
+        _reset_readiness_state()
 
 
 def test_storage_ensure_ready_proves_writability_of_all_roots(tmp_path, monkeypatch) -> None:

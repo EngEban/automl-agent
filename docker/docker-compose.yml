@@ -4,11 +4,22 @@
 # through a TLS reverse proxy you operate, never by widening these
 # bindings. ENVIRONMENT and all passwords must be set explicitly in
 # ../.env; compose refuses to start without them.
+# INF-M7: postgres/redis sit on the internal `data` network only
+# (no egress, unreachable from the frontend); app services join
+# `data` + `edge` (egress for providers/OAuth/email). The loopback
+# DB/Redis ports below are for local debugging — in production
+# remove them with an override (docs/operations/RUNBOOKS.md).
+# Resource limits are env-overridable (BACKEND_MEM_LIMIT etc.);
+# defaults sum to ~10.75GB/11 CPU if every service saturates at
+# once, so size them to the host instead of trusting the defaults.
 #
-# Migrations are an explicit deploy step (M-11), not automatic:
+# Migrations are an explicit deploy step (M-11), not automatic.
+# Run from the repository root; -f and --env-file are both required
+# because this file lives in docker/ while .env lives at the root
+# (compose otherwise looks for interpolation values in docker/.env):
 #   1. take a backup (see docs/operations/RUNBOOKS.md)
-#   2. docker compose --profile migrate run --rm autodata-migrate
-#   3. docker compose up -d
+#   2. docker compose --env-file .env -f docker/docker-compose.yml --profile migrate run --rm autodata-migrate
+#   3. docker compose --env-file .env -f docker/docker-compose.yml up -d
 x-app-env: &app-env
   ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT explicitly in .env (development or production)}
   DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
@@ -18,8 +29,17 @@ x-app-env: &app-env
   CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
   CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/1
   REDIS_STATE_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/2
+  # INF-4: the backups volume is mounted at /backups on the
+  # worker/beat services; pin BACKUP_DIR to it here so an empty
+  # BACKUP_DIR in .env cannot silently disable scheduled
+  # backups in compose. BACKUP_PASSPHRASE must still be set in
+  # .env (backups refuse to run unencrypted).
+  BACKUP_DIR: /backups
 
 x-hardening: &hardening
+  # INF-M7: tini as PID 1 reaps zombies (Chromium/ML children) and
+  # forwards SIGTERM so stop_grace_period below is meaningful.
+  init: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   logging:
@@ -28,18 +48,28 @@ x-hardening: &hardening
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # INF-10/INF-M4: digest-pinned (same digest as
+    # docker-compose.e2e.yml and ci.yml; Dependabot's
+    # docker-compose ecosystem proposes digest updates — keep
+    # ci.yml on the same digest manually).
+    image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
     restart: unless-stopped
+    # INF-16: drop all capabilities; the entrypoint starts as root,
+    # chowns the data dir and gosu-drops to the postgres user, which
+    # needs exactly this set.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    mem_limit: 1g
-    cpus: 1.0
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    cpus: ${POSTGRES_CPUS:-1.0}
     pids_limit: 256
     logging:
       driver: json-file
@@ -50,31 +80,48 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+    networks: [data]
+    stop_grace_period: 60s
 
   redis:
-    image: redis:7-alpine
+    # INF-10/INF-M4: digest-pinned (same digest as
+    # docker-compose.e2e.yml and ci.yml; see postgres note).
+    image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
     restart: unless-stopped
+    # INF-16: entrypoint chowns /data then gosu-drops to redis.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     # Authenticated, AOF-persistent, no eviction of broker/lease keys.
     # In production do not publish this port at all (remove ports:).
-    command: >
-      redis-server --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
-      --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    # INF-M7: the password goes into a 0600 config file, not argv
+    # (visible in `ps`/inspect). It is still in the container env;
+    # that residual is documented in docs/operations/RUNBOOKS.md.
+    # Config-file values cannot contain whitespace/#/", so reject
+    # those loudly instead of starting with a truncated password.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    entrypoint: ["sh", "-c", "umask 077; case \"$$REDIS_PASSWORD\" in *[[:space:]#\\\"]*) echo 'REDIS_PASSWORD must not contain whitespace, # or a double quote' >&2; exit 1;; esac; printf 'requirepass %s\nappendonly yes\nmaxmemory 512mb\nmaxmemory-policy noeviction\n' \"$$REDIS_PASSWORD\" > /tmp/redis.conf; chown redis:redis /tmp/redis.conf; exec docker-entrypoint.sh redis-server /tmp/redis.conf"]
     ports:
-      - "127.0.0.1:6479:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6479}:6379"
     volumes:
       - redis_data:/data
-    mem_limit: 768m
-    cpus: 0.5
+    mem_limit: ${REDIS_MEM_LIMIT:-768m}
+    cpus: ${REDIS_CPUS:-0.5}
     pids_limit: 128
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a '${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}' ping | grep -q PONG"]
+      # INF-M7: REDISCLI_AUTH env, password never in argv.
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
       start_period: 5s
+    networks: [data]
+    stop_grace_period: 30s
 
   autodata-migrate:
     profiles: ["migrate"]
@@ -83,6 +130,9 @@ services:
       context: ..
       dockerfile: docker/migrate.Dockerfile
     restart: "no"
+    <<: *hardening
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
     env_file:
       - ../.env
     environment:
@@ -91,6 +141,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks: [data]
+    stop_grace_period: 60s
 
   backend:
     build:
@@ -102,7 +154,7 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=256m,mode=1777"]
     ports:
       - "127.0.0.1:8100:8000"
     env_file:
@@ -111,23 +163,30 @@ services:
       <<: *app-env
       API_WORKERS: ${API_WORKERS:-2}
       REPORT_RENDER_MODE: worker
+      BEAT_HEARTBEAT_FILE: /beat-state/celerybeat-heartbeat
     volumes:
       - ../backend/storage:/app/storage
-    mem_limit: 2g
-    cpus: 2.0
+      # INF-M10: read-only so /metrics can report backup age and
+      # beat heartbeat age; the API never writes either.
+      - backups:/backups:ro
+      - beat_state:/beat-state:ro
+    mem_limit: ${BACKEND_MEM_LIMIT:-2g}
+    cpus: ${BACKEND_CPUS:-2.0}
     pids_limit: 512
+    networks: [data, edge]
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # INF-H5: readiness, matching the runtime image HEALTHCHECK.
     healthcheck:
-      # Readiness (DB/Redis/storage), not just liveness (Gate 7/8).
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/ready > /dev/null"]
-      interval: 10s
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)\" || exit 1"]
+      interval: 30s
       timeout: 5s
-      retries: 6
-      start_period: 30s
+      retries: 3
+      start_period: 20s
 
   # Training queue only (P-02): long tabular/image/targetless/
   # benchmark jobs, isolated from imports/agent/maintenance.
@@ -139,28 +198,36 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=training --concurrency=${TRAINING_WORKER_CONCURRENCY:-2}
+    # INF-H5: workers have no image healthcheck; probe this
+    # worker only (-d), not any worker via broadcast.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     env_file:
       - ../.env
-    environment: *app-env
+    environment:
+      <<: *app-env
+      CELERY_WORKER_PROFILE: training
     volumes:
       - ../backend/storage:/app/storage
       - backups:/backups
-    mem_limit: 4g
-    cpus: 4.0
+    mem_limit: ${TRAINING_WORKER_MEM_LIMIT:-4g}
+    cpus: ${TRAINING_WORKER_CPUS:-4.0}
     pids_limit: 1024
+    networks: [data, edge]
+    # INF-M7: warm shutdown window for in-flight training tasks;
+    # Celery acks late, so a hard kill requeues instead of losing.
+    stop_grace_period: 120s
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=3 -d celery@$$HOSTNAME | grep -q pong"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
 
 
   # Light queues (P-02): dataset imports, agent turns, maintenance,
@@ -170,64 +237,85 @@ services:
     build:
       context: ..
       dockerfile: docker/backend.Dockerfile
-      target: runtime-worker
+      # INF-M8: only the light worker ships Chromium (PDF queue).
+      target: runtime-worker-light
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=imports,agent,light --concurrency=${LIGHT_WORKER_CONCURRENCY:-2}
+    # INF-H5: workers have no image healthcheck; probe this
+    # worker only (-d), not any worker via broadcast.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     env_file:
       - ../.env
-    environment: *app-env
+    environment:
+      <<: *app-env
+      CELERY_WORKER_PROFILE: light
     volumes:
       - ../backend/storage:/app/storage
       - backups:/backups
-    mem_limit: 2g
-    cpus: 2.0
+    mem_limit: ${LIGHT_WORKER_MEM_LIMIT:-2g}
+    cpus: ${LIGHT_WORKER_CPUS:-2.0}
     pids_limit: 512
+    networks: [data, edge]
+    stop_grace_period: 120s
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=3 -d celery@$$HOSTNAME | grep -q pong"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
 
   # Exactly one beat process schedules maintenance/outbox/backup (H-06).
   autodata-beat:
     build:
       context: ..
       dockerfile: docker/backend.Dockerfile
-      target: runtime
+      target: runtime-beat
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
-    command: celery -A app.worker.worker:celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    command: python scripts/beat_with_heartbeat.py
+    # INF-H6: real liveness — the beat scheduler tick touches the
+    # heartbeat file; stale heartbeat = hung/dead beat. (The old
+    # disabled check and Gate 8's cmdline grep both reported a dead
+    # beat as healthy.)
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,time,sys; sys.exit(0 if time.time()-os.path.getmtime('/beat-state/celerybeat-heartbeat')<=90 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     env_file:
       - ../.env
-    environment: *app-env
+    environment:
+      <<: *app-env
+      # INF-M7: schedule + heartbeat on the beat_state volume, not
+      # tmpfs — a restart must not lose the schedule state (which
+      # re-fires interval tasks) and the API reads the heartbeat
+      # age for /metrics (INF-M10).
+      BEAT_HEARTBEAT_FILE: /beat-state/celerybeat-heartbeat
+      BEAT_SCHEDULE_FILE: /beat-state/celerybeat-schedule
     volumes:
       - ../backend/storage:/app/storage
       - backups:/backups
-    mem_limit: 512m
-    cpus: 0.5
+      - beat_state:/beat-state
+    mem_limit: ${BEAT_MEM_LIMIT:-512m}
+    cpus: ${BEAT_CPUS:-0.5}
     pids_limit: 128
+    networks: [data, edge]
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "grep -q celerybeat /proc/1/cmdline || grep -qa beat /proc/1/cmdline"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
 
   frontend:
     build:
@@ -238,17 +326,34 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
     ports:
       - "127.0.0.1:3000:3000"
-    mem_limit: 512m
-    cpus: 1.0
+    mem_limit: ${FRONTEND_MEM_LIMIT:-512m}
+    cpus: ${FRONTEND_CPUS:-1.0}
     pids_limit: 256
+    # INF-M7: edge only — the frontend never talks to postgres/
+    # redis and must not be able to reach them.
+    networks: [edge]
+    stop_grace_period: 15s
     depends_on:
       backend:
-        condition: service_healthy
+        # INF-M7: service_started, not service_healthy — the UI
+        # must serve (and show its own error state) even while the
+        # backend is unhealthy, instead of the whole stack looking
+        # down because one dependency is.
+        condition: service_started
 
 volumes:
   postgres_data:
   redis_data:
   backups:
+  beat_state:
+
+networks:
+  # INF-M7: internal — postgres/redis have no egress and are
+  # unreachable from the frontend (edge-only) or the host except
+  # via their loopback debug ports.
+  data:
+    internal: true
+  edge:
