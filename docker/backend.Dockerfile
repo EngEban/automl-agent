@@ -7,6 +7,11 @@
 #   runtime-worker  worker image with Chromium for PDF rendering.
 # A plain `docker build` builds the last target (runtime-worker),
 # preserving the previous single-image behaviour.
+# The Debian release is pinned explicitly (-bookworm): the floating
+# python:3.12-slim tag moved to trixie, whose renamed t64 packages
+# (libasound2t64 etc.) the pinned Playwright 1.47 install-deps does
+# not know, which broke the runtime-worker build in CI. Move the
+# release pin and the Playwright pin together, deliberately.
 # Base images are tag-pinned; pin by digest in your deployment
 # overlay (Dependabot proposes digest updates, see
 # .github/dependabot.yml and docs/operations/SCALING.md).
@@ -16,7 +21,7 @@
 # the controls are the pinned base image, HTTPS-only sources and
 # --no-install-recommends. Reproducible apt would need a
 # snapshot.debian.org source pin (see docs/operations/DEPENDENCIES.md).
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim-bookworm AS builder
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -46,7 +51,7 @@ RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad2
 FROM builder AS browser
 RUN playwright install chromium
 
-FROM python:3.12-slim AS runtime-base
+FROM python:3.12-slim-bookworm AS runtime-base
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 # Runtime libraries only — no compiler, no headers.
@@ -94,7 +99,8 @@ COPY backend/app/ ./app/
 COPY backend/alembic/ ./alembic/
 COPY backend/alembic.ini ./alembic.ini
 COPY backend/scripts/e2e_guard.py backend/scripts/e2e_mock_provider.py \
-     backend/scripts/e2e_seed_user.py backend/scripts/backup_restore_drill.py \
+     backend/scripts/e2e_seed_user.py backend/scripts/backup_restore_drill.py backend/scripts/backup_restore.py \
+     backend/scripts/beat_with_heartbeat.py \
      backend/scripts/scrub_legacy_source_paths.py ./scripts/
 
 # INF-4: /backups exists in the image owned by uid 10001 so a fresh
@@ -106,11 +112,10 @@ RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app
     && useradd --create-home --uid 10001 melyron \
     && chown -R melyron:melyron /app /backups
 USER melyron
-# API liveness only. Worker/beat services inherit this image but do
-# not serve HTTP: compose overrides it per service (celery inspect
-# ping for workers, disabled for beat — INF-7).
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
-
+# INF-H5: no HEALTHCHECK on runtime-base. Only the API stage below
+# declares one; worker/beat stages must never inherit an HTTP check
+# they cannot pass (the old inherited /health check plus per-service
+# compose overrides were the review/Gate-8 conflict).
 EXPOSE 8000
 # API_WORKERS (P-02): multiple uvicorn processes per container;
 # scale containers behind a proxy for more. In-process caches and
@@ -119,6 +124,16 @@ EXPOSE 8000
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-2}"]
 
 FROM runtime-base AS runtime
+# INF-H5 unified semantics (Gate 7/8 intent): backend health is
+# readiness (/ready: DB/Redis/storage), not liveness (/health).
+# Frontend depends_on service_healthy therefore waits for a backend
+# that can actually serve. Compose repeats this check explicitly so
+# the merge resolution is visible in one place.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)" || exit 1
+
+FROM runtime-base AS runtime-beat
+# INF-H6: beat has no image healthcheck; compose checks the
+# heartbeat file written by scripts/beat_with_heartbeat.py.
 
 FROM runtime-base AS runtime-worker
 USER root
@@ -128,7 +143,8 @@ COPY --from=browser /ms-playwright /ms-playwright
 # the downloaded browser could not launch at all. Install the exact
 # apt dependency set for the pinned Playwright version instead of a
 # hand-maintained package list that drifts across Debian releases.
-RUN playwright install-deps chromium \
+RUN apt-get update \
+    && playwright install-deps chromium \
     && rm -rf /var/lib/apt/lists/* \
     && chown -R melyron:melyron /ms-playwright
 USER melyron

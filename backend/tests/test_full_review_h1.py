@@ -476,6 +476,13 @@ def test_backup_streaming_format_and_v1_compat(tmp_path, monkeypatch):
     storage = tmp_path / "storage"
     storage.mkdir()
     (storage / "big.bin").write_bytes(b"z" * (3 * MB))
+    # audit-high real db: empty/missing DB backups now fail loudly.
+    _db = tmp_path / "app.db"
+    _conn = sqlite3.connect(_db)
+    _conn.execute("CREATE TABLE t (v INTEGER)")
+    _conn.commit()
+    _conn.close()
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{_db}")
     monkeypatch.setattr(settings, "BACKUP_OFFSITE_DIR", "")
     result = create_backup(
         backup_dir=tmp_path / "backups", passphrase="pw",

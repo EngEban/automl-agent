@@ -2358,11 +2358,14 @@ def render_pdf_local(
             html, output_path, report_label, reference,
             on_timeout=release_once,
         )
-    except PdfRenderError as exc:
-        if "timed out" not in str(exc):
+    except BaseException as exc:
+        # BE-H1: release unless the render thread is genuinely still
+        # running (outer deadline). The inner deadline raises
+        # PdfRenderError("...timed out") after the thread finished;
+        # keying release off the message text leaked the slot
+        # permanently after two slow renders.
+        if not getattr(exc, "render_thread_running", False):
             release_once()
-        # On timeout the slot is released by the render thread's
-        # completion callback, not here.
         raise
     release_once()
 
@@ -2397,7 +2400,11 @@ def _render_pdf_local_bounded(
     except TimeoutError as exc:
         if on_timeout is not None:
             future.add_done_callback(lambda _f: on_timeout())
-        raise PdfRenderError("PDF rendering timed out.") from exc
+        error = PdfRenderError("PDF rendering timed out.")
+        # BE-H1: only this outer deadline leaves the thread running;
+        # the slot is released by the completion callback above.
+        error.render_thread_running = True  # type: ignore[attr-defined]
+        raise error from exc
     finally:
         # Never block the caller on a hung render thread (the old
         # context-manager exit waited for it, negating the timeout).

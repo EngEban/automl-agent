@@ -1,7 +1,7 @@
 -r requirements.txt
 
 # Test suite
-pytest==8.4.2
+pytest==9.0.3
 pytest-asyncio==1.5.0
 # Coverage measurement (T-01): report + diff-coverage gate in CI.
 pytest-cov==7.1.0

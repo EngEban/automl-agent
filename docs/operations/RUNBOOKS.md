@@ -57,6 +57,14 @@ RPO). Each archive is `pg_dump` custom format (or the SQLite file)
 + storage tar with a SHA-256 manifest, Fernet-encrypted with a
 PBKDF2-derived key; retention is `BACKUP_RETENTION_DAYS` (newest
 archive always kept). Backups refuse to run unencrypted.
+Consistency (INF-H3): storage is inventoried before the DB dump and
+staging verifies the tree unchanged across the whole
+inventory->dump->staging window; any file added, deleted, or
+modified in that window aborts the backup loudly (no archive is
+written) rather than pairing the DB snapshot with a storage tree
+that never coexisted with it. There is no writer quiesce, so under
+active writes a scheduled backup may abort — check the maintenance
+log and let the next run retry, or run it in a quiet window.
 
 Keys are NOT in the archive: vault `SECRET_KEY`, the JWT_* keys,
 `ARTIFACT_SIGNING_KEY`, `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`,
@@ -64,10 +72,23 @@ Keys are NOT in the archive: vault `SECRET_KEY`, the JWT_* keys,
 `BACKUP_PASSPHRASE` separately. A restore without them cannot
 decrypt credentials or verify artifacts.
 
-Restore drill (measure RTO, record it): decrypt with
-`app.services.backup_service.verify_backup`, `pg_restore` into an
-isolated database, unpack storage, run migrations, verify
-`/ready`, login and one signed-artifact prediction.
+Restore drill (measure RTO, record it) — official path (INF-H1):
+`verify_backup` only decrypts and hash-checks; it writes nothing.
+Use the restore CLI, passphrase via environment only:
+
+```bash
+BACKUP_PASSPHRASE=... python backend/scripts/backup_restore.py verify /backups/melyron-backup-<stamp>.tar.enc
+BACKUP_PASSPHRASE=... python backend/scripts/backup_restore.py restore /backups/melyron-backup-<stamp>.tar.enc /isolated/restore-dir
+```
+
+The target must be an empty isolated directory; extraction verifies
+every manifest hash before anything is moved into place, and the
+manifest records the Alembic head at backup time. Then: for
+PostgreSQL archives load `/isolated/restore-dir/database.dump` with
+`pg_restore` into an isolated database (for SQLite it is the
+database file), point storage at `/isolated/restore-dir/storage`,
+run migrations, verify `/ready`, login and one signed-artifact
+prediction. Never restore over production paths.
 
 ## Deploy / migration gate (M-11)
 1. Confirm the latest scheduled backup succeeded (or run one).

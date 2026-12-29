@@ -22,7 +22,21 @@ vaulted keys a restored backup cannot decrypt credentials — that
 is by design, and the runbook says so explicitly.
 
 RPO = BACKUP_INTERVAL_HOURS (default 24h); RTO is measured by the
-restore drill (backend/scripts/backup_restore_drill.py).
+restore drill. INF-H1: ``restore_backup`` (CLI:
+backend/scripts/backup_restore.py) is the official decrypt +
+verify + extract path for v1 and v2 archives; ``verify_backup``
+alone never writes files. INF-H2: all staging (dump, staged storage
+copies, tar) lives in a temp directory on the destination volume,
+never the system temp dir (compose tmpfs is capped). INF-H3: storage
+is inventoried BEFORE the database dump, then staged against that
+inventory — any file added, deleted, or modified anywhere in the
+inventory->dump->staging window aborts the backup loudly instead of
+archiving a DB snapshot paired with a storage tree that never
+coexisted with it (hash equality alone never proves temporal
+consistency). The tar is built from the staged copies, so manifest
+hashes always describe the archived bytes. Residual: there is no
+writer quiesce, so a backup under active writes may abort and must
+be retried; see RUNBOOKS.
 """
 from __future__ import annotations
 
@@ -113,6 +127,8 @@ def _decrypt_stream(source, destination, passphrase: str) -> None:
         if len(header) != 8:
             raise ValueError("Truncated Melyron backup archive.")
         token_length = int.from_bytes(header, "big")
+        if token_length > 64 * 1024 * 1024:
+            raise ValueError("Corrupt Melyron backup archive (chunk size).")
         token = source.read(token_length)
         if len(token) != token_length:
             raise ValueError("Truncated Melyron backup archive.")
@@ -253,6 +269,117 @@ def _require_free_space(path: Path, needed: int, label: str) -> None:
         )
 
 
+_ENCRYPTED_EXPANSION = 1.4  # Fernet token + base64 overhead (INF-H2)
+
+
+def _fsync_file(path: Path) -> None:
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _alembic_head() -> str:
+    """Current migration head(s) for restore compatibility checks."""
+    try:
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        backend_root = Path(__file__).resolve().parents[2]
+        config = Config(str(backend_root / "alembic.ini"))
+        config.set_main_option("script_location", str(backend_root / "alembic"))
+        heads = ScriptDirectory.from_config(config).get_heads()
+        return ",".join(heads) if heads else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _inventory(storage: Path) -> dict[str, tuple[int, int, int]]:
+    """(size, mtime_ns, inode) per storage file, keyed by arcname."""
+    entries: dict[str, tuple[int, int, int]] = {}
+    for file_path in sorted(storage.rglob("*")):
+        if file_path.is_symlink() or not file_path.is_file():
+            continue
+        stat = file_path.stat()
+        arcname = "storage/" + file_path.relative_to(storage).as_posix()
+        entries[arcname] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    return entries
+
+
+def _stage_storage(
+    storage: Path,
+    staging: Path,
+    expected_inventory: dict[str, tuple[int, int, int]] | None = None,
+) -> dict[str, str]:
+    """Copy storage into staging, hashing the copied bytes (INF-H3).
+
+    Hash equality only proves the archive matches the staged bytes;
+    it says nothing about DB/storage temporal consistency. The
+    caller inventories storage BEFORE the DB dump and passes that
+    inventory here, so the comparison covers the whole window:
+    a file deleted after the dump but before staging (which a
+    staging-time inventory would never see, silently archiving a DB
+    reference to a missing file), updated, or added at any point
+    from inventory to end of staging aborts the backup loudly.
+    Strict point-in-time consistency still requires quiescing
+    writers; see RUNBOOKS.
+    """
+    before = expected_inventory if expected_inventory is not None else _inventory(storage)
+    hashes: dict[str, str] = {}
+    for arcname, expected_stat in before.items():
+        relative = arcname.removeprefix("storage/")
+        file_path = storage / relative
+        staged = staging / relative
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        try:
+            source = file_path.open("rb")
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"Storage file vanished during backup: {arcname}. "
+                "Backup aborted rather than archiving an inconsistent pair."
+            ) from None
+        copied = 0
+        with source, staged.open("wb") as sink:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                sink.write(chunk)
+                copied += len(chunk)
+        try:
+            after_stat = file_path.stat()
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"Storage file vanished during backup: {arcname}. "
+                "Backup aborted rather than archiving an inconsistent pair."
+            ) from None
+        observed = (after_stat.st_size, after_stat.st_mtime_ns, after_stat.st_ino)
+        if observed != expected_stat or copied != expected_stat[0]:
+            raise RuntimeError(
+                f"Storage file changed during backup: {arcname}. "
+                "Backup aborted rather than archiving an inconsistent pair."
+            )
+        hashes[arcname] = digest.hexdigest()
+    if _inventory(storage) != before:
+        raise RuntimeError(
+            "Storage tree changed during backup (file added, removed, "
+            "or modified while staging). Backup aborted rather than "
+            "archiving an inconsistent pair."
+        )
+    return hashes
+
+
+
 def create_backup(
     *,
     backup_dir: str | Path | None = None,
@@ -269,23 +396,21 @@ def create_backup(
             "BACKUP_PASSPHRASE is required; backups are never written "
             "unencrypted."
         )
-    destination.mkdir(parents=True, exist_ok=True)
     storage = Path(storage_dir or settings.STORAGE_DIR)
+    if not storage.is_dir():
+        # INF-H3: a missing storage tree must fail loudly, never
+        # produce a "successful" empty archive.
+        raise RuntimeError(f"Backup storage directory does not exist: {storage}")
+    destination.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive_name = f"melyron-backup-{stamp}.tar.enc"
     started = time.monotonic()
     with _single_flight(destination):
-        storage_files: list[tuple[Path, str]] = []
-        storage_bytes = 0
-        if storage.is_dir():
-            for file_path in sorted(storage.rglob("*")):
-                if file_path.is_file() and not file_path.is_symlink():
-                    arcname = "storage/" + str(file_path.relative_to(storage))
-                    storage_files.append((file_path, arcname))
-                    storage_bytes += file_path.stat().st_size
-        # Dump-size estimate for the free-space precheck (BE-6):
-        # exact for SQLite, last archive's size as a proxy for
-        # pg_dump (whose output size is not knowable up front).
+        storage_bytes = sum(
+            f.stat().st_size
+            for f in storage.rglob("*")
+            if f.is_file() and not f.is_symlink()
+        )
         scheme = settings.DATABASE_URL.split("://", 1)[0].split("+", 1)[0].lower()
         if scheme == "sqlite":
             sqlite_source = _sqlite_path(settings.DATABASE_URL)
@@ -297,39 +422,92 @@ def create_backup(
         else:
             existing = sorted(destination.glob("melyron-backup-*.tar.enc"))
             dump_estimate = existing[-1].stat().st_size if existing else 0
-        estimate = storage_bytes + dump_estimate
-        # Temp holds dump + tar; destination holds the encrypted
-        # archive. Check both before writing anything.
+        plain_estimate = storage_bytes + dump_estimate
+        encrypted_estimate = int(plain_estimate * _ENCRYPTED_EXPANSION)
+        # INF-H2: staging (dump + staged storage + tar) and the
+        # encrypted archive all live on the destination volume.
+        staging_estimate = storage_bytes + 2 * dump_estimate + plain_estimate
         _require_free_space(
-            Path(tempfile.gettempdir()), estimate + dump_estimate, "temp dir"
+            destination, staging_estimate + encrypted_estimate, "backup dir"
         )
-        _require_free_space(destination, estimate, "backup dir")
         offsite = (settings.BACKUP_OFFSITE_DIR or "").strip()
         if offsite:
             Path(offsite).mkdir(parents=True, exist_ok=True)
-            _require_free_space(Path(offsite), estimate, "offsite dir")
+            _require_free_space(Path(offsite), encrypted_estimate, "offsite dir")
 
-        with tempfile.TemporaryDirectory(prefix="melyron-backup-") as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=".melyron-backup-", dir=destination
+        ) as tmp:
             tmp_path = Path(tmp)
             dump_path = tmp_path / "database.dump"
+            # INF-H3: inventory BEFORE the dump. Staging compares
+            # against this, so a referenced file deleted/updated (or
+            # a file added) between dump completion and staging —
+            # invisible to a staging-time inventory — aborts loudly.
+            storage_inventory_at = datetime.now(timezone.utc).isoformat()
+            # Double inventory: a single walk is not atomic, so a
+            # file deleted/updated mid-walk could be absent/stale in
+            # it while the dump still references it. Two identical
+            # walks prove the tree was stable across the inventory.
+            first_inventory = _inventory(storage)
+            pre_dump_inventory = _inventory(storage)
+            if pre_dump_inventory != first_inventory:
+                raise RuntimeError(
+                    "Storage tree changed during backup inventory. "
+                    "Backup aborted rather than archiving an "
+                    "inconsistent pair."
+                )
+            dump_started_at = datetime.now(timezone.utc).isoformat()
             dump_kind = _dump_database(dump_path)
+            dump_finished_at = datetime.now(timezone.utc).isoformat()
+            if dump_kind == "sqlite-empty" or dump_path.stat().st_size == 0:
+                raise RuntimeError(
+                    "Backup database dump is empty or the database file "
+                    "is missing; refusing to write an empty backup."
+                )
+            staged_storage = tmp_path / "storage"
+            staged_storage.mkdir()
+            storage_staged_started_at = datetime.now(timezone.utc).isoformat()
+            storage_hashes = _stage_storage(
+                storage, staged_storage, pre_dump_inventory
+            )
+            storage_staged_finished_at = datetime.now(timezone.utc).isoformat()
             manifest = {
+                "format_version": 2,
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                # INF-H3: storage was inventoried before the dump and
+                # staging verified the tree unchanged across this
+                # whole recorded window; any mutation aborts.
+                "storage_inventory_at": storage_inventory_at,
+                "dump_started_at": dump_started_at,
+                "dump_finished_at": dump_finished_at,
+                "storage_staged_started_at": storage_staged_started_at,
+                "storage_staged_finished_at": storage_staged_finished_at,
                 "database": dump_kind,
+                "alembic_head": _alembic_head(),
                 "files": {"database.dump": _sha256_file(dump_path)},
+                "sizes": {"database.dump": dump_path.stat().st_size},
             }
-            for file_path, arcname in storage_files:
-                manifest["files"][arcname] = _sha256_file(file_path)
+            manifest["files"].update(storage_hashes)
+            for arcname in storage_hashes:
+                manifest["sizes"][arcname] = (
+                    staged_storage / arcname.removeprefix("storage/")
+                ).stat().st_size
             tar_path = tmp_path / "backup.tar"
             with tar_path.open("wb") as tar_handle:
                 with tarfile.open(fileobj=tar_handle, mode="w") as tar:
                     tar.add(dump_path, arcname="database.dump")
-                    for file_path, arcname in storage_files:
-                        tar.add(file_path, arcname=arcname)
+                    for arcname in sorted(storage_hashes):
+                        tar.add(
+                            staged_storage / arcname.removeprefix("storage/"),
+                            arcname=arcname,
+                        )
                     manifest_bytes = json.dumps(manifest, indent=2).encode()
                     info = tarfile.TarInfo("manifest.json")
                     info.size = len(manifest_bytes)
                     tar.addfile(info, io.BytesIO(manifest_bytes))
+                tar_handle.flush()
+                os.fsync(tar_handle.fileno())
             archive_path = destination / archive_name
             temporary = destination / f".{archive_name}.tmp"
             try:
@@ -337,12 +515,25 @@ def create_backup(
                     "wb"
                 ) as archive_handle:
                     _encrypt_stream(tar_handle, archive_handle, secret)
+                    archive_handle.flush()
+                    os.fsync(archive_handle.fileno())
                 os.replace(temporary, archive_path)
+                _fsync_dir(destination)
             finally:
                 temporary.unlink(missing_ok=True)
         archive_bytes = archive_path.stat().st_size
         if offsite:
-            shutil.copy2(archive_path, Path(offsite) / archive_name)
+            # INF-H3: publish offsite via temp name + fsync + replace,
+            # never write the final name directly (partial copies).
+            offsite_dir = Path(offsite)
+            offsite_tmp = offsite_dir / f".{archive_name}.tmp"
+            try:
+                shutil.copy2(archive_path, offsite_tmp)
+                _fsync_file(offsite_tmp)
+                os.replace(offsite_tmp, offsite_dir / archive_name)
+                _fsync_dir(offsite_dir)
+            finally:
+                offsite_tmp.unlink(missing_ok=True)
         pruned = _prune(destination)
         if offsite:
             _prune(Path(offsite))
@@ -362,11 +553,34 @@ def _prune(directory: Path) -> int:
     cutoff = time.time() - settings.BACKUP_RETENTION_DAYS * 86400
     pruned = 0
     archives = sorted(directory.glob("melyron-backup-*.tar.enc"))
-    for archive in archives[:-1]:  # always keep the newest
+    # INF-H3: always keep the two newest — the newest may be corrupt,
+    # and pruning must not delete the last known-good fallback.
+    for archive in archives[:-2]:
         if archive.stat().st_mtime < cutoff:
             archive.unlink(missing_ok=True)
             pruned += 1
     return pruned
+
+
+def _read_manifest(tar: tarfile.TarFile) -> dict:
+    member = tar.extractfile("manifest.json")
+    if member is None:
+        raise ValueError("Backup is missing manifest.json")
+    manifest = json.loads(member.read())
+    if not isinstance(manifest.get("files"), dict) or not manifest["files"]:
+        raise ValueError("Backup manifest has no file entries")
+    return manifest
+
+
+def _check_member_name(name: str) -> None:
+    parts = Path(name).parts
+    if (
+        not name
+        or name.startswith(("/", "\\"))
+        or ".." in parts
+        or ":" in parts[0]
+    ):
+        raise ValueError(f"Backup contains unsafe member name: {name!r}")
 
 
 def verify_backup(path: str | Path, passphrase: str) -> dict:
@@ -376,11 +590,9 @@ def verify_backup(path: str | Path, passphrase: str) -> dict:
             _decrypt_stream(archive_handle, decrypted, passphrase)
         decrypted.seek(0)
         with tarfile.open(fileobj=decrypted, mode="r") as tar:
-            manifest_member = tar.extractfile("manifest.json")
-            if manifest_member is None:
-                raise ValueError("Backup is missing manifest.json")
-            manifest = json.loads(manifest_member.read())
+            manifest = _read_manifest(tar)
             for arcname, expected in manifest["files"].items():
+                _check_member_name(arcname)
                 member = tar.extractfile(arcname)
                 if member is None:
                     raise ValueError(f"Backup is missing {arcname}")
@@ -389,4 +601,79 @@ def verify_backup(path: str | Path, passphrase: str) -> dict:
                     digest.update(chunk)
                 if digest.hexdigest() != expected:
                     raise ValueError(f"Backup checksum mismatch for {arcname}")
+    return manifest
+
+
+def restore_backup(
+    path: str | Path,
+    passphrase: str,
+    target_dir: str | Path,
+) -> dict:
+    """INF-H1: official restore — decrypt, verify hashes, extract.
+
+    Extracts ``database.dump`` and ``storage/`` into ``target_dir``,
+    which must not exist or must be empty (never restore over a live
+    tree). Extraction goes to a staging directory first and is only
+    moved into place after every manifest hash verifies, so a
+    corrupt archive leaves no partial restore behind. For
+    PostgreSQL archives the extracted dump is pg_dump custom format:
+    load it with ``pg_restore`` (see RUNBOOKS). Returns the manifest.
+    """
+    target = Path(target_dir)
+    if target.exists() and any(target.iterdir()):
+        raise RuntimeError(
+            f"Restore target is not empty: {target}. "
+            "Restore into an isolated empty directory."
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=".melyron-restore-", dir=target.parent
+    ) as tmp:
+        staging = Path(tmp) / "tree"
+        staging.mkdir()
+        decrypted_path = Path(tmp) / "backup.tar"
+        with Path(path).open("rb") as archive_handle, decrypted_path.open(
+            "wb"
+        ) as decrypted:
+            _decrypt_stream(archive_handle, decrypted, passphrase)
+        with tarfile.open(decrypted_path, mode="r") as tar:
+            manifest = _read_manifest(tar)
+            members = {m.name: m for m in tar.getmembers()}
+            for name, member in members.items():
+                _check_member_name(name)
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(
+                        f"Backup contains unsafe member type: {name!r}"
+                    )
+            expected = set(manifest["files"]) | {"manifest.json"}
+            unexpected = set(members) - expected
+            if unexpected:
+                raise ValueError(
+                    f"Backup contains unlisted members: {sorted(unexpected)}"
+                )
+            for arcname, expected_hash in manifest["files"].items():
+                member = members.get(arcname)
+                if member is None or not member.isfile():
+                    raise ValueError(f"Backup is missing {arcname}")
+                source = tar.extractfile(member)
+                if source is None:
+                    raise ValueError(f"Backup is missing {arcname}")
+                destination = staging / arcname
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256()
+                with destination.open("wb") as sink:
+                    while chunk := source.read(1024 * 1024):
+                        digest.update(chunk)
+                        sink.write(chunk)
+                    sink.flush()
+                    os.fsync(sink.fileno())
+                if digest.hexdigest() != expected_hash:
+                    raise ValueError(f"Backup checksum mismatch for {arcname}")
+            manifest_member = tar.extractfile("manifest.json")
+            if manifest_member is not None:
+                (staging / "manifest.json").write_bytes(manifest_member.read())
+        target.mkdir(parents=True, exist_ok=True)
+        for child in staging.iterdir():
+            os.replace(child, target / child.name)
+        _fsync_dir(target)
     return manifest

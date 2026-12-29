@@ -99,7 +99,7 @@ access (registry/`git ls-remote`) or let Dependabot propose them,
 then pin with a trailing version comment so Dependabot keeps
 updating the pin:
 
-- Base images: `python:3.12-slim` (`docker/backend.Dockerfile`
+- Base images: `python:3.12-slim-bookworm` (`docker/backend.Dockerfile`
   builder + runtime-base, `docker/migrate.Dockerfile`),
   `node:24-alpine` (`docker/frontend.Dockerfile` deps/builder/runner).
 - GitHub Actions: `actions/checkout@v4`, `actions/setup-python@v5`,

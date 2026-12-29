@@ -5,6 +5,7 @@ Covers H-01..H-07, M-01..M-12, L-01..L-06 code-level fixes.
 from __future__ import annotations
 
 import json
+import sqlite3
 import zipfile
 from pathlib import Path
 
@@ -159,6 +160,10 @@ class FakeRedis:
         self.buckets[key] = bucket
         return [1, 0]
 
+    def delete(self, key):
+        self.buckets.pop(key, None)
+        return 1
+
 
 def test_rate_limit_coverage_and_sliding_window(monkeypatch):
     from app.services.rate_limit import check_rate_limit_detailed, limit_for_path
@@ -252,6 +257,13 @@ def test_backup_encrypted_roundtrip(tmp_path, monkeypatch):
     storage = tmp_path / "storage"
     (storage / "sessions").mkdir(parents=True)
     (storage / "sessions" / "data.csv").write_text("a,b\n1,2\n")
+    # audit-high real db: empty/missing DB backups now fail loudly.
+    _db = tmp_path / "app.db"
+    _conn = sqlite3.connect(_db)
+    _conn.execute("CREATE TABLE t (v INTEGER)")
+    _conn.commit()
+    _conn.close()
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{_db}")
     monkeypatch.setattr(settings, "BACKUP_OFFSITE_DIR", str(tmp_path / "offsite"))
     result = create_backup(
         backup_dir=tmp_path / "backups", passphrase="correct horse",

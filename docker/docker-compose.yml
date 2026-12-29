@@ -146,6 +146,13 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # INF-H5: readiness, matching the runtime image HEALTHCHECK.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   # Training queue only (P-02): long tabular/image/targetless/
   # benchmark jobs, isolated from imports/agent/maintenance.
@@ -159,8 +166,8 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=training --concurrency=${TRAINING_WORKER_CONCURRENCY:-2}
-    # INF-7: override the inherited API /health image healthcheck;
-    # probe this worker only (-d), not any worker via broadcast.
+    # INF-H5: workers have no image healthcheck; probe this
+    # worker only (-d), not any worker via broadcast.
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
       interval: 30s
@@ -198,8 +205,8 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=imports,agent,light --concurrency=${LIGHT_WORKER_CONCURRENCY:-2}
-    # INF-7: override the inherited API /health image healthcheck;
-    # probe this worker only (-d), not any worker via broadcast.
+    # INF-H5: workers have no image healthcheck; probe this
+    # worker only (-d), not any worker via broadcast.
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
       interval: 30s
@@ -228,18 +235,22 @@ services:
     build:
       context: ..
       dockerfile: docker/backend.Dockerfile
-      target: runtime
+      target: runtime-beat
     restart: unless-stopped
     <<: *hardening
     read_only: true
     tmpfs: ["/tmp:size=64m,mode=1777"]
-    command: celery -A app.worker.worker:celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
-    # INF-7: beat serves no HTTP and answers no celery ping;
-    # disable the inherited API healthcheck instead of reporting
-    # permanently unhealthy. Liveness = process + scheduled-task
-    # effects (backup/maintenance freshness in RUNBOOKS).
+    command: python scripts/beat_with_heartbeat.py
+    # INF-H6: real liveness — the beat scheduler tick touches the
+    # heartbeat file; stale heartbeat = hung/dead beat. (The old
+    # disabled check and Gate 8's cmdline grep both reported a dead
+    # beat as healthy.)
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "python -c \"import os,time,sys; sys.exit(0 if time.time()-os.path.getmtime('/tmp/celerybeat-heartbeat')<=90 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     env_file:
       - ../.env
     environment: *app-env

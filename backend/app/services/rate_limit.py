@@ -32,6 +32,7 @@ import re
 import threading
 import time
 import uuid
+from typing import Any, Protocol, cast
 
 from app.config.settings import is_remote_deployment, settings
 
@@ -277,11 +278,26 @@ def _local_sliding(
         return True, 0
 
 
-_state_client_cache: dict[str, object] = {}
+class RateLimitClient(Protocol):
+    """Structural type for the Redis client (and test fakes).
+
+    Only the two operations this module uses are declared, so the
+    pooled client cache and every ``client=`` injection point are
+    checked by pyright instead of degrading to ``object`` (the CI
+    failure at ``client.delete``). ``eval`` is variadic because the
+    Lua call mixes script, key count, key and numeric/string args.
+    """
+
+    def eval(self, *args: Any) -> Any: ...
+
+    def delete(self, key: str) -> Any: ...
+
+
+_state_client_cache: dict[str, RateLimitClient] = {}
 _state_client_lock = threading.Lock()
 
 
-def _state_client():
+def _state_client() -> RateLimitClient:
     """Pooled module-level Redis client (BE-28), keyed by URL."""
     url = settings.REDIS_STATE_URL
     with _state_client_lock:
@@ -297,7 +313,7 @@ def _state_client():
                 max_connections=16,
             )
             _state_client_cache.clear()
-            _state_client_cache[url] = client
+            _state_client_cache[url] = cast(RateLimitClient, client)
         return client
 
 
@@ -306,7 +322,7 @@ def _check_bucket(
     limit: int,
     window: float,
     *,
-    client=None,
+    client: RateLimitClient | None = None,
     record: bool = True,
 ) -> tuple[bool, int]:
     digest = hashlib.sha256(key_material.encode()).hexdigest()
@@ -315,11 +331,9 @@ def _check_bucket(
     try:
         if client is None:
             client = _state_client()
-        from typing import Any, cast
-
         result = cast(
             list[Any],
-            cast(Any, client).eval(
+            client.eval(
                 _SLIDING_LUA,
                 1,
                 key,
@@ -353,7 +367,7 @@ def check_rate_limit_detailed(
     path: str,
     method: str,
     client_id: str,
-    client=None,
+    client: RateLimitClient | None = None,
     ip: str | None = None,
     user_id: str | None = None,
 ) -> tuple[bool, int]:
@@ -390,7 +404,7 @@ def check_rate_limit_detailed(
     return _check_bucket(key_material, limit, 60, client=client)
 
 
-def check_rate_limit(*, path: str, method: str, client_id: str, client=None) -> bool:
+def check_rate_limit(*, path: str, method: str, client_id: str, client: RateLimitClient | None = None) -> bool:
     allowed, _retry = check_rate_limit_detailed(
         path=path, method=method, client_id=client_id, client=client
     )
@@ -405,7 +419,7 @@ def _login_failure_key_material(email: str) -> str:
     return f"login-failures\nemail:{digest}"
 
 
-def login_failure_status(email: str, *, client=None) -> tuple[bool, int]:
+def login_failure_status(email: str, *, client: RateLimitClient | None = None) -> tuple[bool, int]:
     """Peek: (allowed, retry_after) without recording an attempt."""
     return _check_bucket(
         _login_failure_key_material(email),
@@ -416,7 +430,7 @@ def login_failure_status(email: str, *, client=None) -> tuple[bool, int]:
     )
 
 
-def record_login_failure(email: str, *, client=None) -> None:
+def record_login_failure(email: str, *, client: RateLimitClient | None = None) -> None:
     _check_bucket(
         _login_failure_key_material(email),
         settings.RATE_LIMIT_LOGIN_FAILURE_LIMIT,
@@ -426,7 +440,7 @@ def record_login_failure(email: str, *, client=None) -> None:
     )
 
 
-def clear_login_failures(email: str, *, client=None) -> None:
+def clear_login_failures(email: str, *, client: RateLimitClient | None = None) -> None:
     key_material = _login_failure_key_material(email)
     digest = hashlib.sha256(key_material.encode()).hexdigest()
     key = f"melyron:rate:{digest}"

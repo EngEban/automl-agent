@@ -12,7 +12,7 @@
 # Base image is tag-pinned; digest pinning is tracked in
 # docs/operations/CI_MANUAL_CHANGES.md (Dependabot docker ecosystem
 # watches this directory for the FROM line).
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

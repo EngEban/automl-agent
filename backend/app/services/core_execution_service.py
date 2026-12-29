@@ -238,13 +238,22 @@ def _policy_training_partition(
     split_strategy: str = "random",
     split_column: str | None = None,
     split_values: Any = None,
+    random_state: int | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, str]:
     """Reproduce the trainer's outer split and return only its training rows.
 
     Group/time runs use the same leakage-safe holdout as the trainer
     (CR2): the policy/recommendation decision never sees held-out
     groups or future rows, and the split column is never a feature.
+
+    ML-H1: ``random_state`` is the run's effective seed — the same
+    seed the trainer splits with. Defaulting to the deployment seed
+    here put ~20% holdout rows in the selector's partition whenever
+    a run used a custom seed.
     """
+    effective_seed = (
+        int(settings.RANDOM_STATE) if random_state is None else int(random_state)
+    )
     if split_strategy != "random":
         from app.core.split_strategy import holdout_indices, validate_split_column
 
@@ -276,7 +285,7 @@ def _policy_training_partition(
             split_column=split_column,
             task_type=task_type,
             test_size=float(settings.TEST_SIZE),
-            random_state=int(settings.RANDOM_STATE),
+            random_state=effective_seed,
         )
         features = X.drop(columns=[split_column]) if split_column in X.columns else X
         return features.iloc[train_idx], y.iloc[train_idx], task_type
@@ -287,12 +296,15 @@ def _policy_training_partition(
                 y,
                 target_is_categorical=target_is_categorical,
                 target_name=target_name,
+                random_state=effective_seed,
             )
         )
         return X_train, y_train, resolved_task
 
     trainer_mod.infer_task_type(y, explicit_task_type=task_type)
-    X_train, _X_test, y_train, _y_test = trainer_mod._split_data(X, y, task_type)
+    X_train, _X_test, y_train, _y_test = trainer_mod._split_data(
+        X, y, task_type, random_state=effective_seed
+    )
     return X_train, y_train, task_type
 
 
@@ -1168,6 +1180,7 @@ def _execute_training(
             split_strategy=configuration.split_strategy or "random",
             split_column=_split_column,
             split_values=training_controls.get("split_values"),
+            random_state=configuration.effective_training.random_state,
         )
         resolver_started = time.perf_counter()
         auto_policy_resolution = feature_selection_resolution_service.resolve_feature_selection(

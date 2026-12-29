@@ -16,6 +16,10 @@ class FakeRedis:
         self.buckets[key] = bucket
         return [1, 0]
 
+    def delete(self, key):
+        self.buckets.pop(key, None)
+        return 1
+
 
 def test_auth_and_expensive_paths_are_limited():
     assert limit_for_path("/api/auth/login", "POST") is not None

@@ -252,6 +252,7 @@ def _resolve_context(
                     frame[configuration.target_column]
                 ),
                 target_name=configuration.target_column,
+                random_state=configuration.effective_training.random_state,
             )
         )
         if resolved_task != configuration.task_type:
@@ -273,7 +274,7 @@ def _resolve_context(
             split_column=_split_column,
             task_type=configuration.task_type,
             test_size=float(settings.TEST_SIZE),
-            random_state=int(settings.RANDOM_STATE),
+            random_state=configuration.effective_training.random_state,
         )
         _split_values = prepared.X[_split_column]
         _X = prepared.X.drop(columns=[_split_column])
@@ -296,7 +297,8 @@ def _resolve_context(
             y_train = y_train.iloc[_order].reset_index(drop=True)
     else:
         X_train, X_holdout, y_train, _y_holdout = trainer_mod._split_data(
-            prepared.X, prepared.y, configuration.task_type
+            prepared.X, prepared.y, configuration.task_type,
+            random_state=configuration.effective_training.random_state,
         )
     task_type = configuration.task_type
     cv_folds = int(configuration.effective_training.cv_folds)
@@ -490,7 +492,7 @@ def _resolve_context(
         "preprocessing": prepared.preprocessing_config,
         "cv_folds": cv_folds,
         "cv_scoring": cv_scoring,
-        "random_state": int(settings.RANDOM_STATE),
+        "random_state": int(configuration.effective_training.random_state),
         "test_size": float(settings.TEST_SIZE),
         "holdout_policy": "reserved_not_used_for_selection",
         "split_strategy": configuration.split_strategy or "random",
@@ -933,7 +935,7 @@ def create_benchmark(
         model_name=context.model_name,
         cv_folds=context.cv_folds,
         cv_scoring=context.cv_scoring,
-        random_state=int(settings.RANDOM_STATE),
+        random_state=context.configuration.effective_training.random_state,
         dataset_fingerprint_algorithm=context.dataset_fingerprint.algorithm,
         dataset_fingerprint_status=context.dataset_fingerprint.status,
         dataset_fingerprint_sha256=context.dataset_fingerprint.sha256,
