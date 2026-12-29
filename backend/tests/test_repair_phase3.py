@@ -244,7 +244,7 @@ def test_cr8_cv_aggregation_is_size_weighted(monkeypatch):
     calls = iter([0.0, 1.0])
     monkeypatch.setattr(
         trainer, "_calculate_metrics",
-        lambda y_true, pred, task: {"Accuracy": next(calls)},
+        lambda y_true, pred, task, **_kw: {"Accuracy": next(calls)},
     )
     metrics = trainer._cross_validation_metrics(
         "passthrough", DummyClassifier(strategy="most_frequent"),

@@ -248,3 +248,64 @@ test("CR4-02: explicit token wins after a refresh; tokenless requests send no be
   await apiRequest("/auth/login", { method: "POST", body: { email: "b@example.test" } });
   assert.equal(new Headers(calls.at(-1).init.headers).get("Authorization"), null);
 });
+
+function jwtForSubject(subject, expiresAtSeconds = 4_102_444_800) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${encode({ alg: "HS256", typ: "JWT" })}.${encode({ sub: subject, exp: expiresAtSeconds })}.signature`;
+}
+
+test("Gate 4: a refresh for a different account never retries the download", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/refresh")) {
+      return refreshedSession(jwtForSubject("user-b"));
+    }
+    return response(401, "expired");
+  };
+
+  await assert.rejects(
+    () => apiDownloadFile("/auth/account/export", { token: jwtForSubject("user-a", 1) }),
+    assertApiStatus(401),
+  );
+  // Initial download + refresh only: no retry carrying user-b's token,
+  // which would have returned user-b's account export to user-a's click.
+  assert.equal(calls.length, 2);
+});
+
+test("Gate 4: a refresh for the same account still retries the download", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/refresh")) {
+      return refreshedSession(jwtForSubject("user-a"));
+    }
+    if (calls.length === 1) return response(401, "expired");
+    return response(200, "own export", { "Content-Type": "application/json" });
+  };
+
+  const file = await apiDownloadFile("/auth/account/export", {
+    token: jwtForSubject("user-a", 1),
+  });
+  assert.equal(await file.blob.text(), "own export");
+  assert.equal(calls.length, 3);
+});
+
+test("Gate 4: a refresh for a different account never retries an API request", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/refresh")) {
+      return refreshedSession(jwtForSubject("user-b"));
+    }
+    return response(401, JSON.stringify({ detail: "expired" }), {
+      "Content-Type": "application/json",
+    });
+  };
+
+  await assert.rejects(
+    () => apiRequest("/sessions", { token: jwtForSubject("user-a", 1) }),
+    assertApiStatus(401),
+  );
+  assert.equal(calls.length, 2);
+});

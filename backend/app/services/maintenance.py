@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
@@ -110,6 +110,25 @@ def _prune_recommendations(db: DBSession, now: datetime) -> int:
 def _prune_expired_auth_state(db: DBSession, now: datetime) -> dict[str, int]:
     """Expired refresh sessions / OAuth states / one-time tokens (H-06)."""
     counts = {}
+    # BE-19: the stored refresh response contains a live refresh
+    # token; clear it once its short idempotency window passes (or if
+    # a legacy row has ciphertext with no expiry at all).
+    result = db.execute(
+        update(RefreshSession)
+        .where(
+            RefreshSession.refresh_response_ciphertext.is_not(None),
+            or_(
+                RefreshSession.refresh_response_expires_at.is_(None),
+                RefreshSession.refresh_response_expires_at <= now,
+            ),
+        )
+        .values(
+            refresh_response_ciphertext=None,
+            refresh_request_hash=None,
+            refresh_response_expires_at=None,
+        )
+    )
+    counts["refresh_response_ciphertexts"] = int(result.rowcount or 0)
     for name, model, column in (
         ("refresh_sessions", RefreshSession, RefreshSession.expires_at),
         ("google_oauth_states", GoogleOAuthState, GoogleOAuthState.expires_at),
@@ -126,15 +145,42 @@ def _prune_expired_auth_state(db: DBSession, now: datetime) -> dict[str, int]:
         )
     )
     counts["email_outbox"] = int(result.rowcount or 0)
+    # BE-M10: invite-use rows are the invite quota counter, not just
+    # audit history — purging them after the retention window reset
+    # every code's quota. They are exempt from retention deletion
+    # (one small row per invited registration, hash-only target).
     result = db.execute(
         delete(AuditLog).where(
             AuditLog.created_at
-            < now - timedelta(days=settings.AUDIT_LOG_RETENTION_DAYS)
+            < now - timedelta(days=settings.AUDIT_LOG_RETENTION_DAYS),
+            AuditLog.event != "auth.invite_used",
         )
     )
     counts["audit_logs"] = int(result.rowcount or 0)
     db.commit()
     return counts
+
+
+def _iter_user_id_pages(db: DBSession, *, page_size: int = 500):
+    """Keyset-paginate user ids (BE-20).
+
+    The old ``limit(1000)`` scans silently stopped reconciling /
+    sweeping every user past the first thousand. Keyset on the
+    primary key walks the whole table in bounded pages and is
+    stable under concurrent inserts/deletes.
+    """
+    last_id: str | None = None
+    while True:
+        stmt = select(User.id).order_by(User.id.asc()).limit(page_size)
+        if last_id is not None:
+            stmt = stmt.where(User.id > last_id)
+        page = [str(uid) for uid in db.scalars(stmt).all()]
+        if not page:
+            return
+        yield page
+        if len(page) < page_size:
+            return
+        last_id = page[-1]
 
 
 def _reconcile_storage_counters(db: DBSession) -> dict[str, int]:
@@ -143,29 +189,261 @@ def _reconcile_storage_counters(db: DBSession) -> dict[str, int]:
 
     over = 0
     updated = 0
-    for user in db.scalars(select(User).limit(1000)).all():
-        used = user_storage_usage_bytes(db, str(user.id), force=True)
-        if int(user.storage_bytes_used or 0) != used:
-            user.storage_bytes_used = used
-            updated += 1
-        if used >= settings.MAX_STORAGE_BYTES_PER_USER:
-            over += 1
-            logger.warning(
-                "User %s at/over storage quota (%d bytes); new runs/imports "
-                "are refused until data is deleted", user.id, used,
-            )
-    db.commit()
+    for page in _iter_user_id_pages(db):
+        for user_id in page:
+            user = db.get(User, user_id)
+            if user is None:
+                continue
+            used = user_storage_usage_bytes(db, user_id, force=True)
+            if int(user.storage_bytes_used or 0) != used:
+                user.storage_bytes_used = used
+                updated += 1
+            if used >= settings.MAX_STORAGE_BYTES_PER_USER:
+                over += 1
+                logger.warning(
+                    "User %s at/over storage quota (%d bytes); new runs/imports "
+                    "are refused until data is deleted", user.id, used,
+                )
+        db.commit()
     return {"updated": updated, "over_quota": over}
+
+
+def _delete_user_files(db: DBSession, user: User) -> None:
+    """Remove every file owned by ``user`` across all storage roots.
+
+    BE-20: the old pass removed only session directories and artifact
+    ``file_path`` rows (with a ``.sig`` suffix bug — sidecars are
+    ``.sig.json``), leaving uploads, flat reports/models, image
+    run directories, figures, import staging, UCI previews and
+    gradcam caches behind after hard deletion. Enumeration now
+    covers: session dirs, upload originals, artifact file/meta paths
+    and storage_id report siblings, model-version artifacts, legacy
+    task-id model/report files, image model/report run dirs, figure
+    dirs, import-job staging, owner-prefixed UCI previews, and
+    gradcam cache entries naming an owned session. Files still
+    referenced by another user's rows are preserved. Everything is
+    contained under STORAGE_DIR; symlinks are unlinked, never
+    followed.
+    """
+    import hashlib
+    import json
+    import shutil
+    from pathlib import Path
+
+    from app.db.models import (
+        AnalysisRun,
+        Artifact,
+        Experiment,
+        ModelVersion,
+        Session as SessionModel,
+    )
+
+    storage_root = Path(settings.STORAGE_DIR).resolve(strict=False)
+    sessions = db.execute(
+        select(SessionModel.id, SessionModel.source_path).where(
+            SessionModel.user_id == user.id
+        )
+    ).all()
+    session_ids = [str(row[0]) for row in sessions]
+    runs = db.execute(
+        select(AnalysisRun.id, AnalysisRun.task_id).where(
+            AnalysisRun.requested_by == user.id
+        )
+    ).all()
+    run_ids = [str(row[0]) for row in runs]
+    task_ids = [str(row[1]) for row in runs if row[1]]
+
+    candidate_files: set[Path] = set()
+    candidate_dirs: set[Path] = set()
+
+    def add_file(raw) -> None:
+        if isinstance(raw, str) and raw:
+            candidate_files.add(Path(raw))
+
+    for _sid, source_path in sessions:
+        add_file(source_path)
+    artifact_rows = db.execute(
+        select(Artifact.file_path, Artifact.meta)
+        .join(SessionModel, Artifact.session_id == SessionModel.id)
+        .where(SessionModel.user_id == user.id)
+    ).all()
+    meta_path_keys = {
+        "pdf_path", "html_path", "metadata_path", "notebook_path",
+        "cleaned_data_path", "figure_path", "output_path",
+    }
+    for file_path, meta in artifact_rows:
+        add_file(file_path)
+        if isinstance(meta, dict):
+            for key in meta_path_keys:
+                value = meta.get(key)
+                if isinstance(value, str):
+                    add_file(value)
+                elif isinstance(value, list):
+                    for item in value:
+                        add_file(item)
+            storage_id = meta.get("storage_id")
+            if isinstance(storage_id, str) and storage_id:
+                report_root = Path(settings.REPORT_DIR)
+                if report_root.is_dir() and not report_root.is_symlink():
+                    for sibling in report_root.glob(f"{storage_id}.*"):
+                        candidate_files.add(sibling)
+    model_uris = db.scalars(
+        select(ModelVersion.artifact_uri)
+        .join(Experiment, ModelVersion.experiment_id == Experiment.id)
+        .join(SessionModel, Experiment.session_id == SessionModel.id)
+        .where(SessionModel.user_id == user.id)
+    ).all()
+    for uri in model_uris:
+        add_file(uri)
+    staged_paths = db.scalars(
+        select(DatasetImportJob.staged_path).where(
+            DatasetImportJob.user_id == user.id
+        )
+    ).all()
+    imports_root = (Path(settings.UPLOAD_DIR) / "imports").resolve(
+        strict=False
+    )
+    for staged in staged_paths:
+        add_file(staged)
+        if isinstance(staged, str) and staged:
+            parent = Path(staged).resolve(strict=False).parent
+            try:
+                parent.relative_to(imports_root)
+            except ValueError:
+                continue
+            if parent != imports_root:
+                candidate_dirs.add(parent)
+
+    for session_id in session_ids:
+        candidate_dirs.add(Path(settings.STORAGE_DIR) / "sessions" / session_id)
+        candidate_dirs.add(Path(settings.FIGURE_DIR) / session_id)
+        upload_root = Path(settings.UPLOAD_DIR)
+        if upload_root.is_dir() and not upload_root.is_symlink():
+            for upload in upload_root.glob(f"{session_id}.*"):
+                candidate_files.add(upload)
+    for run_id in run_ids:
+        candidate_dirs.add(Path(settings.MODEL_DIR) / "image" / run_id)
+        candidate_dirs.add(Path(settings.REPORT_DIR) / "image" / run_id)
+        candidate_dirs.add(Path(settings.FIGURE_DIR) / run_id)
+    for task_id in task_ids:
+        candidate_files.add(Path(settings.MODEL_DIR) / f"{task_id}.pkl")
+        report_root = Path(settings.REPORT_DIR)
+        if report_root.is_dir() and not report_root.is_symlink():
+            for sibling in report_root.glob(f"{task_id}.*"):
+                candidate_files.add(sibling)
+    # UCI/URL import previews are owner-prefixed by user-id hash.
+    preview_dir = Path(settings.STORAGE_DIR) / ".uci-import-previews"
+    if preview_dir.is_dir() and not preview_dir.is_symlink():
+        prefix = hashlib.sha256(str(user.id).encode()).hexdigest()[:16]
+        for preview in preview_dir.glob(f"{prefix}-*"):
+            candidate_files.add(preview)
+    # Gradcam cache entries name their session in the JSON payload.
+    gradcam_dir = Path(settings.REPORT_DIR) / "image" / "gradcam"
+    if gradcam_dir.is_dir() and not gradcam_dir.is_symlink() and session_ids:
+        owned = set(session_ids)
+        for entry in gradcam_dir.glob("*.json"):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                payload = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and str(
+                payload.get("session_id")
+            ) in owned:
+                candidate_files.add(entry)
+
+    # Preserve files another user's rows still reference (shared
+    # legacy paths); exact-path lookup only, bounded by candidates.
+    candidate_strings = sorted({str(p) for p in candidate_files})
+    shared: set[str] = set()
+    for start in range(0, len(candidate_strings), 500):
+        chunk = candidate_strings[start:start + 500]
+        shared.update(
+            db.scalars(
+                select(Artifact.file_path)
+                .join(SessionModel, Artifact.session_id == SessionModel.id)
+                .where(
+                    Artifact.file_path.in_(chunk),
+                    SessionModel.user_id != user.id,
+                )
+            ).all()
+        )
+        shared.update(
+            db.scalars(
+                select(SessionModel.source_path).where(
+                    SessionModel.source_path.in_(chunk),
+                    SessionModel.user_id != user.id,
+                )
+            ).all()
+        )
+        shared.update(
+            db.scalars(
+                select(ModelVersion.artifact_uri)
+                .join(
+                    Experiment,
+                    ModelVersion.experiment_id == Experiment.id,
+                )
+                .join(
+                    SessionModel,
+                    Experiment.session_id == SessionModel.id,
+                )
+                .where(
+                    ModelVersion.artifact_uri.in_(chunk),
+                    SessionModel.user_id != user.id,
+                )
+            ).all()
+        )
+
+    # BE-M9: candidate dirs/files are built from the configured
+    # UPLOAD/REPORT/FIGURE/MODEL roots, which BE-25 allows outside
+    # STORAGE_DIR; containment only under STORAGE_DIR silently left
+    # those files behind on account deletion.
+    permitted_roots = [storage_root] + [
+        Path(configured).resolve(strict=False)
+        for configured in (
+            settings.UPLOAD_DIR, settings.REPORT_DIR,
+            settings.FIGURE_DIR, settings.MODEL_DIR,
+        )
+    ]
+
+    def contained(path: Path) -> Path | None:
+        try:
+            resolved = path.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        for root in permitted_roots:
+            try:
+                resolved.relative_to(root)
+                return resolved
+            except ValueError:
+                continue
+        return None
+
+    for directory in candidate_dirs:
+        if directory.is_symlink():
+            directory.unlink(missing_ok=True)
+            continue
+        resolved = contained(directory)
+        if resolved is not None and resolved.is_dir():
+            shutil.rmtree(resolved, ignore_errors=True)
+    for candidate in candidate_files:
+        if str(candidate) in shared:
+            continue
+        if candidate.is_symlink():
+            candidate.unlink(missing_ok=True)
+            continue
+        resolved = contained(candidate)
+        if resolved is None or not resolved.is_file():
+            continue
+        resolved.unlink(missing_ok=True)
+        # Sidecar suffix is .sig.json (the old .sig never matched).
+        Path(str(resolved) + ".sig.json").unlink(missing_ok=True)
+        Path(str(resolved) + ".sig").unlink(missing_ok=True)
 
 
 def _execute_scheduled_deletions(db: DBSession, now: datetime) -> int:
     """Hard-delete accounts past the retention window (M-09)."""
-    import shutil
-    from pathlib import Path
-
-    from app.db.models import Artifact, Session as SessionModel
-    from app.services.session_service import SESSIONS_DIR
-
     cutoff = now - timedelta(days=settings.ACCOUNT_DELETION_RETENTION_DAYS)
     users = db.scalars(
         select(User).where(
@@ -174,29 +452,8 @@ def _execute_scheduled_deletions(db: DBSession, now: datetime) -> int:
         ).limit(50)
     ).all()
     deleted = 0
-    storage_root = Path(settings.STORAGE_DIR).resolve()
     for user in users:
-        session_ids = db.scalars(
-            select(SessionModel.id).where(SessionModel.user_id == user.id)
-        ).all()
-        artifact_paths = db.scalars(
-            select(Artifact.file_path)
-            .join(SessionModel, Artifact.session_id == SessionModel.id)
-            .where(SessionModel.user_id == user.id)
-        ).all()
-        for session_id in session_ids:
-            shutil.rmtree(SESSIONS_DIR / str(session_id), ignore_errors=True)
-        for file_path in artifact_paths:
-            if not file_path:
-                continue
-            candidate = Path(file_path)
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if storage_root in resolved.parents and resolved.is_file():
-                resolved.unlink(missing_ok=True)
-                Path(str(resolved) + ".sig").unlink(missing_ok=True)
+        _delete_user_files(db, user)
         from app.services.audit import record_audit
 
         record_audit(db, "account.deleted", actor_user_id=str(user.id))
@@ -246,7 +503,9 @@ def run_maintenance(db: DBSession) -> dict[str, object]:
 
     def _sweep_runs():
         total = 0
-        user_ids = db.scalars(select(User.id).limit(1000)).all()
+        user_ids = [
+            uid for page in _iter_user_id_pages(db) for uid in page
+        ]
         for user_id in user_ids:
             total += len(
                 crud.sweep_stale_queued_runs(

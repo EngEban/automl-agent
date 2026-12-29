@@ -630,7 +630,10 @@ def disconnect_google(
 ) -> dict[str, Any]:
     row = _connection(db, user_id, GOOGLE_PROVIDER)
     if row is None:
-        return {"disconnected": True, "revoked": True}
+        return {
+            "disconnected": True, "revoked": True,
+            "revocation_unconfirmed": False, "note": None,
+        }
     refresh_token = _decrypt_secret(
         row.secret_ciphertext, row.secret_key_version,
         context=f"{user_id}:{GOOGLE_PROVIDER}")
@@ -650,7 +653,10 @@ def disconnect_google(
         NotebookHandoffRecord.user_id == user_id,
         NotebookHandoffRecord.provider == "colab"))
     db.commit()
+    # BE-44: surface revocation-unconfirmed explicitly; the route
+    # returns this body instead of a bare 204 that hid it.
     return {"disconnected": True, "revoked": revoked,
+            "revocation_unconfirmed": not revoked,
             "note": None if revoked else
             "Local connection removed, but Google revocation could "
             "not be confirmed; revoke access in your Google account."}
@@ -702,14 +708,26 @@ def connect_kaggle(
     return _kaggle_status(db, user_id)
 
 
-def disconnect_kaggle(db: DBSession, user_id: str) -> None:
+def disconnect_kaggle(db: DBSession, user_id: str) -> dict[str, Any]:
     row = _connection(db, user_id, KAGGLE_PROVIDER)
+    had_connection = row is not None
     if row is not None:
         db.delete(row)
     db.execute(delete(NotebookHandoffRecord).where(
         NotebookHandoffRecord.user_id == user_id,
         NotebookHandoffRecord.provider == "kaggle"))
     db.commit()
+    # BE-44: Kaggle API tokens cannot be revoked through the API;
+    # say so instead of implying full revocation.
+    return {
+        "disconnected": True,
+        "revoked": not had_connection,
+        "revocation_unconfirmed": had_connection,
+        "note": None if not had_connection else
+        "Local connection removed. Kaggle tokens cannot be revoked "
+        "through the API; delete the token in your Kaggle settings "
+        "if you want it invalidated everywhere.",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -872,12 +890,16 @@ def _open_colab(
     existing = _handoff_record(db, user_id, str(run.id), "colab")
     reused = False
     copied_due_to_edits = False
+    edit_check_unverifiable = False
     file_id: str | None = None
     if existing is not None:
         # Never PATCH over user edits (CR3-24): if the Drive file was
         # modified after our last upload, create a fresh copy and
         # leave the edited notebook untouched.
-        edited = False
+        # M11: fail closed.  Unless edit detection positively
+        # verifies the file is unmodified, treat it as edited and
+        # create a copy rather than PATCHing over possible edits.
+        edited = True
         try:
             meta_response = _request(
                 client, "GET",
@@ -899,8 +921,14 @@ def _open_colab(
                     edited = modified_at > record_updated + timedelta(seconds=5)
                 except ValueError:
                     edited = True
+                    edit_check_unverifiable = True
+            else:
+                edit_check_unverifiable = True
         elif meta_response is not None and meta_response.status_code == 404:
             existing = None
+            edited = False
+        else:
+            edit_check_unverifiable = True
         if existing is not None and edited:
             copied_due_to_edits = True
             existing = None
@@ -926,8 +954,15 @@ def _open_colab(
         file_id = created_id
     url = f"https://colab.research.google.com/drive/{quote(file_id, safe='')}"
     _save_handoff_record(db, user_id, str(run.id), "colab", file_id, url)
-    return {"url": url, "provider": "colab", "reused": reused,
-            "copied_due_to_user_edits": copied_due_to_edits}
+    result = {"url": url, "provider": "colab", "reused": reused,
+              "copied_due_to_user_edits": copied_due_to_edits}
+    if edit_check_unverifiable and copied_due_to_edits:
+        result["warning"] = (
+            "Could not verify whether the previous Colab notebook "
+            "was edited, so a fresh copy was created instead of "
+            "overwriting it."
+        )
+    return result
 
 
 def _open_kaggle(
@@ -950,7 +985,15 @@ def _open_kaggle(
         raise _auth_expired("kaggle")
     notebook, _filename = _generate_notebook(session, run, "kaggle")
     run_short = hashlib.sha256(str(run.id).encode()).hexdigest()[:16]
-    slug = f"{username}/melyron-{run_short}"
+    # M11: pushing to the same slug overwrites any user edits in
+    # Kaggle with no edit detection.  A re-open therefore pushes a
+    # fresh copy slug and warns, leaving the previous kernel intact.
+    previous = _handoff_record(db, user_id, str(run.id), "kaggle")
+    copied = previous is not None
+    slug = (
+        f"{username}/melyron-{run_short}-{secrets.token_hex(4)}"
+        if copied else f"{username}/melyron-{run_short}"
+    )
     payload = {
         "slug": slug,
         "newTitle": f"Melyron notebook {run_short}",
@@ -998,9 +1041,14 @@ def _open_kaggle(
 
     url = _kaggle_url(body.get("url")) or _kaggle_url(body.get("ref")) \
         or f"https://www.kaggle.com/code/{slug}"
-    reused = _handoff_record(db, user_id, str(run.id), "kaggle") is not None
     _save_handoff_record(db, user_id, str(run.id), "kaggle", slug, url)
-    return {"url": url, "provider": "kaggle", "reused": reused,
+    return {"url": url, "provider": "kaggle", "reused": False,
+            "copied_due_to_user_edits": copied,
+            **({"warning": (
+                "A fresh Kaggle copy was created instead of "
+                "overwriting the previous kernel, which may contain "
+                "your edits."
+            )} if copied else {}),
             "internet_enabled": True,
             "internet_note": "Internet is enabled so notebook setup/"
                              "pretrained downloads can run; no dataset "

@@ -50,10 +50,12 @@ def _dataset(rows: int = 60, task_type: str = "classification"):
 
 
 def _quiet_training(monkeypatch):
-    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_: "confusion")
-    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_: ("actual", "residual"))
-    monkeypatch.setattr(trainer, "_importance_chart", lambda *_: "importance")
-    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_: "comparison")
+    # Chart helpers may receive keyword arguments (e.g. the ML-21
+    # effective random_state passed to _plot_regression_eval).
+    monkeypatch.setattr(trainer, "_plot_confusion_matrix", lambda *_, **_kw: "confusion")
+    monkeypatch.setattr(trainer, "_plot_regression_eval", lambda *_, **_kw: ("actual", "residual"))
+    monkeypatch.setattr(trainer, "_importance_chart", lambda *_, **_kw: "importance")
+    monkeypatch.setattr(trainer, "_comparison_chart", lambda *_, **_kw: "comparison")
     monkeypatch.setattr(
         trainer,
         "permutation_importance",
@@ -205,6 +207,9 @@ def test_cv_controls_and_metric_direction_are_applied_without_changing_holdout_b
         "split_strategy": "random",
         "group_column": None,
         "time_column": None,
+        # ML-21 provenance: effective seed + where it came from.
+        "random_state": trainer.settings.RANDOM_STATE,
+        "random_state_source": "settings_default",
     }
     assert result["evaluation"]["method"] == "stratified_holdout"
     assert result["evaluation"]["test_rows"] < len(X)
@@ -360,7 +365,10 @@ def test_every_selector_trains_inside_the_actual_classifier_pipeline(monkeypatch
     assert selection["enabled"] is True
     assert selection["retained_features"] >= 1
     assert selection["input_features"] >= selection["retained_features"]
-    assert selection["fit_partition"] == "training_partition_excluding_holdout"
+    assert selection["fit_partition"] == "all_rows_after_evaluation"
+    assert selection["summary_scope"] == "production_refit"
+    assert selection["evaluation_summary"]["fit_partition"] == (
+        "training_partition_excluding_holdout")
     assert len(selection["cross_validation_folds"]) >= 2
     assert all(
         fold["fit_rows"] < selection["cross_validation_fit_rows"]
@@ -437,7 +445,9 @@ def test_selector_fits_exclude_holdout_until_production_refit(monkeypatch):
         assert event["target"] == expected
     assert set(events["selector_fits"][-2]["rows"]) == training_ids
     assert result["best_model"].named_steps["feature_selection"].n_samples_fit_ == len(X)
-    assert result["feature_selection"]["fit_rows"] == len(X_train)
+    assert result["feature_selection"]["fit_rows"] == len(X)
+    assert result["feature_selection"]["evaluation_summary"][
+        "fit_rows"] == len(X_train)
     assert not set(X_holdout["row_id"]).intersection(
         value for fold in result["feature_selection"]["cross_validation_folds"]
         for value in fold.get("row_ids", [])
@@ -447,7 +457,18 @@ def test_selector_fits_exclude_holdout_until_production_refit(monkeypatch):
 def test_optuna_evaluates_the_selector_inside_each_training_fold(monkeypatch):
     from sklearn.ensemble import RandomForestClassifier
 
-    X, y = _dataset(rows=80)
+    # XOR target: a depth-1 default cannot learn it, the tuned depth-3
+    # forest can, so the tuned params are genuinely retained (ML-14).
+    rng = np.random.default_rng(11)
+    signal = rng.normal(size=80)
+    partner = rng.normal(size=80)
+    X = pd.DataFrame({
+        "row_id": np.arange(80),
+        "signal": signal,
+        "partner": partner,
+        "noise": rng.normal(size=80),
+    })
+    y = pd.Series(((signal > 0) != (partner > 0)).astype(int), name="target")
     X_train, X_holdout, y_train, _ = trainer._split_data(X, y, "classification")
     holdout_ids = set(X_holdout["row_id"].astype(int))
     events = {"latest_rows": (), "selector_rows": []}
@@ -471,9 +492,13 @@ def test_optuna_evaluates_the_selector_inside_each_training_fold(monkeypatch):
 
     class Study:
         best_params = {"n_estimators": 50, "max_depth": 3, "min_samples_split": 2}
+        trials = []
+        best_value = None
 
         def optimize(self, objective, **_kwargs):
-            objective(Trial())
+            value = objective(Trial())
+            self.trials = [SimpleNamespace(value=value)]
+            self.best_value = value
 
     monkeypatch.setattr(IntelligentPreprocessor, "_fit_transform_state", capture_preprocessor)
     monkeypatch.setattr(feature_selection.TrainingFeatureSelector, "fit", capture_selector)
@@ -481,7 +506,7 @@ def test_optuna_evaluates_the_selector_inside_each_training_fold(monkeypatch):
 
     tuned, params = trainer._tune_with_optuna(
         build_preprocessor(X)[0],
-        RandomForestClassifier(n_estimators=10, random_state=4),
+        RandomForestClassifier(n_estimators=1, max_depth=1, random_state=4),
         X_train,
         y_train,
         "classification",
@@ -491,9 +516,10 @@ def test_optuna_evaluates_the_selector_inside_each_training_fold(monkeypatch):
 
     assert params["n_estimators"] == 50
     assert tuned.n_estimators == 50
-    assert len(events["selector_rows"]) == 5
+    # True-default baseline CV (5 folds) + one tuned trial (5 folds).
+    assert len(events["selector_rows"]) == 10
     assert all(set(rows).isdisjoint(holdout_ids) for _, rows in events["selector_rows"])
-    assert len({id(selector) for selector, _ in events["selector_rows"]}) == 5
+    assert len({id(selector) for selector, _ in events["selector_rows"]}) == 10
 
 
 def test_fitted_selector_round_trips_and_prediction_reuses_it(monkeypatch, tmp_path):
@@ -530,7 +556,17 @@ def test_fitted_selector_round_trips_and_prediction_reuses_it(monkeypatch, tmp_p
     monkeypatch.setattr(inference_service, "get_model_version", lambda *_: model_version)
     monkeypatch.setattr(inference_service, "_validated_artifact_path", lambda path: tmp_path / "selected-model.pkl")
 
-    records = X.iloc[:3].loc[:, list(reversed(X.columns))].to_dict(orient="records")
+    records = [
+        {
+            # M8: non-finite numerics are rejected; explicit null is
+            # the imputation signal (JSON has no NaN either).
+            key: (None if isinstance(value, float)
+                  and not np.isfinite(value) else value)
+            for key, value in record.items()
+        }
+        for record in X.iloc[:3].loc[:, list(reversed(X.columns))]
+        .to_dict(orient="records")
+    ]
     result = inference_service.run_inference(object(), "model-1", records)
 
     reloaded = joblib.load(artifact_path)

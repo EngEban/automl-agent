@@ -230,6 +230,12 @@ def _has_failed_operation(tool_results: list[dict[str, Any]]) -> bool:
 def _failure_summary(code: str | None, tool_results: list[dict[str, Any]]) -> str:
     if code in _PROVIDER_FAILURES:
         return _PROVIDER_FAILURES[code]
+    if code == "token_budget_exceeded":
+        return (
+            "The Agent stopped because it reached its per-turn token "
+            "budget. Confirmed results remain available; start a new "
+            "request to continue."
+        )
     if code == "operation_not_confirmed":
         return "The analysis did not start because no requested work was confirmed. Try again or adjust the request."
     if any(item.get("name") == "train_models" and item.get("success") is False for item in tool_results):
@@ -326,6 +332,12 @@ def build_agent_user_response(
                 achievements.append(
                     "Automatic feature selection was turned off at your request; "
                     "all features were kept."
+                )
+            elif outcome == "baseline_better_than_selector":
+                achievements.append(
+                    "Automatic feature selection was compared with the "
+                    "no-selector baseline on the same cross-validation "
+                    "folds; the baseline scored better and was kept."
                 )
             elif outcome == "baseline_after_selection_failures":
                 limitations.append(
@@ -476,6 +488,12 @@ def build_agent_user_response(
         outcome = "partial"
         summary = "Some requested work completed, but the request remains incomplete."
         next_action = "Review the available results and try again." if results else "Review the run details and try again."
+    if failure_code == "token_budget_exceeded":
+        # ML-13: the budget stop must be visible, not a generic partial.
+        limitations.append(_failure_summary(failure_code, tool_results))
+        if outcome in {"partial", "failed"}:
+            summary = _failure_summary(failure_code, tool_results)
+            next_action = "Start a new request to continue."
 
     return AgentUserResponse(
         outcome=outcome,

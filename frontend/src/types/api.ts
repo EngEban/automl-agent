@@ -288,7 +288,7 @@ export interface ModelCatalogParameter {
   allow_none: boolean;
 }
 
-export type CvScoring = "Accuracy" | "F1_Weighted" | "F1_Macro" | "R2" | "RMSE" | "MAE";
+export type CvScoring = "Accuracy" | "F1_Weighted" | "F1_Macro" | "Balanced_Accuracy" | "R2" | "RMSE" | "MAE";
 
 export interface FeatureSelectionConfig {
   method:
@@ -1262,6 +1262,7 @@ export interface ImageTrainingConfig {
   early_stopping_min_delta?: number;
   device: "auto" | "cpu" | "cuda";
   seed: number;
+  deterministic_algorithms?: boolean;
   preprocessing: {
     image_size: number;
     normalize_mean?: [number, number, number];
@@ -1274,6 +1275,8 @@ export interface ImageTrainingConfig {
       color_jitter_contrast: number;
       color_jitter_saturation: number;
       random_resized_crop_scale_min: number;
+      random_resized_crop_enabled?: boolean;
+      label_safety_confirmed?: boolean;
     };
   };
   splits: {
@@ -1284,7 +1287,9 @@ export interface ImageTrainingConfig {
     stratify?: boolean;
     group_duplicates?: boolean;
     strategy?: "stratified" | "group" | "time" | "source_split";
-    group_by?: "filename_prefix" | "source_split" | "duplicate";
+    group_by?: "filename_prefix" | "source_split" | "duplicate" | "explicit";
+    group_manifest?: Record<string, string>;
+    group_manifest_csv?: string | null;
   };
   class_names?: string[];
   dataset_fingerprint?: string | null;
@@ -1354,7 +1359,8 @@ export interface SessionArtifact {
   report_mode?: "standard" | "ai" | null;
   report_type?: string | null;
   generator?: string | null;
-  generation_status?: string | null;
+  /** Same vocabulary as ReportGenerationResponse.status (Gate 5). */
+  generation_status?: "success" | "html_only" | "failed" | null;
   run_id?: string | null;
   download_filenames?: Record<string, string>;
   /** Present for targetless artifacts and their run-scoped deliverables; these are not supervised ModelVersions. */

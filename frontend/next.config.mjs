@@ -27,10 +27,16 @@ const securityHeaders = [
       // would force dynamic rendering of every route. Kept
       // deliberately (documented in REPAIR_PROGRAM_AR.md CR4-18);
       // connect/img destinations are pinned below.
+      // FRESH-F10 (skipped, wide): nonce-based script-src needs
+      // per-request middleware + dynamic rendering audit; do not
+      // bolt it on without measuring the static-route cost.
       "script-src 'self' 'unsafe-inline'",
-      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-      "img-src 'self' data: blob: https://*.googleusercontent.com",
-      "font-src 'self' data: https://fonts.gstatic.com",
+      // FE-18: fonts are self-hosted via next/font and no Google
+      // avatar/content images are loaded, so the former Google
+      // Fonts / user-content origins are removed from the CSP.
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
       `connect-src 'self' ${apiOrigin()}`,
       "frame-ancestors 'none'",
       "base-uri 'self'",
@@ -41,6 +47,10 @@ const securityHeaders = [
 ];
 
 const nextConfig = {
+  // INF-12: standalone output lets the Docker runner ship only the
+  // traced runtime files (no devDependencies, no npm as PID 1); the
+  // runner copies public/ and .next/static alongside server.js.
+  output: "standalone",
   async headers() {
     return [{ source: "/(.*)", headers: securityHeaders }];
   },

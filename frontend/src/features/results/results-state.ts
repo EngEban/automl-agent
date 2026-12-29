@@ -18,7 +18,7 @@ export interface EvaluationData {
 }
 
 export interface FeatureSelectionExecutionSummary {
-  outcome: "selector_applied" | "selector_applied_after_fallback" | "baseline_policy" | "baseline_approved" | "baseline_after_selection_failures" | "no_selection_required" | "opted_out";
+  outcome: "selector_applied" | "selector_applied_after_fallback" | "baseline_policy" | "baseline_approved" | "baseline_after_selection_failures" | "baseline_better_than_selector" | "no_selection_required" | "opted_out";
   source: "simple_agent_auto_policy" | "advanced_recommendation";
   fallbackUsed: boolean;
   policyRuleId: string | null;
@@ -63,6 +63,7 @@ export function readFeatureSelectionExecution(
     "baseline_policy",
     "baseline_approved",
     "baseline_after_selection_failures",
+    "baseline_better_than_selector",
     "no_selection_required",
     "opted_out",
   ]);
@@ -216,7 +217,7 @@ export function readEvaluation(metrics: Record<string, unknown>): EvaluationData
 }
 
 export function metricPresentation(taskType: string | null, metric: string, value: number) {
-  const classificationScore = ["Accuracy", "F1_Weighted", "F1_Macro"].includes(metric);
+  const classificationScore = ["Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"].includes(metric);
   const showClassificationBar = taskType === "classification"
     && classificationScore
     && Number.isFinite(value)
@@ -238,6 +239,7 @@ const METRIC_COLORS: Record<string, EvaluationMetricColor> = {
   Recall: "cyan",
   F1_Weighted: "teal",
   F1_Macro: "indigo",
+  Balanced_Accuracy: "blue",
   R2: "violet",
   MAE: "cyan",
   MSE: "blue",

@@ -418,14 +418,17 @@ def test_google_disconnect_revokes_and_deletes(
 ):
     _connect_google(client)
     response = client.delete("/api/notebook-handoff/google")
-    assert response.status_code == 204
+    # BE-44: revocation outcome is surfaced, not hidden behind 204.
+    assert response.status_code == 200
+    assert response.json()["revoked"] is True
+    assert response.json()["revocation_unconfirmed"] is False
     assert fake.revoked is True
     assert client.get("/api/notebook-handoff/status").json()[
         "google_drive"
     ]["connected"] is False
     assert db_session.scalars(select(NotebookProviderConnection)).all() == []
     # Idempotent: disconnecting again still succeeds.
-    assert client.delete("/api/notebook-handoff/google").status_code == 204
+    assert client.delete("/api/notebook-handoff/google").status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -444,11 +447,14 @@ def test_kaggle_connect_valid_encrypted_and_no_token_echo(
     assert KAGGLE_TOKEN not in row.secret_ciphertext
     assert row.account_hint == "kaggleuser"
 
-    assert client.delete("/api/notebook-handoff/kaggle").status_code == 204
+    kaggle_disconnect = client.delete("/api/notebook-handoff/kaggle")
+    assert kaggle_disconnect.status_code == 200
+    # Kaggle tokens cannot be revoked via API (BE-44).
+    assert kaggle_disconnect.json()["revocation_unconfirmed"] is True
     assert client.get("/api/notebook-handoff/status").json()["kaggle"] == {
         "configured": True, "connected": False, "username": None,
     }
-    assert client.delete("/api/notebook-handoff/kaggle").status_code == 204
+    assert client.delete("/api/notebook-handoff/kaggle").status_code == 200
 
 
 def test_kaggle_connect_invalid_token(client, db_session, configured, fake):
@@ -512,7 +518,7 @@ def test_open_colab_recreates_when_drive_file_deleted(
     assert fake.drive_creates == 2
 
 
-def test_open_kaggle_success_and_idempotent_slug(
+def test_open_kaggle_success_and_copy_slug_on_reopen(
     client, db_session, configured, fake
 ):
     session, run = _make_run(db_session, client.user)
@@ -528,13 +534,18 @@ def test_open_kaggle_success_and_idempotent_slug(
     assert body["internet_enabled"] is True
     assert KAGGLE_TOKEN not in first.text
 
+    # M11: re-open pushes a fresh copy slug instead of overwriting
+    # possible user edits in the previous kernel.
     second = client.post(_open_url(session, run, "kaggle"))
-    assert second.json()["reused"] is True
-    assert second.json()["url"] == first.json()["url"]
+    assert second.json()["reused"] is False
+    assert second.json()["copied_due_to_user_edits"] is True
+    assert "warning" in second.json()
+    assert second.json()["url"] != first.json()["url"]
 
     assert len(fake.kaggle_pushes) == 2
+    assert fake.kaggle_pushes[0]["slug"] == slug
+    assert fake.kaggle_pushes[1]["slug"].startswith(slug + "-")
     for payload in fake.kaggle_pushes:
-        assert payload["slug"] == slug
         assert payload["isPrivate"] is True
         assert payload["enableInternet"] is True
         assert payload["enableGpu"] is False
@@ -544,7 +555,7 @@ def test_open_kaggle_success_and_idempotent_slug(
         assert KAGGLE_TOKEN not in payload["text"]
     records = db_session.scalars(select(NotebookHandoffRecord)).all()
     assert len(records) == 1
-    assert records[0].external_id == slug
+    assert records[0].external_id == fake.kaggle_pushes[1]["slug"]
 
 
 def test_open_not_connected(client, db_session, configured, fake):

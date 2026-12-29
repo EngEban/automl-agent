@@ -238,6 +238,8 @@ export function featureSelectionDisplay(model: {
     statusLabel = "Not applied: user opted out (baseline)";
   } else if (execution?.outcome === "baseline_after_selection_failures") {
     statusLabel = "Not applied: baseline after selector failures";
+  } else if (execution?.outcome === "baseline_better_than_selector") {
+    statusLabel = "Not applied: baseline beat the selector in cross-validation";
   } else if (execution) {
     statusLabel = "Not applied: baseline trained";
   } else if (summary && !summary.enabled) {

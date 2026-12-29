@@ -134,7 +134,7 @@
 }
 
 .page :global(.playground-model-pagination .button) {
-  min-height: 34px;
+  min-height: 40px;
   padding-inline: 11px;
   font-size: 12px;
 }
@@ -247,7 +247,7 @@
 }
 
 .page :global(.playground-actions .button) {
-  min-height: 38px;
+  min-height: 40px;
   padding-inline: 13px;
 }
 
@@ -344,7 +344,7 @@
 
 .page :global(.playground-explanation-actions > .button) {
   justify-self: start;
-  min-height: 37px;
+  min-height: 40px;
 }
 
 .page :global(.playground-explanation-card h3) {
@@ -602,7 +602,7 @@
 
   .page :global(.playground-mode-switch > .button) {
     justify-content: flex-start;
-    text-align: left;
+    text-align: start;
   }
 
   .page :global(.playground-model-search),

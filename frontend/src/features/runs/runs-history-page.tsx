@@ -31,6 +31,7 @@ import {
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type { RunHistoryItem, RunHistoryPage } from "@/types/api";
 import styles from "./runs-history-page.module.css";
+import { currentLocale, formatDate } from "../i18n/locale.ts";
 
 const PAGE_SIZE = 25;
 
@@ -84,7 +85,7 @@ function dateTimeLabel(value: string): string {
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
+    : formatDate(currentLocale(), parsed, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function rerunErrorMessage(error: unknown): string {
@@ -190,7 +191,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
           </small>
         ))}
       </th>
-      <td>
+      <td data-label="Status">
         <Badge tone={presentation.statusTone}>{presentation.statusLabel}</Badge>
         {run.error_summary && <small className="runs-history-error-summary">{run.error_summary}</small>}
         {run.task_type === "anomaly_detection" && run.anomaly_summary && <small className="runs-history-current-stage">{typeof run.anomaly_summary.detected_anomaly_count === "number" ? `${run.anomaly_summary.detected_anomaly_count.toLocaleString()} anomalous` : "Anomaly run"}{typeof run.anomaly_summary.anomaly_percentage === "number" ? ` · ${run.anomaly_summary.anomaly_percentage.toFixed(2)}%` : ""}</small>}
@@ -204,7 +205,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
           <pre>{JSON.stringify({ diagnostics: dr.diagnostics, resources: dr.resource_usage }, null, 2)}</pre>
         </details>}
       </td>
-      <td>
+      <td data-label="Progress">
         {progress !== null ? (
           <div className="runs-history-progress">
             <progress value={progress} max={100} aria-label={`${progress}% complete`} />
@@ -213,14 +214,14 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
         ) : "—"}
         {run.current_step && <small className="runs-history-current-stage">Stage · {run.current_step.replaceAll("_", " ")}</small>}
       </td>
-      <td>{run.task_type === "image_classification" ? "Image classification" : run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
-      <td>{presentation.targetColumn || "—"}</td>
-      <td><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
-      <td>{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>
-      <td>{run.finished_at ? <time dateTime={run.finished_at}>{dateTimeLabel(run.finished_at)}</time> : "—"}</td>
-      <td>{formatRunDuration(duration)}</td>
-      <td><time dateTime={run.updated_at}>{dateTimeLabel(run.updated_at)}</time></td>
-      <td>
+      <td data-label="Task type">{run.task_type === "image_classification" ? "Image classification" : run.task_type === "dimensionality_reduction" ? "Dimensionality reduction" : presentation.taskType || "—"}</td>
+      <td data-label="Target">{presentation.targetColumn || "—"}</td>
+      <td data-label="Created"><time dateTime={run.created_at}>{dateTimeLabel(run.created_at)}</time></td>
+      <td data-label="Started">{run.started_at ? <time dateTime={run.started_at}>{dateTimeLabel(run.started_at)}</time> : "—"}</td>
+      <td data-label="Finished">{run.finished_at ? <time dateTime={run.finished_at}>{dateTimeLabel(run.finished_at)}</time> : "—"}</td>
+      <td data-label="Duration">{formatRunDuration(duration)}</td>
+      <td data-label="Last updated"><time dateTime={run.updated_at}>{dateTimeLabel(run.updated_at)}</time></td>
+      <td data-label="Open">
         <div className="runs-history-row-actions">
           <Link className="button button-ghost" href={navigation.monitorHref} aria-label={`View activity for run ${run.id}`}>Run details</Link>
           {results.map((result) => <Link className="button button-ghost" href={result.href} key={result.href}>{result.label}</Link>)}

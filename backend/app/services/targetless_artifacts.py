@@ -7,6 +7,7 @@ remain in artifact files.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -26,7 +27,10 @@ from app.core.artifact_manifest import (
 from app.db import crud
 from app.db.models import Artifact
 from app.services.anomaly_evaluation import orient_anomaly_scores
-from app.core.artifact_signing import ArtifactTrustError, verify_artifact
+from app.core.artifact_signing import (
+    ArtifactTrustError,
+    read_verified_artifact_bytes,
+)
 from app.utils.artifact_paths import resolve_artifact_path
 
 
@@ -348,6 +352,15 @@ def validate_targetless_manifest(meta: object, *, allow_manifest_free: bool = Fa
     return validated
 
 
+def _verify_digest_bytes(data: bytes, expected: object) -> None:
+    if expected is None:
+        return
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise TargetlessArtifactError("malformed_artifact_metadata", "The targetless artifact checksum metadata is malformed.")
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise TargetlessArtifactError("corrupted_artifact", "The targetless artifact checksum does not match its registered metadata.")
+
+
 def _verify_digest(path, expected: object) -> None:
     if expected is None:
         return
@@ -445,18 +458,27 @@ def _load_targetless_artifact(
                     "artifact_identity_mismatch",
                     "The dimensionality reduction result does not match its registered model artifact.",
                 )
+    # BE-18: targetless artifacts live under the owning session dir.
     path = resolve_artifact_path(
         artifact.file_path,
         artifact_label="Targetless model",
-        permitted_root=settings.STORAGE_DIR,
+        permitted_root=settings.STORAGE_DIR / "sessions" / str(session.id),
     )
-    _verify_digest(path, meta.get("artifact_sha256"))
     try:
-        verify_artifact(path, kind="targetless_artifact")
+        # BE-15: digest + signature checked on the exact bytes loaded.
+        data = read_verified_artifact_bytes(
+            path, kind="targetless_artifact",
+            expected_metadata={
+                "session_id": str(session.id),
+                "run_id": str(run.id),
+                "owner_id": str(session.user_id),
+            },
+        )
     except ArtifactTrustError as exc:
         raise TargetlessArtifactError("unverified_artifact", str(exc)) from exc
+    _verify_digest_bytes(data, meta.get("artifact_sha256"))
     try:
-        bundle = joblib.load(path)
+        bundle = joblib.load(io.BytesIO(data))
     except Exception as exc:
         raise TargetlessArtifactError(
             "corrupted_artifact",
@@ -770,12 +792,12 @@ def load_dimensionality_reduction_result_artifact(
     result_path = resolve_artifact_path(
         artifact.file_path,
         artifact_label="Dimensionality reduction result",
-        permitted_root=settings.STORAGE_DIR,
+        permitted_root=settings.STORAGE_DIR / "sessions" / str(session.id),
     )
     mapping_path = resolve_artifact_path(
         str(Path(artifact.file_path).with_suffix(".rows.json")),
         artifact_label="Dimensionality reduction row mapping",
-        permitted_root=settings.STORAGE_DIR,
+        permitted_root=settings.STORAGE_DIR / "sessions" / str(session.id),
     )
     _verify_digest(result_path, meta.get("artifact_sha256"))
     _verify_digest(mapping_path, meta.get("source_row_mapping_artifact_sha256"))

@@ -10,6 +10,39 @@ Public routes are registration, email verification, login, Google sign-in start/
 
 Unauthenticated or invalid access normally returns `401`; inactive/deactivated accounts can return `403`. Owner-scoped resources return `404` when they are not available to the caller.
 
+## Cross-cutting limits and errors
+
+These apply across route groups and are not repeated per row below;
+defaults/ceilings are the settings in
+`backend/app/config/settings.py` (see [SETUP.md](SETUP.md)).
+
+- **Rate limiting (`429`)**: auth, expensive and general mutation
+  routes have per-minute ceilings keyed on the authenticated
+  identity where available; repeated login failures are limited
+  per account, so rotating IPs does not reset the budget.
+  `X-Forwarded-For` is honoured only behind configured trusted
+  proxies.
+- **Request-body limits (`413`/`429`)**: JSON and upload bodies
+  have per-request ceilings enforced before parsing, backed by a
+  global per-process spool budget; requests without credentials
+  are held to the small JSON ceiling even on upload routes.
+- **Registration invites (`403`)**: in invite mode each code has a
+  use quota (`REGISTRATION_INVITE_MAX_USES`, default 1); an
+  exhausted code is indistinguishable from an invalid one. See the
+  register row below.
+- **Inference bounds**: Playground/Registry prediction loads are
+  capped by artifact size and concurrent loads
+  (`INFERENCE_MAX_ARTIFACT_MB`, `INFERENCE_MAX_CONCURRENT_LOADS`);
+  oversized or dependency-incompatible artifacts return the
+  structured compatibility error instead of loading.
+- **Agent turns**: a Pipeline Agent turn stops with a budget
+  message once `AGENT_TURN_TOKEN_BUDGET` is crossed, rather than
+  continuing to call the provider.
+- **Model comparison payloads** include a dummy baseline row
+  (majority class / mean) and, for probabilistic classifiers,
+  calibration metrics (Brier, log loss, expected calibration
+  error, macro PR AUC) alongside the accuracy-style metrics.
+
 ## Process health and agent configuration
 
 `GET /` returns `name`, `version`, `status`, and `docs`. Current source returns version `0.2.0` and `status: "ok"`. `GET /health` returns `status: "healthy"`.
@@ -30,7 +63,7 @@ Unauthenticated or invalid access normally returns `401`; inactive/deactivated a
 | Method and path | Access | Main request | Response and important errors |
 | --- | --- | --- | --- |
 | `GET /api/auth/registration` | Public | — | `{mode, terms_required}` for the Beta gate (`open`/`invite`/`closed`, from `REGISTRATION_MODE`). |
-| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Message confirming registration and verification email attempt. `400` if the email already exists or terms were not accepted; `403` when registration is closed or the invite code is invalid; `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open. |
+| `POST /api/auth/register` | Public | JSON `{email, password, terms_accepted, invite_code?}`; password minimum is eight characters; `terms_accepted` must be `true`; `invite_code` is required in invite mode. | Identical neutral message (`message`, `email_sent`, `email_queued`) whether the email is new or already registered. `400` if terms were not accepted; `403` when registration is closed or the invite code is invalid/exhausted (per-code quota `REGISTRATION_INVITE_MAX_USES`, default 1); `422` for invalid input. New accounts start inactive. Google sign-in cannot create accounts while the gate is not open (invite codes cannot be presented through Google). |
 | `GET /api/auth/verify-email` | Public | Query `token`. | Redirects to the frontend login page after verification. `400` for invalid/expired token, `403` for deactivated account, `404` if the account is missing. |
 | `POST /api/auth/resend-verification` | Public | JSON `{email}`. | Generic message whether or not an unverified account exists; sends a fresh verification email when one does. |
 | `POST /api/auth/password-reset/request` | Public | JSON `{email}`. | Generic message whether or not an account exists; sends a reset email linking to the frontend login page with `reset_token` when one does. |
@@ -55,7 +88,7 @@ All routes below require an access session. State-changing routes also validate 
 | `GET /api/auth/account/profile` | None | `id`, `email`, `is_active`, `created_at`. |
 | `PATCH /api/auth/account/profile` | JSON `{email, current_password}`. | Updated profile. Validation/password conflicts are returned as HTTP errors. |
 | `POST /api/auth/account/password` | JSON `{current_password, new_password}`; new password is at least eight characters and at most 72 UTF-8 bytes. | Message; other active sessions are signed out. |
-| `GET /api/auth/account/sessions` | None | Active session IDs, created/last-activity/expiry timestamps, and current-session flag. |
+| `GET /api/auth/account/sessions` | Optional bounded pagination query (`limit` default 50, max 100; `offset`). | Active session IDs, created/last-activity/expiry timestamps, and current-session flag. Active refresh sessions per user are capped (`MAX_ACTIVE_REFRESH_SESSIONS_PER_USER`, oldest revoked first). |
 | `DELETE /api/auth/account/sessions/{session_id}` | Path ID. | `revoked` boolean; `404` if not owned/found. |
 | `POST /api/auth/account/sessions/revoke-others` | No body. | `revoked_count`. |
 | `GET /api/auth/account/export` | None | JSON metadata export as a downloadable file. |
@@ -196,9 +229,9 @@ All routes below require access to the owned session. File responses use safe do
 | `POST /api/artifacts/{session_id}/artifact/{artifact_id}/dimensionality-reduction/transform` | JSON `{records: [{...}]}` with 1–1,000 rows matching the exact raw input columns in the manifest. | Reuses the saved fitted preprocessing pipeline and reducer. The response contains transformed coordinates, never probabilities. Request, transformed matrix, and estimator workspace are bounded before transformation. |
 | `POST /api/artifacts/{session_id}/artifact/{artifact_id}/dimensionality-reduction/inverse-transform` | JSON `{records: [{component_name: finite_number, ...}]}` with 1–1,000 rows. | Available only when Manifest V3 declares inverse transformation; Kernel PCA additionally requires `fit_inverse_transform=true`. The response is explicitly in prepared-feature space and is not claimed to be original raw columns. |
 | `POST /api/artifacts/{session_id}/artifact/{artifact_id}/cluster-assignment` | JSON `{records: [{...}]}` with 1–1,000 records containing exactly the fitted feature names. | Cluster identifiers from the fitted estimator, returned as a separate `cluster_assignment` operation with no supervised history. Requires an owned artifact with an exact compatible manifest declaring `predict` and `cluster_assignment` semantics. K-Means, MiniBatch K-Means, and Birch may support it; DBSCAN and Agglomerative Clustering are rejected before deserialization. `409` incompatible or unsupported artifact/operation; `422` schema or transform errors; `413` excessive transformed input. |
-| `POST /api/artifacts/{session_id}/report` | JSON `report_mode` (`standard` only; defaults to `standard`), optional `run_id`. AI and unknown report modes return `422` with a validation message that only standard reports are supported. | `ReportGenerationResponse`: report/artifact/run IDs, `report_mode: "standard"`, generation status/formats, filenames, timestamp, and safe error fields. `409` if analysis is active or required saved training output is missing; generation failure can return `502`. |
-| `GET /api/artifacts/{session_id}/report` | Optional `run_id`. | Latest PDF report for the session/run; `404` when unavailable. |
-| `GET /api/artifacts/{session_id}/report-html` | Optional `run_id`. | Registered HTML report when present; `404` when unavailable. |
+| `POST /api/artifacts/{session_id}/report` | JSON `report_mode` (`standard` only; defaults to `standard`), optional `run_id` (blank is `422`), optional `Idempotency-Key` header (blank is `400`; replaying a key returns the registered report, reusing it for a different run is `409` `idempotency_key_reused`). AI and unknown report modes return `422` with a validation message that only standard reports are supported. | `ReportGenerationResponse`: report/artifact/run IDs, `report_mode: "standard"`, `status` (`success` always includes `pdf` in `formats`, `html_only` is exactly `["html"]`, `failed` has no formats and carries `error_code`), `download_filenames` keyed by format plus `notebook` when one was generated, timestamp, and safe error fields. Generation failure returns the same body with HTTP `502`. `404` for another user's session/run; `409` if analysis is active, required saved training output is missing, or generation is already in progress (`report_generation_in_progress`); `429` `storage_quota_reached` when the storage quota is full. |
+| `GET /api/artifacts/{session_id}/report` | Optional `run_id` (1–128 characters). | Latest PDF report for the session/run; `404` when unavailable or not owned. |
+| `GET /api/artifacts/{session_id}/report-html` | Optional `run_id` (1–128 characters). | Registered HTML report when present; `404` when unavailable or not owned. |
 | `GET /api/artifacts/{session_id}/notebook` | Optional `run_id`. | Generated notebook file; `404` when unavailable. For supervised runs, the notebook is Melyron-backed: it refits the run's recorded preprocessing configuration and feature selector (with policy/fallback/benchmark provenance stated) through the production pipeline builder and recreates the recorded holdout split; an unknown recorded model or missing recorded configuration produces no notebook rather than a substituted fallback. For clustering, the notebook uses the saved stable estimator ID, effective parameters, canonical feature order, Melyron loader/preprocessor/evaluation services, dependency versions, and a source-row mapping hash. It requires the Melyron backend environment and a dataset matching the original loaded rows; new-row prediction code is included only when the artifact manifest declares `predict`. |
 | `GET /api/artifacts/{session_id}/runs/{run_id}/notebook/export` | `environment` = `download`, `colab`, or `kaggle`. | Self-contained portable `.ipynb` generated only from the configuration recorded with the owned, completed run (supervised snapshot or canonical targetless/composition configuration), including feature-selection provenance. It needs only pandas/numpy/scipy/scikit-learn, contains no dataset rows or credentials, and never uploads anything to a provider: the user downloads the file, opens Colab/Kaggle, imports it, and provides the original dataset there (Colab upload/Drive, Kaggle Add Input under `/kaggle/input/`). `404` for another user's session/run, `409` for an unfinished run, `422` with a structured code when recorded reproducibility metadata is missing or unsupported; no settings are invented from current UI/session state. |
 | `GET /api/artifacts/{session_id}/dataset` | Session ID. | Original uploaded data file when that session has one; `404` for other source types or unavailable data. |
@@ -213,16 +246,16 @@ Optional one-time account linking lets **Open in Colab/Kaggle** transfer the gen
 | `GET /api/notebook-handoff/status` | None. | `{google_drive: {configured, connected, account_hint}, kaggle: {configured, connected, username}}`; hints are display labels only, never credentials. |
 | `POST /api/notebook-handoff/google/connect` | None. | `{authorization_url}` for the Google consent screen (`drive.file`, offline access, PKCE S256). `503` with code `not_configured` when Google/encryption settings are missing. |
 | `GET /api/notebook-handoff/google/callback` | Google `code`/`state` (or `error`) query. | `302` redirect to `FRONTEND_URL` with `?notebook_handoff=google_connected` or `google_error`; replayed/expired state is rejected. |
-| `DELETE /api/notebook-handoff/google` | None. | `204`; deletes the stored connection and best-effort revokes the token at Google. Idempotent. |
+| `DELETE /api/notebook-handoff/google` | None. | `{disconnected, revoked, revocation_unconfirmed, note}`; deletes the stored connection and best-effort revokes the token at Google, surfacing when revocation could not be confirmed. Idempotent. |
 | `POST /api/notebook-handoff/kaggle` | JSON `{username, token}`. | Kaggle status object as in `status.kaggle`; the token is verified against the Kaggle API, stored encrypted, and never echoed. `422` code `invalid_kaggle_token` for a rejected token, `503` code `not_configured` without an encryption key. |
-| `DELETE /api/notebook-handoff/kaggle` | None. | `204`; deletes the stored token. Idempotent. |
+| `DELETE /api/notebook-handoff/kaggle` | None. | `{disconnected, revoked, revocation_unconfirmed, note}`; deletes the stored token. Kaggle tokens cannot be revoked via API, so `revocation_unconfirmed` is true when a connection existed. Idempotent. |
 | `POST /api/notebook-handoff/sessions/{session_id}/runs/{run_id}/open/{provider}` | `provider` = `colab` or `kaggle`. | `{url, provider, reused}` with the provider notebook URL. Structured `detail {code, message}` errors: `404` for another user's session/run, `409` `run_not_completed`, `409` `not_connected`, `503` `not_configured`, `409` `provider_auth_expired` (revoked/expired provider credential), `502` `provider_unavailable`, `422` `missing_reproducibility_metadata` when the run lacks recorded configuration. |
 
 ## Model Registry and prediction
 
 All routes below require access. Registry and prediction routes verify the model version belongs to the current user; archived versions are excluded from active prediction.
 
-`GET /api/models/catalog` returns only estimators implemented in the current execution paths. Requests may use a stable task-specific ID or an existing `legacy_name`; supervised saved configurations continue to serialize the legacy values. Capability fields describe scaling, dense/sparse and missing-value support, target requirements, estimator methods, training/inference/new-row operation groups, fitted-row outputs, output semantics, probability support, resource class and units, row/iteration and dense-feature limits, safe defaults, and parameter validation schemas. The 33 supervised estimators remain in the automatic-selection and Agent contracts. Clustering, anomaly detection, and dimensionality reduction are available through explicit targetless runs; DBSCAN and Agglomerative Clustering declare no new-row prediction. An optional `task_type` filter accepts `classification`, `regression`, `clustering`, `anomaly_detection`, or `dimensionality_reduction`.
+`GET /api/models/catalog` returns only estimators implemented in the current execution paths. Requests may use a stable task-specific ID or an existing `legacy_name`; supervised saved configurations continue to serialize the legacy values. Capability fields describe scaling, dense/sparse and missing-value support, target requirements, estimator methods, training/inference/new-row operation groups, fitted-row outputs, output semantics, probability support, resource class and units, row/iteration and dense-feature limits, safe defaults, and parameter validation schemas. The catalog lists 33 supervised estimators; automatic selection evaluates a bounded shortlist (default up to 5 compatible candidates), while explicit/manual selection may choose others within resource limits. Clustering, anomaly detection, and dimensionality reduction are available through explicit targetless runs; DBSCAN and Agglomerative Clustering declare no new-row prediction. An optional `task_type` filter accepts `classification`, `regression`, `clustering`, `anomaly_detection`, or `dimensionality_reduction`.
 
 | Method and path | Main request/query | Response and important errors |
 | --- | --- | --- |
@@ -242,7 +275,7 @@ All routes below require access. Registry and prediction routes verify the model
 | `POST /api/predict/{model_version_id}/single` | JSON `{record: {...}}` with the model's exact feature schema. | Single prediction using the same prediction response fields. `422` invalid/mismatched input; `409` unsupported task/operation or artifact compatibility, with structured dependency diagnostics for version mismatches; `404` unavailable model. |
 | `POST /api/predict/{model_version_id}/explain` | JSON `{record, prediction}`. | Local explanation support/reason, prediction/score/baseline, and feature contributions when supported. Input errors return `422`; dependency or artifact compatibility failures return structured `409`; unavailable model returns `404`. |
 | `POST /api/predict/{model_version_id}/batch-csv` | Multipart `file` with a UTF-8 CSV header and required model feature columns. | Per-row success/error results, row counts, input/ignored columns, and optional class labels. Malformed CSV/header/schema errors return `400`/`413`/`415`/`422`; dependency/artifact compatibility failures return structured `409`; unavailable model is `404`. |
-| `POST /api/prediction-history` | JSON operation type/status/duration, one or more owner model-version results, and optional batch summary. Inputs are bounded by the history schemas. | `201` detail with saved output summaries and model results. `404` if a model is not owned/found; invalid operation shape is `422`. |
+| `POST /api/prediction-history` | JSON operation type/status/duration, one or more owner model-version results, and optional batch summary. Inputs are bounded by the history schemas. | `201` detail with saved output summaries and model results. Records are client-reported (`_source: client_reported`), owner-scoped, and are not a server-verified audit log. `404` if a model is not owned/found; invalid operation shape is `422`. |
 | `GET /api/prediction-history` | Query page/page_size, optional operation type and model-version ID. | Owner-scoped paged history with operation and model summaries. `422` invalid model filter. |
 | `GET /api/prediction-history/model-versions` | Query page/page_size (1–100). | Paged unique model-version filters already present in the owner's history. |
 | `GET /api/prediction-history/{history_id}` | History ID. | Detail including model results/duration/error codes; `404` if not owned/found. |
@@ -303,7 +336,7 @@ These authenticated routes use a task-ID submission/status flow. New UI workflow
 
 ## Aggregated latest reports
 
-`GET /api/artifacts/reports/latest?session_ids=<id>&session_ids=<id>` (at most 20) returns `{items: [{session_id, report}]}` with the latest report artifact per owned session (or `null`), replacing per-session artifact fan-out in list views. Sessions the caller does not own report `null`.
+`GET /api/artifacts/reports/latest?session_ids=<id>&session_ids=<id>` (at most 20, each 1–128 characters) returns `{items: [{session_id, report}]}` with the latest report artifact per owned session (or `null`), replacing per-session artifact fan-out in list views. Sessions the caller does not own report `null`. Report artifacts project `generation_status` in the same `success`/`html_only`/`failed` vocabulary as `ReportGenerationResponse.status` (unknown stored values project as `null`).
 
 ## Dimensionality reduction history and registry
 

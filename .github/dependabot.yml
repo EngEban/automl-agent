@@ -5,12 +5,89 @@ updates:
   - package-ecosystem: pip
     directory: /backend
     schedule: {interval: weekly}
+    # INF-6: artifact-coupled packages are ignored for automated
+    # version updates. Model artifacts are pickles/joblib dumps whose
+    # loadability is tied to the exact scikit-learn/numpy/scipy/
+    # joblib/pandas versions that produced them, and the Playwright
+    # Python package is tied to the Chromium revision baked into the
+    # worker image; bumping any of these alone can silently break
+    # stored artifacts or PDF rendering. Upgrade them deliberately,
+    # as a set, with artifact-compatibility and PDF-render tests.
+    # torch/torchvision are paired +cpu builds from the PyTorch CPU
+    # index; Dependabot cannot resolve them from PyPI and must not
+    # bump one without the other. Update them manually as a pair.
+    # Security advisories for ignored packages still need manual
+    # triage (pip-audit in CI flags them); ignoring here only stops
+    # unattended version-bump PRs.
+    # INF-M4: the ignore is scoped to major/minor bumps (the ones
+    # that can break artifact loadability); patch bumps still get
+    # PRs, gated by CI + the lock-sync check, so a security patch
+    # is never silently suppressed. torch/torchvision stay fully
+    # ignored: even a patch bump of one without the other breaks
+    # the pair, and Dependabot cannot resolve the +cpu builds.
+    ignore:
+      - dependency-name: torch
+      - dependency-name: torchvision
+      - dependency-name: scikit-learn
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: numpy
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: scipy
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: joblib
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: pandas
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: playwright
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    # Remaining safe updates keep flowing, grouped so one PR (and one
+    # hashed-lock regeneration, gated by the INF-5 lock-sync check)
+    # covers a week of minor/patch bumps; majors stay individual.
+    groups:
+      pip-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: npm
     directory: /frontend
     schedule: {interval: weekly}
+    groups:
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  # INF-21/INF-M4: the docker ecosystem watches FROM lines in
+  # /docker/*.Dockerfile (digest-pinned since INF-M4, so it
+  # proposes digest updates). The digest-pinned compose service
+  # images (postgres/redis) are covered by the docker-compose
+  # ecosystem below. The service images in
+  # .github/workflows/ci.yml are NOT covered by either: when a
+  # compose digest PR merges, update ci.yml to the same digest in
+  # the same change.
   - package-ecosystem: docker
     directory: /docker
     schedule: {interval: weekly}
+    # INF-6/INF-M4: the Python base image determines the interpreter
+    # the hashed locks and ML wheels were resolved for, so major/
+    # minor bumps are manual (with lock regeneration). Patch and
+    # digest-only updates (base-image CVE fixes) still get PRs.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  # INF-M4: digest updates for the postgres/redis service images
+  # in docker/docker-compose.yml and docker-compose.e2e.yml.
+  - package-ecosystem: docker-compose
+    directory: /docker
+    schedule: {interval: weekly}
+    groups:
+      compose-digests:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

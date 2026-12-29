@@ -35,6 +35,8 @@ frontend/test-results/
 *.log
 # Storage (Ignore all generated files and user data)
 backend/storage/**
+!backend/storage/
+!backend/storage/*/
 !backend/storage/figures/.gitkeep
 !backend/storage/models/.gitkeep
 !backend/storage/reports/.gitkeep

@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 # Capture the CI-provided PostgreSQL URL before forcing the unit-suite
 # settings below. When it is present (GitHub Actions provides a disposable
@@ -29,9 +31,18 @@ os.environ["RESEND_API_KEY"] = ""
 # when Redis is absent; the suite makes far more auth calls per minute
 # from one test-client IP than a real user, so raise the ceilings here
 # (rate-limit tests monkeypatch their own small limits).
+# Secure production default is closed; the suite exercises open
+# registration explicitly (gate tests monkeypatch their own modes).
+os.environ["REGISTRATION_MODE"] = "open"
 os.environ["RATE_LIMIT_AUTH_PER_MINUTE"] = "10000"
 os.environ["RATE_LIMIT_EXPENSIVE_PER_MINUTE"] = "10000"
+os.environ["RATE_LIMIT_MUTATION_PER_MINUTE"] = "10000"
+os.environ["RATE_LIMIT_LOGIN_FAILURE_LIMIT"] = "10000"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+# BE-17: the production default rejects unsigned legacy artifacts;
+# see the autouse fixture at the end of this file for the explicit
+# test-process acknowledgement (kept out of the environment so
+# Settings constructions in security tests see secure defaults).
 
 _TEST_STORAGE_ROOT = Path(tempfile.gettempdir()) / f"melyron-backend-pytest-{os.getpid()}"
 for _setting_name, _directory_name in (
@@ -136,6 +147,18 @@ else:
     ):
         os.environ.pop(_name, None)
 
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Surface failing nodeids as CI annotations (log access is limited)."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for report in terminalreporter.stats.get("failed", []):
+        nodeid = report.nodeid.replace("%", "%25")
+        print(f"::error title=pytest failure::{nodeid}")
+    for report in terminalreporter.stats.get("error", []):
+        nodeid = report.nodeid.replace("%", "%25")
+        print(f"::error title=pytest error::{nodeid}")
+
+
 for _name in (
     "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
     "REFRESH_RESPONSE_ENCRYPTION_KEY",
@@ -152,3 +175,19 @@ for _name in (
     "MELYRON_REPORT_FONT_DIR",
 ):
     os.environ.pop(_name, None)
+
+
+@pytest.fixture(autouse=True)
+def _allow_unsigned_legacy_artifacts_in_tests(monkeypatch):
+    """BE-17: parts of the suite fabricate unsigned legacy artifacts.
+
+    The test process explicitly acknowledges loading them on the
+    shared settings object; M2 tests monkeypatch it off to pin the
+    secure default, and fresh Settings() constructions (remote
+    validation tests) still see the secure env default.
+    """
+    from app.config.settings import settings
+
+    monkeypatch.setattr(
+        settings, "ALLOW_UNSIGNED_LEGACY_ARTIFACTS", True, raising=False
+    )

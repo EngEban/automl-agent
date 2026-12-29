@@ -122,6 +122,8 @@ export function FeatureSelectionRecommendationPanel({
     } else {
       onApprovedChange(null, "");
     }
+    // Deliberately session-scoped (see above): depending on the read
+    // values would re-notify the parent on every local state change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 

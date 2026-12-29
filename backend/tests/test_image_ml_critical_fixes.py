@@ -91,7 +91,9 @@ def test_benchmark_best_ranks_validation_not_test(db):
     assert comparison["selection_split"] == "val"
     assert comparison["selection_metric"] == "macro_f1"
     rows = {r["run_id"]: r for r in comparison["runs"]}
-    assert rows[str(test_winner.id)]["metrics"]["macro_f1"] == 0.99
+    # M3: test headline hidden until adoption.
+    assert rows[str(test_winner.id)]["metrics"]["macro_f1"] is None
+    assert rows[str(test_winner.id)]["metrics"]["test_metrics_hidden_until_adoption"] is True
     assert rows[str(test_winner.id)]["metrics"]["selection_macro_f1"] == 0.50
     assert rows[str(val_winner.id)]["metrics"]["selection_split"] == "val"
 
@@ -401,7 +403,8 @@ def test_group_split_duplicate_linkage_is_transitive():
     linked = {_split_of(result, path) for path in
               ("cats/a-1.png", "dogs/b-1.png", "cats/b-2.png", "dogs/c-1.png")}
     assert len(linked) == 1
-    assert result.provenance()["duplicate_grouping"] == "union_find_exact_hash"
+    assert result.provenance()["duplicate_grouping"] == (
+        "union_find_exact_and_near_duplicate_phash")
 
 
 def test_time_split_duplicates_and_undated_never_leak():

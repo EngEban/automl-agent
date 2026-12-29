@@ -33,16 +33,34 @@ own; aggregate in Prometheus).
 Tracing (OpenTelemetry) and log aggregation remain future work; request
 IDs already correlate logs (`X-Request-ID`).
 
-## Operational gauges & audit (M-06)
+## Operational gauges & audit (M-06, INF-M10)
 `/metrics` also renders `melyron_storage_free_bytes`,
-`melyron_db_pool_checked_out`, `melyron_celery_queue_depth` and
-`melyron_email_delivery_total{outcome}` (best-effort; -1 = probe
-failed). Every log line carries `req=<request-id>` (contextvar),
+`melyron_db_pool_checked_out`,
+`melyron_celery_queue_depth{queue}` (per real queue:
+training/imports/agent/light — the old unlabelled gauge measured
+the unused `celery` queue and always read 0),
+`melyron_backup_age_seconds` (newest file under `BACKUP_DIR`),
+`melyron_beat_heartbeat_age_seconds` (beat scheduler tick file),
+`melyron_process_info{pid,role}` (counters are per-process;
+aggregate by pid/role or scrape each worker) and
+`melyron_email_outbox_rows{status} (outbox table counts; dispatch runs in the light worker)` (best-effort; -1 = probe
+failed / not visible to this process). In compose the API mounts
+`/backups` and `/beat-state` read-only so the backup/beat gauges
+are real there. Celery task-duration histograms are NOT exported
+yet (they need worker-side signal wiring); queue depth + run
+leases are the current saturation signal. Every log line carries `req=<request-id>` (contextvar),
 matching the `X-Request-ID` response header. Security events
 (login, register, email change, export, deletion scheduling,
 account deletion) are written to the `audit_logs` table (ids and
 event names only, retained `AUDIT_LOG_RETENTION_DAYS`).
 
-Additional alerts: storage free < 10% for 15m; queue depth > 100
-for 15m; `melyron_email_delivery_total{outcome="failed"}` rising;
-DB pool checked-out at pool size for 10m.
+Additional alerts: storage free < 10% for 15m;
+`melyron_celery_queue_depth{queue="training"} > 20` for 30m (light/
+imports/agent > 100 for 15m); `melyron_backup_age_seconds > 90000`
+(25h) or `== -1` in compose for 1h;
+`melyron_beat_heartbeat_age_seconds > 180` or `== -1` in compose
+for 10m; `melyron_email_outbox_rows{status="failed"}` rising;
+DB pool checked-out at pool size for 10m. There is no bundled
+Alertmanager/notification channel: wiring these rules into your
+Prometheus/Alertmanager (or an external uptime probe on `/ready`)
+is a deployment step, not something the app can do for itself.

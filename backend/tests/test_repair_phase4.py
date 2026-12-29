@@ -126,6 +126,7 @@ def test_remote_deployment_without_email_is_refused():
 
     config = Settings(
         ENVIRONMENT="production",
+        REGISTRATION_MODE="closed",
         SECRET_KEY="s" * 40,
         DATABASE_URL="postgresql+psycopg2://u:p@db:5432/app",
         CORS_ORIGINS=["https://app.example.test"],
@@ -330,6 +331,7 @@ def test_every_handler_has_response_model_or_is_file_redirect_sse():
         "download_notebook", "export_portable_notebook", "download_dataset",
         "download_cleaned_dataset", "verify_email", "verify_email_change",
         "google_login_start", "google_callback",
+        "google_callback_get", "google_callback_post",
         "reject_legacy_google_code_exchange", "export_data",
         "download_registered_model_artifact", "download_image_model_onnx",
         "export_image_dataset", "get_image_dataset_preview",
@@ -399,7 +401,9 @@ def test_report_path_is_rate_limited():
     from app.services.rate_limit import limit_for_path
 
     assert limit_for_path("/api/artifacts/abc/report", "POST") is not None
-    assert limit_for_path("/api/artifacts/abc/report", "GET") is None
+    # BE-9: the report GET is an expensive download and is limited too
+    # (previously the check sat below the mutating-method gate).
+    assert limit_for_path("/api/artifacts/abc/report", "GET") is not None
 
 
 def test_report_concurrent_generation_rejected(store, monkeypatch):
@@ -490,7 +494,7 @@ def test_inference_batch_record_missing_column_rejected(store, tmp_path, monkeyp
     }
     model_version = SimpleNamespace(
         id=str(uuid.uuid4()), artifact_uri=str(tmp_path / "m.joblib"),
-        schema_json={}, model_name="fake",
+        schema_json={"a": "float64", "b": "float64"}, model_name="fake",
     )
     (tmp_path / "m.joblib").write_bytes(b"x")
     monkeypatch.setattr(
@@ -509,7 +513,11 @@ def test_inference_batch_record_missing_column_rejected(store, tmp_path, monkeyp
         inference_service, "_resolve_artifact_manifest",
         lambda *_a, **_k: (None, None, "classification"),
     )
-    with pytest.raises(inference_service.InvalidPredictionInput, match="record 1"):
+    # M8: batch JSON is schema-validated like single/CSV before predict.
+    with pytest.raises(
+        inference_service.InvalidPredictionInput,
+        match="All model input features are required",
+    ):
         inference_service.run_inference(
             object(), model_version.id,
             [{"a": 1, "b": 2}, {"a": 3}],
@@ -767,8 +775,10 @@ def test_preview_signing_failure_leaves_no_orphan(tmp_path, monkeypatch):
     from app.services import uci_import_service as svc
 
     monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+    # M2: signing+publishing is one atomic publish_signed_artifact
+    # call; a failure there must still leave no orphan temp/preview.
     monkeypatch.setattr(
-        svc, "sign_artifact",
+        svc, "publish_signed_artifact",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sign failed")),
     )
     with pytest.raises(RuntimeError):

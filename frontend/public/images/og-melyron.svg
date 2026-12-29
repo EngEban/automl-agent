@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#17181C"/>
+  <circle cx="980" cy="110" r="230" fill="#F5E24A" opacity="0.16"/>
+  <circle cx="120" cy="560" r="200" fill="#FF7A1A" opacity="0.14"/>
+  <g transform="translate(790 150)">
+    <line x1="110" y1="0" x2="110" y2="46" stroke="#FF7A1A" stroke-width="10" stroke-linecap="round"/>
+    <circle cx="110" cy="-8" r="16" fill="#FF7A1A"/>
+    <rect x="10" y="46" width="200" height="150" rx="42" fill="#23242A" stroke="#F5E24A" stroke-width="4"/>
+    <rect x="34" y="78" width="152" height="86" rx="30" fill="#101116"/>
+    <circle cx="78" cy="120" r="13" fill="#F5E24A"/>
+    <circle cx="142" cy="120" r="13" fill="#F5E24A"/>
+    <rect x="48" y="216" width="124" height="104" rx="34" fill="#23242A" stroke="#3A3B44" stroke-width="3"/>
+    <circle cx="110" cy="268" r="24" fill="#F5E24A"/>
+    <circle cx="110" cy="268" r="38" fill="none" stroke="#FF7A1A" stroke-width="5" stroke-dasharray="10 12"/>
+  </g>
+  <text x="90" y="270" font-family="Arial, Helvetica, sans-serif" font-size="104" font-weight="700" fill="#F3F1EA">Melyron</text>
+  <text x="94" y="345" font-family="Arial, Helvetica, sans-serif" font-size="40" fill="#F5E24A">From Data to Intelligence</text>
+  <text x="94" y="410" font-family="Arial, Helvetica, sans-serif" font-size="30" fill="#C9C6BB">Tabular and image-classification AutoML</text>
+</svg>

@@ -82,7 +82,7 @@ def _run_turn(
     queued_responses = list(responses)
     queued_results = list(execute_results or [])
 
-    async def fake_chat(*, messages, tools, provider=None):
+    async def fake_chat(*, messages, tools, provider=None, max_tokens=None):
         captured_calls.append({"messages": messages, "tools": tools})
         response = queued_responses.pop(0)
         if isinstance(response, BaseException):

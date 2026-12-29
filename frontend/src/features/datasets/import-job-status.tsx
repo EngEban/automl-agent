@@ -38,6 +38,13 @@ export function ImportJobStatus({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const notifiedTerminal = useRef<string | null>(null);
+  // Latest-callback ref: polling and terminal notification key off job
+  // identity, so a new parent callback identity must not restart them,
+  // but they must still call the current callback.
+  const onJobChangeRef = useRef(onJobChange);
+  useEffect(() => {
+    onJobChangeRef.current = onJobChange;
+  });
 
   // Callers key this component by job id, so a new job remounts with
   // fresh state instead of syncing props through an effect.
@@ -54,7 +61,7 @@ export function ImportJobStatus({
         const next = await getDatasetImportJob(token, jobId, controller.signal);
         setCurrent(next);
         setError("");
-        onJobChange?.(next);
+        onJobChangeRef.current?.(next);
         return isActiveImportJob(next);
       },
       onError: (err) => {
@@ -72,17 +79,14 @@ export function ImportJobStatus({
       loop.stop();
       controller.abort();
     };
-    // onJobChange is a parent callback; polling keys off job identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, jobId, jobActive]);
 
   useEffect(() => {
     if (!isActiveImportJob(current)
       && notifiedTerminal.current !== current.id + current.status) {
       notifiedTerminal.current = current.id + current.status;
-      onJobChange?.(current);
+      onJobChangeRef.current?.(current);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current]);
 
   async function act(action: "cancel" | "retry") {

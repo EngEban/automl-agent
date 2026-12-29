@@ -1,19 +1,20 @@
 import { apiRequest } from "@/lib/api/client";
+import { assertArray, assertFields } from "@/lib/api/response-validation";
 import type { CompositeModelDescription, CompositePrediction } from "@/types/api";
 import type { AnomalyScoreResponse, DimensionalityReductionInverseResponse, DimensionalityReductionModelManifest, DimensionalityReductionTransformResponse, PredictResponse, SessionArtifact, TargetlessClusterAssignmentResponse } from "@/types/api";
 
 export function listTargetlessArtifacts(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionArtifact[]> {
-  return apiRequest<SessionArtifact[]>(`/artifacts/${encodeURIComponent(sessionId)}`, { token, signal });
+  return apiRequest<SessionArtifact[]>(`/artifacts/${encodeURIComponent(sessionId)}`, { token, signal, validateResponse: (value) => assertArray(value) });
 }
 
 export function getCompositeModel(token: string, sessionId: string, runId: string, signal?: AbortSignal) {
-  return apiRequest<CompositeModelDescription>(`/artifacts/${encodeURIComponent(sessionId)}/composite/${encodeURIComponent(runId)}`, { token, signal });
+  return apiRequest<CompositeModelDescription>(`/artifacts/${encodeURIComponent(sessionId)}/composite/${encodeURIComponent(runId)}`, { token, signal, validateResponse: (value) => assertFields(value, { run_id: "string", dr_estimator_id: "string" }) });
 }
 
 export function predictCompositeModel(token: string, sessionId: string, runId: string, records: Array<Record<string, unknown>>, signal?: AbortSignal) {
   return apiRequest<CompositePrediction, { records: Array<Record<string, unknown>> }>(
     `/artifacts/${encodeURIComponent(sessionId)}/composite/${encodeURIComponent(runId)}/predict`,
-    { method: "POST", token, body: { records }, signal, timeoutMs: 60_000 });
+    { method: "POST", token, body: { records }, signal, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { run_id: "string", cluster_assignments: "array", coordinates: "array" }) });
 }
 
 export function assignTargetlessClusters(
@@ -24,7 +25,7 @@ export function assignTargetlessClusters(
 ): Promise<TargetlessClusterAssignmentResponse> {
   return apiRequest<TargetlessClusterAssignmentResponse, { records: Array<Record<string, unknown>> }>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/cluster-assignment`,
-    { method: "POST", token, body: { records } },
+    { method: "POST", token, body: { records }, validateResponse: (value) => assertFields(value, { estimator_id: "string", records: "array" }) },
   );
 }
 
@@ -37,7 +38,7 @@ export function scoreTargetlessAnomalies(
 ): Promise<AnomalyScoreResponse> {
   return apiRequest<AnomalyScoreResponse, { records: Array<Record<string, unknown>>; score_method: "score_samples" | "decision_function" }>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/anomaly-score`,
-    { method: "POST", token, body: { records, score_method: scoreMethod }, timeoutMs: 60_000 },
+    { method: "POST", token, body: { records, score_method: scoreMethod }, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { estimator_id: "string", records: "array" }) },
   );
 }
 
@@ -49,7 +50,7 @@ export function getDimensionalityReductionManifest(
 ): Promise<DimensionalityReductionModelManifest> {
   return apiRequest<DimensionalityReductionModelManifest>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/manifest`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { estimator_id: "string", input_columns: "array" }) },
   );
 }
 
@@ -61,7 +62,7 @@ export function transformDimensionalityReduction(
 ): Promise<DimensionalityReductionTransformResponse> {
   return apiRequest<DimensionalityReductionTransformResponse, { records: Array<Record<string, unknown>> }>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/transform`,
-    { method: "POST", token, body: { records }, timeoutMs: 60_000 },
+    { method: "POST", token, body: { records }, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { estimator_id: "string", records: "array", output_feature_names: "array" }) },
   );
 }
 
@@ -73,7 +74,7 @@ export function inverseTransformDimensionalityReduction(
 ): Promise<DimensionalityReductionInverseResponse> {
   return apiRequest<DimensionalityReductionInverseResponse, { records: Array<Record<string, number>> }>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/inverse-transform`,
-    { method: "POST", token, body: { records }, timeoutMs: 60_000 },
+    { method: "POST", token, body: { records }, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { estimator_id: "string", records: "array" }) },
   );
 }
 
@@ -115,6 +116,7 @@ export function predictSingleRecord(
     body: { record },
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, { predictions: "array", model_version_id: "string" }),
   });
 }
 
@@ -136,6 +138,7 @@ export function explainSinglePrediction(
       body: { record, prediction },
       signal,
       timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, { supported: "boolean", contributions: "array" }),
     },
   );
 }

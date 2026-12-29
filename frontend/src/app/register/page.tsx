@@ -3,7 +3,10 @@ import { AuthLayout } from "@/features/auth/auth-layout";
 import { RegisterForm } from "@/features/auth/register-form";
 import { firstAuthSearchParam, safeAuthDestination } from "@/features/auth/auth-utils";
 
-export const metadata: Metadata = { title: "Create account" };
+export const metadata: Metadata = {
+  title: "Create account",
+  robots: { index: false, follow: false },
+};
 
 type RegisterSearchParams = Record<string, string | string[] | undefined>;
 

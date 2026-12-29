@@ -128,6 +128,24 @@ def _validate_recorded(recorded: dict[str, Any]) -> dict[str, Any]:
                 "The recorded holdout split was not saved with this run.",
                 code="missing_reproducibility_metadata",
             )
+    # H1 defense-in-depth: never embed production-refit (all-rows)
+    # selection names or a truncated selected-feature list.
+    _fs = recorded.get("feature_selection")
+    if isinstance(_fs, dict):
+        if _fs.get("summary_scope") == "production_refit":
+            raise PortableNotebookError(
+                "Recorded feature selection is the production refit "
+                "on all rows; exporting it would leak holdout "
+                "information into the notebook.",
+                code="missing_reproducibility_metadata",
+            )
+        _truncated = _fs.get("selected_feature_names_truncated")
+        if isinstance(_truncated, int) and _truncated > 0:
+            raise PortableNotebookError(
+                "Recorded selected-feature list was truncated; a "
+                "partial list cannot reproduce the recorded selection.",
+                code="missing_reproducibility_metadata",
+            )
     if task_type == "dr_clustering_composite":
         stages = recorded.get("stages")
         if not isinstance(stages, list) or len(stages) != 2:
@@ -408,21 +426,36 @@ def select_features(matrix, names, y, config, expected_names, task_type):
     dense = _dense(matrix).astype(float)
     scores = None
     if method == "variance_filter":
-        # Scale-free ranking score, mirroring production (CR19).
+        # Backend semantics (ML-5): the threshold applies to raw
+        # (preprocessed-matrix) variance; only the ranking score is the
+        # scale-free normalized variance.
         _means = np.nanmean(dense, axis=0)
         _vars = np.nanvar(dense, axis=0)
         scores = np.divide(_vars, _vars + _means ** 2, out=np.zeros_like(_vars), where=(_vars + _means ** 2) > 0)
         threshold = float(config.get("threshold") or 0.0)
-        keep = [i for i, s in enumerate(scores) if s > threshold]
+        keep = [i for i, v in enumerate(_vars) if v > threshold]
     elif method == "correlation_filter":
         threshold = float(config.get("threshold") or 0.95)
-        corr = np.nan_to_num(np.corrcoef(dense, rowvar=False))
-        # Rank by |correlation with target| like production, not column order.
-        if y is not None and np.asarray(y).dtype.kind in "biuf":
+        corr = np.nan_to_num(np.atleast_2d(np.corrcoef(dense, rowvar=False)))
+        # Rank like production: max one-vs-rest |correlation| for
+        # multiclass (label-permutation invariant, ML-3), plain
+        # |correlation with target| for binary/regression.
+        _centered = dense - dense.mean(axis=0)
+        _feature_norm = np.sqrt(np.sum(_centered ** 2, axis=0))
+        if y is not None and task_type == "classification" and len(np.unique(np.asarray(y))) > 2:
+            scores = np.zeros(dense.shape[1])
+            for _label in np.unique(np.asarray(y)):
+                _indicator = (np.asarray(y) == _label).astype(float)
+                _ic = _indicator - _indicator.mean()
+                _denom = _feature_norm * np.sqrt(np.sum(_ic ** 2))
+                scores = np.maximum(scores, np.abs(np.divide(
+                    _centered.T @ _ic, _denom,
+                    out=np.zeros(dense.shape[1]), where=_denom > 0)))
+        elif y is not None and np.asarray(y).dtype.kind in "biuf":
             yv = np.asarray(y, dtype=float)
             yc = yv - yv.mean()
-            denom = np.sqrt(np.sum((dense - dense.mean(axis=0)) ** 2, axis=0) * np.sum(yc ** 2))
-            scores = np.abs(np.divide((dense - dense.mean(axis=0)).T @ yc, denom, out=np.zeros(dense.shape[1]), where=denom > 0))
+            denom = _feature_norm * np.sqrt(np.sum(yc ** 2))
+            scores = np.abs(np.divide(_centered.T @ yc, denom, out=np.zeros(dense.shape[1]), where=denom > 0))
         else:
             _means = dense.mean(axis=0)
             _vars = dense.var(axis=0)
@@ -570,7 +603,6 @@ from sklearn.metrics import accuracy_score, f1_score, mean_squared_error, r2_sco
 from sklearn.model_selection import train_test_split
 
 target = RECORDED["target_column"]
-# No silent global dedupe (CR3-27).
 work = df.dropna(subset=[target]).reset_index(drop=True)
 feature_columns = RECORDED.get("feature_columns")
 if not feature_columns:
@@ -578,6 +610,15 @@ if not feature_columns:
 missing = [c for c in feature_columns if c not in work.columns]
 if missing:
     raise KeyError(f"Recorded feature columns are missing from the dataset: {missing}")
+# Mirror backend exact-duplicate removal before splitting (ML-5), over
+# the recorded feature columns + target (backend dedupes its full
+# cleaned frame; see known differences).
+_before_dedupe = len(work)
+work = work.drop_duplicates(
+    subset=[*feature_columns, target]).reset_index(drop=True)
+if len(work) < _before_dedupe:
+    print(f"Removed {_before_dedupe - len(work)} exact duplicate rows "
+          "before splitting, as in the backend.")
 X = work[feature_columns]
 y = work[target]
 split = RECORDED["split"]
@@ -586,12 +627,51 @@ import math as _math
 
 _test_rows = split.get("test_rows")
 _test_count = int(_test_rows) if _test_rows else max(2, _math.ceil(len(X) * float(split["test_size"])))
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=_test_count,
-    random_state=int(split["random_state"]), stratify=stratify,
-)
+# Parity: identical-feature rows stay on one side of the holdout,
+# as in the backend grouped holdout (duplicate groups never straddle).
+_group_ids = pd.util.hash_pandas_object(X, index=False).to_numpy()
+if len(set(_group_ids.tolist())) != len(_group_ids):
+    from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
+    _candidates = []
+    if stratify is not None:
+        _folds = int(min(len(set(_group_ids.tolist())),
+                         int(y.value_counts().min()),
+                         max(2, round(len(X) / max(1, _test_count)))))
+        if _folds >= 2:
+            _candidates.extend(
+                _test for _tr, _test in StratifiedGroupKFold(
+                    n_splits=_folds, shuffle=True,
+                    random_state=int(split["random_state"]),
+                ).split(X, y, _group_ids))
+    _candidates.extend(
+        _test for _tr, _test in GroupShuffleSplit(
+            n_splits=50, test_size=_test_count / len(X),
+            random_state=int(split["random_state"]),
+        ).split(X, y, _group_ids))
+    _usable = [c for c in _candidates if 0 < len(c) < len(X)]
+    if not _usable:
+        raise ValueError("Duplicate-feature groups prevent a leakage-safe holdout.")
+    _test_idx = sorted(min(_usable, key=lambda c: abs(len(c) - _test_count)).tolist())
+    _train_idx = [i for i in range(len(X)) if i not in set(_test_idx)]
+    X_train, X_test = X.iloc[_train_idx], X.iloc[_test_idx]
+    y_train, y_test = y.iloc[_train_idx], y.iloc[_test_idx]
+    print("Duplicate-feature groups kept together in the holdout split.")
+else:
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=_test_count,
+        random_state=int(split["random_state"]), stratify=stratify,
+    )
 if RECORDED["task_type"] == "classification" and not pd.api.types.is_numeric_dtype(y):
-    encoder = LabelEncoder().fit(y)  # all recorded labels; test-only class must not crash
+    # Label universe from training rows only, as in the backend (ML-5);
+    # a holdout-only class is an explicit error, not silently encoded
+    # from the full label set.
+    encoder = LabelEncoder().fit(y_train)
+    _unseen = sorted(set(y_test.unique()) - set(encoder.classes_))
+    if _unseen:
+        raise ValueError(
+            f"Holdout contains label(s) absent from training rows: "
+            f"{_unseen}; the backend label encoder is fitted on training "
+            "rows only, so this split cannot be evaluated faithfully.")
     y_train = pd.Series(encoder.transform(y_train), index=y_train.index)
     y_test = pd.Series(encoder.transform(y_test), index=y_test.index)
 
@@ -608,12 +688,46 @@ _idx = [transformed_names.index(n) for n in selected_names]
 X_test_s = X_test_t[:, _idx]
 
 model = make_estimator(RECORDED["model"])
+if RECORDED["task_type"] == "classification":
+    # Mirror backend imbalance handling (ML-5): class_weight="balanced"
+    # for estimators that support it when training labels are imbalanced
+    # (ratio >= 3 or minority share below 80% of the uniform share);
+    # no resampling.
+    _counts = pd.Series(np.asarray(y_train)).value_counts()
+    if len(_counts) >= 2 and _counts.iloc[-1] > 0:
+        _ratio = float(_counts.iloc[0] / _counts.iloc[-1])
+        _minority_pct = float(_counts.iloc[-1] / _counts.sum() * 100)
+        _uniform_pct = 100.0 / len(_counts)
+        if (_ratio >= 3 or _minority_pct < 0.8 * _uniform_pct) and \
+                "class_weight" in model.get_params(deep=False):
+            model.set_params(class_weight="balanced")
+            print("Imbalanced training labels: class_weight='balanced' "
+                  "applied, as in the backend.")
 model.fit(X_train_s, y_train)
 predictions = model.predict(X_test_s)
 print("Selected features:", selected_names)
 if RECORDED["task_type"] == "classification":
     print(f"Accuracy: {accuracy_score(y_test, predictions):.4f}")
     print(f"F1 (weighted): {f1_score(y_test, predictions, average='weighted', zero_division=0):.4f}")
+    _labels = sorted(pd.Series(y_train).unique().tolist(), key=str)
+    print(f"F1 (macro, full label universe): {f1_score(y_test, predictions, average='macro', labels=_labels, zero_division=0):.4f}")
+    if hasattr(model, "predict_proba"):
+        try:
+            from sklearn.metrics import average_precision_score as _aps
+            _probs = model.predict_proba(X_test_s)
+            _classes = list(model.classes_)
+            _aps_values = []
+            for _label in _labels:
+                if _label not in _classes:
+                    _aps_values.append(0.0)
+                    continue
+                _binary = (pd.Series(y_test).to_numpy() == _label).astype(int)
+                _aps_values.append(
+                    float(_aps(_binary, _probs[:, _classes.index(_label)]))
+                    if 0 < _binary.sum() < len(_binary) else 0.0)
+            print(f"PR-AUC (macro, absent class = 0): {sum(_aps_values) / len(_aps_values):.4f}")
+        except Exception as _exc:
+            print(f"PR-AUC unavailable: {_exc}")
 else:
     print(f"R2: {r2_score(y_test, predictions):.4f}")
     print(f"RMSE: {np.sqrt(mean_squared_error(y_test, predictions)):.4f}")
@@ -788,6 +902,42 @@ def build_portable_notebook(
         "task-inference probe partition is not recreated, so exact "
         "holdout rows can differ.",
     ]
+    if task_type in {"classification", "regression"}:
+        # ML-5: disclose every remaining tabular divergence up front.
+        differences.extend([
+            "Exact duplicate rows are removed before splitting, as in "
+            "the backend, but over the recorded feature columns + "
+            "target only; the backend dedupes its full cleaned frame, "
+            "so duplicate counts can differ when non-feature columns "
+            "distinguish otherwise identical rows.",
+            "The backend refits its delivered production pipeline "
+            "(preprocessing + selector + model) on all rows after "
+            "holdout evaluation; this notebook trains on the training "
+            "partition only and reports holdout metrics, so its fitted "
+            "model is not the delivered all-rows refit.",
+            "Feature selection is refit once on this notebook's "
+            "training partition (recorded selected names are applied "
+            "when saved); the backend also refits the selector inside "
+            "each CV fold and again in the all-rows production refit.",
+            "Selector semantics mirror the backend: variance "
+            "filtering thresholds raw variance of the preprocessed "
+            "matrix while ranking by scale-free normalized variance, "
+            "and correlation filtering ranks multiclass features by "
+            "max one-vs-rest |correlation| (binary/regression by "
+            "|correlation with the target|); both operate on this "
+            "notebook's simplified preprocessing and training rows.",
+        ])
+    if task_type == "classification":
+        differences.extend([
+            "Imbalanced training labels get class_weight='balanced' "
+            "for estimators that support it (backend rule: ratio >= 3 "
+            "or minority share below 80% of uniform; no resampling), "
+            "computed on this notebook's training partition, which "
+            "can differ from the backend partition.",
+            "The label encoder is fitted on training rows only, as in "
+            "the backend; a holdout-only label fails explicitly "
+            "instead of being encoded from the full label universe.",
+        ])
     if _fs_method in {"rfe", "sfs", "l1_model", "extra_trees", "mutual_information", "correlation_filter"}:
         differences.append(
             f"The {_fs_method} selector mirrors the production estimator "
@@ -1071,6 +1221,21 @@ def _find_dataset_root():
     )
 
 
+def _average_hash(path):
+    """64-bit average hash mirroring backend ingestion (near-duplicates)."""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            gray = convert_to_rgb(image).convert("L").resize((8, 8))
+            pixels = list(gray.tobytes())
+        avg = sum(pixels) / len(pixels)
+        bits = "".join("1" if p >= avg else "0" for p in pixels)
+        return f"{int(bits, 2):016x}"
+    except Exception:
+        return None
+
+
 def discover_dataset():
     root = _find_dataset_root()
     items = []
@@ -1119,6 +1284,7 @@ def discover_dataset():
             "sha256": digest,
             "path": str(path),
             "source_split": source_split,
+            "phash": _average_hash(path),
         })
     if not items:
         raise ValueError(f"No images found under {root} for classes {CLASS_NAMES}.")
@@ -1132,7 +1298,16 @@ def discover_dataset():
     print(f"Dataset root: {root}")
     print(f"Images: {len(items)}  per class: {counts}")
     print(f"Dataset fingerprint: {fingerprint}")
-    expected = (RECORDED.get("dataset") or {}).get("content_fingerprint") or EXPECTED_FINGERPRINT
+    # Only the content fingerprint (class + content SHA-256) is comparable
+    # here; the backend dataset fingerprint also covers source_split and
+    # original_path, so comparing against it would always mismatch (ML-1).
+    expected = (RECORDED.get("dataset") or {}).get("content_fingerprint")
+    if not expected:
+        print(
+            "WARNING: no recorded content fingerprint was embedded, so "
+            "the supplied dataset cannot be verified as the exact "
+            "recorded dataset."
+        )
     if expected and fingerprint != expected:
         import os as _os
 
@@ -1174,8 +1349,98 @@ def _class_targets(count, ratios):
     return targets
 
 
+def _finish_split(splits, ratios, strategy):
+    """Mirror backend _finish_split validation (ML-4)."""
+    for split in SPLIT_NAMES:
+        splits[split].sort(key=lambda i: i["relative_path"])
+    counts = {
+        split: {name: sum(1 for i in splits[split] if i["class_name"] == name)
+                for name in CLASS_NAMES}
+        for split in SPLIT_NAMES
+    }
+    if not splits["train"]:
+        raise ValueError("Split strategy produced an empty training split.")
+    positive = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    if strategy != "source_split":
+        empty = [name for name in positive if not splits[name]]
+        if empty:
+            raise ValueError(
+                "Split strategy produced empty split(s) "
+                f"{empty}; use smaller groups, different ratios, or "
+                "the stratified strategy."
+            )
+        totals = {name: sum(counts[split][name] for split in SPLIT_NAMES)
+                  for name in CLASS_NAMES}
+        missing = [
+            f"{name} missing from {split}"
+            for split in positive for name in CLASS_NAMES
+            if counts[split][name] == 0 and totals[name] >= len(positive)
+        ]
+        if missing and strategy in {"group", "time"}:
+            raise ValueError(
+                "Split strategy cannot represent every class in every "
+                "split (" + "; ".join(missing[:6]) + "); adjust groups/"
+                "ratios or use the stratified strategy."
+            )
+    print("Split counts:", json.dumps(counts, sort_keys=True))
+    return splits
+
+
+def _union_components(keys, links):
+    """Components of keys linked by shared link values (backend mirror)."""
+    parent = {key: key for key in keys}
+
+    def find(key):
+        root = key
+        while parent[root] != root:
+            root = parent[root]
+        while parent[key] != root:
+            parent[key], key = root, parent[key]
+        return root
+
+    first_by_link = {}
+    for key, link in links:
+        if link in first_by_link:
+            root_a, root_b = find(first_by_link[link]), find(key)
+            if root_a != root_b:
+                parent[root_b] = root_a
+        else:
+            first_by_link[link] = key
+    components = {}
+    for key in keys:
+        components.setdefault(find(key), []).append(key)
+    return components
+
+
+def duplicate_components(items):
+    """Exact + near-duplicate (phash Hamming <= 4) components (ML-11)."""
+    links = [(index, f"sha:{item['sha256']}")
+             for index, item in enumerate(items)]
+    # Degenerate all-0/all-1 average hashes (solid images) carry no
+    # spatial information and do not link near-duplicates.
+    hashed = [(index, item["phash"]) for index, item in enumerate(items)
+              if item.get("phash")
+              and item["phash"] not in {"0000000000000000",
+                                        "ffffffffffffffff"}]
+    if len(hashed) <= 4000:
+        for a in range(len(hashed)):
+            for b in range(a + 1, len(hashed)):
+                if bin(int(hashed[a][1], 16)
+                       ^ int(hashed[b][1], 16)).count("1") <= 4:
+                    links.append((hashed[a][0], f"near:{hashed[b][0]}"))
+                    links.append((hashed[b][0], f"near:{hashed[b][0]}"))
+    else:
+        links.extend((index, f"phash:{phash}") for index, phash in hashed)
+    return list(_union_components(list(range(len(items))), links).values())
+
+
 def split_images(items):
-    """Deterministic stratified splits; duplicates grouped (no leakage)."""
+    """Split mirroring the backend rules per strategy (ML-4).
+
+    Remaining divergences (relative-path basis, explicit group
+    manifests) are disclosed in the notebook markdown; explicit-manifest
+    group runs are refused at export and here.
+    """
     split_config = CONFIG["splits"]
     ratios = {
         "train": split_config["train_ratio"],
@@ -1183,126 +1448,206 @@ def split_images(items):
         "test": split_config["test_ratio"],
     }
     strategy = split_config.get("strategy", "stratified")
+    group_duplicates = split_config.get("group_duplicates", True)
+    if strategy == "group" and split_config.get("group_by") == "explicit":
+        raise ValueError(
+            "Explicit group-manifest splits cannot be recreated in the "
+            "portable notebook; use the backend reproduction instead."
+        )
+    if strategy == "source_split":
+        splits = {name: [] for name in SPLIT_NAMES}
+        # A duplicate component (exact or near) spanning recorded
+        # splits moves together to train, exactly as the backend does.
+        for item in items:
+            if item.get("source_split") not in SPLIT_NAMES:
+                raise ValueError(
+                    "source_split requires train/val/test folders or a "
+                    "labels manifest with a split column.")
+        forced_train = set()
+        if group_duplicates:
+            for component in duplicate_components(items):
+                recorded = {items[i].get("source_split") for i in component}
+                if len(recorded) > 1:
+                    forced_train.update(component)
+        for index, item in enumerate(items):
+            target = "train" if index in forced_train else item["source_split"]
+            splits[target].append(item)
+        if not splits["test"] and not splits["val"]:
+            raise ValueError(
+                "Recorded source splits contain no validation/test images.")
+        return _finish_split(splits, ratios, strategy)
     if strategy == "time":
         import re
         from datetime import datetime, timezone
 
         def filename_time(item):
+            # Backend patterns/epoch handling, on the supplied filename
+            # (backend uses original_path; disclosed in markdown).
             name = Path(item["relative_path"]).name
-            match = re.search(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)", name)
-            if match:
-                return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)), tzinfo=timezone.utc).timestamp()
-            epoch = re.search(r"(?<!\d)(1[0-9]{9})(?:\d{3})?(?!\d)", name)
-            return float(epoch.group(1)) if epoch else None
+            for pattern in (
+                r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-3]\d)",
+                r"(20\d{2})-(0[1-9]|1[0-2])-([0-3]\d)",
+            ):
+                match = re.search(pattern, name)
+                if match:
+                    try:
+                        return datetime(
+                            int(match.group(1)), int(match.group(2)),
+                            int(match.group(3)), tzinfo=timezone.utc,
+                        ).timestamp()
+                    except ValueError:
+                        continue
+            epoch = re.search(r"(1[5-9]\d{8}|20\d{8})", name)
+            if epoch:
+                value = int(epoch.group(1))
+                return float(value if value < 2_000_000_000 else value / 1000)
+            return None
 
-        # Duplicate components move together at their earliest time;
-        # undated items join their duplicate component or train only
-        # when no dated duplicate exists (CR3-08).
-        parent = list(range(len(items)))
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        by_hash = {}
-        for index, item in enumerate(items):
-            if item["sha256"] in by_hash:
-                parent[find(index)] = find(by_hash[item["sha256"]])
-            else:
-                by_hash[item["sha256"]] = index
-        components = {}
-        for index, item in enumerate(items):
-            components.setdefault(find(index), []).append(item)
-        timed_components = []
-        undated = []
-        for component in components.values():
-            times = [t for t in (filename_time(i) for i in component) if t is not None]
-            if times:
-                timed_components.append((min(times), component))
-            else:
-                undated.extend(component)
-        known_count = sum(len(c) for _t, c in timed_components)
-        if known_count < max(6, int(len(items) * 0.8)):
-            raise ValueError("Time split needs dates in at least 80% of filenames.")
+        times = {id(item): filename_time(item) for item in items}
+        known = [item for item in items if times[id(item)] is not None]
+        if len(known) < max(6, int(len(items) * 0.8)):
+            raise ValueError(
+                "Time split needs dates (YYYYMMDD) or epoch timestamps in "
+                "filenames for at least 80% of images."
+            )
+        if group_duplicates:
+            groups = [[items[index] for index in indices]
+                      for indices in duplicate_components(items)]
+        else:
+            groups = [[item] for item in items]
+        dated_groups = []
         splits = {name: [] for name in SPLIT_NAMES}
-        total_targets = _class_targets(known_count, ratios)
-        ordered = sorted(timed_components, key=lambda pair: (pair[0], pair[1][0]["relative_path"]))
-        cursor = 0
-        for split in SPLIT_NAMES:
-            while cursor < len(ordered) and len(splits[split]) < total_targets[split]:
-                splits[split].extend(ordered[cursor][1])
-                cursor += 1
-        while cursor < len(ordered):
-            splits["train"].extend(ordered[cursor][1])
-            cursor += 1
-        splits["train"].extend(undated)
-        for split in SPLIT_NAMES:
-            splits[split].sort(key=lambda i: i["relative_path"])
-        return splits
-    if strategy == "source_split":
-        splits = {name: [] for name in SPLIT_NAMES}
-        for item in items:
-            target = item.get("source_split")
-            if target not in splits:
-                raise ValueError(
-                    "source_split requires train/val/test folders or a "
-                    "labels manifest with a split column.")
-            splits[target].append(item)
-        return splits
+        for group in groups:
+            dated = [times[id(i)] for i in group if times[id(i)] is not None]
+            if not dated:
+                splits["train"].extend(group)
+            else:
+                dated_groups.append((min(dated), group))
+        dated_groups.sort(
+            key=lambda pair: (pair[0], min(i["relative_path"] for i in pair[1])))
+        dated_items = [i for _when, group in dated_groups for i in group]
+        targets = {
+            name: _class_targets(
+                sum(1 for i in dated_items if i["class_name"] == name), ratios)
+            for name in CLASS_NAMES
+        }
+        remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
+        candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
+        for _when, group in dated_groups:
+            group_classes = {i["class_name"] for i in group}
+            chosen = next(
+                (split for split in candidates
+                 if any(remaining[name][split] > 0 for name in group_classes)),
+                candidates[-1],
+            )
+            splits[chosen].extend(group)
+            for item in group:
+                remaining[item["class_name"]][chosen] -= 1
+        return _finish_split(splits, ratios, strategy)
     class_counts = {name: 0 for name in CLASS_NAMES}
     for item in items:
         class_counts[item["class_name"]] += 1
+    if strategy == "group":
+        import re
+
+        def group_key_of(item):
+            group_by = split_config.get("group_by", "filename_prefix")
+            if group_by == "duplicate":
+                return item["sha256"]
+            if group_by == "source_split":
+                return item.get("source_split") or "unsplit"
+            stem = Path(item["relative_path"]).stem
+            prefix = re.split(r"[-_]", stem, maxsplit=1)[0]
+            return f"{item['class_name']}:{prefix}" if prefix else item["relative_path"]
+
+        grouped = {}
+        for item in items:
+            grouped.setdefault(group_key_of(item), []).append(item)
+        if len(grouped) < 3:
+            raise ValueError("Group split needs at least 3 distinct groups.")
+        if group_duplicates:
+            index_by_id = {id(item): i for i, item in enumerate(items)}
+            key_by_index = {}
+            for key, group in grouped.items():
+                for item in group:
+                    key_by_index[index_by_id[id(item)]] = key
+            links = [(key, f"sha:{item['sha256']}")
+                     for key, group in grouped.items() for item in group]
+            for component in duplicate_components(items):
+                if len(component) > 1:
+                    marker = f"component:{min(component)}"
+                    links.extend((key_by_index[i], marker)
+                                 for i in component)
+            components = _union_components(list(grouped), links)
+        else:
+            components = {key: [key] for key in grouped}
+        merged = {}
+        for component_keys in components.values():
+            canonical = min(component_keys)
+            for key in component_keys:
+                merged.setdefault(canonical, []).extend(grouped[key])
+        targets = {name: _class_targets(class_counts[name], ratios)
+                   for name in CLASS_NAMES}
+        remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
+        splits = {name: [] for name in SPLIT_NAMES}
+        ordered = [
+            group for _canonical, group in sorted(
+                merged.items(),
+                key=lambda pair: hashlib.sha256(
+                    f"{split_config['seed']}\0{pair[0]}".encode("utf-8")
+                ).hexdigest(),
+            )
+        ]
+        for group in ordered:
+            def deficit(split, group=group):
+                # Mean, not sum, as in the backend.
+                score = 0.0
+                for item in group:
+                    target = targets[item["class_name"]][split]
+                    if target > 0:
+                        score += remaining[item["class_name"]][split] / target
+                return score / max(1, len(group))
+
+            candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
+            chosen = max(candidates,
+                         key=lambda s: (deficit(s), -SPLIT_NAMES.index(s)))
+            splits[chosen].extend(group)
+            for item in group:
+                remaining[item["class_name"]][chosen] -= 1
+        return _finish_split(splits, ratios, strategy)
+    # Stratified (default), mirroring backend grouping incl. perceptual
+    # near-duplicate components when phash values are available.
     stratify = split_config.get("stratify", True)
     if stratify:
-        targets = {name: _class_targets(class_counts[name], ratios) for name in CLASS_NAMES}
+        targets = {name: _class_targets(class_counts[name], ratios)
+                   for name in CLASS_NAMES}
     else:
         global_targets = _class_targets(len(items), ratios)
         targets = {name: dict(global_targets) for name in CLASS_NAMES}
     remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
     global_remaining = None if stratify else _class_targets(len(items), ratios)
-    groups = {}
-    if strategy == "group":
-        # Union-find over prefix groups AND duplicate hashes, so a
-        # duplicate under two prefixes cannot leak (CR3-08).
-        parent = list(range(len(items)))
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        def union(a, b):
-            parent[find(a)] = find(b)
-
-        seen_prefix, seen_hash = {}, {}
-        for index, item in enumerate(items):
-            stem = Path(item["relative_path"]).stem
-            prefix = f"{item['class_name']}:{stem.replace('-', '_').split('_', 1)[0]}"
-            if prefix in seen_prefix:
-                union(index, seen_prefix[prefix])
-            else:
-                seen_prefix[prefix] = index
-            if item["sha256"] in seen_hash:
-                union(index, seen_hash[item["sha256"]])
-            else:
-                seen_hash[item["sha256"]] = index
-        for index, item in enumerate(items):
-            groups.setdefault(find(index), []).append(item)
+    component_size_by_path = {}
+    if group_duplicates:
+        groups = {}
+        for indices in duplicate_components(items):
+            group = [items[index] for index in indices]
+            groups[f"component:{indices[0]}"] = group
+            for item in group:
+                component_size_by_path[item["relative_path"]] = len(group)
     else:
+        groups = {}
         for item in items:
-            key = item["sha256"] if split_config.get("group_duplicates", True) else item["relative_path"]
-            groups.setdefault(key, []).append(item)
+            groups.setdefault(item["relative_path"], []).append(item)
+            component_size_by_path[item["relative_path"]] = 1
 
     def seeded_order(key):
-        return hashlib.sha256(f"{split_config['seed']}\0{key}".encode("utf-8")).hexdigest()
+        return hashlib.sha256(
+            f"{split_config['seed']}\0{key}".encode("utf-8")).hexdigest()
 
     def group_key(group):
         first = group[0]
         return seeded_order(
-            first["sha256"] if split_config.get("group_duplicates", True) else first["relative_path"]
+            first["sha256"] if group_duplicates else first["relative_path"]
         )
 
     ordered = sorted(groups.values(), key=group_key)
@@ -1311,7 +1656,7 @@ def split_images(items):
     for group in ordered:
         group_classes = [item["class_name"] for item in group]
 
-        def deficit(split):
+        def deficit(split, group_classes=group_classes):
             if global_remaining is not None:
                 target = _class_targets(len(items), ratios)[split]
                 return global_remaining[split] / target if target else -1.0
@@ -1325,20 +1670,57 @@ def split_images(items):
             return score
 
         candidates = [name for name in SPLIT_NAMES if ratios[name] > 0]
-        chosen = max(candidates, key=lambda s: (deficit(s), -SPLIT_NAMES.index(s)))
+        chosen = max(candidates,
+                     key=lambda s: (deficit(s), -SPLIT_NAMES.index(s)))
         splits[chosen].extend(group)
         if global_remaining is not None:
             global_remaining[chosen] -= len(group)
         for item in group:
             remaining[item["class_name"]][chosen] -= 1
-    for split in SPLIT_NAMES:
-        splits[split].sort(key=lambda item: item["relative_path"])
-    counts = {
-        split: {name: sum(1 for i in splits[split] if i["class_name"] == name) for name in CLASS_NAMES}
-        for split in SPLIT_NAMES
-    }
-    print("Split counts:", json.dumps(counts, sort_keys=True))
-    return splits
+    # Repair pass, as in the backend: no positive-ratio split empty, and
+    # every class with enough images present in every positive split.
+    def movable(split, class_name):
+        for item in splits[split]:
+            if class_name is not None and item["class_name"] != class_name:
+                continue
+            if group_duplicates and component_size_by_path.get(
+                    item["relative_path"], 1) > 1:
+                continue
+            donor_class_count = sum(
+                1 for other in splits[split]
+                if other["class_name"] == item["class_name"])
+            if donor_class_count > 1 or len(splits[split]) > len(CLASS_NAMES):
+                return item
+        return None
+
+    positive = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    for split in positive:
+        if splits[split]:
+            continue
+        for donor in sorted(positive, key=lambda n: -len(splits[n])):
+            if donor == split:
+                continue
+            item = movable(donor, None)
+            if item is not None:
+                splits[donor].remove(item)
+                splits[split].append(item)
+                break
+    if stratify:
+        for split in positive:
+            for class_name in CLASS_NAMES:
+                if class_counts[class_name] < len(positive):
+                    continue
+                if any(i["class_name"] == class_name for i in splits[split]):
+                    continue
+                for donor in sorted(positive, key=lambda n: -len(splits[n])):
+                    if donor == split:
+                        continue
+                    item = movable(donor, class_name)
+                    if item is not None:
+                        splits[donor].remove(item)
+                        splits[split].append(item)
+                        break
+    return _finish_split(splits, ratios, strategy)
 
 
 def convert_to_rgb(image):
@@ -1367,15 +1749,25 @@ def build_train_transform():
 
     pre = CONFIG["preprocessing"]
     aug = pre["augmentation"]
+    if aug.get("random_resized_crop_enabled", True):
+        geometry = [transforms.RandomResizedCrop(
+            pre["image_size"],
+            scale=(aug["random_resized_crop_scale_min"], 1.0),
+            ratio=(0.9, 1.1),
+            interpolation=_interpolation(pre["interpolation"]),
+        )]
+    else:
+        geometry = [
+            transforms.Resize(
+                int(round(pre["image_size"] * 1.14)),
+                interpolation=_interpolation(pre["interpolation"]),
+            ),
+            transforms.CenterCrop(pre["image_size"]),
+        ]
     return transforms.Compose(
         [
             transforms.Lambda(convert_to_rgb),
-            transforms.RandomResizedCrop(
-                pre["image_size"],
-                scale=(aug["random_resized_crop_scale_min"], 1.0),
-                ratio=(0.9, 1.1),
-                interpolation=_interpolation(pre["interpolation"]),
-            ),
+            *geometry,
             transforms.RandomHorizontalFlip(p=aug["horizontal_flip_p"]),
             transforms.RandomRotation(aug["rotation_degrees"]),
             transforms.ColorJitter(
@@ -1536,7 +1928,7 @@ print("Device:", device)
 items, dataset_fingerprint = discover_dataset()
 splits = split_images(items)
 has_val = bool(splits["val"])
-monitor_name = "val_loss" if has_val else "train_loss"
+monitor_name = "val_macro_f1" if has_val else "train_macro_f1"
 
 train_dataset = ImageDataset(splits["train"], build_train_transform())
 val_dataset = ImageDataset(splits["val"], build_eval_transform()) if has_val else None
@@ -1554,10 +1946,24 @@ if hasattr(criterion, "to"):
     criterion = criterion.to(device)
 
 
+def macro_f1(y_true, y_pred):
+    f1s = []
+    for index in range(len(CLASS_NAMES)):
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == index and p == index)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != index and p == index)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == index and p != index)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1s.append(2 * precision * recall / (precision + recall)
+                   if precision + recall else 0.0)
+    return sum(f1s) / len(f1s)
+
+
 def run_epoch(loader, optimizer=None):
     training = optimizer is not None
     model.train(training)
     total_loss = correct = seen = 0
+    epoch_true, epoch_pred = [], []
     for inputs, targets in loader:
         inputs, targets = inputs.to(device), targets.to(device)
         if training:
@@ -1569,9 +1975,12 @@ def run_epoch(loader, optimizer=None):
                 loss.backward()
                 optimizer.step()
         total_loss += float(loss.detach().cpu()) * len(targets)
-        correct += int((logits.argmax(dim=1) == targets).sum().cpu())
+        predictions = logits.argmax(dim=1)
+        correct += int((predictions == targets).sum().cpu())
+        epoch_true.extend(int(v) for v in targets.detach().cpu())
+        epoch_pred.extend(int(v) for v in predictions.detach().cpu())
         seen += len(targets)
-    return total_loss / seen, correct / seen
+    return total_loss / seen, correct / seen, macro_f1(epoch_true, epoch_pred)
 
 
 history = []
@@ -1593,15 +2002,17 @@ for epoch in range(CONFIG["epochs"]):
         train_dataset, batch_size=CONFIG["batch_size"], shuffle=True,
         generator=generator,
     )
-    train_loss, train_accuracy = run_epoch(train_loader, optimizer)
-    val_loss = val_accuracy = None
+    train_loss, train_accuracy, train_macro_f1 = run_epoch(train_loader, optimizer)
+    val_loss = val_accuracy = val_macro_f1 = None
     if val_dataset is not None:
         val_loader = DataLoader(
             val_dataset, batch_size=CONFIG["batch_size"], shuffle=False
         )
-        val_loss, val_accuracy = run_epoch(val_loader)
-    monitor_value = val_loss if has_val else train_loss
-    improved = best_value is None or monitor_value < best_value - CONFIG.get(
+        val_loss, val_accuracy, val_macro_f1 = run_epoch(val_loader)
+    # Checkpoint selection / early stopping monitor macro-F1; the
+    # validation split is reused for selection (test stays untouched).
+    monitor_value = val_macro_f1 if has_val else train_macro_f1
+    improved = best_value is None or monitor_value > best_value + CONFIG.get(
         "early_stopping_min_delta", 0.0
     )
     if improved:
@@ -1617,7 +2028,9 @@ for epoch in range(CONFIG["epochs"]):
         {
             "epoch": epoch, "train_loss": train_loss,
             "train_accuracy": train_accuracy, "val_loss": val_loss,
-            "val_accuracy": val_accuracy, "is_best": improved,
+            "val_accuracy": val_accuracy,
+            "train_macro_f1": train_macro_f1,
+            "val_macro_f1": val_macro_f1, "is_best": improved,
         }
     )
     print(
@@ -1786,7 +2199,27 @@ def build_image_portable_notebook(
             "The recorded image class names were not saved with this run.",
             code="missing_reproducibility_metadata",
         )
+    # ML-4: an explicit group manifest maps server-side relative paths /
+    # filenames to group IDs; the portable notebook cannot recreate that
+    # assignment from a supplied folder, so refuse instead of silently
+    # falling back to filename-prefix grouping.
+    splits_config = config.get("splits") if isinstance(config, dict) else None
+    if isinstance(splits_config, dict) and (
+        splits_config.get("group_by") == "explicit"
+        or splits_config.get("group_manifest")
+        or splits_config.get("group_manifest_csv")
+    ):
+        raise PortableNotebookError(
+            "This run used an explicit group-manifest split, which the "
+            "portable notebook cannot recreate faithfully; use the "
+            "backend reproduction notebook instead.",
+            code="unsupported_split_strategy",
+        )
     clean = sanitize_recorded(recorded)
+    clean_splits = (clean.get("config") or {}).get("splits")
+    if isinstance(clean_splits, dict):
+        clean_splits.pop("group_manifest", None)
+        clean_splits.pop("group_manifest_csv", None)
     clean.setdefault("run_id", str(run_id))
     env_title = _ENV_TITLES[environment]
     class_names = list(clean["config"]["class_names"])
@@ -1840,12 +2273,41 @@ def build_image_portable_notebook(
             "recorded one — a different dataset warns loudly instead of "
             "silently producing different metrics."
         ),
+        _md(
+            "## Approximate retraining — known differences\n\n"
+            "Split assignment mirrors the backend rules for the recorded "
+            "strategy (stratified with exact/near-duplicate grouping, "
+            "source_split with cross-split duplicates moved to train, "
+            "group by filename prefix/duplicate/source_split, and "
+            "chronological time splits), but these divergences remain:\n\n"
+            "- Explicit group-manifest splits are refused at export; "
+            "they are never approximated by filename-prefix grouping.\n"
+            "- Paths are the supplied folder's relative paths. The "
+            "backend splits on ingestion paths, which may have been "
+            "renamed on filename collisions, so filename-prefix groups "
+            "and seeded ordering can differ for renamed files.\n"
+            "- Time splits read dates from the supplied filename; the "
+            "backend reads the recorded original_path filename.\n"
+            "- Within-class exact duplicates are kept once (first in "
+            "sorted path order here; ingestion order in the backend), "
+            "which can change which source_split copy survives.\n"
+            "- Near-duplicate grouping uses the same average-hash "
+            "threshold as ingestion, recomputed from the supplied "
+            "images; undecodable images get no near-duplicate grouping.\n"
+            "- The verified fingerprint covers class + content hash "
+            "only, not source_split/original_path, so the same content "
+            "arranged in different source folders passes verification "
+            "while source_split assignment follows the supplied layout.\n"
+            "- Library versions, device (CPU/CUDA), and augmentation "
+            "randomness can shift metrics even with identical splits."
+        ),
         _code(_IMAGE_SETUP_CELL),
         _code(runtime),
         _md(
             "## Training\n\n"
-            "Deterministic stratified splits (exact duplicates grouped "
-            "into one split, so they cannot leak), train-only "
+            "Deterministic splits under the recorded strategy (exact "
+            "duplicates grouped into one split, so they cannot leak; "
+            "see known differences above), train-only "
             "augmentation, the recorded architecture/training mode/loss/"
             "optimizer, early stopping, and a best-epoch `state_dict` "
             "checkpoint (`best.pt`) with its SHA-256."

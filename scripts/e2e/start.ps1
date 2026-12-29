@@ -9,20 +9,35 @@ if (-not (Test-Path -LiteralPath $paths.EnvFile -PathType Leaf)) {
     $redisBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     $secretBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(48)
     $providerBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    $seededBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(24)
     $postgresPassword = [Convert]::ToHexString($postgresBytes)
     $redisPassword = [Convert]::ToHexString($redisBytes)
     $secretKey = [Convert]::ToHexString($secretBytes)
     $providerKey = [Convert]::ToBase64String($providerBytes).Replace("+", "-").Replace("/", "_")
+    $seededPassword = [Convert]::ToHexString($seededBytes)
     $artifactPath = $paths.ArtifactDirectory.Replace("\", "/")
     $lines = @(
         "MELYRON_E2E_POSTGRES_PASSWORD=$postgresPassword",
         "MELYRON_E2E_REDIS_PASSWORD=$redisPassword",
         "MELYRON_E2E_SECRET_KEY=$secretKey",
         "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$providerKey",
-        "MELYRON_E2E_ARTIFACT_DIR=$artifactPath"
+        "MELYRON_E2E_ARTIFACT_DIR=$artifactPath",
+        "MELYRON_E2E_SEEDED_EMAIL=e2e-seeded@example.com",
+        "MELYRON_E2E_SEEDED_PASSWORD=$seededPassword"
     )
     $utf8WithoutBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllLines($paths.EnvFile, $lines, $utf8WithoutBom)
+}
+
+# Backfill the seeded-account password into env files created before
+# INF-1; the e2e-seed service refuses to start without it.
+if (-not (Select-String -LiteralPath $paths.EnvFile -Pattern '^MELYRON_E2E_SEEDED_PASSWORD=' -Quiet)) {
+    $seededBytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(24)
+    $seededPassword = [Convert]::ToHexString($seededBytes)
+    Add-Content -LiteralPath $paths.EnvFile -Value @(
+        "MELYRON_E2E_SEEDED_EMAIL=e2e-seeded@example.com",
+        "MELYRON_E2E_SEEDED_PASSWORD=$seededPassword"
+    )
 }
 
 Set-MelyronE2EEnvironmentFromFile -EnvFile $paths.EnvFile

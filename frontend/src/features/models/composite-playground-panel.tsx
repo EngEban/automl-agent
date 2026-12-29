@@ -13,20 +13,49 @@ import { compositeModelCandidates } from "@/features/results/composite-workflow-
 
 const CLIENT_ROW_LIMIT = 20;
 
-export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUnauthorized }: {
+export function CompositePlaygroundPanel({ token, userId, sessionId, initialRunId, onUnauthorized }: {
   token: string; sessionId: string | null; initialRunId: string; onUnauthorized: () => void;
+  userId: string;
 }) {
   const [items, setItems] = useState<{ key: string; artifacts: SessionArtifact[]; error?: string } | null>(null);
   const [selected, setSelected] = useState(initialRunId);
   const [loaded, setLoaded] = useState<{ key: string; model?: CompositeModelDescription; error?: string } | null>(null);
-  const [rows, setRows] = useState<Array<Record<string, string>>>([{}]);
+  // FE-22: rows carry stable IDs; errors and React keys bind to the
+  // ID, so removing a row never shifts another row's errors onto it.
+  const rowIdCounter = useRef(1);
+  const [rows, setRows] = useState<Array<{ id: string; values: Record<string, string> }>>(
+    () => [{ id: "row-1", values: {} }],
+  );
+  function newRow() {
+    rowIdCounter.current += 1;
+    return { id: `row-${rowIdCounter.current}`, values: {} };
+  }
+  function updateRow(id: string, field: string, value: string) {
+    setRows((current) => current.map((item) => item.id === id
+      ? { ...item, values: { ...item.values, [field]: value } } : item));
+    setErrors((current) => {
+      const next = { ...current };
+      delete next[`${id}:${field}`];
+      delete next[id];
+      return next;
+    });
+    setResultState(null);
+  }
+  function removeRow(id: string) {
+    setRows((current) => current.filter((item) => item.id !== id));
+    setErrors((current) => Object.fromEntries(
+      Object.entries(current).filter(([key]) => key !== id && !key.startsWith(`${id}:`)),
+    ));
+  }
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [resultState, setResultState] = useState<{ key: string; result: CompositePrediction } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const predictionController = useRef<AbortController | null>(null);
   useEffect(() => () => predictionController.current?.abort(), []);
-  const listKey = `${sessionId}:${token}`;
+  // FE-26: key cached state by user + session, never by the
+  // access token (which rotates and must not live in state keys).
+  const listKey = `${userId}:${sessionId}`;
   const candidates = items?.key === listKey ? items.artifacts : [];
   const runId = selected ? candidates.find((item) => item.run_id === selected)?.run_id ?? "" : candidates[0]?.run_id ?? "";
   const modelKey = `${listKey}:${runId}`;
@@ -60,17 +89,17 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
     return () => controller.abort();
   }, [sessionId, token, runId, modelKey, onUnauthorized]);
 
-  function reset() { setRows([{}]); setErrors({}); setError(""); setResultState(null); }
+  function reset() { setRows([newRow()]); setErrors({}); setError(""); setResultState(null); }
   async function submit() {
     if (!model?.prediction_available || !sessionId || submitting || predictionController.current || !form?.supported) return;
     const records: Array<Record<string, unknown>> = [];
     const validation: Record<string, string> = {};
-    rows.forEach((row, index) => {
-      const parsed = validatePlaygroundInput(model.input_feature_schema, row, model.feature_metadata);
+    rows.forEach((row) => {
+      const parsed = validatePlaygroundInput(model.input_feature_schema, row.values, model.feature_metadata);
       if (parsed.ok) records.push(parsed.record);
       else {
-        if (parsed.reason) validation[String(index)] = parsed.reason;
-        Object.entries(parsed.errors).forEach(([name, message]) => { validation[`${index}:${name}`] = message; });
+        if (parsed.reason) validation[row.id] = parsed.reason;
+        Object.entries(parsed.errors).forEach(([name, message]) => { validation[`${row.id}:${name}`] = message; });
       }
     });
     if (Object.keys(validation).length) { setErrors(validation); return; }
@@ -82,7 +111,7 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       if (controller.signal.aborted) return;
       if (!next.row_count || next.coordinates.length !== next.row_count || next.cluster_assignments.length !== next.row_count)
         throw new Error("The prediction response is empty or incomplete.");
-      setResultState({ key: modelKey, result: next }); setRows([{}]);
+      setResultState({ key: modelKey, result: next }); setRows([newRow()]);
     } catch (reason) {
       if (controller.signal.aborted || isApiCancelled(reason)) return;
       if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
@@ -108,17 +137,17 @@ export function CompositePlaygroundPanel({ token, sessionId, initialRunId, onUna
       {!model.prediction_available ? <Alert tone="info" title="New-row assignment unavailable">The fitted clustering manifest does not declare prediction. Inspect the training results in Results.</Alert>
         : !form?.supported ? <Alert tone="error" title="Input schema unavailable">{form?.reason}</Alert> : <>
           <p className="playground-hint">Enter up to {CLIENT_ROW_LIMIT} rows. Blank fields use the saved missing-value behavior. The server validates the request and resource budget.</p>
-          {rows.map((row, index) => <fieldset key={index} className="analysis-studio-fields"><legend>Input row {index + 1}</legend>
+          {rows.map((row, index) => <fieldset key={row.id} className="analysis-studio-fields"><legend>Input row {index + 1}</legend>
             {form.fields.map((field) => field.kind === "boolean"
-              ? <SelectField key={field.name} label={field.name} value={row[field.name] ?? ""} disabled={submitting}
+              ? <SelectField key={field.name} label={field.name} value={row.values[field.name] ?? ""} disabled={submitting}
                 options={[{ label: "Missing", value: "" }, { label: "True", value: "true" }, { label: "False", value: "false" }]}
-                onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResultState(null); }} />
-              : <TextInput key={field.name} label={field.name} hint={field.hint} value={row[field.name] ?? ""} disabled={submitting}
-                error={errors[`${index}:${field.name}`]} onChange={(event) => { const value = event.currentTarget.value; setRows((current) => current.map((item, i) => i === index ? { ...item, [field.name]: value } : item)); setResultState(null); }} />)}
-            {rows.length > 1 && <Button type="button" variant="outline" disabled={submitting} onClick={() => setRows((current) => current.filter((_, i) => i !== index))}>Remove row</Button>}
-            {errors[String(index)] && <p role="alert">{errors[String(index)]}</p>}
+                onChange={(event) => updateRow(row.id, field.name, event.currentTarget.value)} />
+              : <TextInput key={field.name} label={field.name} hint={field.hint} value={row.values[field.name] ?? ""} disabled={submitting}
+                error={errors[`${row.id}:${field.name}`]} onChange={(event) => updateRow(row.id, field.name, event.currentTarget.value)} />)}
+            {rows.length > 1 && <Button type="button" variant="outline" disabled={submitting} onClick={() => removeRow(row.id)}>Remove row</Button>}
+            {errors[row.id] && <p role="alert">{errors[row.id]}</p>}
           </fieldset>)}
-          <Button type="button" variant="outline" disabled={submitting || rows.length >= CLIENT_ROW_LIMIT} onClick={() => setRows((current) => [...current, {}])}>Add row</Button>
+          <Button type="button" variant="outline" disabled={submitting || rows.length >= CLIENT_ROW_LIMIT} onClick={() => setRows((current) => [...current, newRow()])}>Add row</Button>
           <Button type="button" loading={submitting} disabled={submitting} onClick={() => { void submit(); }}>Predict clusters</Button>
         </>}
     </>}

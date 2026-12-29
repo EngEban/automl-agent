@@ -16,6 +16,7 @@ import { compositeHistoryNavigation } from "@/features/runs/runs-history-state";
 import { ApiError, apiRequest } from "@/lib/api/client";
 import { CompositionStages } from "@/features/results/composite-run-results";
 import { estimatedRemainingMilliseconds, shortId } from "@/lib/shared";
+import { currentLocale, formatDate } from "../i18n/locale.ts";
 
 type Tone = RunStatusTone;
 
@@ -117,7 +118,7 @@ function formatTimestamp(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "Time unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    : formatDate(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function safeMetadata(event: RunEventRead): string[] {

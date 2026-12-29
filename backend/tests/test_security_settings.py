@@ -26,6 +26,7 @@ WRONG_LENGTH_FERNET_KEY = base64.urlsafe_b64encode(b"x" * 16).decode("ascii")
 def isolated_settings(tmp_path, **overrides) -> Settings:
     values = {
         "ENVIRONMENT": "development",
+        "REGISTRATION_MODE": "closed",
         "SECRET_KEY": VALID_SECRET,
         "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": VALID_ENCRYPTION_KEY,
         "ARTIFACT_SIGNING_KEY": "k" * 48,
@@ -258,8 +259,10 @@ def test_remote_deployment_rejects_insecure_settings(tmp_path, overrides, match)
         "CORS_ORIGINS": ["https://app.example.org"],
     }
     values.update(overrides)
-    config = isolated_settings(tmp_path, **values)
-    with pytest.raises(RuntimeError, match=match):
+    # Some values (AUTH_COOKIE_SAMESITE, BE-25) are now rejected at
+    # Settings construction; the rest at validate_security_settings.
+    with pytest.raises((RuntimeError, ValueError), match=match):
+        config = isolated_settings(tmp_path, **values)
         validate_security_settings(config)
 
 

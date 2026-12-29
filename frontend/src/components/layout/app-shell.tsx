@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
@@ -19,6 +19,8 @@ import { isNavigationItemActive, navigationGroups, type NavigationItemKey } from
 import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 import type { TranslationKey } from "@/features/i18n/locale";
 import { GlobalSearch } from "@/features/search/global-search";
+import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
+import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
 
@@ -43,11 +45,12 @@ const navigationIcons: Record<NavigationItemKey, LucideIcon> = {
 };
 
 export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: NavigationItem; collapsed?: boolean; onNavigate?: () => void }) {
+  const { t } = useLocale();
   const Icon = item.icon;
   const className = cn("sidebar-item", item.active && "sidebar-item-active", collapsed && "sidebar-item-collapsed");
   return <Link className={className} href={item.href} onClick={onNavigate} aria-label={collapsed ? item.label : undefined} aria-current={item.active ? "page" : undefined} title={collapsed ? item.label : undefined}>
     <Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{item.label}</span>
-    {item.badge ? <span className="sidebar-badge" aria-label={`${item.badge} active`}>{item.badge}</span> : null}
+    {item.badge ? <span className="sidebar-badge" aria-label={`${item.badge} ${t("shell.activeBadge")}`}>{item.badge}</span> : null}
   </Link>;
 }
 
@@ -75,13 +78,13 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
     return () => { observer.disconnect(); window.removeEventListener("resize", positionMarker); };
   }, [activeItem, collapsed]);
   return (
-    <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label="Application navigation">
+    <aside id="app-sidebar" ref={sidebarRef} className={cn("app-sidebar", collapsed && "is-collapsed")} aria-label={t("shell.appNavigation")}>
       <div className="sidebar-brand-row">
         <Link className="sidebar-brand" href={homeHref} onClick={onNavigate}>
           <BrandMark compact={collapsed} />
           {collapsed && <span className="sr-only">Melyron</span>}
         </Link>
-        <button className="icon-button sidebar-collapse" type="button" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} aria-expanded={!collapsed} onClick={onToggle}>
+        <button className="icon-button sidebar-collapse" type="button" aria-label={collapsed ? t("shell.expandSidebar") : t("shell.collapseSidebar")} aria-expanded={!collapsed} onClick={onToggle}>
           {collapsed ? <ChevronRight size={17} /> : <PanelLeftClose size={17} />}
         </button>
       </div>
@@ -89,7 +92,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
         <span className="workspace-avatar"><Command size={16} aria-hidden="true" /></span>
         <span className="workspace-copy"><strong>{t("shell.workspace")}</strong><small>{t("shell.personal")}</small></span>
       </div>
-      <nav ref={navigationRef} className="sidebar-navigation" aria-label="Primary navigation">
+      <nav ref={navigationRef} className="sidebar-navigation" aria-label={t("shell.primaryNavigation")}>
         <span ref={markerRef} className="sidebar-active-marker" aria-hidden="true" />
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
@@ -111,15 +114,16 @@ export interface BreadcrumbItem {
 }
 
 export function Breadcrumbs({ items }: { items: BreadcrumbItem[] }) {
+  const { t } = useLocale();
   return (
-    <nav className="breadcrumbs" aria-label="Breadcrumb">
+    <nav className="breadcrumbs" aria-label={t("shell.breadcrumb")}>
       <ol>
         {items.map((item, index) => (
           <li key={`${item.label}-${index}`}>
             {index > 0 && <ChevronRight size={13} aria-hidden="true" />}
             {item.href && index < items.length - 1
-              ? <Link href={item.href}>{item.label}</Link>
-              : <span aria-current={index === items.length - 1 ? "page" : undefined}>{item.label}</span>}
+              ? <Link href={item.href} dir="auto" className="bidi-isolate">{item.label}</Link>
+              : <span dir="auto" className="bidi-isolate" aria-current={index === items.length - 1 ? "page" : undefined}>{item.label}</span>}
           </li>
         ))}
       </ol>
@@ -136,19 +140,34 @@ const themeOptions: Array<{ value: ThemePreference; labelKey: TranslationKey; ic
 function ThemeSelector() {
   const { preference, setPreference } = useTheme();
   const { t } = useLocale();
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // FE-13: roving tabindex + arrow/Home/End selection, RTL-aware.
+  function onKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
+    const next = nextRadioIndex(
+      event.key, index, themeOptions.length, elementDirection(event.currentTarget),
+    );
+    if (next < 0) return;
+    event.preventDefault();
+    setPreference(themeOptions[next].value);
+    optionRefs.current[next]?.focus();
+  }
 
   return (
     <fieldset className="theme-selector">
       <legend>{t("shell.appearance")}</legend>
-      <div className="theme-options" role="radiogroup" aria-label="Theme preference">
-        {themeOptions.map(({ value, labelKey, icon: Icon }) => (
+      <div className="theme-options" role="radiogroup" aria-label={t("shell.themePreference")}>
+        {themeOptions.map(({ value, labelKey, icon: Icon }, index) => (
           <button
             key={value}
+            ref={(node) => { optionRefs.current[index] = node; }}
             className="theme-option"
             type="button"
             role="radio"
             aria-checked={preference === value}
+            tabIndex={preference === value ? 0 : -1}
             onClick={() => setPreference(value)}
+            onKeyDown={(event) => onKeyDown(event, index)}
           >
             <Icon size={14} strokeWidth={1.8} aria-hidden="true" />
             <span>{t(labelKey)}</span>
@@ -164,7 +183,9 @@ function UserMenu() {
   const { t } = useLocale();
   const { isAuthenticated, user, logout } = useAuth();
   const [logoutError, setLogoutError] = useState("");
-  const accountLabel = user?.email ?? "Guest";
+  const menuRef = useRef<HTMLDetailsElement | null>(null);
+  useDismissibleDetails(menuRef);
+  const accountLabel = user?.email ?? t("shell.guest");
   const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
 
   async function handleAccountAction() {
@@ -174,7 +195,7 @@ function UserMenu() {
       if (revoked) {
         router.replace("/login");
       } else {
-        setLogoutError("Logout could not be confirmed. Check your connection and try again.");
+        setLogoutError(t("shell.logoutFailed"));
       }
       return;
     }
@@ -182,14 +203,15 @@ function UserMenu() {
   }
 
   return (
-    <details className="user-menu">
-      <summary className="user-menu-trigger" aria-label={t("shell.openMenu")}>
+    <details className="user-menu" ref={menuRef}>
+      {/* FE-14: the accessible name identifies whose menu this is. */}
+      <summary className="user-menu-trigger" aria-label={`${t("shell.openMenu")} (${accountLabel})`}>
         <span className="user-avatar" aria-hidden="true">{avatarLabel}</span>
-        <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small>{accountLabel}</small></span>
+        <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small dir="auto" className="bidi-isolate">{accountLabel}</small></span>
         <ChevronRight className="user-menu-chevron" size={15} aria-hidden="true" />
       </summary>
       <div className="user-menu-panel">
-        <p>{isAuthenticated ? accountLabel : "Sign in to access your workspace."}</p>
+        <p>{isAuthenticated ? <span dir="auto" className="bidi-isolate">{accountLabel}</span> : t("shell.signInPrompt")}</p>
         {logoutError && <p role="alert">{logoutError}</p>}
         {isAuthenticated && (
           <nav className="user-menu-links" aria-label={t("shell.account")}>
@@ -217,9 +239,10 @@ export function Header({
   onToggleMobileNavigation: () => void;
   mobileMenuButtonRef: RefObject<HTMLButtonElement | null>;
 }) {
+  const { t } = useLocale();
   return (
     <header className="app-header">
-      <button ref={mobileMenuButtonRef} className="icon-button mobile-menu-button" type="button" aria-label={mobileOpen ? "Close navigation" : "Open navigation"} aria-controls="app-sidebar" aria-expanded={mobileOpen} onClick={onToggleMobileNavigation}>
+      <button ref={mobileMenuButtonRef} className="icon-button mobile-menu-button" type="button" aria-label={mobileOpen ? t("shell.closeNavigation") : t("shell.openNavigation")} aria-controls="app-sidebar" aria-expanded={mobileOpen} onClick={onToggleMobileNavigation}>
         {mobileOpen ? <X size={19} /> : <Menu size={19} />}
       </button>
       <div className="header-brand-mobile"><BrandMark compact /></div>
@@ -253,6 +276,7 @@ export function AppShell({
   hidePageHeader?: boolean;
 }) {
   const { accessToken } = useAuth();
+  const { t } = useLocale();
   const [activeRuns, setActiveRuns] = useState(0);
   useEffect(() => {
     if (!accessToken || embedded) return;
@@ -269,8 +293,33 @@ export function AppShell({
       }
     };
     void load();
-    const interval = window.setInterval(load, 30_000);
-    return () => { cancelled = true; window.clearInterval(interval); };
+    // FE-9: do not poll in hidden tabs; refresh immediately when
+    // the tab becomes visible again.
+    let interval: number | null = null;
+    const startInterval = () => {
+      if (interval === null) interval = window.setInterval(load, 30_000);
+    };
+    const stopInterval = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopInterval();
+      } else {
+        void load();
+        startInterval();
+      }
+    };
+    if (document.visibilityState !== "hidden") startInterval();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      stopInterval();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [accessToken, embedded]);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -324,8 +373,9 @@ export function AppShell({
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>
-      <a className="skip-link" href="#workspace-content">Skip to content</a>
-      <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation" tabIndex={mobileOpen ? 0 : -1} />
+      {/* FE-11: the single localized skip link lives in the root
+          layout and targets #workspace-content on workspace routes. */}
+      <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label={t("shell.closeNavigation")} tabIndex={mobileOpen ? 0 : -1} />
       <WorkspaceSidebar activeRuns={activeRuns} sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} />

@@ -37,7 +37,10 @@ from typing import Any, Iterable, Sequence
 
 from PIL import Image, ImageOps
 
+from app.core.group_manifest import resolve_explicit_groups
+from app.core.group_manifest import parse_group_manifest_csv as parse_group_manifest_csv  # re-exported
 from app.schemas.image_classification import (
+    ImageAugmentationConfig,
     ImagePreprocessingConfig,
     ImageSplitConfig,
 )
@@ -55,6 +58,7 @@ class ManifestImage:
     # Optional perceptual (average) hash recorded at ingestion; used to
     # keep near-duplicates in one split (CR3-14).  Older manifests omit it.
     phash: str | None = None
+    group_id: str | None = None
 
 
 @dataclass
@@ -86,9 +90,11 @@ class SplitResult:
             "stratify": self.config.stratify,
             "strategy": self.config.strategy,
             "group_by": self.config.group_by,
+            "explicit_group_count": len(set(self.config.group_manifest.values())) if self.config.group_by == "explicit" else None,
             "group_duplicates": self.config.group_duplicates,
             "duplicate_grouping": (
-                "union_find_exact_hash" if self.config.group_duplicates
+                "union_find_exact_and_near_duplicate_phash"
+                if self.config.group_duplicates
                 else "disabled"
             ),
             "class_names": list(self.class_names),
@@ -99,6 +105,29 @@ class SplitResult:
             },
             "counts": {split: dict(self.counts[split]) for split in SPLIT_NAMES},
             "assignment_fingerprint": self.assignment_fingerprint,
+            **self._strategy_disclosure(),
+        }
+
+    def _strategy_disclosure(self) -> dict[str, Any]:
+        """ML-15: name what the time strategy actually does.
+
+        It is per-class chronological (each class fills train/val/test
+        in date order), not one global time cutoff, and the dates are
+        inferred from filenames, which may not be capture dates.
+        """
+        if self.config.strategy != "time":
+            return {}
+        return {
+            "split_semantics": "per_class_chronological_by_filename_date",
+            "date_source": "filename_inferred",
+            "filename_inferred_date_warning": True,
+            "date_warning": (
+                "Time split is per-class chronological: each class is "
+                "ordered by filename-inferred date and fills "
+                "train/val/test in that order; it is not a single "
+                "global time cutoff, and filename dates may not be "
+                "the true capture dates."
+            ),
         }
 
 
@@ -128,6 +157,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
         source_split = entry.get("source_split")
         original_path = entry.get("original_path")
         phash = entry.get("phash")
+        group_id = entry.get("group_id")
         if (
             not isinstance(relative_path, str) or not relative_path
             or relative_path.startswith("/") or "\\" in relative_path
@@ -138,6 +168,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
             or (original_path is not None and not isinstance(original_path, str))
             or (phash is not None
                 and not (isinstance(phash, str) and _PHASH_RE.match(phash)))
+            or (group_id is not None and not (isinstance(group_id, str) and group_id.strip()))
         ):
             raise ValueError(f"Image manifest entry is invalid: {relative_path!r}")
         if relative_path in seen_paths:
@@ -148,7 +179,7 @@ def manifest_images(manifest: dict[str, Any]) -> list[ManifestImage]:
             ManifestImage(
                 relative_path=relative_path, class_name=class_name,
                 sha256=sha256, source_split=source_split,
-                original_path=original_path, phash=phash,
+                original_path=original_path, phash=phash, group_id=group_id,
             )
         )
     if not items:
@@ -234,19 +265,22 @@ def _finish_split(splits, classes, config):
 
 def _split_source(items, classes, config):
     splits = {name: [] for name in SPLIT_NAMES}
-    # Duplicate bytes across recorded splits move together to train.
-    hash_splits: dict[str, set[str]] = {}
     for item in items:
-        if item.source_split in SPLIT_NAMES:
-            hash_splits.setdefault(item.sha256, set()).add(item.source_split)
-    for item in items:
-        target = item.source_split
-        if target not in SPLIT_NAMES:
+        if item.source_split not in SPLIT_NAMES:
             raise ValueError(
                 "source_split strategy requires recorded train/val/test folders."
             )
-        if len(hash_splits.get(item.sha256, set())) > 1:
-            target = "train"
+    # ML-11: a duplicate component (exact or near-duplicate) spanning
+    # recorded splits moves together to train, so no copy leaks into
+    # validation/test.
+    forced_train: set[int] = set()
+    if config.group_duplicates:
+        for component in _duplicate_components(items):
+            recorded = {items[index].source_split for index in component}
+            if len(recorded) > 1:
+                forced_train.update(component)
+    for index, item in enumerate(items):
+        target = "train" if index in forced_train else item.source_split
         splits[target].append(item)
     if not splits["test"] and not splits["val"]:
         raise ValueError("Recorded source splits contain no validation/test images.")
@@ -286,7 +320,50 @@ def _union_find_components(keys: list, links: Iterable[tuple]) -> dict:
     return components
 
 
-def _group_key(item, config):
+def _duplicate_components(
+    items: Sequence[ManifestImage],
+) -> list[list[int]]:
+    """Union-find components over exact + near duplicates (ML-11).
+
+    Exact duplicates link by content hash; near-duplicates link when
+    their perceptual (average) hashes are within Hamming distance 4.
+    Pairwise comparison is bounded: above 4000 hashed images only
+    identical phashes link.  Every split strategy uses these
+    components so near-duplicates cannot leak in group/time/source
+    splits the way they already could not in stratified splits.
+    """
+    links: list[tuple[int, str]] = [
+        (index, f"sha:{item.sha256}") for index, item in enumerate(items)
+    ]
+    # Degenerate average hashes (all-0/all-1, e.g. solid-colour
+    # images) carry no spatial information: a solid red and a solid
+    # blue image share phash ffff... without being near-duplicates.
+    # They still link by exact content hash above.
+    hashed = [(index, item.phash) for index, item in enumerate(items)
+              if item.phash
+              and item.phash not in {"0000000000000000",
+                                     "ffffffffffffffff"}]
+    if len(hashed) <= 4000:
+        for a in range(len(hashed)):
+            for b in range(a + 1, len(hashed)):
+                if bin(int(hashed[a][1], 16)
+                       ^ int(hashed[b][1], 16)).count("1") <= 4:
+                    links.append((hashed[a][0], f"near:{hashed[b][0]}"))
+                    links.append((hashed[b][0], f"near:{hashed[b][0]}"))
+    else:  # large datasets: identical phash still groups together
+        links.extend((index, f"phash:{phash}") for index, phash in hashed)
+    components = _union_find_components(list(range(len(items))), links)
+    return list(components.values())
+
+
+def _group_key(item, config, resolved_groups=None):
+    if config.group_by == "explicit":
+        gid = (resolved_groups or {}).get(item.relative_path) or item.group_id
+        if not gid:
+            raise ValueError(
+                f"Explicit group split: no group_id for {item.relative_path!r}."
+            )
+        return f"explicit:{gid}"
     if config.group_by == "duplicate":
         return item.sha256
     if config.group_by == "source_split":
@@ -297,20 +374,45 @@ def _group_key(item, config):
 
 
 def _split_group(items, classes, config, ratios):
+    resolved_groups = None
+    if config.group_by == "explicit":
+        # Manifest keys (relative path or unambiguous bare filename)
+        # resolve against the actual dataset; unknown/ambiguous/
+        # conflicting entries fail here, before any split. Items with
+        # a recorded group_id need no manifest entry.
+        resolved_groups = resolve_explicit_groups(
+            [i.relative_path for i in items],
+            config.group_manifest,
+            required_paths=[i.relative_path for i in items if not i.group_id],
+        )
     groups: dict[str, list[ManifestImage]] = {}
     for item in items:
-        groups.setdefault(_group_key(item, config), []).append(item)
+        groups.setdefault(_group_key(item, config, resolved_groups), []).append(item)
     if len(groups) < 3:
         raise ValueError("Group split needs at least 3 distinct groups.")
-    # Duplicate hashes must never straddle groups/splits.  Union-find
-    # over groups linked by a shared hash: linkage is transitive, so
-    # A~B (hash 1) and B~C (hash 2) keep A, B, C in one component —
-    # a per-group canonical key would split C away and leak hash 2.
+    # Duplicate components must never straddle groups/splits.
+    # Union-find over groups linked by a shared exact hash or a
+    # near-duplicate phash pair (ML-11): linkage is transitive, so
+    # A~B and B~C keep A, B, C in one component — a per-group
+    # canonical key would split C away and leak.
     if config.group_duplicates:
-        components = _union_find_components(
-            list(groups),
-            ((key, item.sha256) for key, group in groups.items() for item in group),
-        )
+        group_key_by_index: dict[int, str] = {}
+        index_by_id = {id(item): index for index, item in enumerate(items)}
+        for key, group in groups.items():
+            for item in group:
+                group_key_by_index[index_by_id[id(item)]] = key
+        links: list[tuple[str, str]] = [
+            (key, f"sha:{item.sha256}")
+            for key, group in groups.items() for item in group
+        ]
+        for component in _duplicate_components(items):
+            if len(component) > 1:
+                marker = f"component:{min(component)}"
+                links.extend(
+                    (group_key_by_index[index], marker)
+                    for index in component
+                )
+        components = _union_find_components(list(groups), links)
     else:
         components = {key: [key] for key in groups}
     merged: dict[str, list[ManifestImage]] = {}
@@ -403,12 +505,10 @@ def _split_time(items, classes, config, ratios):
             "filenames for at least 80% of images."
         )
     if config.group_duplicates:
-        components = _union_find_components(
-            list(range(len(items))),
-            ((index, item.sha256) for index, item in enumerate(items)),
-        )
+        # ML-11: near-duplicates follow their component too, positioned
+        # by its earliest dated member.
         groups = [[items[index] for index in indices]
-                  for indices in components.values()]
+                  for indices in _duplicate_components(items)]
     else:
         groups = [[item] for item in items]
 
@@ -496,35 +596,21 @@ def split_images(
         None if config.stratify else _class_targets(len(items), ratios)
     )
 
-    # Group duplicates by content hash (or singletons when disabled).
-    # When ingestion recorded perceptual hashes, near-duplicates
-    # (aHash Hamming distance <= 4) join the same component so they
-    # cannot leak across splits either (CR3-14).  Pairwise comparison
-    # is bounded: exact-phash buckets plus a capped scan.
-    if config.group_duplicates and any(item.phash for item in items):
-        links: list[tuple[int, str]] = [
-            (index, f"sha:{item.sha256}") for index, item in enumerate(items)
-        ]
-        hashed = [(index, item.phash) for index, item in enumerate(items)
-                  if item.phash]
-        if len(hashed) <= 4000:
-            for a in range(len(hashed)):
-                for b in range(a + 1, len(hashed)):
-                    if bin(int(hashed[a][1], 16) ^ int(hashed[b][1], 16)).count("1") <= 4:
-                        links.append((hashed[a][0], f"near:{hashed[b][0]}"))
-                        links.append((hashed[b][0], f"near:{hashed[b][0]}"))
-        else:  # large datasets: identical phash still groups together
-            links.extend((index, f"phash:{phash}") for index, phash in hashed)
-        components = _union_find_components(list(range(len(items))), links)
-        groups = {
-            f"component:{root}": [items[index] for index in indices]
-            for root, indices in components.items()
-        }
+    # Group exact + near duplicates into components (or singletons
+    # when disabled) via the shared helper every strategy uses.
+    component_size_by_path: dict[str, int] = {}
+    if config.group_duplicates:
+        groups = {}
+        for indices in _duplicate_components(items):
+            group = [items[index] for index in indices]
+            groups[f"component:{indices[0]}"] = group
+            for item in group:
+                component_size_by_path[item.relative_path] = len(group)
     else:
         groups = {}
         for item in items:
-            key = item.sha256 if config.group_duplicates else item.relative_path
-            groups.setdefault(key, []).append(item)
+            groups.setdefault(item.relative_path, []).append(item)
+            component_size_by_path[item.relative_path] = 1
 
     def seeded_order(key: str) -> str:
         return hashlib.sha256(f"{config.seed}\0{key}".encode()).hexdigest()
@@ -573,17 +659,16 @@ def split_images(
     # Repair pass (CR3-14): a positive-ratio split must not end up
     # empty (tiny classes round to all-train), and a class with enough
     # images should appear in every positive split.  Move singleton
-    # items (never splitting a duplicate component) from splits that
-    # can spare them; _finish_split raises if that is impossible.
-    hash_counts: dict[str, int] = {}
-    for item in items:
-        hash_counts[item.sha256] = hash_counts.get(item.sha256, 0) + 1
-
+    # items (never splitting an exact/near-duplicate component, ML-11)
+    # from splits that can spare them; _finish_split raises if that
+    # is impossible.
     def _movable(split: str, class_name: str | None):
         for item in splits[split]:
             if class_name is not None and item.class_name != class_name:
                 continue
-            if config.group_duplicates and hash_counts[item.sha256] > 1:
+            if config.group_duplicates and (
+                component_size_by_path.get(item.relative_path, 1) > 1
+            ):
                 continue
             donor_class_count = sum(
                 1 for other in splits[split]
@@ -710,21 +795,72 @@ def _interpolation_mode(name: str):
     }[name]
 
 
+def augmentation_label_safety(
+    augmentation: ImageAugmentationConfig,
+) -> dict[str, Any]:
+    """ML-10: disclose augmentation transforms that can change the label.
+
+    Horizontal flip, rotation, and random resized crop are label-safe
+    for many natural-image tasks but not for text, laterality,
+    orientation-sensitive defects, or small objects a crop can remove.
+    The config carries an explicit confirmation flag; until it is set,
+    provenance and agent recommendations surface this warning.
+    """
+    at_risk: list[str] = []
+    if augmentation.horizontal_flip_p > 0:
+        at_risk.append("horizontal_flip")
+    if augmentation.rotation_degrees > 0:
+        at_risk.append("rotation")
+    if augmentation.random_resized_crop_enabled:
+        at_risk.append("random_resized_crop")
+    confirmed = bool(augmentation.label_safety_confirmed)
+    warnings = []
+    if at_risk and not confirmed:
+        warnings.append(
+            "Augmentation transforms "
+            + ", ".join(at_risk)
+            + " can change the label for some datasets (text, "
+            "laterality, orientation-sensitive features, or small "
+            "objects a crop can remove). Confirm they preserve the "
+            "label for this dataset, or disable them "
+            "(flip probability 0, rotation 0, random resized crop off)."
+        )
+    return {
+        "transforms_at_risk": at_risk,
+        "requires_confirmation": bool(at_risk) and not confirmed,
+        "confirmed": confirmed,
+        "warnings": warnings,
+    }
+
+
 def build_train_transform(config: ImagePreprocessingConfig):
     """Augmenting training transform (never used for inference)."""
     from torchvision import transforms
 
     augmentation = config.augmentation
     interpolation = _interpolation_mode(config.interpolation)
-    return transforms.Compose(
-        [
-            transforms.Lambda(convert_to_rgb),
+    if augmentation.random_resized_crop_enabled:
+        geometry = [
             transforms.RandomResizedCrop(
                 config.image_size,
                 scale=(augmentation.random_resized_crop_scale_min, 1.0),
                 ratio=(0.9, 1.1),
                 interpolation=interpolation,
-            ),
+            )
+        ]
+    else:
+        # ML-10: deterministic eval geometry when the crop is disabled,
+        # so disabling it cannot change the input size/distribution
+        # beyond removing the random crop itself.
+        resize_size = int(round(config.image_size * 1.14))
+        geometry = [
+            transforms.Resize(resize_size, interpolation=interpolation),
+            transforms.CenterCrop(config.image_size),
+        ]
+    return transforms.Compose(
+        [
+            transforms.Lambda(convert_to_rgb),
+            *geometry,
             transforms.RandomHorizontalFlip(p=augmentation.horizontal_flip_p),
             transforms.RandomRotation(augmentation.rotation_degrees),
             transforms.ColorJitter(
@@ -774,9 +910,16 @@ def preprocessing_provenance(
         "normalize_std": list(config.normalize_std),
         "interpolation": config.interpolation,
         "augmentation": config.augmentation.model_dump(mode="json"),
+        "augmentation_label_safety": augmentation_label_safety(
+            config.augmentation
+        ),
         "train_transform": [
             "rgb",
-            "random_resized_crop",
+            *(
+                ["random_resized_crop"]
+                if config.augmentation.random_resized_crop_enabled
+                else ["resize", "center_crop"]
+            ),
             "random_horizontal_flip",
             "random_rotation",
             "color_jitter",
@@ -852,11 +995,21 @@ class ImageClassificationDataset:
         return loaded, self.class_to_index[item.class_name]
 
 
-def seed_everything(seed: int) -> dict[str, Any]:
-    """Seed python/numpy/torch RNGs; report what was actually seeded."""
+def seed_everything(seed: int, deterministic: bool = False) -> dict[str, Any]:
+    """Seed python/numpy/torch RNGs; report what was actually seeded.
+
+    ML-19: ``deterministic`` additionally requests torch deterministic
+    algorithms (warn-only, so an op without a deterministic kernel
+    warns instead of crashing the run) and disables cuDNN benchmark
+    autotuning.  The flag is applied on every call so a previous
+    deterministic run in the same worker process cannot leak its
+    global state into a later non-deterministic one.
+    """
     random.seed(seed)
     seeded: dict[str, Any] = {"seed": seed, "python": True, "numpy": False,
-                              "torch": False, "cuda": False}
+                              "torch": False, "cuda": False,
+                              "deterministic_algorithms": bool(deterministic),
+                              "deterministic_applied": False}
     try:
         import numpy as np
 
@@ -870,6 +1023,13 @@ def seed_everything(seed: int) -> dict[str, Any]:
         torch.manual_seed(seed)
         seeded["torch"] = True
         seeded["torch_version"] = torch.__version__
+        try:
+            torch.use_deterministic_algorithms(
+                bool(deterministic), warn_only=True
+            )
+            seeded["deterministic_applied"] = bool(deterministic)
+        except Exception:
+            seeded["deterministic_applied"] = False
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
             torch.backends.cudnn.deterministic = True

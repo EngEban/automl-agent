@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import threading
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from app.config.settings import is_remote_deployment, settings
+from app.core.ip_safety import is_metadata_ip, is_public_ip, unwrap_mapped
 from app.services.provider_errors import ProviderManagementError
 from app.services.provider_registry import get_provider
 
@@ -17,11 +19,6 @@ _BLOCKED_METADATA_NAMES = frozenset({
     "metadata.google.internal",
     "metadata.goog",
     "instance-data",
-})
-_BLOCKED_METADATA_IPS = frozenset({
-    "168.63.129.16",       # Azure platform virtual IP
-    "169.254.169.254",     # Common cloud metadata endpoint
-    "fd00:ec2::254",       # AWS IPv6 metadata endpoint
 })
 
 
@@ -71,8 +68,13 @@ def openai_chat_completions_url(endpoint: PinnedEndpoint) -> str:
 
 
 def _local_endpoints_allowed() -> bool:
-    """Loopback providers are a local-dev feature, not a hosted default."""
-    return settings.ALLOW_LOCAL_PROVIDER_ENDPOINTS or not is_remote_deployment(settings)
+    """Loopback providers are a local-dev feature, not a hosted default.
+
+    ALLOW_LOCAL_PROVIDER_ENDPOINTS never overrides a remote posture
+    (BE-5): startup validation rejects that combination, and this
+    check stays safe even if settings are mutated at runtime.
+    """
+    return not is_remote_deployment(settings)
 
 
 def _parsed_endpoint(provider_id: str, endpoint_url: str):
@@ -119,8 +121,8 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         raise ProviderManagementError(
             "local_endpoint_disabled",
             "Local provider endpoints are disabled in hosted deployments. "
-            "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
-            "single-tenant deployment.",
+            "They are available only in an isolated single-tenant "
+            "deployment running with DEPLOYMENT_MODE=local.",
             422,
         )
     if host in _BLOCKED_METADATA_NAMES or host.endswith((".internal", ".localhost", ".local")):
@@ -144,9 +146,8 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         address = None
 
     if address is not None:
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        if str(address) in _BLOCKED_METADATA_IPS:
+        address = unwrap_mapped(address)
+        if is_metadata_ip(address):
             raise ProviderManagementError(
                 "unsafe_endpoint", "Cloud metadata destinations are not allowed.", 422,
             )
@@ -157,7 +158,7 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
                 422,
             )
         if is_ollama:
-            if not address.is_loopback and not address.is_global:
+            if not address.is_loopback and not is_public_ip(address):
                 raise ProviderManagementError(
                     "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
                 )
@@ -169,7 +170,7 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
             raise ProviderManagementError(
                 "private_destination", "Local provider endpoints must use a loopback address.", 422,
             )
-        if not local_mode and not is_ollama and not address.is_global:
+        if not local_mode and not is_ollama and not is_public_ip(address):
             raise ProviderManagementError(
                 "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
             )
@@ -221,16 +222,54 @@ def _destination_is_allowed(
     local_mode: bool,
     provider_id: str,
 ) -> bool:
-    normalized = address
-    if isinstance(address, ipaddress.IPv6Address):
-        normalized = address.ipv4_mapped or address
-    if str(normalized) in _BLOCKED_METADATA_IPS:
+    normalized = unwrap_mapped(address)
+    if is_metadata_ip(normalized):
         return False
+    # Shared predicate (fresh-review M1): is_global alone admitted
+    # NAT64 (64:ff9b::/96, embedded IPv4 attacker-chosen) and
+    # site-local fec0::/10 destinations.
     if provider_id == "ollama":
-        return (normalized.is_loopback and _local_endpoints_allowed()) or normalized.is_global
+        return (normalized.is_loopback and _local_endpoints_allowed()) or is_public_ip(normalized)
     if local_mode:
         return normalized.is_loopback and _local_endpoints_allowed()
-    return normalized.is_global
+    return is_public_ip(normalized)
+
+
+def _getaddrinfo_with_deadline(host: str, port: int):
+    """socket.getaddrinfo with a caller-side deadline (BE-40).
+
+    getaddrinfo itself takes no timeout and can block on a wedged
+    resolver far past the provider test budget. It runs on a daemon
+    thread joined with a deadline; on timeout the caller fails with
+    endpoint_dns_timeout while the abandoned thread finishes whenever
+    the OS resolver returns (it holds no locks or state). Repeated
+    timeouts can accumulate such threads until the resolver answers,
+    bounded in practice by the expensive-route rate limit.
+    """
+    timeout = min(5.0, float(settings.PROVIDER_TEST_TIMEOUT_SECONDS))
+    outcome: dict = {}
+
+    def _resolve() -> None:
+        try:
+            outcome["results"] = socket.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM,
+            )
+        except BaseException as exc:  # re-raised on the caller thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(
+        target=_resolve, name="provider-dns-resolve", daemon=True,
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise ProviderManagementError(
+            "endpoint_dns_timeout",
+            "Endpoint DNS resolution exceeded its timeout.", 422,
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("results") or []
 
 
 def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpoint:
@@ -249,9 +288,9 @@ def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpo
         addresses = [literal_address]
     else:
         try:
-            results = socket.getaddrinfo(
-                host, effective_port, type=socket.SOCK_STREAM,
-            )
+            results = _getaddrinfo_with_deadline(host, effective_port)
+        except ProviderManagementError:
+            raise
         except (OSError, socket.gaierror):
             raise ProviderManagementError(
                 "endpoint_dns_failed", "The endpoint hostname could not be resolved.", 422,
@@ -260,8 +299,7 @@ def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpo
         for result in results:
             try:
                 resolved = ipaddress.ip_address(result[4][0].split("%", 1)[0])
-                if isinstance(resolved, ipaddress.IPv6Address) and resolved.ipv4_mapped is not None:
-                    resolved = resolved.ipv4_mapped
+                resolved = unwrap_mapped(resolved)
                 addresses.append(resolved)
             except (ValueError, IndexError, TypeError):
                 continue

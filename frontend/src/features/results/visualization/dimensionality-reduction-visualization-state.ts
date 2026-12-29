@@ -62,3 +62,24 @@ export function projectionDisplayState(
   if (!state.data?.data.length || !state.data.component_names.length) return "empty";
   return state.data.component_names.length === 1 ? "single" : "scatter";
 }
+
+/** FE-5: cap rendered SVG points; stride sampling keeps the shape. */
+export const MAX_RENDERED_POINTS = 800;
+
+export function decimatePoints<T extends { row_index: number }>(
+  points: readonly T[],
+  max: number = MAX_RENDERED_POINTS,
+  keepRowIndex?: number,
+): T[] {
+  if (points.length <= max) return [...points];
+  const stride = points.length / max;
+  const sampled: T[] = [];
+  for (let index = 0; index < max; index += 1) {
+    sampled.push(points[Math.floor(index * stride)]);
+  }
+  if (keepRowIndex !== undefined && !sampled.some((point) => point.row_index === keepRowIndex)) {
+    const kept = points.find((point) => point.row_index === keepRowIndex);
+    if (kept) sampled[sampled.length - 1] = kept;
+  }
+  return sampled;
+}

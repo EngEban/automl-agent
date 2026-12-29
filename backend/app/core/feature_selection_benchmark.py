@@ -116,6 +116,7 @@ def build_cv_folds(
     random_state: int,
     split_strategy: str = "random",
     groups: Any = None,
+    X_train: Any = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Materialize the shared folds once, exactly as the trainer splits.
 
@@ -139,6 +140,32 @@ def build_cv_folds(
         )
     elif split_strategy == "time":
         splitter = TimeSeriesSplit(n_splits=int(cv_folds))
+    elif X_train is not None and (
+        duplicate_groups := trainer_mod._feature_group_ids(X_train)
+    ) is not None:
+        # M2: identical-feature rows stay in one fold, as in trainer CV.
+        groups = duplicate_groups
+        n_groups = int(len(np.unique(duplicate_groups)))
+        if task_type == "classification":
+            smallest = int(pd.Series(y_train).value_counts(dropna=False).min())
+            folds = int(min(cv_folds, n_groups, smallest))
+            if folds < 2:
+                raise ValueError(
+                    "Duplicate-feature groups prevent leakage-safe "
+                    "benchmark folds; deduplicate or add distinct rows."
+                )
+            splitter = StratifiedGroupKFold(
+                n_splits=folds, shuffle=True,
+                random_state=int(random_state),
+            )
+        else:
+            folds = int(min(cv_folds, n_groups, len(y_train) // 2))
+            if folds < 2:
+                raise ValueError(
+                    "Duplicate-feature groups prevent leakage-safe "
+                    "benchmark folds; deduplicate the dataset."
+                )
+            splitter = GroupKFold(n_splits=folds)
     elif task_type == "classification":
         splitter = StratifiedKFold(
             n_splits=int(cv_folds), shuffle=True, random_state=int(random_state)
@@ -154,7 +181,7 @@ def build_cv_folds(
         (np.asarray(train_idx), np.asarray(validation_idx))
         for train_idx, validation_idx in splitter.split(positions, y_train, groups=groups)
     ]
-    if split_strategy == "group" and task_type == "classification":
+    if groups is not None and task_type == "classification" and split_strategy != "time":
         # CR21: a fold training side must contain every class.
         labels = pd.Series(y_train).reset_index(drop=True)
         all_classes = set(labels.unique())
@@ -342,6 +369,7 @@ def run_benchmark(
     folds = build_cv_folds(
         y_train, task_type=task_type, cv_folds=cv_folds,
         random_state=random_state, split_strategy=split_strategy, groups=groups,
+        X_train=X_train if split_strategy == "random" else None,
     )
     signatures = [fold_signature(train_idx, val_idx) for train_idx, val_idx in folds]
     skip = set(skip_positions or set())
@@ -395,13 +423,18 @@ def run_benchmark(
                         cv_scoring=primary_metric,
                         sfs_cache=sfs_cache,
                         cancel_check=cancel_check,
+                        random_state=int(random_state),
                     )
                     # Fit on this fold's training rows only: preprocessing
                     # and selection never see validation (or holdout) rows.
                     pipeline.fit(X_train.iloc[train_idx], y_train.iloc[train_idx])
                     predictions = pipeline.predict(X_train.iloc[validation_idx])
                     metrics = trainer_mod._calculate_metrics(
-                        y_train.iloc[validation_idx], predictions, task_type
+                        y_train.iloc[validation_idx], predictions, task_type,
+                        labels=(
+                            trainer_mod._label_universe(y_train)
+                            if task_type == "classification" else None
+                        ),
                     )
                     # CR3: a non-finite metric (NaN predictions, inf
                     # target) fails the candidate; it must never be

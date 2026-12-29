@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { currentLocale, formatNumber, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import type { FormEvent } from "react";
 import { ChevronLeft, ChevronRight, CircleHelp, Play, RotateCcw } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -18,14 +19,24 @@ import {
   type LocalPredictionExplanation,
 } from "@/features/models/model-playground-api";
 import { topLocalContributions } from "@/features/models/local-explanation-state";
-import { ModelComparisonPanel } from "@/features/models/model-comparison-panel";
+import dynamic from "next/dynamic";
+import { ModalitySwitch } from "@/features/image/modality-switch";
+// FE-16: comparison and image panels load on demand, not with the
+// playground's initial bundle.
+const ModelComparisonPanel = dynamic(
+  () => import("@/features/models/model-comparison-panel").then((m) => m.ModelComparisonPanel),
+  { loading: () => <Skeleton /> },
+);
+const ImagePlaygroundPanel = dynamic(
+  () => import("@/features/image/image-panels").then((m) => m.ImagePlaygroundPanel),
+  { loading: () => <Skeleton /> },
+);
 import { BatchCsvPredictionPanel } from "@/features/models/batch-csv-prediction-panel";
 import { ClusterAssignmentPanel } from "@/features/models/cluster-assignment-panel";
 import { AnomalyScoringPanel } from "@/features/models/anomaly-scoring-panel";
 import { DimensionalityReductionPlaygroundPanel } from "@/features/models/dimensionality-reduction-playground-panel";
 import { CompositePlaygroundPanel } from "@/features/models/composite-playground-panel";
 import { PredictionHistoryPanel } from "@/features/models/prediction-history-panel";
-import { ImagePlaygroundPanel, ModalitySwitch } from "@/features/image/image-panels";
 import { createPredictionHistory } from "@/features/models/prediction-history-api";
 import { buildSingleHistoryInput, historyErrorCodeFrom } from "@/features/models/prediction-history-state";
 import { elapsedPredictionMilliseconds, startPredictionTimer } from "@/features/models/prediction-timing";
@@ -80,19 +91,19 @@ interface ExplanationState {
 
 function formatDate(value: string): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Date unavailable" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : formatDateForLocale(currentLocale(), date, { dateStyle: "medium" });
 }
 
 function formatRequestTime(elapsedMs?: number): string {
   if (elapsedMs === undefined || !Number.isFinite(elapsedMs)) return "Unavailable";
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(elapsedMs)} ms`;
+  return `${formatNumber(currentLocale(), elapsedMs, { maximumFractionDigits: 1 })} ms`;
 }
 
 function formatProbability(probability: number): string {
-  return new Intl.NumberFormat(undefined, {
+  return formatNumber(currentLocale(), probability, {
     style: "percent",
     maximumFractionDigits: 2,
-  }).format(probability);
+  });
 }
 
 function PlaygroundResultCard({
@@ -152,7 +163,7 @@ function formatExplanationScore(value: number, scoreType: LocalPredictionExplana
 
 function formatContribution(value: number, scoreType: LocalPredictionExplanation["score_type"]): string {
   const formatted = scoreType === "class_probability"
-    ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(Math.abs(value) * 100)
+    ? formatNumber(currentLocale(), Math.abs(value) * 100, { maximumFractionDigits: 2 })
     : formatRegressionPrediction(Math.abs(value));
   const sign = value > 0 ? "+" : "-";
   return scoreType === "class_probability" ? `${sign}${formatted} pp` : `${sign}${formatted}`;
@@ -833,7 +844,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           <AnomalyScoringPanel token={accessToken ?? ""} sessionId={selectedSessionId} onUnauthorized={logout} />
         ) : playgroundMode === "composite" ? (
           <CompositePlaygroundPanel key={selectedSessionId ?? initialCompositeSessionId}
-            token={accessToken ?? ""} sessionId={selectedSessionId ?? (initialCompositeSessionId || null)}
+            token={accessToken ?? ""} userId={user?.id ?? ""} sessionId={selectedSessionId ?? (initialCompositeSessionId || null)}
             initialRunId={!selectedSessionId || selectedSessionId === initialCompositeSessionId ? initialCompositeRunId : ""}
             onUnauthorized={logout} />
         ) : playgroundMode === "dimensionality-reduction" ? (

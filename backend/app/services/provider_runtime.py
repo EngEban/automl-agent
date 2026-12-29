@@ -1,8 +1,10 @@
 """Invocation-scoped provider resolution and secure model calls."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -248,6 +250,7 @@ def _generation_parameters(
     *,
     role: str,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     allowed = supported_configuration_for(provider.provider_id)
     invalid = set(provider.configuration) - set(allowed)
@@ -267,6 +270,12 @@ def _generation_parameters(
         for key in allowed
         if provider.configuration.get(key, defaults.get(key)) is not None
     }
+    if max_tokens is not None and "max_tokens" in allowed:
+        # ML-M4: per-call completion cap from the caller's remaining
+        # token budget; it can only lower the configured limit.
+        cap = max(1, int(max_tokens))
+        current = parameters.get("max_tokens")
+        parameters["max_tokens"] = cap if current is None else min(int(current), cap)
     if is_gemini_3_or_later(provider.provider_id, provider.model_identifier):
         parameters.pop("temperature", None)
     parameters["timeout"] = float(timeout)
@@ -296,6 +305,102 @@ def _check_operation_capabilities(
         )
 
 
+class _BoundedSyncByteStream(httpx.SyncByteStream):
+    """Byte cap + total deadline over a managed-provider response."""
+
+    def __init__(self, inner, *, deadline: float, max_bytes: int):
+        self._inner = inner
+        self._deadline = deadline
+        self._max_bytes = max_bytes
+
+    def __iter__(self):
+        total = 0
+        for chunk in self._inner:
+            if time.monotonic() > self._deadline:
+                raise httpx.ReadTimeout(
+                    "Provider response exceeded its total deadline."
+                )
+            total += len(chunk)
+            if total > self._max_bytes:
+                raise ProviderRuntimeError(
+                    "The provider response exceeded the allowed size.",
+                    code="provider_response_too_large",
+                )
+            yield chunk
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _BoundedAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, inner, *, deadline: float, max_bytes: int):
+        self._inner = inner
+        self._deadline = deadline
+        self._max_bytes = max_bytes
+
+    async def __aiter__(self):
+        total = 0
+        async for chunk in self._inner:
+            if time.monotonic() > self._deadline:
+                raise httpx.ReadTimeout(
+                    "Provider response exceeded its total deadline."
+                )
+            total += len(chunk)
+            if total > self._max_bytes:
+                raise ProviderRuntimeError(
+                    "The provider response exceeded the allowed size.",
+                    code="provider_response_too_large",
+                )
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class _BoundedSyncTransport(httpx.BaseTransport):
+    """BE-40: managed-path byte cap + total deadline where a
+    transport hook exists (the invocation-scoped OpenAI client).
+    Other LiteLLM-managed providers expose no transport hook; they
+    keep the per-request timeout, and the async path additionally
+    enforces a total deadline around the whole completion."""
+
+    def __init__(self, *, timeout: float, max_bytes: int = _MAX_COMPLETION_BYTES):
+        self._inner = httpx.HTTPTransport()
+        self._timeout = timeout
+        self._max_bytes = max_bytes
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        deadline = time.monotonic() + self._timeout
+        response = self._inner.handle_request(request)
+        response.stream = _BoundedSyncByteStream(
+            response.stream, deadline=deadline, max_bytes=self._max_bytes,
+        )
+        return response
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _BoundedAsyncTransport(httpx.AsyncBaseTransport):
+    def __init__(self, *, timeout: float, max_bytes: int = _MAX_COMPLETION_BYTES):
+        self._inner = httpx.AsyncHTTPTransport()
+        self._timeout = timeout
+        self._max_bytes = max_bytes
+
+    async def handle_async_request(
+        self, request: httpx.Request,
+    ) -> httpx.Response:
+        deadline = time.monotonic() + self._timeout
+        response = await self._inner.handle_async_request(request)
+        response.stream = _BoundedAsyncByteStream(
+            response.stream, deadline=deadline, max_bytes=self._max_bytes,
+        )
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronous: bool):
     """Build an invocation-only OpenAI client so LiteLLM cannot retain its API key cache-side."""
     if provider.provider_id != "openai":
@@ -314,7 +419,10 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
                 base_url=litellm_api_base_for(provider.provider_id),
                 timeout=timeout,
                 max_retries=0,
-                http_client=httpx.AsyncClient(trust_env=False),
+                http_client=httpx.AsyncClient(
+                    trust_env=False,
+                    transport=_BoundedAsyncTransport(timeout=timeout),
+                ),
             )
         from openai import OpenAI
 
@@ -323,7 +431,10 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
             base_url=litellm_api_base_for(provider.provider_id),
             timeout=timeout,
             max_retries=0,
-            http_client=httpx.Client(trust_env=False),
+            http_client=httpx.Client(
+                trust_env=False,
+                transport=_BoundedSyncTransport(timeout=timeout),
+            ),
         )
     except Exception as exc:
         raise _safe_provider_failure(
@@ -484,7 +595,9 @@ def _raise_status_error(provider: RuntimeProvider, status_code: int) -> None:
         raise _safe_provider_failure(provider=provider, status_code=status_code)
 
 
-def _decode_bounded_response(response, provider: RuntimeProvider) -> dict[str, Any]:
+def _decode_bounded_response(
+    response, provider: RuntimeProvider, *, deadline: float | None = None,
+) -> dict[str, Any]:
     _raise_status_error(provider, response.status_code)
     if response.is_redirect:
         raise ProviderRuntimeError(
@@ -493,6 +606,11 @@ def _decode_bounded_response(response, provider: RuntimeProvider) -> dict[str, A
         )
     body = bytearray()
     for chunk in response.iter_bytes():
+        if deadline is not None and time.monotonic() > deadline:
+            raise ProviderRuntimeError(
+                "The provider response exceeded its total deadline.",
+                code="provider_timeout", retryable=True,
+            )
         body.extend(chunk)
         if len(body) > _MAX_COMPLETION_BYTES:
             raise ProviderRuntimeError(
@@ -571,7 +689,13 @@ async def _direct_completion_async(
                 if response.is_redirect:
                     _raise_status_error(provider, response.status_code)
                 body = bytearray()
+                deadline = time.monotonic() + parameters["timeout"]
                 async for chunk in response.aiter_bytes():
+                    if time.monotonic() > deadline:
+                        raise ProviderRuntimeError(
+                            "The provider response exceeded its total deadline.",
+                            code="provider_timeout", retryable=True,
+                        )
                     body.extend(chunk)
                     if len(body) > _MAX_COMPLETION_BYTES:
                         raise ProviderRuntimeError(
@@ -655,7 +779,10 @@ def _direct_completion_sync(
             )
             response = client.send(request, stream=True, follow_redirects=False)
             try:
-                return _decode_bounded_response(response, provider)
+                return _decode_bounded_response(
+                    response, provider,
+                    deadline=time.monotonic() + parameters["timeout"],
+                )
             finally:
                 response.close()
     except ProviderRuntimeError:
@@ -675,6 +802,7 @@ async def complete_async(
     tool_choice: Any = "auto",
     response_format: dict | None = None,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> Any:
     if provider is None:
         raise ProviderRuntimeError(
@@ -687,7 +815,7 @@ async def complete_async(
             code="provider_role_mismatch",
         )
     _check_operation_capabilities(provider, tools=tools, response_format=response_format)
-    parameters = _generation_parameters(provider, role=role, timeout=timeout)
+    parameters = _generation_parameters(provider, role=role, timeout=timeout, max_tokens=max_tokens)
     definition = get_provider(provider.provider_id)
     if definition is None:
         raise ProviderRuntimeError("The selected provider is not supported.", code="unsupported_provider")
@@ -725,9 +853,27 @@ async def complete_async(
         )
         if client is not None:
             kwargs["client"] = client
-        return await litellm.acompletion(**kwargs)
+        # BE-40: total deadline for the managed async path (the
+        # per-read timeout alone lets a trickling response run
+        # unbounded). Cancellation abandons the local wait; the
+        # provider may still finish server-side. Without a running
+        # loop (synchronously driven test coroutines) no deadline
+        # mechanism exists, so await directly.
+        completion = litellm.acompletion(**kwargs)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return await completion
+        return await asyncio.wait_for(
+            completion, timeout=kwargs["timeout"],
+        )
     except ProviderRuntimeError:
         raise
+    except TimeoutError:
+        raise ProviderRuntimeError(
+            f"{provider.display_name} did not respond before the configured timeout.",
+            code="provider_timeout", retryable=True,
+        ) from None
     except Exception as exc:
         safe = _safe_provider_failure(
             provider=provider,
@@ -759,6 +905,7 @@ def complete_sync(
     tool_choice: Any = "auto",
     response_format: dict | None = None,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> Any:
     if provider.agent_role != role:
         raise ProviderRuntimeError(
@@ -766,7 +913,7 @@ def complete_sync(
             code="provider_role_mismatch",
         )
     _check_operation_capabilities(provider, tools=tools, response_format=response_format)
-    parameters = _generation_parameters(provider, role=role, timeout=timeout)
+    parameters = _generation_parameters(provider, role=role, timeout=timeout, max_tokens=max_tokens)
     definition = get_provider(provider.provider_id)
     if definition is None:
         raise ProviderRuntimeError("The selected provider is not supported.", code="unsupported_provider")

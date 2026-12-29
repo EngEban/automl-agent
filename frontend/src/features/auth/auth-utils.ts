@@ -1,4 +1,5 @@
 import { ApiNetworkError } from "@/lib/api/errors";
+import { translate, type Locale } from "../i18n/locale.ts";
 export {
   authLoginHref,
   DEFAULT_AUTH_DESTINATION,
@@ -9,9 +10,35 @@ export function firstAuthSearchParam(value: string | string[] | undefined): stri
   return Array.isArray(value) ? value[0] ?? null : value ?? null;
 }
 
-export function authErrorMessage(error: unknown, action: "login" | "register"): string {
+/**
+ * FE-25: map a register failure back to the gate that caused it, so
+ * the form can switch to the closed/invite state instead of leaving
+ * an enabled submit that will keep failing the same way.  Matches
+ * the backend's stable detail strings (and a future machine code).
+ */
+export function registrationModeFromError(
+  error: unknown,
+): "closed" | "invite" | null {
+  if (!(error instanceof Error) || error.name !== "ApiError") return null;
+  const code = "code" in error ? String((error as Error & { code: unknown }).code) : "";
+  const body = "body" in error ? (error as Error & { body: unknown }).body : null;
+  const detail = body && typeof body === "object" && "detail" in body
+    ? String((body as { detail: unknown }).detail)
+    : "";
+  if (code === "registration_closed"
+    || detail === "Registration is currently closed. Melyron is in private Beta.") {
+    return "closed";
+  }
+  if (code === "invite_code_required"
+    || detail === "A valid Beta invite code is required to register.") {
+    return "invite";
+  }
+  return null;
+}
+
+export function authErrorMessage(error: unknown, action: "login" | "register", locale: Locale = "en"): string {
   if (error instanceof Error && error.name === "ApiTimeoutError") {
-    return "The request took too long. Please check your connection and try again.";
+    return translate(locale, "auth.error.timeout");
   }
 
   if (error instanceof Error && error.name === "ApiError" && "status" in error) {
@@ -25,30 +52,31 @@ export function authErrorMessage(error: unknown, action: "login" | "register"): 
       : "";
     if (code === "account_deactivated" || code === "account_inactive"
       || (action === "login" && status === 403 && detail === "This account has been deactivated")) {
-      return "This account has been deactivated. Contact support if you need help restoring access.";
+      return translate(locale, "auth.error.deactivated");
     }
     if (code === "email_verification_required"
       || (action === "login" && status === 403 && detail === "Please verify your email first")) {
-      return "Please verify your email before signing in.";
+      return translate(locale, "auth.error.verifyEmail");
     }
     if (code === "email_already_registered"
       || (action === "register" && status === 400 && detail === "Email already registered")) {
-      return "An account with this email already exists.";
+      return translate(locale, "auth.error.emailRegistered");
     }
-    if (action === "login" && status === 401) return "The email or password is incorrect.";
+    if (action === "register") {
+      const gate = registrationModeFromError(error);
+      if (gate === "closed") return translate(locale, "auth.register.closed");
+      if (gate === "invite") return translate(locale, "auth.register.inviteRequiredError");
+    }
+    if (action === "login" && status === 401) return translate(locale, "auth.error.incorrectCredentials");
     if (status === 429) return error.message;
-    if (status === 422) return "Please check the information and try again.";
-    if (status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
-    return action === "login"
-      ? "We could not sign you in. Please check your details and try again."
-      : "We could not create your account. Please check your details and try again.";
+    if (status === 422) return translate(locale, "auth.error.checkInfo");
+    if (status >= 500) return translate(locale, "auth.error.unavailable");
+    return translate(locale, action === "login" ? "auth.error.loginFailed" : "auth.error.registerFailed");
   }
 
   if (error instanceof ApiNetworkError) {
     return error.message;
   }
 
-  return action === "login"
-    ? "We could not sign you in. Please try again."
-    : "We could not create your account. Please try again.";
+  return translate(locale, action === "login" ? "auth.error.loginRetry" : "auth.error.registerRetry");
 }

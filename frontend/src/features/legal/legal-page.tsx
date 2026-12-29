@@ -5,10 +5,11 @@
 // final legal wording, the operator's identity, and a support address
 // are product/legal decisions for the owner before public launch.
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { LanguageSwitcher } from "@/features/i18n/locale-provider";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
+import { validSupportEmail } from "@/lib/validation";
 
 function LegalShell({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -124,8 +125,29 @@ export function PrivacyPage() {
 
 export function SupportPage() {
   const [message, setMessage] = useState("");
-  const [copied, setCopied] = useState(false);
-  const supportEmail = process.env.NEXT_PUBLIC_SUPPORT_EMAIL;
+  // FE-21: explicit copy outcome with feedback and reset, instead of
+  // a boolean that silently stayed false when the clipboard failed.
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copyTimer = useRef<number | null>(null);
+  // FE-27: only a validated plain address may reach the mailto URL.
+  const supportEmail = validSupportEmail(process.env.NEXT_PUBLIC_SUPPORT_EMAIL);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  function scheduleCopyReset() {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCopyState("idle"), 4000);
+  }
+  async function copyReport(report: string) {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(report);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    scheduleCopyReset();
+  }
   const report = [
     `Melyron feedback (${APP_RELEASE_LABEL})`,
     "",
@@ -147,31 +169,36 @@ export function SupportPage() {
         rows={7}
         maxLength={4000}
         value={message}
-        onChange={(event) => setMessage(event.currentTarget.value)}
+        onChange={(event) => { setMessage(event.currentTarget.value); setCopyState("idle"); }}
         placeholder="What happened? What did you expect? Which dataset or run was involved?"
       />
       <div className="landing-actions">
         <button
           type="button"
           className="button button-primary"
-          onClick={() => {
-            void navigator.clipboard?.writeText(report).then(
-              () => setCopied(true),
-              () => setCopied(false),
-            );
-          }}
+          onClick={() => { void copyReport(report); }}
         >
-          {copied ? "Copied — send it to support" : "Copy feedback report"}
+          {copyState === "copied" ? "Copied — send it to support" : "Copy feedback report"}
         </button>
         {supportEmail && (
           <a
             className="button button-outline"
-            href={`mailto:${supportEmail}?subject=${encodeURIComponent("Melyron Beta feedback")}&body=${encodeURIComponent(report)}`}
+            href={`mailto:${encodeURIComponent(supportEmail).replace("%40", "@")}?subject=${encodeURIComponent("Melyron Beta feedback")}&body=${encodeURIComponent(report)}`}
           >
             Email support
           </a>
         )}
       </div>
+      {copyState === "failed" && (
+        <p className="legal-draft" role="alert">
+          Copying failed — your browser blocked clipboard access. Select
+          your message above and copy it manually, or use Email support
+          if it is shown.
+        </p>
+      )}
+      {copyState === "copied" && (
+        <p className="legal-draft" role="status">Feedback report copied to your clipboard.</p>
+      )}
       {!supportEmail && (
         <p className="legal-draft">
           A public support address is not configured yet in this deployment;

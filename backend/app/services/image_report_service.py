@@ -253,6 +253,11 @@ def generate_image_report(
             "report_mode": "standard",
             "report_type": "image_classification",
             "generator": "image_report_generator",
+            # Same generation_status vocabulary as tabular/targetless
+            # reports, so list/latest projection is uniform (Gate 5).
+            "generation_status": (
+                "success" if pdf_path is not None else "html_only"
+            ),
             "modality": "image",
             "architecture": payload["model"].get("architecture"),
             "model_version_id": payload["model"].get("model_version_id"),

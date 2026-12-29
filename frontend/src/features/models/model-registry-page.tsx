@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { currentLocale, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import type { FormEvent } from "react";
 import Link from "next/link";
 import { ChevronLeft, ChevronRight, Database, RefreshCw, Search } from "lucide-react";
@@ -9,7 +10,7 @@ import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SelectField, TextInput } from "@/components/ui/form-controls";
-import { ModalitySwitch } from "@/features/image/image-panels";
+import { ModalitySwitch } from "@/features/image/modality-switch";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { useAuth } from "@/features/auth/auth-provider";
 import { DatasetPicker } from "@/features/datasets/dataset-picker";
@@ -74,7 +75,7 @@ function formatDate(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    : formatDateForLocale(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function ModelVersionRow({
@@ -86,7 +87,7 @@ function ModelVersionRow({
 }: ModelVersionRowProps) {
   return (
     <tr>
-      <td>
+      <td data-label="Compare">
         <input
           className="model-comparison-checkbox"
           type="checkbox"
@@ -101,22 +102,22 @@ function ModelVersionRow({
         </Link>
         <span className="model-registry-subline">Version {model.version} · {model.version_count} total</span>
       </th>
-      <td>
+      <td data-label="Algorithm">
         <code className="model-registry-estimator" title={model.estimator_id ? "Estimator ID" : "Legacy model identity"}>
           {model.modality === "image"
             ? model.image_architecture ?? "Image architecture unavailable"
             : model.estimator_id ?? model.legacy_model_name ?? "Estimator identity unavailable"}
         </code>
       </td>
-      <td>{model.task_type ?? "Task type unavailable"}</td>
-      <td>{model.modality === "image"
+      <td data-label="Task">{model.task_type ?? "Task type unavailable"}</td>
+      <td data-label="Target">{model.modality === "image"
         ? model.image_class_names.join(", ") || "Classes unavailable"
         : model.target_column ?? "Target unavailable"}</td>
-      <td><Link href={modelResultsHref(model)}>{model.run_id}</Link></td>
-      <td>{modelMetricSummary(model.metrics)}</td>
-      <td><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></td>
-      <td><time dateTime={model.created_at}>{formatDate(model.created_at)}</time></td>
-      <td>
+      <td data-label="Source run"><Link href={modelResultsHref(model)}>{model.run_id}</Link></td>
+      <td data-label="Evaluation">{modelMetricSummary(model.metrics)}</td>
+      <td data-label="Status"><Badge tone={modelLifecycleStatusTone(model.lifecycle_status)}>{modelLifecycleStatusLabel(model.lifecycle_status)}</Badge></td>
+      <td data-label="Created"><time dateTime={model.created_at}>{formatDate(model.created_at)}</time></td>
+      <td data-label="Artifact">
         <div className="model-registry-artifact-status">
           <Badge tone={model.artifact_available ? "green" : "amber"}>{modelArtifactLabel(model.artifact_available)}</Badge>
           <Badge tone={model.dependency_compatibility === "verified" ? "green" : model.dependency_compatibility === "incompatible" ? "red" : "amber"}>
@@ -135,8 +136,8 @@ function ModelVersionRow({
           )}
         </div>
       </td>
-      <td><Link className="button button-ghost" href={modelVersionDetailHref(model.id)}>View version</Link></td>
-      <td className="model-registry-lifecycle-actions">
+      <td data-label="Details"><Link className="button button-ghost" href={modelVersionDetailHref(model.id)}>View version</Link></td>
+      <td data-label="Actions" className="model-registry-lifecycle-actions">
         {modelLifecycleActions(model.lifecycle_status).map((action) => (
           <Button
             key={action}

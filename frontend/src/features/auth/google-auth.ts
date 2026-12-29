@@ -8,20 +8,24 @@ export type GoogleAuthErrorCode =
   | "provider_unavailable"
   | "registration_closed";
 
-const GOOGLE_AUTH_ERRORS: Record<GoogleAuthErrorCode, string> = {
-  cancelled: "Google sign-in was cancelled. You can try again or use your email and password.",
-  not_configured: "Google sign-in is not configured. Use email and password or contact support.",
-  invalid_state: "This Google sign-in expired or could not be verified. Start again.",
-  invalid_response: "Google could not verify this sign-in. Please try again.",
-  account_conflict: "An account already uses this email. Sign in with that account; automatic linking is disabled.",
-  account_inactive: "This account is inactive or deactivated. Contact support.",
-  provider_unavailable: "Google sign-in is temporarily unavailable. Please try again shortly.",
-  registration_closed: "Melyron is in private Beta and new Google sign-ups are invite-only or closed. Existing accounts can still sign in.",
+import { translate, type Locale, type TranslationKey } from "../i18n/locale.ts";
+
+const GOOGLE_AUTH_ERROR_KEYS: Record<GoogleAuthErrorCode, TranslationKey> = {
+  cancelled: "auth.google.cancelled",
+  not_configured: "auth.google.notConfigured",
+  invalid_state: "auth.google.invalidState",
+  invalid_response: "auth.google.invalidResponse",
+  account_conflict: "auth.google.accountConflict",
+  account_inactive: "auth.google.accountInactive",
+  provider_unavailable: "auth.google.providerUnavailable",
+  registration_closed: "auth.google.registrationClosed",
 };
 
-export function googleAuthErrorMessage(code: string | null | undefined): string {
-  if (!code || !Object.hasOwn(GOOGLE_AUTH_ERRORS, code)) return GOOGLE_AUTH_ERRORS.invalid_response;
-  return GOOGLE_AUTH_ERRORS[code as GoogleAuthErrorCode];
+export function googleAuthErrorMessage(code: string | null | undefined, locale: Locale = "en"): string {
+  const key = code && Object.hasOwn(GOOGLE_AUTH_ERROR_KEYS, code)
+    ? GOOGLE_AUTH_ERROR_KEYS[code as GoogleAuthErrorCode]
+    : GOOGLE_AUTH_ERROR_KEYS.invalid_response;
+  return translate(locale, key);
 }
 
 export function buildGoogleLoginStartUrl(apiBaseUrl: string, destination: string): string {

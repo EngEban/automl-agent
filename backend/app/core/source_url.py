@@ -88,8 +88,59 @@ def _parse_url_like(value: str):
     return None
 
 
+_REDACTED_SEGMENT = "[redacted]"
+_SEGMENT_TOKEN_CHARS = re.compile(r"^[A-Za-z0-9_\-\.]+$")
+
+
+def _looks_like_path_secret(segment: str) -> bool:
+    """High-entropy path segment heuristic (BE-39).
+
+    Signed URLs also hide secrets in the *path*
+    (``/files/<token>/data.csv``), which host/path provenance kept
+    verbatim. A segment is redacted when it is long, token-charset
+    only, mixes letters and digits, and has many distinct
+    characters — ordinary names (``quarterly-sales-2026``,
+    ``my_dataset_v2``) stay readable. A known file extension is
+    judged separately so ``<token>.csv`` still redacts.
+    """
+    core = segment
+    if "." in segment:
+        stem, _, suffix = segment.rpartition(".")
+        if stem and 1 <= len(suffix) <= 5 and suffix.isalnum():
+            core = stem
+    if len(core) < 24 or not _SEGMENT_TOKEN_CHARS.fullmatch(core):
+        return False
+    if not (any(c.isdigit() for c in core) and any(c.isalpha() for c in core)):
+        return False
+    # JWT-shaped or hex/base64-ish blobs have high distinct-char counts;
+    # wordy slugs repeat letters and separators.
+    if len(set(core)) < 12:
+        return False
+    separators = sum(core.count(c) for c in "-_.")
+    return separators <= len(core) // 6
+
+
+def _redact_path_secrets(path: str) -> str:
+    parts = path.split("/")
+    redacted = []
+    for part in parts:
+        if part and _looks_like_path_secret(part):
+            suffix = ""
+            if "." in part:
+                stem, _, ext = part.rpartition(".")
+                if stem and 1 <= len(ext) <= 5 and ext.isalnum():
+                    suffix = f".{ext}"
+            redacted.append(_REDACTED_SEGMENT + suffix)
+        else:
+            redacted.append(part)
+    return "/".join(redacted)
+
+
 def safe_source_url(url: str) -> str:
     """Host/port/path only — drop userinfo, query and fragment.
+
+    High-entropy path segments (signed-URL tokens in the path) are
+    redacted too (BE-39).
 
     Scheme-less signed URLs are sanitised exactly like scheme-ful
     ones; the returned provenance keeps no invented scheme.
@@ -102,9 +153,10 @@ def safe_source_url(url: str) -> str:
         return re.split(r"[?#]", text, maxsplit=1)[0]
     parsed, had_scheme = parsed_like
     host_port = _host_port(parsed)
+    safe_path = _redact_path_secrets(parsed.path)
     if had_scheme:
-        return urlunsplit((parsed.scheme, host_port, parsed.path, "", ""))
-    return f"{host_port}{parsed.path}"
+        return urlunsplit((parsed.scheme, host_port, safe_path, "", ""))
+    return f"{host_port}{safe_path}"
 
 
 def url_has_secret(url: str) -> bool:
@@ -119,6 +171,7 @@ def url_has_secret(url: str) -> bool:
         or parsed.password is not None
         or parsed.query
         or parsed.fragment
+        or _redact_path_secrets(parsed.path) != parsed.path
     )
 
 

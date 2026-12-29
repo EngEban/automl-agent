@@ -18,11 +18,12 @@ import numpy as np
 from scipy import sparse
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
+from app.utils.csv_safety import safe_cell
 from app.core import model_catalog
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.db import crud
@@ -30,6 +31,7 @@ from app.db.models import AnalysisRun
 from app.schemas.reports import (
     ReportGenerationRequest,
     ReportGenerationResponse,
+    ReportGenerationStatus,
     StoredReportMode,
 )
 from app.schemas.anomaly_detection import (
@@ -84,13 +86,37 @@ router = APIRouter()
 # duplicating Chromium/LLM work and artifacts. In-process only; the
 # expensive rate limit bounds cross-process duplication.
 _report_locks_guard = threading.Lock()
-_report_locks: dict[tuple[str, str, str], threading.Lock] = {}
+# BE-29: refcounted registry — an entry exists only while a holder
+# or a contender references it, so the dict cannot grow by one lock
+# per (session, run, mode) forever in a long-lived API process.
+_report_locks: dict[tuple[str, str, str], list] = {}
 
 
 def _acquire_report_lock(key: tuple[str, str, str]) -> threading.Lock | None:
     with _report_locks_guard:
-        lock = _report_locks.setdefault(key, threading.Lock())
-    return lock if lock.acquire(blocking=False) else None
+        entry = _report_locks.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+        lock = entry[0]
+    if lock.acquire(blocking=False):
+        return lock
+    _release_report_lock(key, lock, acquired=False)
+    return None
+
+
+def _release_report_lock(
+    key: tuple[str, str, str],
+    lock: threading.Lock,
+    *,
+    acquired: bool = True,
+) -> None:
+    if acquired:
+        lock.release()
+    with _report_locks_guard:
+        entry = _report_locks.get(key)
+        if entry is not None and entry[0] is lock:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del _report_locks[key]
 
 
 @router.get("/{session_id}/composite/{run_id}", response_model=CompositeModelRead)
@@ -145,10 +171,89 @@ def _owned_run(session_id: str, session, run_id: str, db: DB, artifact_label: st
     return run
 
 
-def _stored_file_path(raw_path: str, artifact_label: str) -> Path:
-    """Validate that a stored artifact is a regular file under storage."""
+_UUID_TOKEN_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _owned_artifact_location(
+    resolved: Path, session_id: str | None, meta: dict
+) -> bool:
+    """BE-18: is ``resolved`` in a location owned by this session/run?
+
+    Containment used to be all of STORAGE_DIR, so a row whose
+    file_path pointed at another session's file downloaded it. Now:
+    the owning session directory, the session's upload file, flat
+    files in the shared report/model/figure roots whose recorded
+    storage_id/run identity matches (legacy flat files without a
+    recorded identity remain downloadable), and run-scoped image
+    subdirectories matching the recorded run. Everything else —
+    another session's directory, another run's image directory,
+    preview/staging areas, storage-root files — is rejected.
+    """
+    storage = Path(settings.STORAGE_DIR).resolve(strict=False)
+    sid = str(session_id) if session_id else None
+    run_id = meta.get("run_id") if isinstance(meta.get("run_id"), str) else None
     try:
-        return resolve_artifact_path(
+        parts = resolved.relative_to(storage).parts
+    except ValueError:
+        # BE-M9: configured roots may live outside STORAGE_DIR
+        # (BE-25 external roots); fall through to the configured-root
+        # ownership checks below instead of rejecting outright.
+        parts = ()
+    if parts and parts[0] == "sessions":
+        return sid is not None and len(parts) >= 3 and parts[1] == sid
+    # Configured roots may be renamed via settings; compare resolved.
+    for root_setting in (
+        settings.UPLOAD_DIR, settings.REPORT_DIR,
+        settings.MODEL_DIR, settings.FIGURE_DIR,
+    ):
+        root = Path(root_setting).resolve(strict=False)
+        try:
+            root_relative = resolved.relative_to(root)
+        except ValueError:
+            continue
+        root_parts = root_relative.parts
+        if root == Path(settings.UPLOAD_DIR).resolve(strict=False):
+            # Uploaded originals are named by session id; a flat
+            # legacy name is allowed, another session's id is not.
+            if len(root_parts) != 1:
+                return False
+            stem = Path(root_parts[0]).stem
+            try:
+                return str(UUID(stem)) == sid
+            except (TypeError, ValueError, AttributeError):
+                return True
+        if len(root_parts) == 1:
+            storage_id = meta.get("storage_id")
+            if isinstance(storage_id, str) and storage_id:
+                return Path(root_parts[0]).stem.startswith(storage_id)
+            if run_id:
+                tokens = _UUID_TOKEN_RE.findall(root_parts[0])
+                if tokens and run_id not in tokens:
+                    return False
+            return True
+        if (
+            len(root_parts) >= 3
+            and root_parts[0] == "image"
+            and run_id is not None
+        ):
+            return root_parts[1] == run_id
+        return False
+    return False
+
+
+def _stored_file_path(
+    raw_path: str,
+    artifact_label: str,
+    *,
+    session_id: str | None = None,
+    artifact=None,
+) -> Path:
+    """Validate a stored artifact against its owning session (BE-18)."""
+    try:
+        resolved = resolve_artifact_path(
             raw_path,
             artifact_label=artifact_label,
             permitted_root=settings.STORAGE_DIR,
@@ -156,6 +261,24 @@ def _stored_file_path(raw_path: str, artifact_label: str) -> Path:
     except HTTPException:
         logger.warning("Rejected unavailable %s artifact", artifact_label)
         raise
+    meta = {}
+    if artifact is not None:
+        if session_id is None:
+            session_id = str(getattr(artifact, "session_id", "") or "") or None
+        if isinstance(getattr(artifact, "meta", None), dict):
+            meta = artifact.meta
+    if session_id is not None and not _owned_artifact_location(
+        resolved, session_id, meta
+    ):
+        logger.warning(
+            "Rejected %s artifact outside its owning session/run location",
+            artifact_label,
+        )
+        raise HTTPException(
+            status_code=404,
+            detail=f"{artifact_label} file is not available",
+        )
+    return resolved
 
 
 def _latest_artifact_path(
@@ -172,10 +295,17 @@ def _latest_artifact_path(
             status_code=404,
             detail=f"{artifact_label} has not been generated for this session",
         )
-    return _stored_file_path(artifact.file_path, artifact_label)
+    return _stored_file_path(
+        artifact.file_path, artifact_label,
+        session_id=session_id, artifact=artifact,
+    )
 
 
-def _report_format_path(artifact, report_format: Literal["pdf", "html"]) -> Path | None:
+def _report_format_path(
+    artifact,
+    report_format: Literal["pdf", "html"],
+    session_id: str | None = None,
+) -> Path | None:
     """Resolve a registered report format without exposing its stored path."""
     meta = artifact.meta if isinstance(artifact.meta, dict) else {}
     if report_format == "pdf":
@@ -193,7 +323,10 @@ def _report_format_path(artifact, report_format: Literal["pdf", "html"]) -> Path
         if not isinstance(candidate, str) or Path(candidate).suffix.casefold() != suffix:
             continue
         try:
-            return _stored_file_path(candidate, label)
+            return _stored_file_path(
+                candidate, label,
+                session_id=session_id, artifact=artifact,
+            )
         except HTTPException:
             continue
     return None
@@ -209,7 +342,7 @@ def _latest_report_path(
     if artifact is None:
         scope = "run" if run_id is not None else "session"
         raise HTTPException(status_code=404, detail=f"No report has been registered for this {scope}")
-    path = _report_format_path(artifact, report_format)
+    path = _report_format_path(artifact, report_format, session_id)
     if path is None:
         raise HTTPException(
             status_code=404,
@@ -234,7 +367,7 @@ class ArtifactOut(BaseModel):
     report_mode: StoredReportMode | None = None
     report_type: str | None = None
     generator: str | None = None
-    generation_status: str | None = None
+    generation_status: ReportGenerationStatus | None = None
     run_id: str | None = None
     download_filenames: dict[str, str] = Field(default_factory=dict)
     artifact_kind: str | None = None
@@ -322,7 +455,12 @@ def latest_reports(
     db: DB,
     current_user: CurrentUser,
     session_ids: Annotated[
-        list[str], Query(max_length=20, default_factory=list)
+        list[
+            Annotated[
+                str, StringConstraints(min_length=1, max_length=128)
+            ]
+        ],
+        Query(max_length=20, default_factory=list),
     ],
 ) -> LatestReportsResponse:
     """CR4-15: latest report per session in one request.
@@ -331,6 +469,12 @@ def latest_reports(
     -> 20 requests). Reuses list_artifacts so ownership, targetless
     filtering and format projection stay identical; sessions the user
     does not own are reported as having no report.
+
+    Gate 5: pages are read from the newest end of the creation-ordered
+    list. Reading only the first page and taking its last row returned
+    a stale "latest" report for sessions with more reports than the
+    page size, disagreeing with the download route, which resolves the
+    true newest artifact.
     """
     items: list[LatestReportItem] = []
     seen: set[str] = set()
@@ -339,18 +483,32 @@ def latest_reports(
             continue
         seen.add(session_id)
         try:
-            rows = list_artifacts(
-                session_id, db, current_user,
-                limit=500, offset=0, artifact_type="report",
-            )
+            _owned_session(session_id, db, current_user)
         except HTTPException:
             items.append(LatestReportItem(session_id=session_id, report=None))
             continue
-        reports = [row for row in rows if row.artifact_type == "report"]
-        items.append(LatestReportItem(
-            session_id=session_id,
-            report=reports[-1] if reports else None,
-        ))
+        total = crud.count_artifacts(
+            db, session_id, artifact_type="report"
+        )
+        report = None
+        # Walk newest-first in bounded pages until a report survives
+        # list_artifacts' projection (targetless reports without a
+        # verified owned run are omitted there).
+        remaining = total
+        while remaining > 0 and report is None:
+            page_size = min(50, remaining)
+            offset = remaining - page_size
+            rows = list_artifacts(
+                session_id, db, current_user,
+                limit=page_size, offset=offset, artifact_type="report",
+            )
+            reports = [
+                row for row in rows if row.artifact_type == "report"
+            ]
+            if reports:
+                report = reports[-1]
+            remaining = offset
+        items.append(LatestReportItem(session_id=session_id, report=report))
     return LatestReportsResponse(items=items)
 
 
@@ -421,25 +579,25 @@ def list_artifacts(
         # stat'ed on every list/download.
         if artifact.artifact_type == "notebook":
             try:
-                _stored_file_path(artifact.file_path, "Notebook")
+                _stored_file_path(artifact.file_path, "Notebook", session_id=session_id, artifact=artifact)
             except HTTPException:
                 continue
         if artifact.artifact_type == "cleaned_data":
             try:
-                _stored_file_path(artifact.file_path, "Cleaned dataset")
+                _stored_file_path(artifact.file_path, "Cleaned dataset", session_id=session_id, artifact=artifact)
             except HTTPException:
                 continue
         if artifact.artifact_type == "model" or artifact.artifact_type in TARGETLESS_ARTIFACT_TYPES:
             try:
                 label = "Targetless artifact" if targetless is not None else "Model"
-                _stored_file_path(artifact.file_path, label)
+                _stored_file_path(artifact.file_path, label, session_id=session_id, artifact=artifact)
             except HTTPException:
                 continue
         formats = (
             [
                 report_format
                 for report_format in ("pdf", "html")
-                if _report_format_path(artifact, report_format) is not None
+                if _report_format_path(artifact, report_format, session_id) is not None
             ]
             if artifact.artifact_type == "report"
             else []
@@ -569,7 +727,8 @@ def list_artifacts(
             generator=meta.get("generator") if isinstance(meta.get("generator"), str) else None,
             generation_status=(
                 meta.get("generation_status")
-                if isinstance(meta.get("generation_status"), str)
+                if meta.get("generation_status")
+                in {"success", "html_only", "failed"}
                 else None
             ),
             run_id=candidate_run_id if candidate_run_id in valid_run_ids else None,
@@ -634,7 +793,7 @@ def download_artifact_by_id(
 
     if artifact.artifact_type == "report":
         report_format = format or "pdf"
-        path = _report_format_path(artifact, report_format)
+        path = _report_format_path(artifact, report_format, session_id)
         if path is None:
             raise HTTPException(status_code=404, detail="The requested report file is unavailable")
         return FileResponse(
@@ -646,23 +805,23 @@ def download_artifact_by_id(
     if format is not None:
         raise HTTPException(status_code=404, detail="The requested artifact format is unavailable")
     if artifact.artifact_type == "notebook":
-        path = _stored_file_path(artifact.file_path, "Notebook")
+        path = _stored_file_path(artifact.file_path, "Notebook", session_id=session_id, artifact=artifact)
         filename = dataset_artifact_filename(session.name, "notebook")
         media_type = "application/x-ipynb+json"
     elif artifact.artifact_type == "cleaned_data":
-        path = _stored_file_path(artifact.file_path, "Cleaned dataset")
+        path = _stored_file_path(artifact.file_path, "Cleaned dataset", session_id=session_id, artifact=artifact)
         filename = "cleaned_data.csv"
         media_type = "text/csv"
     elif artifact.artifact_type == "model":
-        path = _stored_file_path(artifact.file_path, "Targetless artifact" if targetless else "Model")
+        path = _stored_file_path(artifact.file_path, "Targetless artifact" if targetless else "Model", session_id=session_id, artifact=artifact)
         filename = "targetless_legacy.joblib" if targetless else "model.pkl"
         media_type = "application/octet-stream"
     elif artifact.artifact_type == "targetless_model":
-        path = _stored_file_path(artifact.file_path, "Targetless model")
+        path = _stored_file_path(artifact.file_path, "Targetless model", session_id=session_id, artifact=artifact)
         filename = "targetless_model.joblib"
         media_type = "application/octet-stream"
     elif artifact.artifact_type == "targetless_result":
-        path = _stored_file_path(artifact.file_path, "Fitted-dataset result")
+        path = _stored_file_path(artifact.file_path, "Fitted-dataset result", session_id=session_id, artifact=artifact)
         is_dimensionality_reduction = (
             targetless is not None
             and targetless.get("task_type") == "dimensionality_reduction"
@@ -1198,7 +1357,7 @@ def _dimensionality_reduction_model_manifest(
         raise HTTPException(status_code=409, detail={"code": "artifact_identity_mismatch", "message": "The model manifest identity does not match its owner-scoped run."})
     if not isinstance(meta.get("artifact_sha256"), str):
         raise HTTPException(status_code=409, detail={"code": "malformed_artifact_metadata", "message": "The model artifact is missing its required checksum."})
-    model_path = _stored_file_path(artifact.file_path, "Dimensionality reduction model")
+    model_path = _stored_file_path(artifact.file_path, "Dimensionality reduction model", session_id=session_id, artifact=artifact)
     try:
         _verify_digest(model_path, meta.get("artifact_sha256"))
     except TargetlessArtifactError as exc:
@@ -1436,11 +1595,6 @@ def export_dimensionality_reduction_csv(
     matrix = loaded["matrix"]
     mapping = loaded["source_row_mapping"]
 
-    def safe_cell(value: Any) -> Any:
-        if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
-            return "'" + value
-        return value
-
     def stream_rows():
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer)
@@ -1662,6 +1816,10 @@ def create_report(
             report_run_id = str(latest_run.id)
     # Idempotent replay: a previous generation with this key returns
     # its artifact instead of generating a duplicate (CR2-07).
+    if idempotency_key is not None and not idempotency_key.strip():
+        # Same contract as the chat/run routes: a blank key is a client
+        # error, not a silently unkeyed generation.
+        raise HTTPException(400, "Idempotency-Key cannot be blank")
     clean_key = idempotency_key.strip() if idempotency_key else None
     if clean_key:
         from app.db.models import Artifact as _Artifact
@@ -1675,31 +1833,72 @@ def create_report(
         ).first()
         if existing is not None:
             meta = existing.meta if isinstance(existing.meta, dict) else {}
-            formats = []
-            if meta.get("pdf_available") is not False and str(
-                existing.file_path
-            ).casefold().endswith(".pdf"):
-                formats.append("pdf")
-            html_path = meta.get("html_path")
-            if isinstance(html_path, str) and html_path.casefold().endswith(".html"):
-                formats.append("html")
+            stored_run_id = (
+                meta.get("run_id")
+                if isinstance(meta.get("run_id"), str)
+                else None
+            )
+            if (
+                payload.run_id is not None
+                and stored_run_id is not None
+                and stored_run_id != payload.run_id
+            ):
+                # Same convention as the run routes: one key names one
+                # request; reusing it for another run is a conflict,
+                # not a replay of the other run's report.
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "idempotency_key_reused",
+                        "message": (
+                            "This idempotency key was already used for "
+                            "a different report request."
+                        ),
+                    },
+                )
+            # Gate 5: replay must agree with the list/download routes.
+            # Formats come from files that still resolve under storage
+            # (not from recorded suffixes), and the status is derived
+            # from those formats instead of always claiming success.
+            formats = [
+                report_format
+                for report_format in ("pdf", "html")
+                if _report_format_path(existing, report_format, session_id) is not None
+            ]
+            if "pdf" in formats:
+                replay_status = "success"
+            elif formats == ["html"]:
+                replay_status = "html_only"
+            else:
+                replay_status = "failed"
+                response.status_code = 502
             return ReportGenerationResponse(
                 report_id=session_id,
-                run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else report_run_id,
+                run_id=stored_run_id or report_run_id,
                 artifact_id=str(existing.id),
                 report_mode=payload.report_mode,
-                status="success",
+                status=replay_status,
                 formats=formats,
                 download_filenames={
                     fmt: dataset_artifact_filename(session.name, "report", fmt)
                     for fmt in formats
                 },
                 generated_at=existing.created_at,
+                error_code=(
+                    "report_artifact_missing"
+                    if replay_status == "failed"
+                    else None
+                ),
+                message=(
+                    "The previously generated report file is no longer "
+                    "available."
+                    if replay_status == "failed"
+                    else None
+                ),
             )
 
-    lock = _acquire_report_lock(
-        (session_id, report_run_id or "", payload.report_mode)
-    )
+    report_lock_key = (session_id, report_run_id or "", payload.report_mode)
+    lock = _acquire_report_lock(report_lock_key)
     if lock is None:
         raise HTTPException(
             status_code=409,
@@ -1740,7 +1939,7 @@ def create_report(
                 db.commit()
         return result
     finally:
-        lock.release()
+        _release_report_lock(report_lock_key, lock)
 
 
 def _generate_report(
@@ -1801,14 +2000,33 @@ def _generate_report(
     status_value = result.get("status")
     if status_value not in {"success", "html_only", "failed"}:
         raise RuntimeError("Report generation returned an invalid status.")
-    if status_value == "failed":
-        response.status_code = 502
     formats = []
     if result.get("artifact_registered"):
         if result.get("pdf_path"):
             formats.append("pdf")
         if result.get("html_path"):
             formats.append("html")
+
+    # Gate 5: normalize the internal generator result into the public
+    # contract. Status is derived from the registered formats so the
+    # response can never claim success with nothing downloadable (or
+    # html_only while advertising a PDF); a generator outcome without
+    # a registered artifact is a 502 failure with a stable code.
+    error_code = result.get("error_code")
+    message = result.get("message")
+    if status_value == "failed" or not formats:
+        status_value = "failed"
+        formats = []
+        response.status_code = 502
+        if not isinstance(error_code, str) or not error_code:
+            error_code = "report_generation_failed"
+        if not isinstance(message, str) or not message:
+            message = "The report could not be generated."
+    else:
+        status_value = "success" if "pdf" in formats else "html_only"
+        error_code = None
+        if not isinstance(message, str):
+            message = None
 
     response_run_id = report_run_id
     analysis_id = result.get("analysis_id")
@@ -1830,17 +2048,29 @@ def _generate_report(
             "notebook",
         )
 
+    artifact_id = result.get("artifact_id")
+    generated_at = result.get("generated_at")
+    if isinstance(generated_at, str):
+        try:
+            generated_at = datetime.fromisoformat(
+                generated_at.replace("Z", "+00:00")
+            )
+        except ValueError:
+            generated_at = None
+    elif not isinstance(generated_at, datetime):
+        generated_at = None
+
     return ReportGenerationResponse(
         report_id=session_id,
         run_id=response_run_id,
-        artifact_id=result.get("artifact_id"),
+        artifact_id=str(artifact_id) if artifact_id is not None else None,
         report_mode=payload.report_mode,
         status=status_value,
         formats=formats,
         download_filenames=download_filenames,
-        generated_at=result.get("generated_at"),
-        error_code=result.get("error_code"),
-        message=result.get("message"),
+        generated_at=generated_at,
+        error_code=error_code,
+        message=message,
     )
 
 
@@ -1849,7 +2079,9 @@ def download_report(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
-    run_id: str | None = None,
+    run_id: Annotated[
+        str | None, Query(min_length=1, max_length=128)
+    ] = None,
 ) -> FileResponse:
     """Download the PDF report of a session."""
     session = _owned_session(session_id, db, current_user)
@@ -1868,7 +2100,9 @@ def download_report_html(
     session_id: str,
     db: DB,
     current_user: CurrentUser,
-    run_id: str | None = None,
+    run_id: Annotated[
+        str | None, Query(min_length=1, max_length=128)
+    ] = None,
 ) -> FileResponse:
     """Download the registered HTML report for an owned session."""
     session = _owned_session(session_id, db, current_user)
@@ -1984,7 +2218,7 @@ def download_dataset(
             detail="Original uploaded dataset is not available for this session",
         )
 
-    path = _stored_file_path(session.source_path, "Dataset")
+    path = _stored_file_path(session.source_path, "Dataset", session_id=session_id)
     metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
     original_filename = metadata.get("original_filename") or metadata.get("filename")
     filename = _download_filename(

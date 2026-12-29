@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { ModelRegistryPage } from "@/features/models/model-registry-page";
 import { UUID_PATTERN } from "../../../lib/shared.ts";
 
 type SearchParams = Record<string, string | string[] | undefined>;
+
+export const metadata: Metadata = { title: "Models" };
 
 export default async function WorkspaceModelsRoute({
   searchParams,

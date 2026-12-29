@@ -25,7 +25,10 @@ from app.schemas.reports import ReportMode
 TaskType = Literal["classification", "regression"]
 TaskTypeSource = Literal["explicit", "inferred"]
 ModelCandidate = StrictStr
-CVScoring = Literal["Accuracy", "F1_Weighted", "F1_Macro", "R2", "RMSE", "MAE"]
+CVScoring = Literal[
+    "Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy",
+    "R2", "RMSE", "MAE",
+]
 
 
 class TargetlessPreprocessingConfig(PreprocessingConfig):
@@ -79,6 +82,9 @@ class ExecutionOptions(BaseModel):
     split_strategy: Literal["random", "group", "time"] | None = None
     group_column: str | None = Field(default=None, min_length=1)
     time_column: str | None = Field(default=None, min_length=1)
+    # ML-21: optional per-run tabular seed.  Absent = deployment
+    # RANDOM_STATE; the effective value is recorded in provenance.
+    random_state: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
     @field_validator("model_selection")
     @classmethod
@@ -125,7 +131,9 @@ class ExecutionOptions(BaseModel):
         if self.task_type == "classification":
             incompatible_metrics = {"R2", "RMSE", "MAE"}
         elif self.task_type == "regression":
-            incompatible_metrics = {"Accuracy", "F1_Weighted", "F1_Macro"}
+            incompatible_metrics = {
+                "Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy",
+            }
         else:
             incompatible_metrics = set()
         if self.model_selection and self.task_type is not None:

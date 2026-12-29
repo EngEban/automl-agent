@@ -431,6 +431,9 @@ def predict_images(
                         status="success",
                         predicted_class=class_names[best],
                         confidence=probs[best],
+                        confidence_note=(
+                            "Uncalibrated softmax probability; not a "
+                            "calibrated confidence."),
                         probabilities=[
                             ImageClassProbability(
                                 class_name=class_names[position],

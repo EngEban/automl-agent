@@ -17,10 +17,15 @@ Design contract:
   history callback -- never silently.
 - Checkpoints are ``state_dict`` only, written atomically (temp file +
   rename), hashed with SHA-256, and restored with ``weights_only=True``.
-  The best epoch (lowest validation loss, or training loss when there
-  is no validation split) is the checkpoint that survives.
-- Early stopping monitors the same metric with configurable patience
-  and min-delta.
+  The best epoch by validation macro-F1 (the declared selection
+  metric, ML-12; training macro-F1 when there is no validation split)
+  is the checkpoint that survives.  Validation loss is recorded per
+  epoch but does not select the checkpoint.
+- Early stopping monitors the same macro-F1 with configurable
+  patience (default 5) and min-delta.  The validation split is thus
+  reused for checkpoint selection and early stopping; that reuse is
+  disclosed in the result provenance and the test split stays
+  untouched by selection.
 - torch/torchvision are imported lazily; config validation, class
   weights, early stopping, and provenance stay usable without them.
   Cancellation is cooperative: ``should_cancel`` is polled per batch.
@@ -29,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import random
@@ -58,6 +64,8 @@ from app.services.image_preprocessing import (
     split_images,
 )
 
+logger = logging.getLogger(__name__)
+
 # The only pretrained identifiers V1 will ever resolve.  Anything else is
 # rejected instead of being passed through to a downloader.
 KNOWN_PRETRAINED_WEIGHTS: dict[str, dict[str, str]] = {
@@ -71,6 +79,56 @@ KNOWN_PRETRAINED_WEIGHTS: dict[str, dict[str, str]] = {
         "EfficientNet_B0_Weights.IMAGENET1K_V1": "EfficientNet_B0_Weights",
     },
 }
+
+
+# ML-20: every known pretrained identifier is an ImageNet1K weight
+# set, whose expected input normalization is the ImageNet mean/std
+# (the schema defaults).  A different normalization silently shifts
+# the input distribution the backbone was trained on.
+IMAGENET_NORMALIZE_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_NORMALIZE_STD = (0.229, 0.224, 0.225)
+
+
+def training_config_warnings(config: ImageTrainingConfig) -> list[str]:
+    """Non-blocking config warnings recorded in run provenance (ML-20)."""
+    warnings: list[str] = []
+    if config.pretrained:
+        mean = tuple(config.preprocessing.normalize_mean)
+        std = tuple(config.preprocessing.normalize_std)
+        if any(
+            abs(actual - expected) > 1e-6
+            for actual, expected in zip(mean, IMAGENET_NORMALIZE_MEAN, strict=True)
+        ) or any(
+            abs(actual - expected) > 1e-6
+            for actual, expected in zip(std, IMAGENET_NORMALIZE_STD, strict=True)
+        ):
+            warnings.append(
+                "Pretrained ImageNet weights are combined with a "
+                "non-ImageNet normalization "
+                f"(mean={list(mean)}, std={list(std)}); the backbone "
+                "was trained with mean="
+                f"{list(IMAGENET_NORMALIZE_MEAN)}, std="
+                f"{list(IMAGENET_NORMALIZE_STD)}, so features may be "
+                "shifted. Keep the ImageNet normalization unless the "
+                "change is deliberate."
+            )
+    if config.training_mode == "transfer" and config.freeze_backbone_epochs == 0:
+        warnings.append(
+            "training_mode='transfer' with freeze_backbone_epochs=0 "
+            "never freezes the backbone, so this run is fine-tuning "
+            "in effect. Set freeze_backbone_epochs above 0 for a "
+            "frozen-backbone warm-up, or choose fine_tuning to name "
+            "the behaviour directly."
+        )
+    if (
+        config.training_mode == "feature_extraction"
+        and config.freeze_backbone_epochs
+    ):
+        warnings.append(
+            "freeze_backbone_epochs is ignored in feature_extraction "
+            "mode; the backbone stays frozen for the whole run."
+        )
+    return warnings
 
 
 class ImageTrainingError(RuntimeError):
@@ -161,12 +219,42 @@ def balanced_class_weights(counts: Sequence[int]) -> list[float]:
     return [weight / mean for weight in weights]
 
 
-class EarlyStopper:
-    """Patience/min-delta early stopping on a lower-is-better metric."""
+def macro_f1_score(
+    y_true: Sequence[int], y_pred: Sequence[int], num_classes: int
+) -> float:
+    """Macro F1 over all classes (zero-division counts as 0)."""
+    if num_classes < 1 or len(y_true) != len(y_pred) or not y_true:
+        return 0.0
+    f1s = []
+    for index in range(num_classes):
+        tp = sum(1 for t, p in zip(y_true, y_pred, strict=True)
+                 if t == index and p == index)
+        fp = sum(1 for t, p in zip(y_true, y_pred, strict=True)
+                 if t != index and p == index)
+        fn = sum(1 for t, p in zip(y_true, y_pred, strict=True)
+                 if t == index and p != index)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1s.append(
+            2 * precision * recall / (precision + recall)
+            if precision + recall else 0.0
+        )
+    return sum(f1s) / len(f1s)
 
-    def __init__(self, patience: int | None, min_delta: float = 0.0) -> None:
+
+class EarlyStopper:
+    """Patience/min-delta early stopping on a monitored metric."""
+
+    def __init__(
+        self,
+        patience: int | None,
+        min_delta: float = 0.0,
+        *,
+        higher_is_better: bool = False,
+    ) -> None:
         self.patience = patience
         self.min_delta = min_delta
+        self.higher_is_better = higher_is_better
         self.best_value: float | None = None
         self.best_epoch: int | None = None
         self.epochs_without_improvement = 0
@@ -175,9 +263,12 @@ class EarlyStopper:
         """Return ``(improved, should_stop)`` for this epoch's metric."""
         if not math.isfinite(value):
             raise ImageTrainingError(f"Non-finite training metric: {value!r}")
-        improved = (
-            self.best_value is None or value < self.best_value - self.min_delta
-        )
+        if self.best_value is None:
+            improved = True
+        elif self.higher_is_better:
+            improved = value > self.best_value + self.min_delta
+        else:
+            improved = value < self.best_value - self.min_delta
         if improved:
             self.best_value = value
             self.best_epoch = epoch
@@ -202,6 +293,8 @@ class EpochRecord:
     backbone_frozen: bool
     duration_seconds: float
     is_best: bool = False
+    train_macro_f1: float | None = None
+    val_macro_f1: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +303,8 @@ class EpochRecord:
             "train_accuracy": self.train_accuracy,
             "val_loss": self.val_loss,
             "val_accuracy": self.val_accuracy,
+            "train_macro_f1": self.train_macro_f1,
+            "val_macro_f1": self.val_macro_f1,
             "learning_rate": self.learning_rate,
             "backbone_frozen": self.backbone_frozen,
             "duration_seconds": round(self.duration_seconds, 3),
@@ -290,6 +385,20 @@ def build_model(
                 f"Unknown pretrained weights {pretrained_weights!r} for {architecture}."
             )
         weights = getattr(models, enum_name).IMAGENET1K_V1
+        # No silent large download: only load from local cache unless
+        # the operator explicitly allows downloads.
+        import os
+        from pathlib import Path as _P
+        try:
+            import torch as _t
+            cache = _P(_t.hub.get_dir()) / "checkpoints" / _P(weights.url).name
+        except Exception:
+            cache = None
+        info["weights_cached"] = bool(cache and cache.exists())
+        if not info["weights_cached"] and os.environ.get("MELYRON_PRETRAINED_DOWNLOAD", "").lower() != "allow":
+            raise ImageTrainingError(
+                "Pretrained weights are not in the local cache and downloads are not enabled "
+                "(set MELYRON_PRETRAINED_DOWNLOAD=allow to permit, or train from scratch explicitly).")
 
     builders = {
         "resnet18": models.resnet18,
@@ -630,7 +739,10 @@ def save_resume_checkpoint(path: Path, *, model, optimizer, epoch: int,
         "preprocessing": config.preprocessing.model_dump(mode="json"),
         "history": [record.as_dict() for record in history],
         "early_stopping": {"best_value": stopper.best_value, "best_epoch": stopper.best_epoch,
-                           "epochs_without_improvement": stopper.epochs_without_improvement},
+                           "epochs_without_improvement": stopper.epochs_without_improvement,
+                           "monitor_metric": getattr(
+                               stopper, "monitor_metric", None
+                           )},
         "best_checkpoint": best_checkpoint.model_dump(mode="json") if best_checkpoint else None,
         "split_provenance": split_provenance, "rng_state": _rng_state(),
     }
@@ -703,12 +815,34 @@ def load_resume_checkpoint(path: Path, *, config: ImageTrainingConfig,
         raise ImageTrainingError("Resume checkpoint class mapping does not match the dataset.")
     if payload.get("dataset_fingerprint") != config.dataset_fingerprint:
         raise ImageTrainingError("Resume checkpoint dataset fingerprint does not match.")
+    # ML-18: compare the full config dump, not a hand-picked subset.
+    # Learning rate, batch size, freeze epochs, splits, augmentation
+    # etc. all shape the resumed run; silently resuming under changed
+    # values would produce a run that matches neither config.  The
+    # saved dump is re-validated first so fields added since the
+    # checkpoint was written take their defaults instead of failing
+    # every older resume.  Only differing key names are reported —
+    # values (e.g. a group manifest) never leak into the error.
     saved = payload.get("config") or {}
-    for key in ("architecture", "optimizer", "training_mode", "seed"):
-        if saved.get(key) != getattr(config, key):
-            raise ImageTrainingError(f"Resume checkpoint {key} does not match the run config.")
-    if saved.get("preprocessing") != config.preprocessing.model_dump(mode="json"):
-        raise ImageTrainingError("Resume checkpoint preprocessing does not match the run config.")
+    try:
+        saved_dump = ImageTrainingConfig.model_validate(saved).model_dump(
+            mode="json"
+        )
+    except Exception as exc:
+        raise ImageTrainingError(
+            "Resume checkpoint config is invalid; resume is refused."
+        ) from exc
+    current_dump = config.model_dump(mode="json")
+    if saved_dump != current_dump:
+        differing = sorted(
+            key for key in set(saved_dump) | set(current_dump)
+            if saved_dump.get(key) != current_dump.get(key)
+        )
+        raise ImageTrainingError(
+            "Resume checkpoint config does not match the run config "
+            f"(differing fields: {', '.join(differing)}); resume with "
+            "the original config or start a new run."
+        )
     # Payload shape validation (CR3-16): history/next_epoch/stopper
     # drive the resumed run and must be sane.
     next_epoch = payload.get("next_epoch")
@@ -753,9 +887,43 @@ def effective_dataloader_workers(requested: int) -> int:
     return requested
 
 
+def train_drop_last(train_size: int, batch_size: int) -> bool:
+    """Drop a final single-sample training batch (BatchNorm cannot
+    train on one sample per channel); shuffling rotates which sample
+    is omitted each epoch."""
+    return batch_size > 1 and train_size > batch_size and (
+        train_size % batch_size == 1
+    )
+
+
+def seed_worker(worker_id: int, base_seed: int = 0) -> None:
+    """ML-19: seed every RNG a DataLoader worker might draw from.
+
+    Augmentation transforms run inside workers; without an explicit
+    ``worker_init_fn`` their randomness depends on fork timing and
+    worker count, so the same seed does not reproduce the same run.
+    """
+    worker_seed = (int(base_seed) + int(worker_id)) % (2**31 - 1)
+    random.seed(worker_seed)
+    try:
+        import numpy as np
+
+        np.random.seed(worker_seed % (2**32))
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(worker_seed)
+    except ImportError:
+        pass
+
+
 def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
-                 num_workers: int):
+                 num_workers: int, drop_last: bool = False):
     torch = _require_torch()
+    from functools import partial
+
     from torch.utils.data import DataLoader
 
     generator = torch.Generator()
@@ -766,14 +934,15 @@ def make_loader(dataset: Any, *, batch_size: int, shuffle: bool, seed: int,
         shuffle=shuffle,
         num_workers=effective_dataloader_workers(num_workers),
         generator=generator if shuffle else None,
-        drop_last=False,
+        drop_last=drop_last,
+        worker_init_fn=partial(seed_worker, base_seed=int(seed)),
     )
 
 
 def _run_epoch(model, loader, *, device, criterion, optimizer=None,
                should_cancel=None, architecture=None,
                backbone_frozen=False, deadline: float | None = None,
-               ) -> tuple[float, float, int]:
+               ) -> tuple[float, float, int, float]:
     torch = _require_torch()
     training = optimizer is not None
     model.train(training)
@@ -783,6 +952,9 @@ def _run_epoch(model, loader, *, device, criterion, optimizer=None,
     total_loss = 0.0
     correct = 0
     seen = 0
+    epoch_true: list[int] = []
+    epoch_pred: list[int] = []
+    num_classes = 0
     for inputs, targets in loader:
         if should_cancel is not None and should_cancel():
             raise TrainingCancelled("Cancellation requested during training.")
@@ -804,11 +976,20 @@ def _run_epoch(model, loader, *, device, criterion, optimizer=None,
                 optimizer.step()
         batch = int(targets.shape[0])
         total_loss += float(loss.detach().cpu()) * batch
-        correct += int((logits.argmax(dim=1) == targets).sum().cpu())
+        predictions = logits.argmax(dim=1)
+        correct += int((predictions == targets).sum().cpu())
+        epoch_true.extend(int(value) for value in targets.detach().cpu())
+        epoch_pred.extend(int(value) for value in predictions.detach().cpu())
+        num_classes = max(num_classes, int(logits.shape[1]))
         seen += batch
     if seen == 0:
         raise ImageTrainingError("A data split produced no batches.")
-    return total_loss / seen, correct / seen, seen
+    return (
+        total_loss / seen,
+        correct / seen,
+        seen,
+        macro_f1_score(epoch_true, epoch_pred, num_classes),
+    )
 
 
 def collect_predictions(model, loader, *, device: str,
@@ -878,12 +1059,19 @@ def train_image_classifier(
         max(0, min(num_workers, limits.max_dataloader_workers))
     )
 
-    seeded = seed_everything(config.seed)
+    seeded = seed_everything(
+        config.seed, deterministic=config.deterministic_algorithms
+    )
+    config_warnings = training_config_warnings(config)
+    for warning in config_warnings:
+        logger.warning("Image training config warning: %s", warning)
     splits = split_result or split_images(items, config.splits, class_names)
     if not splits.splits["train"]:
         raise ImageTrainingError("Training split is empty.")
     has_val = bool(splits.splits["val"])
-    monitor_name = "val_loss" if has_val else "train_loss"
+    # ML-12: checkpoint selection and early stopping monitor the
+    # declared selection metric (macro-F1), not validation loss.
+    monitor_name = "val_macro_f1" if has_val else "train_macro_f1"
 
     train_dataset = ImageClassificationDataset(
         splits.splits["train"],
@@ -943,13 +1131,20 @@ def train_image_classifier(
         criterion = criterion.to(device) if hasattr(criterion, "to") else criterion
 
     stopper = EarlyStopper(
-        config.early_stopping_patience, config.early_stopping_min_delta
+        config.early_stopping_patience, config.early_stopping_min_delta,
+        higher_is_better=True,
     )
+    stopper.monitor_metric = monitor_name  # type: ignore[attr-defined]
     history: list[EpochRecord] = []
     best_checkpoint: ImageCheckpointMetadata | None = None
     if resume_payload is not None:
         history = [EpochRecord(**row) for row in resume_payload.get("history", [])]
         early = resume_payload.get("early_stopping") or {}
+        if early.get("monitor_metric") != monitor_name:
+            raise ImageTrainingError(
+                "Resume checkpoint was recorded under a different "
+                "checkpoint-selection metric; refusing to resume."
+            )
         stopper.best_value = early.get("best_value")
         stopper.best_epoch = early.get("best_epoch")
         stopper.epochs_without_improvement = int(early.get("epochs_without_improvement") or 0)
@@ -1012,25 +1207,28 @@ def train_image_classifier(
             shuffle=True,
             seed=config.seed + epoch,
             num_workers=workers,
+            drop_last=train_drop_last(
+                len(splits.splits["train"]), batch_size
+            ),
         )
-        train_loss, train_accuracy, _ = _run_epoch(
+        train_loss, train_accuracy, _, train_macro_f1 = _run_epoch(
             model, train_loader, device=device, criterion=criterion,
             optimizer=optimizer, should_cancel=should_cancel,
             architecture=config.architecture, backbone_frozen=frozen,
             deadline=started + limits.max_runtime_seconds,
         )
-        val_loss = val_accuracy = None
+        val_loss = val_accuracy = val_macro_f1 = None
         if val_dataset is not None:
             val_loader = make_loader(
                 val_dataset, batch_size=batch_size, shuffle=False,
                 seed=config.seed, num_workers=workers,
             )
-            val_loss, val_accuracy, _ = _run_epoch(
+            val_loss, val_accuracy, _, val_macro_f1 = _run_epoch(
                 model, val_loader, device=device, criterion=criterion,
                 should_cancel=should_cancel,
                 deadline=started + limits.max_runtime_seconds,
             )
-        monitor_value = val_loss if has_val else train_loss
+        monitor_value = val_macro_f1 if has_val else train_macro_f1
         assert monitor_value is not None
         improved, should_stop = stopper.update(epoch, monitor_value)
         record = EpochRecord(
@@ -1040,6 +1238,8 @@ def train_image_classifier(
             val_loss=val_loss,
             val_accuracy=val_accuracy,
             learning_rate=config.learning_rate,
+            train_macro_f1=train_macro_f1,
+            val_macro_f1=val_macro_f1,
             backbone_frozen=frozen,
             duration_seconds=time.monotonic() - epoch_started,
             is_best=improved,
@@ -1089,8 +1289,32 @@ def train_image_classifier(
         "requested_batch_size": config.batch_size,
         "effective_batch_size": batch_size,
         "batch_size_adjusted": batch_size != config.batch_size,
+        # ML-19 disclosure: effective batch size and learning rate
+        # are first-class provenance, not only buried in the config
+        # dump, because both change what a seed reproduces.
+        "batch_size": batch_size,
+        "learning_rate": config.learning_rate,
+        "deterministic_algorithms": bool(config.deterministic_algorithms),
+        "dataloader_worker_seeding": "seed_plus_worker_id",
+        "warnings": config_warnings,
         "dataloader_workers": workers,
         "monitor_metric": monitor_name,
+        "checkpoint_selection": {
+            "metric": monitor_name,
+            "selection_split": "val" if has_val else "train",
+            "early_stopping_patience": config.early_stopping_patience,
+            "best_epoch": stopper.best_epoch,
+            "best_value": stopper.best_value,
+            "val_reuse_disclosure": (
+                "The validation split is reused for checkpoint "
+                "selection and early stopping (macro-F1), so "
+                "validation metrics are selection-biased; the test "
+                "split was not used for selection."
+                if has_val else
+                "No validation split: checkpoint selection and early "
+                "stopping used training macro-F1."
+            ),
+        },
         "library_versions": library_versions(),
         "preprocessing": preprocessing_provenance(config.preprocessing, splits),
         "config": config.model_dump(mode="json"),

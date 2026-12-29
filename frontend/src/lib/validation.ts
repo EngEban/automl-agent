@@ -49,6 +49,20 @@ export function validateEmailField(value: string): string | null {
   return isValidEmail(value) ? null : "Enter a valid email address.";
 }
 
+/**
+ * FE-27: a configured support address is interpolated into a mailto:
+ * URL, so it must be a plain address — no header/query injection
+ * characters (``?``, ``&``, ``#`` …) that isValidEmail alone allows
+ * in the local part.  Returns the trimmed address or null.
+ */
+export function validSupportEmail(value: string | undefined | null): string | null {
+  if (!value) return null;
+  const email = value.trim();
+  if (!isValidEmail(email)) return null;
+  if (/[?&#%<>"'\\,;:\[\]()\s]/.test(email)) return null;
+  return email;
+}
+
 export interface FileLike {
   name: string;
   size: number;

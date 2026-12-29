@@ -1,6 +1,11 @@
 import { apiRequest } from "@/lib/api/client";
 import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
-import { assertArray, assertRecord } from "@/lib/api/response-validation";
+import { assertArray, assertFields } from "@/lib/api/response-validation";
+
+const validateSessionDetails = (value: unknown) =>
+  assertFields(value, { id: "string", name: "string", status: "string" });
+const validateImportJob = (value: unknown) =>
+  assertFields(value, { id: "string", status: "string", modality: "string" });
 import type { UploadProgress } from "@/lib/api/upload-transport";
 import { uploadTimeoutMs } from "@/features/dashboard/upload-operation";
 import type { SessionDeletePreview, SessionDeleteResult, SessionDetails } from "@/types/api";
@@ -68,6 +73,7 @@ export function createSessionFromUrl(
     body: values,
     signal,
     timeoutMs: 300_000,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -82,6 +88,7 @@ export function previewSessionFromUrl(
     body: values,
     signal,
     timeoutMs: 300_000,
+    validateResponse: (value) => assertFields(value, { columns: "array", sample_rows: "array", archive_members: "array" }),
   });
 }
 
@@ -96,6 +103,7 @@ export function previewUCIImport(
     body: values,
     signal,
     timeoutMs: 90_000,
+    validateResponse: (value) => assertFields(value, { columns: "array", target_columns: "array", import_supported: "boolean" }),
   });
 }
 
@@ -110,6 +118,7 @@ export function createSessionFromUCI(
     body: values,
     signal,
     timeoutMs: 30_000,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -124,6 +133,7 @@ export function createSessionFromKaggle(
     body: values,
     signal,
     timeoutMs: 300_000,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -138,6 +148,7 @@ export function renameDatasetSession(
     token,
     body: { name },
     signal,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -152,6 +163,7 @@ export function deleteDatasetSession(
     token,
     body: confirmation,
     signal,
+    validateResponse: (value) => assertFields(value, { deleted: "boolean", cleanup_pending: "boolean" }),
   });
 }
 
@@ -164,6 +176,7 @@ export function archiveDatasetSession(
     method: "POST",
     token,
     signal,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -176,6 +189,7 @@ export function restoreDatasetSession(
     method: "POST",
     token,
     signal,
+    validateResponse: validateSessionDetails,
   });
 }
 
@@ -224,7 +238,7 @@ export interface AsyncImportRequest {
 export function listDatasetVersions(token: string, sessionId: string, signal?: AbortSignal) {
   return apiRequest<DatasetVersionInfo[]>(
     `/sessions/${encodeURIComponent(sessionId)}/versions`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertArray(value) },
   );
 }
 
@@ -237,14 +251,14 @@ export function getDatasetVersion(
 ) {
   return apiRequest<DatasetVersionInfo>(
     `/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}`,
-    { token, signal, validateResponse: (value) => assertRecord(value) },
+    { token, signal, validateResponse: (value) => assertFields(value, { id: "string", version_number: "number", metadata: "object" }) },
   );
 }
 
 export function createDatasetVersion(token: string, sessionId: string) {
   return apiRequest<DatasetVersionInfo>(
     `/sessions/${encodeURIComponent(sessionId)}/versions`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: (value) => assertFields(value, { id: "string", version_number: "number" }) },
   );
 }
 
@@ -257,7 +271,7 @@ export function listDatasetImportJobs(token: string, signal?: AbortSignal) {
 export function getDatasetImportJob(token: string, jobId: string, signal?: AbortSignal) {
   return apiRequest<DatasetImportJobInfo>(
     `/sessions/import-jobs/${encodeURIComponent(jobId)}`,
-    { token, signal },
+    { token, signal, validateResponse: validateImportJob },
   );
 }
 
@@ -278,7 +292,7 @@ export function createDatasetImportJob(
       signal,
       timeoutMs: 60_000,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateImportJob,
     }));
 }
 
@@ -318,21 +332,21 @@ export function createDatasetImportUploadJob(
       timeoutMs: uploadTimeoutMs(values.file.size),
       onUploadProgress,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateImportJob,
     }));
 }
 
 export function cancelDatasetImportJob(token: string, jobId: string) {
   return apiRequest<DatasetImportJobInfo>(
     `/sessions/import-jobs/${encodeURIComponent(jobId)}/cancel`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: validateImportJob },
   );
 }
 
 export function retryDatasetImportJob(token: string, jobId: string) {
   return apiRequest<DatasetImportJobInfo>(
     `/sessions/import-jobs/${encodeURIComponent(jobId)}/retry`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: validateImportJob },
   );
 }
 
@@ -343,6 +357,6 @@ export function previewDatasetSessionDeletion(
 ): Promise<SessionDeletePreview> {
   return apiRequest<SessionDeletePreview>(
     `/sessions/${encodeURIComponent(sessionId)}/delete-preview`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { session: "object", runs: "array", artifacts: "array" }) },
   );
 }

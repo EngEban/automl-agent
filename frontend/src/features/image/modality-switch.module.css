@@ -1,0 +1,4 @@
+.switch { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-muted); flex-wrap: wrap; }
+.switch button { min-height: 40px; border: 0; background: transparent; color: var(--text-secondary); padding: 6px 14px; border-radius: var(--radius-control-small); cursor: pointer; font: inherit; }
+.switch button[aria-pressed="true"] { background: var(--brand-lemon); color: var(--on-color); font-weight: 600; }
+.switch button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }

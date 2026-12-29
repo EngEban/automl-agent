@@ -26,6 +26,10 @@ function loadSource(url) {
   }).outputText;
   const localRequire = (name) => {
     if (name === "@/lib/utils") return loadSource(new URL("lib/utils.ts", sourceRoot));
+    // FRESH-F4: Modal localizes its close label via useLocale.
+    if (name === "@/features/i18n/locale-provider") {
+      return { useLocale: () => ({ t: (key) => (key === "common.closeDialog" ? "Close dialog" : key) }) };
+    }
     return require(name);
   };
   new Function("require", "module", "exports", compiled)(localRequire, loaded, loaded.exports);

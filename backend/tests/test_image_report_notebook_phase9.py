@@ -33,7 +33,7 @@ from app.schemas.image_classification import (
     ImageTrainingConfig,
 )
 from app.schemas.reports import ReportGenerationRequest
-from app.services import image_run_service
+from app.services import image_dataset_service, image_run_service
 from app.services.image_contracts import dataset_meta_payload
 from app.services.image_evaluation import evaluate_predictions
 from app.services.image_report_service import (
@@ -62,6 +62,9 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "STORAGE_DIR", storage)
     monkeypatch.setattr(settings, "MODEL_DIR", storage / "models")
     monkeypatch.setattr(settings, "REPORT_DIR", storage / "reports")
+    monkeypatch.setattr(
+        image_dataset_service, "SESSIONS_DIR", storage / "sessions"
+    )
     with factory() as db:
         owner = User(email="owner@example.test", hashed_password="x")
         other = User(email="other@example.test", hashed_password="x")
@@ -104,6 +107,21 @@ def _config(fingerprint: str) -> ImageTrainingConfig:
     )
 
 
+def _write_manifest(session_id, fingerprint, images):
+    """Write the ingestion manifest a real image session always has."""
+    session_dir = image_dataset_service.SESSIONS_DIR / str(session_id)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / image_dataset_service.MANIFEST_FILENAME).write_text(
+        json.dumps({
+            "schema_version": 1,
+            "dataset_fingerprint": fingerprint,
+            "classes": list(CLASSES),
+            "images": images,
+        }),
+        encoding="utf-8",
+    )
+
+
 def _setup_run(store, *, with_model=True, evaluation=True):
     fingerprint = hashlib.sha256(b"pets").hexdigest()
     config = _config(fingerprint)
@@ -118,6 +136,16 @@ def _setup_run(store, *, with_model=True, evaluation=True):
             status="completed",
             dataset_meta=_dataset_meta(fingerprint),
         )
+        _write_manifest(session.id, fingerprint, [
+            {
+                "relative_path": f"{cls}/{i:03d}.png",
+                "source_split": None,
+                "original_path": f"{cls}/{i:03d}.png",
+                "class_name": cls,
+                "sha256": hashlib.sha256(f"{cls}-{i}".encode()).hexdigest(),
+            }
+            for cls in CLASSES for i in range(12)
+        ])
         run = crud.create_run(
             db,
             session_id=session.id,
@@ -406,6 +434,17 @@ def test_notebook_synthetic_cells_execute_end_to_end(store, tmp_path, monkeypatc
             status="completed",
             dataset_meta=_dataset_meta(fingerprint),
         )
+        _write_manifest(session.id, fingerprint, [
+            {
+                "relative_path": f"{cls}/{path.name}",
+                "source_split": None,
+                "original_path": f"{cls}/{path.name}",
+                "class_name": cls,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            for cls in CLASSES
+            for path in sorted((dataset_root / cls).glob("*.png"))
+        ])
         run = crud.create_run(
             db,
             session_id=session.id,

@@ -7,9 +7,9 @@ import { isRecord } from "../../lib/shared.ts";
  * The backend contract is:
  * - GET    /notebook-handoff/status
  * - POST   /notebook-handoff/google/connect  -> { authorization_url }
- * - DELETE /notebook-handoff/google          -> 204
+ * - DELETE /notebook-handoff/google          -> {disconnected, revoked, revocation_unconfirmed, note}
  * - POST   /notebook-handoff/kaggle          -> { configured, connected, username }
- * - DELETE /notebook-handoff/kaggle          -> 204
+ * - DELETE /notebook-handoff/kaggle          -> {disconnected, revoked, revocation_unconfirmed, note}
  * - POST   /notebook-handoff/sessions/{session}/runs/{run}/open/{colab|kaggle}
  *          -> { url, provider, reused }
  * Errors carry a machine-readable code in the FastAPI `detail` object:

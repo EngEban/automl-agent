@@ -3,6 +3,7 @@ import {
   refreshApiSession,
   resolveCurrentAccessToken,
 } from "@/lib/api/client";
+import { authTokenIdentityMismatch } from "@/features/auth/auth-session-state";
 export {
   ACTIVE_RUN_STATUSES,
   CANCELLABLE_RUN_STATUSES,
@@ -161,6 +162,16 @@ export async function openRunEventStream(
   if (response.status === 401) {
     await response.body?.cancel().catch(() => undefined);
     const refreshed = await refreshApiSession();
+    if (
+      refreshed.status === "authenticated"
+      && authTokenIdentityMismatch(token, refreshed.access_token)
+    ) {
+      // FRESH-F1: the refresh cookie now belongs to another
+      // account/session (cross-tab switch). Retrying would stream
+      // (or probe) run events as that account; surface 401 so the
+      // monitor stops and auth invalidation takes over.
+      throw streamErrorForStatus(401);
+    }
     if (refreshed.status === "authenticated") {
       response = await fetchEventStream(
         refreshed.access_token, runId, lastEventId, signal,

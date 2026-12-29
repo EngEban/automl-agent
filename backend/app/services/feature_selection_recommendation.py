@@ -211,6 +211,7 @@ def generate_feature_selection_recommendation(
         target_name=configuration.target_column,
         split_strategy=configuration.split_strategy or "random",
         split_column=configuration.group_column or configuration.time_column,
+        random_state=configuration.effective_training.random_state,
     )
 
     selection_request = request.selection_request

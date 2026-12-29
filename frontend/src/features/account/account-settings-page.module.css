@@ -22,7 +22,7 @@
 
 .page :global(.account-settings-nav a) {
   display: inline-flex;
-  min-height: 38px;
+  min-height: 40px;
   align-items: center;
   padding: 0 13px;
   border: 1px solid transparent;
@@ -92,14 +92,14 @@
 .page :global(.account-session > div) { display: grid; gap: 5px; min-width: 0; }
 .page :global(.account-session strong) { color: var(--text-primary); font-size: 12px; font-weight: 600; }
 .page :global(.account-session span) { color: var(--text-muted); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
-.page :global(.account-session .button) { min-height: 36px; flex: 0 0 auto; }
+.page :global(.account-session .button) { min-height: 40px; flex: 0 0 auto; }
 .page :global(.account-session-list > p) { margin: 0; color: var(--text-muted); font-size: 12px; }
 .page > :global(.card) > :global(.button) { min-height: 40px; justify-self: start; }
 
 .page :global(.account-retention-note) {
   padding: 12px 14px;
   border: 1px solid color-mix(in srgb, var(--status-awaiting) 26%, var(--border));
-  border-left: 3px solid var(--status-awaiting);
+  border-inline-start: 3px solid var(--status-awaiting);
   border-radius: var(--radius-control-small);
   background: color-mix(in srgb, var(--status-awaiting) 7%, var(--surface));
   color: var(--text-secondary);

@@ -10,6 +10,7 @@ import { useLocale } from "@/features/i18n/locale-provider";
 import { onboardingProgress } from "@/features/onboarding/sample-data";
 import { shortId } from "@/lib/shared";
 import { dashboardContentState, dashboardGreeting, dashboardMetricValues, dashboardProgress, dashboardRunStatus, dashboardStatusDistribution, dashboardWeeklyActivity, type DashboardLoadState } from "@/features/dashboard/dashboard-state";
+import { currentLocale, formatNumber, formatDate } from "../i18n/locale.ts";
 
 export type { DashboardLoadState } from "@/features/dashboard/dashboard-state";
 
@@ -112,7 +113,7 @@ function DashboardMetric({ label, value, number, icon, animate }: { label: strin
   }, [number, animate]);
   return <Card className="metric-card dashboard-metric">
     <div className="metric-topline"><span>{icon}{label}</span></div>
-    <strong className="metric-value" aria-hidden="true">{animate && value !== "—" && display !== null ? new Intl.NumberFormat().format(display) : value}</strong>
+    <strong className="metric-value" aria-hidden="true">{animate && value !== "—" && display !== null ? formatNumber(currentLocale(), display) : value}</strong>
     <span className="sr-only">{value}</span>
   </Card>;
 }
@@ -135,12 +136,12 @@ export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; st
             return <tr key={run.id}>
               <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"} {run.modality === "image" && <Badge tone="blue">Image</Badge>}</span>
                 <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)} title={run.id}>Run {shortId(run.id)}</Link></th>
-              <td><StatusChip status={run.status} /></td>
-              <td><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
+              <td data-label="Status"><StatusChip status={run.status} /></td>
+              <td data-label="Progress"><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
                 <span className="dashboard-progress-track" aria-hidden="true"><span style={{ width: (progress ?? 0) + "%" }} /></span>
                 <span>{progress === null ? "—" : Math.round(progress) + "%"}</span>
               </div></td>
-              <td><time dateTime={validDate(run.created_at)}>{formatTimestamp(run.created_at)}</time>
+              <td data-label="Time"><time dateTime={validDate(run.created_at)}>{formatTimestamp(run.created_at)}</time>
                 <small>Updated {formatTimestamp(run.updated_at)}</small></td>
             </tr>;
           })}</tbody>
@@ -166,7 +167,7 @@ export function RunsByStatus({ counts, state }: { counts: Record<string, number>
   }
   function clearTooltip() { setHighlight(null); setTooltip(null); }
   return <Card className="dashboard-panel dashboard-distribution">
-    <div className="dashboard-panel-heading"><div><h2>Runs by status</h2><p>{state === "ready" ? new Intl.NumberFormat().format(total) + " runs in total" : "Run distribution"}</p></div></div>
+    <div className="dashboard-panel-heading"><div><h2>Runs by status</h2><p>{state === "ready" ? formatNumber(currentLocale(), total) + " runs in total" : "Run distribution"}</p></div></div>
     {state === "loading" ? <ActivitySkeleton /> : state === "error" ? <EmptyState title="Distribution unavailable" description="Retry the dashboard request to load statuses." /> :
       <div className="dashboard-donut-layout">
         <svg className="dashboard-donut" viewBox="0 0 140 140" role="img" aria-label={"Run status distribution, " + total + " runs. Counts are listed beside the chart."}>
@@ -176,16 +177,18 @@ export function RunsByStatus({ counts, state }: { counts: Record<string, number>
             strokeDasharray={entry.percent + " " + (100 - entry.percent)} strokeDashoffset={-entry.offset}
             transform="rotate(-90 70 70)" opacity={highlight && highlight !== entry.key ? 0.3 : 1}
             onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip} />)}
-          <text x="70" y="69" textAnchor="middle" className="dashboard-donut-total">{new Intl.NumberFormat().format(total)}</text>
+          <text x="70" y="69" textAnchor="middle" className="dashboard-donut-total">{formatNumber(currentLocale(), total)}</text>
           <text x="70" y="86" textAnchor="middle" className="dashboard-donut-label">RUNS</text>
         </svg>
         {entries.length ? <ul className="dashboard-legend">{entries.map((entry) => <li key={entry.key}>
-          <button type="button" className="dashboard-legend-item" onMouseEnter={(event) => showTooltip(entry, event.clientX, event.clientY)}
-            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip}
-            onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); showTooltip(entry, rect.left, rect.bottom); }} onBlur={clearTooltip}>
+          {/* FE-23: legend entries are not filters, so they are not
+              buttons.  Hover still highlights the donut segment; the
+              label and count are plain text for every input mode. */}
+          <span className="dashboard-legend-item" onMouseEnter={(event) => showTooltip(entry, event.clientX, event.clientY)}
+            onMouseMove={(event) => showTooltip(entry, event.clientX, event.clientY)} onMouseLeave={clearTooltip}>
             <span className={"dashboard-legend-dot dashboard-status-" + entry.tone} aria-hidden="true" />
-            <span>{entry.label}</span><b>{entry.count === null ? "—" : new Intl.NumberFormat().format(entry.count)}</b>
-          </button>
+            <span>{entry.label}</span><b>{entry.count === null ? "—" : formatNumber(currentLocale(), entry.count)}</b>
+          </span>
         </li>)}</ul> : <p className="dashboard-muted">No run statuses yet.</p>}
       </div>}
     {tooltip && createPortal(<div className="dashboard-chart-tooltip" role="tooltip"
@@ -263,22 +266,22 @@ function SessionRow({ session }: { session: DashboardSession }) {
   const imageCount = session.total_images ?? metadataCount(session.dataset_meta, "total_images");
   const classCount = session.class_count ?? (Array.isArray(session.dataset_meta?.classes) ? session.dataset_meta.classes.length : null);
   const rowSummary = isImage
-    ? `${imageCount === null ? "Image count unavailable" : `${new Intl.NumberFormat().format(imageCount)} images`}${classCount !== null ? ` · ${classCount} classes` : ""}`
+    ? `${imageCount === null ? "Image count unavailable" : `${formatNumber(currentLocale(), imageCount)} images`}${classCount !== null ? ` · ${classCount} classes` : ""}`
     : rowCount === null
     ? "Row count unavailable"
     : sourceRowCount !== null && sourceRowCount > rowCount
-      ? `${new Intl.NumberFormat().format(rowCount)} loaded of ${new Intl.NumberFormat().format(sourceRowCount)} source rows`
-      : `${new Intl.NumberFormat().format(rowCount)} loaded rows`;
+      ? `${formatNumber(currentLocale(), rowCount)} loaded of ${formatNumber(currentLocale(), sourceRowCount)} source rows`
+      : `${formatNumber(currentLocale(), rowCount)} loaded rows`;
   return (
     <tr>
       <th scope="row">
         <span className="dashboard-dataset-name bidi-isolate" dir="auto">{session.name}</span>
         <span className="dashboard-dataset-meta">{rowSummary}{!isImage && columnCount !== null && ` · ${columnCount} columns`}</span>
       </th>
-      <td><Badge tone={status.tone}>{status.label}</Badge></td>
-      <td>{isImage ? "Class folders" : session.target_column || "—"}</td>
-      <td>{isImage ? "Image classification" : session.task_type || "—"}</td>
-      <td><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
+      <td data-label="Status"><Badge tone={status.tone}>{status.label}</Badge></td>
+      <td data-label="Target">{isImage ? "Class folders" : session.target_column || "—"}</td>
+      <td data-label="Task type">{isImage ? "Image classification" : session.task_type || "—"}</td>
+      <td data-label="Last updated / created"><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
     </tr>
   );
 }
@@ -313,7 +316,7 @@ function formatTimestamp(value: string | null | undefined): string {
   if (!value) return "Date unavailable";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "Date unavailable";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+  return formatDate(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function ActivitySkeleton() {

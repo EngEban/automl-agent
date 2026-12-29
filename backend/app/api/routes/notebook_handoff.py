@@ -14,7 +14,7 @@ from typing import Literal
 
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.api.deps import CurrentUser, DB
@@ -142,10 +142,11 @@ def google_callback(
     return response
 
 
-@router.delete("/google", status_code=204)
+@router.delete("/google", response_model=dict)
 def google_disconnect(db: DB, current_user: CurrentUser):
-    handoff.disconnect_google(db, str(current_user.id))
-    return Response(status_code=204)
+    # BE-44: return the revocation outcome (incl.
+    # revocation_unconfirmed) instead of hiding it behind 204.
+    return handoff.disconnect_google(db, str(current_user.id))
 
 
 @router.post("/kaggle", response_model=KaggleHandoffStatus)
@@ -160,10 +161,9 @@ def kaggle_connect(
         raise _raise(exc) from None
 
 
-@router.delete("/kaggle", status_code=204)
+@router.delete("/kaggle", response_model=dict)
 def kaggle_disconnect(db: DB, current_user: CurrentUser):
-    handoff.disconnect_kaggle(db, str(current_user.id))
-    return Response(status_code=204)
+    return handoff.disconnect_kaggle(db, str(current_user.id))
 
 
 @router.post(

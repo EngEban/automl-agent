@@ -166,8 +166,17 @@ def _predict_records(
                 model_version_id,
                 records,
                 strict_schema=True,
+                user_id=str(current_user.id),
             )
-        return inference_service.run_inference(db, model_version_id, records)
+        return inference_service.run_inference(
+            db, model_version_id, records, user_id=str(current_user.id)
+        )
+    except inference_service.InferenceBusyError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "inference_busy", "message": str(exc)},
+            headers={"Retry-After": "5"},
+        ) from exc
     except inference_service.ModelArtifactUnavailable as exc:
         raise HTTPException(status_code=409, detail="The selected model artifact is unavailable.") from exc
     except inference_service.UnsupportedModelOperation as exc:
@@ -337,7 +346,7 @@ def predict_csv_batch(
         if (
             not isinstance(feature_schema, dict)
             or not feature_schema
-            or len(feature_schema) > 200
+            or len(feature_schema) > inference_service.MAX_PREDICTION_FEATURES
             or not all(
                 isinstance(name, str) and isinstance(dtype, str)
                 for name, dtype in feature_schema.items()
@@ -461,7 +470,7 @@ def predict_csv_batch(
                         probabilities=probabilities,
                     )
             except HTTPException as exc:
-                if (
+                if exc.status_code == 429 or (
                     exc.status_code == 409
                     and isinstance(exc.detail, dict)
                     and isinstance(exc.detail.get("code"), str)
@@ -556,7 +565,14 @@ def explain_single_prediction(
             model_version_id,
             payload.record,
             payload.prediction,
+            user_id=str(current_user.id),
         )
+    except inference_service.InferenceBusyError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "inference_busy", "message": str(exc)},
+            headers={"Retry-After": "5"},
+        ) from exc
     except inference_service.InvalidPredictionInput as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:

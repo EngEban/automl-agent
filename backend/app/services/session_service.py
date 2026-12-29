@@ -21,10 +21,10 @@ from urllib.parse import unquote, urlsplit
 from typing import Any, Iterator
 
 import numpy as np
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.orm import Session as DBSession
 
-from app.core.artifact_signing import sign_artifact
+from app.core.artifact_signing import publish_signed_artifact
 from app.config.settings import settings
 from app.core.data_loader import (
     SUPPORTED_EXTENSIONS,
@@ -39,6 +39,7 @@ from app.core.source_url import safe_source_url, sanitize_source_path
 from app.db.crud import create_session
 from app.db.models import (
     AnalysisRun,
+    AuditLog,
     AnalysisPlan,
     Artifact,
     DatasetSource,
@@ -1990,7 +1991,10 @@ def _finish_create(
     # imports for this owner cannot both pass. The pre-check avoids
     # writing a cache for an already-full account; the exact check
     # after writing accounts for the real pickle/upload bytes.
-    existing_bytes = user_storage_usage_bytes(db, user_id)
+    # BE-26: authoritative check under the user lock must not read the
+    # process-local TTL cache (another process may have written since);
+    # force a fresh walk. Pre-checks elsewhere may use the cache.
+    existing_bytes = user_storage_usage_bytes(db, user_id, force=True)
     if existing_bytes >= settings.MAX_STORAGE_BYTES_PER_USER:
         raise DatasetQuotaExceeded(
             "Storage quota reached "
@@ -2000,10 +2004,20 @@ def _finish_create(
     session_id = forced_id or str(uuid.uuid4())
     sdir = _session_dir(session_id)
 
-    # Save the raw dataset
+    # Save the raw dataset (temp -> sign -> atomic publish, BE-15)
     try:
-        df.to_pickle(sdir / "raw.pkl")
-        sign_artifact(sdir / "raw.pkl", kind="dataset_cache")
+        tmp_cache = sdir / f".raw-{uuid.uuid4().hex}.pkl"
+        try:
+            df.to_pickle(tmp_cache)
+            publish_signed_artifact(
+                tmp_cache, sdir / "raw.pkl", kind="dataset_cache",
+                metadata={
+                    "session_id": str(session_id),
+                    "owner_id": str(user_id),
+                },
+            )
+        finally:
+            tmp_cache.unlink(missing_ok=True)
     except Exception:
         shutil.rmtree(sdir, ignore_errors=True)
         raise
@@ -2070,8 +2084,18 @@ def persist_legacy_analysis_dataset(
         raise ValueError("The analysis session is no longer available.")
 
     session_dir = _session_dir(session_id)
-    df.to_pickle(session_dir / "raw.pkl")
-    sign_artifact(session_dir / "raw.pkl", kind="dataset_cache")
+    tmp_cache = session_dir / f".raw-{uuid.uuid4().hex}.pkl"
+    try:
+        df.to_pickle(tmp_cache)
+        publish_signed_artifact(
+            tmp_cache, session_dir / "raw.pkl", kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
+    finally:
+        tmp_cache.unlink(missing_ok=True)
     metadata = describe(df)
     prior_metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
     original_filename = prior_metadata.get("original_filename")
@@ -2083,28 +2107,115 @@ def persist_legacy_analysis_dataset(
     db.commit()
     db.refresh(session)
     return session
+# Fresh-review M3: attempt reservations serialize per user. On
+# PostgreSQL an advisory transaction lock does this across
+# processes; SQLite has no advisory locks, so reservations also
+# take this process lock (SQLite deployments are single-process
+# here, mirroring the invite-registration lock in auth routes).
+_KAGGLE_RESERVATION_LOCK = threading.Lock()
+_KAGGLE_ATTEMPT_EVENT = "kaggle.shared_attempt"
+
+
+def _kaggle_attempt_target(user_id: str) -> str:
+    digest = hashlib.sha256(str(user_id).encode()).hexdigest()[:32]
+    return f"kaggle:{digest}"
+
+
 def assert_kaggle_shared_quota(db: DBSession, user_id: str) -> None:
-    """Per-user daily cap on the shared operator Kaggle account (M-09).
+    """Reserve one shared-Kaggle attempt against the daily cap (M3).
 
     Import uses server credentials, so one user must not be able to
     exhaust or get the operator account banned. Notebook handoff
     already uses the user's own token and is not capped here.
+
+    Previously this only *counted successful sessions*: parallel
+    imports all passed the check before any session existed, and
+    failed downloads were free, so the shared account could be
+    hammered without limit. It now atomically records the attempt
+    in the existing audit-log table (schema-free ledger, hashed
+    target, no dataset reference stored) and commits it before
+    returning, so concurrent and failed attempts count exactly
+    once. Callers must invoke this before staging any writes: the
+    reservation owns its transaction boundary.
+
+    Successful imports from before the ledger existed still count:
+    sessions created before this user's first ledger row are added
+    (later successes are already represented by their attempt row,
+    so they are not double-counted).
     """
     from datetime import datetime, timedelta, timezone
 
-    since = datetime.now(timezone.utc) - timedelta(days=1)
-    count = int(db.scalar(
-        select(func.count(SessionModel.id)).where(
-            SessionModel.user_id == user_id,
-            SessionModel.source_type.in_(("kaggle", "image_kaggle")),
-            SessionModel.created_at >= since,
-        )
-    ) or 0)
-    if count >= settings.KAGGLE_SHARED_MAX_PER_USER_PER_DAY:
-        raise DatasetQuotaExceeded(
-            "Daily Kaggle import limit reached for the shared account. "
-            "Try again tomorrow or upload the dataset file directly."
-        )
+    target = _kaggle_attempt_target(user_id)
+    with _KAGGLE_RESERVATION_LOCK:
+        try:
+            if db.bind is not None and db.bind.dialect.name == "postgresql":
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                    {"key": f"kaggle-quota:{target}"},
+                )
+            since = datetime.now(timezone.utc) - timedelta(days=1)
+            attempts = int(db.scalar(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.event == _KAGGLE_ATTEMPT_EVENT,
+                    AuditLog.target == target,
+                    AuditLog.created_at >= since,
+                )
+            ) or 0)
+            first_attempt_at = db.scalar(
+                select(func.min(AuditLog.created_at)).where(
+                    AuditLog.event == _KAGGLE_ATTEMPT_EVENT,
+                    AuditLog.target == target,
+                )
+            )
+            # Compare in Python, not SQL: SQLite stores datetimes as
+            # text and a bound datetime renders with microseconds,
+            # so a session created in the same second as the first
+            # attempt would compare as "before" it and double-count.
+            # Only enough rows to reach the cap are needed.
+            legacy_rows = db.scalars(
+                select(SessionModel.created_at).where(
+                    SessionModel.user_id == user_id,
+                    SessionModel.source_type.in_(("kaggle", "image_kaggle")),
+                    SessionModel.created_at >= since,
+                ).limit(settings.KAGGLE_SHARED_MAX_PER_USER_PER_DAY)
+            ).all()
+
+            def _aware(value):
+                if isinstance(value, str):
+                    value = datetime.fromisoformat(value)
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                return value
+
+            legacy_successes = sum(
+                1 for created in legacy_rows
+                if first_attempt_at is None
+                or _aware(created) < _aware(first_attempt_at)
+            )
+            if attempts + legacy_successes >= (
+                settings.KAGGLE_SHARED_MAX_PER_USER_PER_DAY
+            ):
+                db.rollback()
+                raise DatasetQuotaExceeded(
+                    "Daily Kaggle import limit reached for the shared "
+                    "account. Try again tomorrow or upload the dataset "
+                    "file directly."
+                )
+            try:
+                actor_id: str | None = str(uuid.UUID(str(user_id)))
+            except (ValueError, TypeError, AttributeError):
+                actor_id = None
+            db.add(AuditLog(
+                actor_user_id=actor_id,
+                event=_KAGGLE_ATTEMPT_EVENT,
+                target=target,
+            ))
+            db.commit()
+        except DatasetQuotaExceeded:
+            raise
+        except Exception:
+            db.rollback()
+            raise
 
 
 def create_session_from_kaggle(

@@ -8,6 +8,18 @@ import type {
 import { Eye, EyeOff, ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 
+/**
+ * FE-12: after a failed submit, move focus to the first invalid
+ * field in DOM order. Deferred to the next frame so React has
+ * committed the aria-invalid attributes set by the submit handler.
+ */
+export function focusFirstInvalidField(form: HTMLFormElement | null): void {
+  if (!form) return;
+  requestAnimationFrame(() => {
+    form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  });
+}
+
 interface FieldProps {
   label: string;
   hint?: string;

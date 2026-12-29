@@ -107,7 +107,7 @@ def register_dimensionality_reduction_deliverables(
             artifact = Artifact(session_id=str(session.id), artifact_type="report", file_path=str(pdf_path or html_path), meta={
                 **metadata, "artifact_kind": "dimensionality_reduction_report",
                 "report_type": "dimensionality_reduction", "generator": "melyron.targetless.dimensionality_reduction",
-                "generation_status": "success", "pdf_available": pdf_path is not None, "html_path": str(html_path),
+                "generation_status": "success" if pdf_path is not None else "html_only", "pdf_available": pdf_path is not None, "html_path": str(html_path),
             })
             db.add(artifact)
             db.flush()
@@ -317,7 +317,9 @@ def register_clustering_deliverables(
                 "artifact_kind": "clustering_report",
                 "report_type": "clustering",
                 "generator": "melyron.targetless.clustering",
-                "generation_status": "success",
+                "generation_status": (
+                    "success" if pdf_path is not None else "html_only"
+                ),
                 "pdf_available": pdf_path is not None,
                 "html_path": str(html_path),
                 "processed_row_count": int(prepared.output_row_count),
@@ -540,7 +542,9 @@ def register_anomaly_deliverables(
                 "artifact_kind": "anomaly_report",
                 "report_type": "anomaly_detection",
                 "generator": "melyron.targetless.anomaly_detection",
-                "generation_status": "success",
+                "generation_status": (
+                    "success" if pdf_path is not None else "html_only"
+                ),
                 "pdf_available": pdf_path is not None,
                 "html_path": str(html_path),
                 "processed_row_count": int(prepared.output_row_count),
@@ -681,7 +685,9 @@ def register_composition_deliverables(
                     "artifact_kind": "composition_report",
                     "report_type": "targetless_composition",
                     "generator": "melyron.targetless.composition",
-                    "generation_status": "success",
+                    "generation_status": (
+                        "success" if pdf_path is not None else "html_only"
+                    ),
                     "pdf_available": pdf_path is not None,
                     "html_path": str(html_path),
                 },

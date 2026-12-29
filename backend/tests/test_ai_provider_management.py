@@ -1285,7 +1285,8 @@ def test_hosted_deployment_disables_loopback_provider_by_default(monkeypatch):
     monkeypatch.setattr(settings, "ALLOW_LOCAL_PROVIDER_ENDPOINTS", False)
     with pytest.raises(ProviderManagementError, match="disabled"):
         validate_endpoint_syntax("ollama", "http://127.0.0.1:11434/v1")
+    # BE-5: the flag must never re-enable loopback endpoints remotely
+    # (startup validation also rejects remote + flag).
     monkeypatch.setattr(settings, "ALLOW_LOCAL_PROVIDER_ENDPOINTS", True)
-    assert validate_endpoint_syntax(
-        "ollama", "http://127.0.0.1:11434/v1"
-    ) == "http://127.0.0.1:11434/v1"
+    with pytest.raises(ProviderManagementError, match="disabled"):
+        validate_endpoint_syntax("ollama", "http://127.0.0.1:11434/v1")

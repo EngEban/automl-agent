@@ -61,9 +61,11 @@ markers = [
 addopts = "-m 'not perf'"
 
 [tool.coverage.run]
-# T-01: coverage is measured and reported; the gate is diff
-# coverage on changed code (see docs/operations/CI_MANUAL_CHANGES.md),
-# not a whole-repo threshold that would invite gaming.
+# T-01/INF-13: coverage is measured, reported and gated in CI by a
+# whole-repo floor (--cov-fail-under, see .github/workflows/ci.yml
+# and docs/operations/CI_MANUAL_CHANGES.md). Diff coverage on
+# changed code remains preferred long-term but needs diff-cover in
+# the hashed dev lock.
 source = ["app"]
 branch = true
 

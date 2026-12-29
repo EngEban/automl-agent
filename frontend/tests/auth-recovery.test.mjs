@@ -22,15 +22,18 @@ test("PUX-01: new-password validation mirrors backend limits", () => {
   assert.equal(validateNewPassword("long-enough", "long-enough"), null);
 });
 
-test("PUX-01: login page wires reset_token and email_changed into the form", () => {
+test("PUX-01/FE-M2: reset token is client-only, email_changed still wired", () => {
   const page = readFileSync(new URL("../src/app/login/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /params\.reset_token/);
+  // FE-M2: the Server Component must not read/pass reset_token, or it
+  // lands in the RSC payload.
+  assert.doesNotMatch(page, /params\.reset_token/);
   assert.match(page, /params\.email_changed/);
   const form = readFileSync(
     new URL("../src/features/auth/login-form.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(form, /Forgot password\?/);
-  assert.match(form, /Resend verification email/);
+  // FE-2: copy lives in the i18n dictionary.
+  assert.match(form, /auth\.login\.forgotPassword/);
+  assert.match(form, /auth\.login\.resendVerification/);
   assert.match(form, /PASSWORD_RESET_COMPLETE_PATH/);
 });

@@ -148,17 +148,23 @@ export function setAuthCurrentTokenGetter(
 
 function jwtSubjectAndExpiry(
   token: string,
-): { subject: string; expiresAt: number } | null {
+): { subject: string; sessionId: string | null; expiresAt: number } | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
     const payload = JSON.parse(
       atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")),
-    ) as { sub?: unknown; exp?: unknown };
+    ) as { sub?: unknown; sid?: unknown; exp?: unknown };
     if (typeof payload.sub !== "string" || typeof payload.exp !== "number") {
       return null;
     }
-    return { subject: payload.sub, expiresAt: payload.exp };
+    return {
+      subject: payload.sub,
+      sessionId: typeof payload.sid === "string" && payload.sid.length > 0
+        ? payload.sid
+        : null,
+      expiresAt: payload.exp,
+    };
   } catch {
     return null;
   }
@@ -174,11 +180,33 @@ export function resolveCurrentAccessToken(token: string): string {
     explicit
     && candidate
     && candidate.subject === explicit.subject
+    && (!candidate.sessionId || !explicit.sessionId
+      || candidate.sessionId === explicit.sessionId)
     && candidate.expiresAt > explicit.expiresAt
   ) {
     return current;
   }
   return token;
+}
+
+/**
+ * Gate 4: a refresh mints a token for whoever the refresh cookie now
+ * belongs to. If the account was switched (e.g. in another tab) after
+ * the caller's token expired, retrying would silently act as the other
+ * account — for account-scoped downloads it would even return that
+ * account's export. Only retry when the refreshed token is provably
+ * for the same subject, or when either token is not a parseable JWT
+ * (the backend remains the authority for opaque credentials).
+ */
+function refreshedTokenMatchesCaller(original: string, refreshed: string): boolean {
+  const caller = jwtSubjectAndExpiry(original);
+  const candidate = jwtSubjectAndExpiry(refreshed);
+  if (!caller || !candidate) return true;
+  if (caller.subject !== candidate.subject) return false;
+  // FRESH-F1: same account but a different session (re-login in
+  // another tab) is also a different identity for retry purposes.
+  return !caller.sessionId || !candidate.sessionId
+    || caller.sessionId === candidate.sessionId;
 }
 
 /** Milliseconds until the token expires, or null when unknown. */
@@ -218,7 +246,10 @@ async function performRefresh(idempotencyKey: string): Promise<RefreshApiResult>
       _allowRefresh: false,
       headers: { "X-Refresh-Idempotency-Key": idempotencyKey },
     });
-    if (typeof result.access_token !== "string") return { status: "unavailable" };
+    // FE-M3: an empty/blank token is not a session.
+    if (typeof result.access_token !== "string" || result.access_token.trim().length === 0) {
+      return { status: "unavailable" };
+    }
     clearStoredPendingRefreshKey(getPendingRefreshStorage());
     authAccessTokenCallback?.(result.access_token);
     return { status: "authenticated", access_token: result.access_token };
@@ -384,7 +415,10 @@ export async function apiRequest<TResponse, TBody = never>(
       const route = path.replace(/^\/+/, "").replace(/^api(?:\/|$)/, "");
       if (!route.startsWith("auth/") && canRetryAfterAuthRefresh(method, headers)) {
         const refreshed = await refreshApiSession();
-        if (refreshed.status === "authenticated") {
+        if (
+          refreshed.status === "authenticated"
+          && refreshedTokenMatchesCaller(token, refreshed.access_token)
+        ) {
           return apiRequest<TResponse, TBody>(path, {
             ...options,
             token: refreshed.access_token,
@@ -462,7 +496,7 @@ export async function apiDownloadFile(
   } = options;
   const controller = new AbortController();
   let didTimeout = false;
-  const timeout = setTimeout(() => {
+  let timeout = setTimeout(() => {
     didTimeout = true;
     controller.abort();
   }, timeoutMs);
@@ -493,11 +527,22 @@ export async function apiDownloadFile(
       // uses the token that refresh returned, never a stored global.
       let retryToken: string | null = null;
       const refreshed = await refreshApiSession();
-      if (refreshed.status === "authenticated") {
+      if (
+        refreshed.status === "authenticated"
+        && refreshedTokenMatchesCaller(token, refreshed.access_token)
+      ) {
         retryToken = refreshed.access_token;
       }
 
       if (retryToken) {
+        // Release the 401 body and give the retry its own timeout
+        // window: session renewal must not eat the download budget.
+        await response.body?.cancel().catch(() => undefined);
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          didTimeout = true;
+          controller.abort();
+        }, timeoutMs);
         response = await sendDownloadRequest(retryToken);
       } else if (
         refreshed.status === "blocked" || refreshed.status === "unavailable"

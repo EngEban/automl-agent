@@ -547,7 +547,10 @@ def analyze_dataset(
                 temporary_model_path,
             )
             temporary_model_path.replace(model_path)
-            sign_artifact(model_path, kind="supervised_model")
+            sign_artifact(
+                model_path, kind="supervised_model",
+                metadata={"task_id": str(task_id)},
+            )
         finally:
             if temporary_model_path.exists():
                 temporary_model_path.unlink()

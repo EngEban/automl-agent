@@ -22,6 +22,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.core.group_manifest import parse_group_manifest_csv
+
 Modality = Literal["tabular", "image"]
 
 # V1 architectures only.  Vision Transformer is out of scope for V1.
@@ -100,12 +102,20 @@ class ImageAugmentationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    horizontal_flip_p: float = Field(default=0.5, ge=0.0, le=1.0)
-    rotation_degrees: float = Field(default=15.0, ge=0.0, le=180.0)
+    horizontal_flip_p: float = Field(default=0.0, ge=0.0, le=1.0)  # M5: label-risky, off until confirmed
+    rotation_degrees: float = Field(default=0.0, ge=0.0, le=180.0)  # M5
     color_jitter_brightness: float = Field(default=0.2, ge=0.0, le=1.0)
     color_jitter_contrast: float = Field(default=0.2, ge=0.0, le=1.0)
     color_jitter_saturation: float = Field(default=0.2, ge=0.0, le=1.0)
     random_resized_crop_scale_min: float = Field(default=0.8, gt=0.0, le=1.0)
+    # ML-10: flip/rotation/crop can change the label (text, laterality,
+    # defect position, small objects).  The crop can be disabled, and
+    # label_safety_confirmed records that the user confirmed these
+    # transforms preserve the label for this dataset; unconfirmed
+    # configurations carry an explicit warning in provenance/agent
+    # recommendations instead of silently assuming safety.
+    random_resized_crop_enabled: bool = False  # M5: label-risky, off until confirmed
+    label_safety_confirmed: bool = False
 
 
 class ImagePreprocessingConfig(BaseModel):
@@ -153,7 +163,15 @@ class ImageSplitConfig(BaseModel):
     # groups stay together; time: chronological by filename date;
     # source_split: honour recorded train/val/test folders.
     strategy: Literal["stratified", "group", "time", "source_split"] = "stratified"
-    group_by: Literal["filename_prefix", "source_split", "duplicate"] = "filename_prefix"
+    group_by: Literal["filename_prefix", "source_split", "duplicate", "explicit"] = "filename_prefix"
+    # Explicit group manifest: relative_path (or filename) -> group_id.
+    # Required when group_by="explicit"; raw IDs are never logged/reported.
+    group_manifest: dict[str, str] = Field(default_factory=dict, max_length=100000)
+    # Alternative input: the manifest as CSV text ('filename,group_id'
+    # or 'filename;group_id'), as uploaded/pasted in the UI. Parsed by
+    # the shared parser at validation time into group_manifest and
+    # then cleared, so stored configs hold one canonical mapping.
+    group_manifest_csv: Optional[str] = Field(default=None, max_length=5_000_000)
     # Exact-duplicate images (same content hash) are kept in one split so
     # they can never leak across train/val/test.
     group_duplicates: bool = True
@@ -163,6 +181,27 @@ class ImageSplitConfig(BaseModel):
         total = self.train_ratio + self.val_ratio + self.test_ratio
         if abs(total - 1.0) > 1e-6:
             raise ValueError("Split ratios must sum to 1.0.")
+        if self.group_manifest_csv is not None:
+            if self.group_by != "explicit":
+                raise ValueError(
+                    "group_manifest_csv is only valid with group_by='explicit'."
+                )
+            parsed = parse_group_manifest_csv(self.group_manifest_csv)
+            for name, gid in parsed.items():
+                existing = self.group_manifest.get(name)
+                if existing is not None and existing != gid:
+                    raise ValueError(
+                        f"Group manifest assigns conflicting groups to {name!r}."
+                    )
+                self.group_manifest[name] = gid
+            self.group_manifest_csv = None
+        if self.group_by == "explicit" and not self.group_manifest:
+            raise ValueError("Explicit group split requires a group_manifest mapping filename to group_id.")
+        if self.group_manifest and self.group_by != "explicit":
+            raise ValueError("group_manifest is only valid with group_by='explicit'.")
+        for name, gid in self.group_manifest.items():
+            if not name.strip() or not gid.strip() or len(gid) > 200:
+                raise ValueError("Group manifest entries need a filename and a non-empty group_id (max 200 chars).")
         if self.val_ratio == 0 and self.test_ratio == 0 and self.strategy != "source_split":
             raise ValueError(
                 "At least one of val_ratio/test_ratio must be positive; "
@@ -202,11 +241,22 @@ class ImageTrainingConfig(BaseModel):
     loss: Literal["cross_entropy", "focal"] = "cross_entropy"
     label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
     class_weighting: Literal["none", "balanced"] = "none"
+    # ML-20: bounded semantics — the field name/default stay for API
+    # compatibility, but transfer + 0 frozen epochs is fine-tuning in
+    # effect and carries an explicit warning in run provenance/UI.
     freeze_backbone_epochs: int = Field(default=0, ge=0, le=200)
-    early_stopping_patience: Optional[int] = Field(default=None, ge=1, le=100)
+    # ML-12: sane default patience (was None = never stop); explicit
+    # null still disables early stopping.
+    early_stopping_patience: Optional[int] = Field(default=5, ge=1, le=100)
     early_stopping_min_delta: float = Field(default=0.0, ge=0.0, le=1000.0)
     device: Literal["auto", "cpu", "cuda"] = "auto"
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
+    # ML-19: opt-in deterministic algorithms (seeded workers plus
+    # torch deterministic mode).  Off by default because deterministic
+    # kernels can be slower or unavailable for some ops; the choice
+    # and the effective batch size / learning rate are recorded in
+    # run provenance either way.
+    deterministic_algorithms: bool = False
     preprocessing: ImagePreprocessingConfig = Field(
         default_factory=ImagePreprocessingConfig
     )

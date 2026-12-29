@@ -8,6 +8,7 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { CheckboxField, SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
 import type { AnalysisOptions, ExecutionPlanResponse, FeatureSelectionRecommendation, ModelCatalogEntry, SessionDetails, TargetlessExecutionOptions, TargetlessCompositionOptions } from "@/types/api";
 import { FeatureSelectionRecommendationPanel } from "./feature-selection-recommendation-panel";
+import { ColumnPicker } from "./column-picker";
 import { FeatureSelectionBenchmarkPanel } from "./feature-selection-benchmark-panel";
 import { FeatureSelectionDraftFields } from "./feature-selection-draft-fields";
 import {
@@ -508,13 +509,12 @@ export function AnalysisStudioSettings({
           <Section title="Shared dataset and preprocessing" description="Both stages use the selected rows and one fitted preprocessing pipeline." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset"} · source rows follow the existing server loading limits.</p>
             <Button type="button" variant="outline" disabled={!session || isSubmitting} onClick={() => session && setCompositionFeatures((current) => ({ ...current, [session.id]: [...eligibleColumns] }))}>Select all eligible features</Button>
-            <fieldset className="analysis-studio-model-options"><legend>Shared features · {sharedFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={sharedFeatures.includes(column)} disabled={!session || isSubmitting || column === storedTargetColumn}
-                onChange={(event) => { if (!session) return; const checked = event.currentTarget.checked; setCompositionFeatures((current) => {
-                  const previous = current[session.id] ?? eligibleColumns;
-                  return { ...current, [session.id]: checked ? [...previous, column] : previous.filter((item) => item !== column) };
-                }); }} />)}
-            </fieldset>
+            <ColumnPicker legend={`Shared features · ${sharedFeatures.length} selected`} columns={columns} selected={sharedFeatures}
+              disabled={!session || isSubmitting} isColumnDisabled={(column) => column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
+              onToggle={(column, checked) => { if (!session) return; setCompositionFeatures((current) => {
+                const previous = current[session.id] ?? eligibleColumns;
+                return { ...current, [session.id]: checked ? [...previous, column] : previous.filter((item) => item !== column) };
+              }); }} />
             <SelectField label="Numeric scaling" value={preprocessing.scaling} disabled={isSubmitting}
               options={[{ label: "Automatic", value: "automatic" }, { label: "Standard", value: "standard" }, { label: "None", value: "none" }]}
               onChange={(event) => onPreprocessingChange({ scaling: event.currentTarget.value as PreprocessingDraft["scaling"] })} />
@@ -578,12 +578,9 @@ export function AnalysisStudioSettings({
               <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatureSelection(eligibleColumns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
               <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatureSelection((current) => current.filter((column) => column !== label)); }} />
             </div>
-            <fieldset className="analysis-studio-model-options">
-              <legend>Feature columns · {clusterFeatures.length} selected</legend>
-              {columns.map((column) => (
-                <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={clusterFeatures.includes(column)} disabled={!session || isSubmitting || column === evaluationLabel || column === storedTargetColumn} onChange={(event) => setClusterFeatureSelection(event.currentTarget.checked ? [...clusterFeatures, column] : clusterFeatures.filter((item) => item !== column))} />
-              ))}
-            </fieldset>
+            <ColumnPicker legend={`Feature columns · ${clusterFeatures.length} selected`} columns={columns} selected={clusterFeatures}
+              disabled={!session || isSubmitting} isColumnDisabled={(column) => column === evaluationLabel || column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
+              onToggle={(column, checked) => setClusterFeatureSelection(checked ? [...clusterFeatures, column] : clusterFeatures.filter((item) => item !== column))} />
           </Section>
 
           <Section title="Clustering algorithm" description="Only implemented clustering estimators from the backend catalog are available." icon={<Gauge size={15} aria-hidden="true" />} open>
@@ -619,10 +616,9 @@ export function AnalysisStudioSettings({
           <Section title="Dataset and features" description="Anomaly Detection fits selected feature columns only; no target column is required." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
             <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateAnomalyFeatures(eligibleColumns.filter((column) => column !== anomalyEvaluationLabel))}>Select all eligible features</Button>
-            <fieldset className="analysis-studio-model-options">
-              <legend>Feature columns · {anomalyFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={anomalyFeatures.includes(column)} disabled={!session || isSubmitting || column === anomalyEvaluationLabel || column === storedTargetColumn} onChange={(event) => updateAnomalyFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
-            </fieldset>
+            <ColumnPicker legend={`Feature columns · ${anomalyFeatures.length} selected`} columns={columns} selected={anomalyFeatures}
+              disabled={!session || isSubmitting} isColumnDisabled={(column) => column === anomalyEvaluationLabel || column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
+              onToggle={(column, checked) => updateAnomalyFeatures((current) => checked ? [...current, column] : current.filter((item) => item !== column))} />
             <p className="analysis-studio-note">Feature eligibility and preprocessing are validated by the backend catalog and canonical targetless configuration. {selectedAnomalyModel?.requires_scaling ? "This estimator requires scaled feature inputs." : "This estimator does not require feature scaling."}</p>
           </Section>
 
@@ -677,10 +673,9 @@ export function AnalysisStudioSettings({
           <Section title="Dataset and features" description="Dimensionality Reduction uses selected features only and never requires or infers a target." icon={<Database size={15} aria-hidden="true" />} open>
             <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order and source-row order are preserved.</p>
             <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateReductionFeatures(eligibleColumns)}>Select all eligible features</Button>
-            <fieldset className="analysis-studio-model-options">
-              <legend>Feature columns · {reductionFeatures.length} selected</legend>
-              {columns.map((column) => <CheckboxField key={column} label={column === storedTargetColumn ? `${column} (stored target — excluded)` : column} checked={reductionFeatures.includes(column)} disabled={!session || isSubmitting || column === storedTargetColumn} onChange={(event) => updateReductionFeatures((current) => event.currentTarget.checked ? [...current, column] : current.filter((item) => item !== column))} />)}
-            </fieldset>
+            <ColumnPicker legend={`Feature columns · ${reductionFeatures.length} selected`} columns={columns} selected={reductionFeatures}
+              disabled={!session || isSubmitting} isColumnDisabled={(column) => column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
+              onToggle={(column, checked) => updateReductionFeatures((current) => checked ? [...current, column] : current.filter((item) => item !== column))} />
           </Section>
           <Section title="Dimensionality Reduction estimator" description="Select an implemented estimator and configure only its catalog-supported parameters." icon={<Gauge size={15} aria-hidden="true" />} open>
             {modelCatalogLoading && <p className="analysis-studio-note">Loading supported dimensionality reduction estimators…</p>}
@@ -1020,7 +1015,7 @@ export function AnalysisStudioSettings({
                 );
               })}
             </fieldset>
-            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares the backend's compatible candidates within its safety limits."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
+            <p className="analysis-studio-note">{trainingControls.modelSelection.length > 0 ? "Only the checked registered candidates will be compared." : "Automatic selection compares a bounded shortlist of compatible candidates (default up to 5), not every catalog model."} Costly candidates are marked. The backend checks the selected combination against training-size, dense-memory, and cross-validation resource limits before training.</p>
           </Section>
 
           <Section title="Validation and evaluation" description="Choose how candidate models are compared using training data; the final held-out test set stays separate." icon={<Gauge size={15} aria-hidden="true" />}>
@@ -1043,8 +1038,8 @@ export function AnalysisStudioSettings({
                   ...(selectedTask === "regression"
                     ? [{ label: "R² (maximize)", value: "R2" }, { label: "RMSE (minimize)", value: "RMSE" }, { label: "MAE (minimize)", value: "MAE" }]
                     : selectedTask === "classification"
-                      ? [{ label: "Accuracy (maximize)", value: "Accuracy" }, { label: "F1 weighted (maximize)", value: "F1_Weighted" }, { label: "F1 macro (maximize)", value: "F1_Macro" }]
-                      : [{ label: "Accuracy", value: "Accuracy" }, { label: "F1 weighted", value: "F1_Weighted" }, { label: "F1 macro", value: "F1_Macro" }, { label: "R²", value: "R2" }, { label: "RMSE", value: "RMSE" }, { label: "MAE", value: "MAE" }]),
+                      ? [{ label: "Accuracy (maximize)", value: "Accuracy" }, { label: "F1 weighted (maximize)", value: "F1_Weighted" }, { label: "F1 macro (maximize)", value: "F1_Macro" }, { label: "Balanced accuracy (maximize)", value: "Balanced_Accuracy" }]
+                      : [{ label: "Accuracy", value: "Accuracy" }, { label: "F1 weighted", value: "F1_Weighted" }, { label: "F1 macro", value: "F1_Macro" }, { label: "Balanced accuracy", value: "Balanced_Accuracy" }, { label: "R²", value: "R2" }, { label: "RMSE", value: "RMSE" }, { label: "MAE", value: "MAE" }]),
                 ]}
                 onChange={(event) => onTrainingControlsChange({ cvScoring: event.currentTarget.value as TrainingControlsDraft["cvScoring"] })}
               />
@@ -1078,7 +1073,7 @@ export function AnalysisStudioSettings({
               : <p className="analysis-studio-note">If the same entity repeats across rows or the data is time-ordered, a random split can leak and overstate performance — consider group or time splitting.</p>}
             <p className="analysis-studio-note">The independent held-out test set is reserved before candidate comparison and is excluded from cross-validation and parameter search.</p>
           </Section>
-          <Section title="Hyperparameter tuning" description="Search a bounded set of model settings when default parameters may not perform well." icon={<Gauge size={15} aria-hidden="true" />}>
+          <Section title="Hyperparameter tuning" description="Optuna tunes only the winning candidate after comparison, using training-partition cross-validation; the holdout test set never steers trials." icon={<Gauge size={15} aria-hidden="true" />}>
             <SelectField
               label="Tuning behavior"
               hint="Automatic follows Melyron's existing dataset-size policy."

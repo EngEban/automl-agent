@@ -1,4 +1,5 @@
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
+import { assertArray, assertFields, assertPage } from "@/lib/api/response-validation";
 import { listModelRegistry } from "@/features/models/model-registry-api";
 import type { AnomalyResultsPage, AnomalyVisualizationResponse, ClusteringVisualizationResponse, DimensionalityReductionResultsPage, DimensionalityReductionSummary, DimensionalityReductionVisualization, RegisteredModelVersion, SessionArtifact, TargetlessFittedRowsPage } from "@/types/api";
 
@@ -18,7 +19,7 @@ export function listSessionModelVersions(
 ): Promise<RegisteredModelVersion[]> {
   return apiRequest<RegisteredModelVersion[]>(
     `/predict/models/${encodeURIComponent(sessionId)}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertArray(value) },
   );
 }
 
@@ -58,7 +59,7 @@ export function listSessionArtifacts(
   sessionId: string,
   signal?: AbortSignal,
 ): Promise<SessionArtifact[]> {
-  return apiRequest<SessionArtifact[]>(`/artifacts/${encodeURIComponent(sessionId)}`, { token, signal });
+  return apiRequest<SessionArtifact[]>(`/artifacts/${encodeURIComponent(sessionId)}`, { token, signal, validateResponse: (value) => assertArray(value) });
 }
 
 export function downloadSessionArtifact(
@@ -117,7 +118,7 @@ export function getTargetlessFittedRows(
   const query = new URLSearchParams({ offset: String(offset), limit: "100" });
   return apiRequest<TargetlessFittedRowsPage>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/fitted-rows?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertPage(value) },
   );
 }
 
@@ -133,7 +134,7 @@ export function getAnomalyResults(
   const query = new URLSearchParams({ offset: String(offset), limit: "100", label, order });
   return apiRequest<AnomalyResultsPage>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/anomaly-results?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertPage(value) },
   );
 }
 
@@ -152,7 +153,7 @@ export function getDimensionalityReductionSummary(
 ): Promise<DimensionalityReductionSummary> {
   return apiRequest<DimensionalityReductionSummary>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { estimator_id: "string", component_count: "number", output_feature_names: "array" }) },
   );
 }
 
@@ -172,7 +173,7 @@ export function getDimensionalityReductionResults(
   });
   return apiRequest<DimensionalityReductionResultsPage>(
     `/artifacts/${encodeURIComponent(sessionId)}/artifact/${encodeURIComponent(artifactId)}/dimensionality-reduction/preview?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertPage(value) },
   );
 }
 
@@ -199,7 +200,7 @@ export function getClusteringVisualization(
   const query = new URLSearchParams({ run_id: runId, x, y, limit: "1500" });
   return apiRequest<ClusteringVisualizationResponse>(
     `/visualizations/${encodeURIComponent(sessionId)}/clustering?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { session_id: "string", data: "array", features: "array", centers: "array" }) },
   );
 }
 
@@ -210,14 +211,14 @@ export function getDimensionalityReductionVisualization(
   if (y !== null) query.set("y", String(y));
   return apiRequest<DimensionalityReductionVisualization>(
     `/visualizations/${encodeURIComponent(sessionId)}/dimensionality-reduction?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { session_id: "string", data: "array", component_names: "array", x_index: "number", diagnostics: "object" }) },
   );
 }
 
 export function getCompositeVisualization(token: string, sessionId: string, runId: string, x: number, y: number | null, signal?: AbortSignal) {
   const query = new URLSearchParams({ run_id: runId, x: String(x), limit: "1500" });
   if (y !== null) query.set("y", String(y));
-  return apiRequest<CompositeVisualization>(`/visualizations/${encodeURIComponent(sessionId)}/composite?${query}`, { token, signal });
+  return apiRequest<CompositeVisualization>(`/visualizations/${encodeURIComponent(sessionId)}/composite?${query}`, { token, signal, validateResponse: (value) => assertFields(value, { session_id: "string", data: "array", component_names: "array", clustering_result_artifact_id: "string" }) });
 }
 
 export function getAnomalyVisualization(
@@ -233,7 +234,7 @@ export function getAnomalyVisualization(
   if (y) query.set("y", y);
   return apiRequest<AnomalyVisualizationResponse>(
     `/visualizations/${encodeURIComponent(sessionId)}/anomaly?${query.toString()}`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { session_id: "string", data: "array", features: "array", top_anomalies: "array" }) },
   );
 }
 import type { CompositeVisualization } from "@/types/api";

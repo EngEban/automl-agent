@@ -15,7 +15,12 @@ import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail } from "@/types/api";
 import { featureSelectionDisplay, truncationNote } from "@/features/models/feature-selection-registry-state";
 import styles from "./model-version-detail-page.module.css";
-import { ImageEvaluationPanel } from "@/features/image/image-panels";
+import dynamic from "next/dynamic";
+// FE-16: image evaluation panel loads on demand.
+const ImageEvaluationPanel = dynamic(
+  () => import("@/features/image/image-panels").then((m) => m.ImageEvaluationPanel),
+  { loading: () => <Skeleton /> },
+);
 
 
 interface DetailResult {

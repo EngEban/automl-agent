@@ -1,3 +1,4 @@
+import { currentLocale, formatDate } from "../features/i18n/locale.ts";
 /**
  * CR4-24: single home for helpers that were copy-pasted across pages
  * (isRecord x10, UUID_PATTERN x7, dateLabel x4, formatPercent xN).
@@ -21,7 +22,7 @@ export function dateLabel(
   if (!value) return fallback;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return fallback;
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
+  return formatDate(currentLocale(), date, { dateStyle: "medium" });
 }
 
 export function dateTimeLabel(
@@ -31,10 +32,10 @@ export function dateTimeLabel(
   if (!value) return fallback;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return fallback;
-  return new Intl.DateTimeFormat(undefined, {
+  return formatDate(currentLocale(), date, {
     dateStyle: "medium",
     timeStyle: "short",
-  }).format(date);
+  });
 }
 
 /** Accepts a 0..1 ratio or an already-percent value > 1. */

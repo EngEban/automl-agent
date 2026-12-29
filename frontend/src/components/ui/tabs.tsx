@@ -23,7 +23,12 @@ export function Tabs({ items, label = "Content sections" }: { items: TabItem[]; 
     if (enabledItems.length === 0) return;
     const currentItem = items[currentIndex];
     const enabledIndex = Math.max(0, enabledItems.findIndex((item) => item.id === currentItem?.id));
-    const direction = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    // FE-13: horizontal arrows follow the visual order, so they
+    // invert in RTL. Vertical arrows are not tablist keys here.
+    const rtl = event.currentTarget.closest("[dir]")?.getAttribute("dir") === "rtl"
+      || document.documentElement.dir === "rtl";
+    const step = rtl ? -1 : 1;
+    const direction = event.key === "ArrowRight" ? step : event.key === "ArrowLeft" ? -step : 0;
     const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? enabledItems.length - 1 : direction ? (enabledIndex + direction + enabledItems.length) % enabledItems.length : -1;
     if (nextIndex < 0) return;
     event.preventDefault();

@@ -24,10 +24,13 @@ class ImageBenchmarkRequest(BaseModel):
     splits: Optional[ImageSplitConfig] = None
     # Explicit approval gate: benchmark training is expensive.
     confirm: bool = False
+    augmentation_label_safety_confirmed: bool = False
 
 
 class ImageBenchmarkAdoptRequest(BaseModel):
     run_id: str = Field(min_length=1, max_length=64)
+    # M3: explicit, recorded override to adopt a non-validation-best run.
+    override_non_best: bool = False
 
 
 class ImageAdaptiveSearchRequest(BaseModel):
@@ -39,6 +42,7 @@ class ImageAdaptiveSearchRequest(BaseModel):
     time_budget_minutes: int = Field(default=60, ge=5, le=1440)
     splits: Optional[ImageSplitConfig] = None
     confirm: bool = False
+    augmentation_label_safety_confirmed: bool = False
 
 
 def _owned_session(db, session_id: str, user_id: str):
@@ -89,6 +93,7 @@ def create_image_benchmark(
             image_size=payload.image_size,
             seed=payload.seed,
             splits=payload.splits,
+            augmentation_label_safety_confirmed=payload.augmentation_label_safety_confirmed,
             dispatch=lambda run_id: run_image_training_task.apply_async(
                 args=[run_id], task_id=run_id
             ),
@@ -120,6 +125,7 @@ def adopt_image_benchmark_run(
         return image_automl_service.adopt_benchmark_run(
             db, user_id=str(current_user.id),
             benchmark_id=benchmark_id, run_id=payload.run_id,
+            override_non_best=payload.override_non_best,
         )
     except ImageRunError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
@@ -136,6 +142,7 @@ def create_image_adaptive_search(payload: ImageAdaptiveSearchRequest, db: DB, cu
             max_trials=payload.max_trials, epochs=payload.epochs,
             image_size=payload.image_size, seed=payload.seed,
             time_budget_minutes=payload.time_budget_minutes, splits=payload.splits,
+            augmentation_label_safety_confirmed=payload.augmentation_label_safety_confirmed,
             dispatch=lambda run_id: run_image_training_task.apply_async(args=[run_id], task_id=run_id),
         )
     except ImageRunError as exc:

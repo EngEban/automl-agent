@@ -1,11 +1,11 @@
 "use client";
 
+import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
 import dynamic from "next/dynamic";
 import { isRecord, UUID_PATTERN, dateLabel as sharedDateLabel } from "../../lib/shared.ts";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
-import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -1422,14 +1422,9 @@ function AgentWorkspacePageContent() {
                   </>
                 ) : (
                   <div className="agent-welcome">
-                    <Image
-                      className="agent-welcome-illustration"
-                      src="/images/automl-agent-illustrations/03-ai-workspace.png"
-                      width={815}
-                      height={296}
-                      alt=""
-                      aria-hidden="true"
-                    />
+                    <div className="agent-welcome-illustration">
+                      <MelyronRobotVideo variant="workspace" />
+                    </div>
                     <span className="agent-welcome-icon"><Sparkles size={21} aria-hidden="true" /></span>
                     <span className="section-overline">READY TO EXPLORE</span>
                     <h2>What would you like to learn?</h2>

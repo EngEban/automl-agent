@@ -122,6 +122,13 @@ def validate_execution_configuration(
 
     from app.core.split_strategy import normalize_split_options, validate_split_column
 
+    # ML-21: per-run seed (settings default) drives resolution splits
+    # exactly as it will drive the trainer.
+    effective_seed = (
+        int(settings.RANDOM_STATE)
+        if source_options.random_state is None
+        else int(source_options.random_state)
+    )
     strategy, split_column = normalize_split_options(
         source_options.split_strategy,
         source_options.group_column,
@@ -152,6 +159,7 @@ def validate_execution_configuration(
             y,
             target_is_categorical=target_is_categorical,
             target_name=target,
+            random_state=effective_seed,
         )
         task_type_source = "inferred"
     elif strategy != "random":
@@ -163,7 +171,7 @@ def validate_execution_configuration(
             X, y, strategy=strategy, split_column=split_column,
             task_type=source_options.task_type,
             test_size=float(settings.TEST_SIZE),
-            random_state=int(settings.RANDOM_STATE),
+            random_state=effective_seed,
         )
         X_train, y_train = split_features.iloc[train_idx], y.iloc[train_idx]
         task_type = source_options.task_type
@@ -182,7 +190,8 @@ def validate_execution_configuration(
     else:
         model_selector.infer_task_type(y, explicit_task_type=source_options.task_type)
         X_train, _, y_train, _ = trainer._split_data(
-            split_features, y, source_options.task_type
+            split_features, y, source_options.task_type,
+            random_state=effective_seed,
         )
         task_type = source_options.task_type
         task_type_source = "explicit"
@@ -193,7 +202,10 @@ def validate_execution_configuration(
             "to numeric measurements or choose classification."
         )
 
-    scoring = trainer._validated_cv_scoring(task_type, source_options.cv_scoring)
+    # ML-6: resolve the same imbalance-aware default the trainer will use.
+    scoring = trainer._validated_cv_scoring(
+        task_type, source_options.cv_scoring, y_train
+    )
     if source_options.tuning_enabled is False and source_options.tuning_trials is not None:
         raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
     effective_trials = int(source_options.tuning_trials or 10)
@@ -206,6 +218,7 @@ def validate_execution_configuration(
             y_train,
             task_type,
             requested_folds=source_options.cv_folds,
+            random_state=effective_seed,
         )
     )
     if splitter is None:
@@ -247,7 +260,7 @@ def validate_execution_configuration(
         tuning_enabled=bool(tuning_is_enabled),
         tuning_trials=effective_trials if tuning_is_enabled else None,
         test_size=float(settings.TEST_SIZE),
-        random_state=int(settings.RANDOM_STATE),
+        random_state=effective_seed,
     )
     configuration_values = source_options.model_dump()
     configuration_values.update(

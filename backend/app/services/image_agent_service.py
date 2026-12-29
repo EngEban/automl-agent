@@ -21,6 +21,7 @@ from app.schemas.image_classification import (
     ImageTrainingConfig,
 )
 from app.services.image_contracts import parse_dataset_meta
+from app.services.image_preprocessing import augmentation_label_safety
 from app.services.image_model_registry import parse_image_evaluation
 from app.services.image_playground import list_image_model_options
 from app.services.image_run_service import (
@@ -220,19 +221,31 @@ def recommend_image_config(
         "transfer/feature-extraction only make sense with pretrained "
         "weights, which need your explicit choice."
     )
+    # M5: label-risky flip/rotation/crop stay off until the user
+    # confirms they preserve the label; color jitter only by default.
     augmentation = ImageAugmentationConfig(
-        horizontal_flip_p=0.5,
-        rotation_degrees=20.0 if total < 500 else 15.0,
+        horizontal_flip_p=0.0,
+        rotation_degrees=0.0,
         color_jitter_brightness=0.3 if total < 500 else 0.2,
         color_jitter_contrast=0.3 if total < 500 else 0.2,
         color_jitter_saturation=0.3 if total < 500 else 0.2,
         random_resized_crop_scale_min=0.7 if total < 500 else 0.8,
+        random_resized_crop_enabled=False,
+    )
+    rationale.append(
+        "Horizontal flip, rotation, and random resized crop are off "
+        "because they can change the label for some datasets; enable "
+        "them only after confirming they preserve your labels."
     )
     if total < 500:
         rationale.append(
             "Stronger train-only augmentation is used because the dataset "
             "is small; evaluation/inference preprocessing is unchanged."
         )
+    # ML-10: flip/rotation/crop are not label-safe for every dataset;
+    # the recommendation must say so and require confirmation.
+    label_safety = augmentation_label_safety(augmentation)
+    rationale.extend(label_safety["warnings"])
     config = ImageTrainingConfig(
         architecture=architecture,
         pretrained=False,
@@ -261,6 +274,7 @@ def recommend_image_config(
         "preference": preference,
         "recommended_config": _config_summary(config),
         "rationale": rationale,
+        "augmentation_label_safety": label_safety,
         "requires_confirmation": True,
         "next_step": (
             "Propose this as a training plan; training starts only after "

@@ -48,7 +48,7 @@ const AnomalyRunResults = dynamic(() => import("@/features/results/anomaly-run-r
 const DimensionalityReductionRunResults = dynamic(() => import("@/features/results/dimensionality-reduction-run-results").then((m) => m.DimensionalityReductionRunResults), { loading: () => <Skeleton /> });
 const CompositeRunResults = dynamic(() => import("@/features/results/composite-run-results").then((m) => m.CompositeRunResults), { loading: () => <Skeleton /> });
 import { compositeVisualizationRefs } from "@/features/results/composite-workflow-state";
-import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
+import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type {
   AnalysisRunStatus,
   RegisteredModelVersion,
@@ -57,22 +57,18 @@ import type {
   SessionListItem,
 } from "@/types/api";
 import styles from "./results-page.module.css";
+import {
+  METRIC_DIRECTIONS, agentWorkspaceHref, commonComparisonMetrics, isAuthorizationError,
+  metricLabel, metricValueLabel, readComparisonRows, recordOf,
+  safeErrorMessage, selectionKey, sortComparisonRows, statusTone,
+} from "@/features/results/results-helpers";
+const dateLabel = dateTimeLabel;
 
 const SESSION_PAGE_SIZE = 50;
-const RESULT_IMAGE = "/images/automl-agent-illustrations/04-results-analytics.webp";
+const RESULT_IMAGE = "/images/identity/results-analytics.webp";
 const EMPTY_MODELS: RegisteredModelVersion[] = [];
 const EMPTY_METRICS: Record<string, unknown> = {};
 const RESULT_READY_STATUSES = new Set(["succeeded", "partially_completed"]);
-const METRIC_DIRECTIONS: Record<string, "higher" | "lower"> = {
-  Accuracy: "higher",
-  F1_Weighted: "higher",
-  F1_Macro: "higher",
-  R2: "higher",
-  MAE: "lower",
-  MSE: "lower",
-  RMSE: "lower",
-};
-
 interface ResultData {
   key: string;
   session: SessionDetails | null;
@@ -86,12 +82,6 @@ interface ResultData {
   artifactsError: string;
 }
 
-interface ComparisonRow {
-  model: string;
-  values: Record<string, number>;
-  originalIndex: number;
-}
-
 const DOWNLOADABLE_ARTIFACTS: Record<string, {
   label: string;
   fileName: string;
@@ -101,110 +91,6 @@ const DOWNLOADABLE_ARTIFACTS: Record<string, {
   notebook: { label: "Jupyter notebook", fileName: "analysis_pipeline.ipynb", downloadType: "notebook", icon: FileCode2 },
   cleaned_data: { label: "Cleaned dataset", fileName: "cleaned_data.csv", downloadType: "cleaned_data", icon: FileSpreadsheet },
 };
-
-function selectionKey(sessionId: string | null, runId: string | null, generation: number): string {
-  return JSON.stringify([sessionId ?? "", runId ?? "", generation]);
-}
-
-function agentWorkspaceHref(sessionId: string, runId?: string | null, intent?: "generate_report"): string {
-  const query = new URLSearchParams({ session_id: sessionId });
-  if (runId) query.set("run_id", runId);
-  if (intent) query.set("intent", intent);
-  return `/workspace/agent?${query.toString()}`;
-}
-
-
-function recordOf(value: unknown): Record<string, unknown> {
-  return isRecord(value) ? value : {};
-}
-
-function finiteNumbers(value: unknown): Record<string, number> {
-  if (!isRecord(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter((entry): entry is [string, number] =>
-      typeof entry[1] === "number" && Number.isFinite(entry[1]),
-    ),
-  );
-}
-
-function readComparisonRows(metrics: Record<string, unknown>): ComparisonRow[] {
-  if (!Array.isArray(metrics.results)) return [];
-  return metrics.results.flatMap((item, originalIndex) => {
-    if (!isRecord(item) || typeof item.model !== "string") return [];
-    return [{ model: item.model, values: finiteNumbers(item), originalIndex }];
-  });
-}
-
-function safeErrorMessage(error: unknown, resource: "session" | "run" | "models" | "artifacts"): string {
-  if (isApiCancelled(error)) return "";
-  if (error instanceof ApiTimeoutError) return "The request took too long. Check your connection and try again.";
-  if (error instanceof ApiError) {
-    if (error.status === 404) return resource === "run"
-      ? "This run is unavailable to your account."
-      : resource === "session"
-        ? "This session is unavailable to your account."
-        : resource === "artifacts"
-          ? "Artifact information is unavailable for this session."
-          : "Registered model results are unavailable for this session.";
-    if (error.status >= 500) return "The service is temporarily unavailable. Please try again shortly.";
-  }
-  if (error instanceof ApiNetworkError) return error.message;
-  return resource === "run"
-    ? "The selected run could not be verified."
-    : resource === "session"
-      ? "Session details could not be loaded."
-      : resource === "artifacts"
-        ? "Available artifacts could not be loaded."
-        : "Model results could not be loaded.";
-}
-
-function isAuthorizationError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 401);
-}
-
-const dateLabel = dateTimeLabel;
-
-function metricLabel(metric: string): string {
-  const names: Record<string, string> = {
-    F1_Weighted: "F1 weighted",
-    F1_Macro: "F1 macro",
-    R2: "R²",
-  };
-  return names[metric] ?? metric.replaceAll("_", " ");
-}
-
-function metricValueLabel(metric: string, value: number): string {
-  if (["Accuracy", "F1_Weighted", "F1_Macro"].includes(metric) && value >= 0 && value <= 1) {
-    return `${(value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}%`;
-  }
-  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 }).format(value);
-}
-
-function statusTone(status: string): "neutral" | "blue" | "green" | "amber" | "red" {
-  if (["succeeded", "trained", "reported", "production"].includes(status)) return "green";
-  if (["queued", "running", "candidate"].includes(status)) return "blue";
-  if (["partially_completed", "awaiting_input", "awaiting_approval", "cancelling"].includes(status)) return "amber";
-  if (["failed", "cancelled", "archived"].includes(status)) return status === "failed" ? "red" : "neutral";
-  return "neutral";
-}
-
-function commonComparisonMetrics(rows: ComparisonRow[]): string[] {
-  if (rows.length === 0) return [];
-  return Object.keys(rows[0].values).filter((key) =>
-    key !== "model"
-    && key in METRIC_DIRECTIONS
-    && rows.every((row) => typeof row.values[key] === "number" && Number.isFinite(row.values[key])),
-  );
-}
-
-function sortComparisonRows(rows: ComparisonRow[], metric: string): ComparisonRow[] {
-  const direction = METRIC_DIRECTIONS[metric];
-  if (!direction) return rows;
-  return [...rows].sort((left, right) => {
-    const delta = left.values[metric] - right.values[metric];
-    return (direction === "higher" ? -delta : delta) || left.originalIndex - right.originalIndex;
-  });
-}
 
 function SessionSkeleton() {
   return <div className="results-loading-card"><Skeleton /><Skeleton /><Skeleton /></div>;
@@ -417,6 +303,8 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
               <>The approved selector failed, so the planned fallback <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "selector"}</strong> was applied instead.</>
             ) : autoPolicy.outcome === "baseline_after_selection_failures" ? (
               <>Selector attempts failed and the baseline pipeline was used.</>
+            ) : autoPolicy.outcome === "baseline_better_than_selector" ? (
+              <>The proposed selector was compared with the no-selector baseline on the same cross-validation folds; the baseline scored better and was kept.</>
             ) : autoPolicy.outcome === "baseline_approved" ? (
               <>The approved recommendation kept the baseline pipeline.</>
             ) : autoPolicy.outcome === "no_selection_required" ? (
@@ -1373,8 +1261,8 @@ export function ResultsPage({
                             </tr></thead>
                             <tbody>{filteredComparison.map((row, index) => (
                               <tr key={`${row.model}-${row.originalIndex}`}>
-                                {activeSortMetric && <td>{index + 1}</td>}
-                                <th scope="row">{row.model}</th>
+                                {activeSortMetric && <td>{row.isBaseline ? "—" : index + 1}</td>}
+                                <th scope="row">{row.model}{row.isBaseline ? " (baseline — not selectable)" : ""}</th>
                                 {commonMetrics.map((metric) => <td key={metric}>{metricValueLabel(metric, row.values[metric])}</td>)}
                               </tr>
                             ))}</tbody>

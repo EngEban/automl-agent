@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
+import threading
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
@@ -14,8 +15,12 @@ from app.db.models import (
     AIProviderProfile,
     AnalysisRun,
     Artifact,
+    DatasetImportJob,
     DatasetSource,
+    EmailOutbox,
     ModelVersion,
+    NotebookOAuthState,
+    NotebookProviderConnection,
     RefreshSession,
     Session,
     User,
@@ -25,6 +30,7 @@ from app.services import auth_service
 from app.services.model_registry import _owner_scoped_query, _serialize_item
 from app.config.settings import settings
 from app.utils.artifact_paths import resolve_artifact_path
+from app.core.source_url import sanitize_source_path
 from app.utils.emails import normalize_email
 
 
@@ -102,8 +108,18 @@ def update_profile(db: DBSession, user_id: str, email: str, current_password: st
     return user
 
 
-def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> User:
-    """Apply a staged email change after new-address confirmation."""
+def confirm_email_change(
+    db: DBSession, user_id: str, pending_email: str,
+    *, one_time_payload: dict | None = None,
+) -> User:
+    """Apply a staged email change after new-address confirmation.
+
+    BE-35: when ``one_time_payload`` is given, the confirmation
+    token is consumed in this same transaction, before commit — a
+    replayed or racing confirmation can never apply the change
+    without winning consumption, and consumption never persists
+    without the change (or vice versa).
+    """
     user = _locked_user(db, user_id)
     normalized = normalize_email(pending_email)
     if not user.pending_email or normalize_email(user.pending_email) != normalized:
@@ -118,6 +134,11 @@ def confirm_email_change(db: DBSession, user_id: str, pending_email: str) -> Use
         user.pending_email = None
         db.commit()
         raise AccountServiceError(409, "That email address is already in use.")
+    if one_time_payload is not None and not auth_service.consume_one_time_token(
+        db, one_time_payload, "email_change"
+    ):
+        db.rollback()
+        raise AccountServiceError(400, "Invalid or expired email change confirmation.")
     user.email = normalized
     user.pending_email = None
     # Email is the recovery identity; force re-login everywhere.
@@ -165,12 +186,20 @@ def change_password(
             revoked_at=now,
             refresh_request_hash=None,
             refresh_response_ciphertext=None,
+            refresh_response_expires_at=None,
         )
     )
     db.commit()
 
 
-def list_active_sessions(db: DBSession, user_id: str, current_session_id: str) -> list[dict[str, Any]]:
+def list_active_sessions(
+    db: DBSession, user_id: str, current_session_id: str,
+    *, limit: int = 50, offset: int = 0,
+) -> list[dict[str, Any]]:
+    # BE-37: bounded page (the per-user session cap keeps this small,
+    # but the list must never be unbounded by construction).
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
     now = datetime.now(timezone.utc)
     rows = db.scalars(
         select(RefreshSession)
@@ -180,6 +209,8 @@ def list_active_sessions(db: DBSession, user_id: str, current_session_id: str) -
             RefreshSession.expires_at > now,
         )
         .order_by(RefreshSession.created_at.desc(), RefreshSession.id.asc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return [
         {
@@ -208,6 +239,7 @@ def revoke_session(db: DBSession, user_id: str, session_id: str, current_session
         row.revoked_at = datetime.now(timezone.utc)
         row.refresh_request_hash = None
         row.refresh_response_ciphertext = None
+        row.refresh_response_expires_at = None
         db.commit()
     return True
 
@@ -221,7 +253,7 @@ def revoke_other_sessions(db: DBSession, user_id: str, current_session_id: str) 
             RefreshSession.id != current_session_id,
             RefreshSession.revoked_at.is_(None),
         )
-        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None)
+        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None, refresh_response_expires_at=None)
     )
     db.commit()
     return int(result.rowcount or 0)
@@ -246,6 +278,22 @@ def _file_available(path: str, session_id: str) -> bool:
 EXPORT_MAX_ROWS_PER_SECTION = 10_000
 
 
+# BE-42: explicit export allowlist. The registry serializer is a UI
+# projection and may grow internal fields; the account export must
+# only ever emit these keys, whatever the serializer adds later.
+_EXPORT_MODEL_FIELDS = (
+    "id", "model_name", "version", "lifecycle_status", "modality",
+    "experiment_id", "experiment_name", "experiment_created_at",
+    "run_id", "session_id", "dataset_name", "task_type",
+    "target_column", "created_at", "metrics", "version_count",
+    "artifact_available",
+)
+
+
+def _export_model_projection(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: item.get(key) for key in _EXPORT_MODEL_FIELDS}
+
+
 def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
     user = db.get(User, user_id)
     if user is None:
@@ -261,6 +309,11 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
         .order_by(Session.created_at.asc()).limit(cap + 1)
     ).all())
     session_owner = {str(row.id): str(row.user_id) for row in sessions}
+    # BE-11: precompute lookup maps; the projections below used to
+    # rescan sessions/assignments per row (quadratic at the caps).
+    session_modality = {
+        str(row.id): getattr(row, "modality", "tabular") for row in sessions
+    }
     runs, truncated_runs = _bounded(db.scalars(
         select(AnalysisRun)
         .where(AnalysisRun.requested_by == user_id)
@@ -290,6 +343,11 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
         select(UserAgentProviderAssignment)
         .where(UserAgentProviderAssignment.user_id == user_id).limit(cap + 1)
     ).all())
+    roles_by_profile: dict[str, list[str]] = {}
+    for assignment in assignments:
+        roles_by_profile.setdefault(str(assignment.profile_id), []).append(
+            assignment.agent_role
+        )
     truncated = {
         "datasets": truncated_datasets,
         "dataset_sources": truncated_sources,
@@ -330,7 +388,13 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             {
                 "dataset_id": str(session.id),
                 "provider": _safe_export_label(source.provider, 50),
-                "source_id": _safe_export_label(source.source_id),
+                # A URL-shaped source id gets the same path-secret
+                # redaction as stored provenance (BE-39/BE-42).
+                "source_id": _safe_export_label(
+                    sanitize_source_path(source.source_id)
+                    if isinstance(source.source_id, str)
+                    else source.source_id
+                ),
                 "revision": _safe_export_label(source.revision, 100),
                 "license": _safe_export_label(source.license, 100),
                 "checksum": _safe_export_label(source.checksum),
@@ -343,14 +407,18 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "id": str(row.id),
                 "dataset_id": str(row.session_id),
                 "modality": _safe_export_label(
-                    next((getattr(s, "modality", "tabular") for s in sessions if str(s.id) == str(row.session_id)), "tabular"), 20
+                    session_modality.get(str(row.session_id), "tabular"), 20
                 ),
                 "execution_kind": _safe_export_label(
                     (row.config_json or {}).get("execution_kind") if isinstance(row.config_json, dict) else None, 50
                 ),
-                "status": row.status,
+                "status": _safe_export_label(row.status, 50),
                 "current_step": _safe_export_label(row.current_step, 100),
-                "progress_percent": row.progress_percent,
+                "progress_percent": (
+                    max(0, min(100, row.progress_percent))
+                    if isinstance(row.progress_percent, (int, float))
+                    else None
+                ),
                 "created_at": row.created_at,
                 "started_at": row.started_at,
                 "finished_at": row.finished_at,
@@ -358,7 +426,10 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
             }
             for row in runs if str(row.session_id) in session_owner
         ],
-        "models": [_serialize_item(*row) for row in model_rows],
+        "models": [
+            _export_model_projection(_serialize_item(*row))
+            for row in model_rows
+        ],
         "artifacts": [
             {
                 "id": str(artifact.id),
@@ -377,13 +448,67 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "model": _safe_export_label(profile.model_identifier),
                 "credential_configured": profile.credential_configured,
                 "assigned_roles": sorted(
-                    assignment.agent_role for assignment in assignments
-                    if str(assignment.profile_id) == str(profile.id)
+                    roles_by_profile.get(str(profile.id), [])
                 ),
             }
             for profile in profiles
         ],
     }
+
+
+def _wipe_account_secrets(db: DBSession, user: User) -> None:
+    """Erase every stored secret for a deactivating/deleting account.
+
+    BE-30: deactivate wiped AI-provider credentials and assignments
+    but left notebook Google/Kaggle connection secrets, notebook
+    OAuth state, pending email-outbox token payloads and import-job
+    secrets; schedule-deletion did not even delete assignments.
+    Both paths now share this wipe. Outbox rows have no user_id, so
+    pending/sending rows addressed to the current or pending email
+    are deleted (their payloads carry live one-time tokens).
+    """
+    recipients = {
+        value for value in (user.email, user.pending_email) if value
+    }
+    user.pending_email = None
+    db.execute(
+        delete(UserAgentProviderAssignment).where(
+            UserAgentProviderAssignment.user_id == user.id
+        )
+    )
+    db.execute(
+        update(AIProviderProfile)
+        .where(AIProviderProfile.user_id == user.id)
+        .values(
+            credential_ciphertext=None,
+            credential_key_version=None,
+            connection_status=None,
+            connection_error_code=None,
+            last_connection_checked_at=None,
+        )
+    )
+    db.execute(
+        delete(NotebookProviderConnection).where(
+            NotebookProviderConnection.user_id == user.id
+        )
+    )
+    db.execute(
+        delete(NotebookOAuthState).where(
+            NotebookOAuthState.user_id == user.id
+        )
+    )
+    if recipients:
+        db.execute(
+            delete(EmailOutbox).where(
+                EmailOutbox.recipient.in_(recipients),
+                EmailOutbox.status.in_(("pending", "sending")),
+            )
+        )
+    db.execute(
+        update(DatasetImportJob)
+        .where(DatasetImportJob.user_id == user.id)
+        .values(secret_ciphertext=None, secret_key_version=None)
+    )
 
 
 def deactivate_account(db: DBSession, user_id: str, password: str, confirmation: str) -> None:
@@ -410,20 +535,9 @@ def deactivate_account(db: DBSession, user_id: str, password: str, confirmation:
     db.execute(
         update(RefreshSession)
         .where(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None))
-        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None)
+        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None, refresh_response_expires_at=None)
     )
-    db.execute(delete(UserAgentProviderAssignment).where(UserAgentProviderAssignment.user_id == user.id))
-    db.execute(
-        update(AIProviderProfile)
-        .where(AIProviderProfile.user_id == user.id)
-        .values(
-            credential_ciphertext=None,
-            credential_key_version=None,
-            connection_status=None,
-            connection_error_code=None,
-            last_connection_checked_at=None,
-        )
-    )
+    _wipe_account_secrets(db, user)
     db.commit()
 
 
@@ -464,26 +578,71 @@ def schedule_account_deletion(
         update(RefreshSession)
         .where(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None))
         .values(revoked_at=now, refresh_request_hash=None,
-                refresh_response_ciphertext=None)
+                refresh_response_ciphertext=None,
+                refresh_response_expires_at=None)
     )
-    db.execute(
-        update(AIProviderProfile)
-        .where(AIProviderProfile.user_id == user.id)
-        .values(credential_ciphertext=None, credential_key_version=None,
-                connection_status=None, connection_error_code=None,
-                last_connection_checked_at=None)
-    )
+    _wipe_account_secrets(db, user)
     db.commit()
     return now
+
+
+# BE-11: single-flight export builds per user (refcounted registry,
+# same pattern as report locks). The synchronous ZIP build is also
+# covered by the expensive-GET rate limit (M1); moving it to an
+# async job with a download token remains future work — until then
+# one build per user per process plus the quota bound is the cap.
+_export_flights_guard = threading.Lock()
+_export_flights: dict[str, list] = {}
+
+
+def _acquire_export_flight(user_id: str):
+    """Return a release callable, or None if a build is in flight."""
+    key = str(user_id)
+    with _export_flights_guard:
+        entry = _export_flights.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+        lock = entry[0]
+    if not lock.acquire(blocking=False):
+        with _export_flights_guard:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                _export_flights.pop(key, None)
+        return None
+
+    def release() -> None:
+        lock.release()
+        with _export_flights_guard:
+            current = _export_flights.get(key)
+            if current is not None and current[0] is lock:
+                current[1] -= 1
+                if current[1] <= 0:
+                    _export_flights.pop(key, None)
+
+    return release
 
 
 def build_export_archive(db: DBSession, user_id: str):
     """ZIP with metadata JSON + the user's own dataset/artifact files.
 
-    Bounded by the storage quota; credentials/tokens/paths outside
-    the user's session directories are never included (M-09).
-    Returns a Path to a temp file the caller must delete.
+    Bounded by the storage quota and single-flight per user
+    (BE-11); credentials/tokens/paths outside the user's session
+    directories are never included (M-09). Returns a Path to a
+    temp file the caller must delete.
     """
+    release = _acquire_export_flight(user_id)
+    if release is None:
+        raise AccountServiceError(
+            429,
+            "An account export is already being prepared. "
+            "Wait for it to finish before requesting another.",
+        )
+    try:
+        return _build_export_archive(db, user_id)
+    finally:
+        release()
+
+
+def _build_export_archive(db: DBSession, user_id: str):
     import json
     import tempfile
     import zipfile
@@ -499,7 +658,7 @@ def build_export_archive(db: DBSession, user_id: str):
         "Credentials, tokens and push subscriptions are excluded."
     )
     session_ids = [
-        str(row.id)
+        str(row)
         for row in db.scalars(
             select(Session.id).where(Session.user_id == user_id)
         ).all()

@@ -351,8 +351,10 @@ def test_trainer_shadow_uses_only_outer_training_partition_and_does_not_change_m
     split = trainer._split_data
     resolver = trainer.resolve_feature_selection
 
-    def capture_split(X, y, task_type):
-        result = split(X, y, task_type)
+    def capture_split(X, y, task_type, **kwargs):
+        # ML-21: the effective seed is plumbed into the holdout split.
+        split_parts["random_state"] = kwargs.get("random_state")
+        result = split(X, y, task_type, **kwargs)
         split_parts["X_train"], split_parts["X_test"] = result[0], result[1]
         split_parts["y_train"] = result[2]
         return result
@@ -403,6 +405,7 @@ def test_trainer_shadow_uses_only_outer_training_partition_and_does_not_change_m
         **options,
     )
 
+    assert split_parts["random_state"] == trainer.settings.RANDOM_STATE
     assert resolver_inputs["X_train_raw"] is split_parts["X_train"]
     assert resolver_inputs["y_train"] is split_parts["y_train"]
     assert resolver_inputs["X_train_raw"] is not split_parts["X_test"]

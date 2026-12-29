@@ -92,8 +92,11 @@ export function recommendedImageConfig(
         : 224;
   return {
     architecture,
-    pretrained: false,
-    pretrained_weights: null,
+    // Transfer learning is recommended below 5,000 images: training
+    // from scratch on small data usually underperforms. The user can
+    // switch it off; weights download only when this config runs.
+    pretrained: total < 5000,
+    pretrained_weights: total < 5000 ? PRETRAINED_WEIGHTS[architecture] : null,
     epochs: total < 500 ? 15 : total < 5000 ? 12 : 10,
     batch_size: 32,
     learning_rate: 0.001,
@@ -107,6 +110,7 @@ export function recommendedImageConfig(
     early_stopping_patience: 5,
     device: "auto",
     seed: 42,
+    deterministic_algorithms: false,
     preprocessing: { image_size: imageSize },
     splits: { train_ratio: 0.7, val_ratio: 0.15, test_ratio: 0.15, seed: 42 },
   };

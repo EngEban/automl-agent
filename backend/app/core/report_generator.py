@@ -37,6 +37,7 @@ import math
 import os
 import re
 import struct
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -2214,18 +2215,48 @@ def _pdf_header_footer(report_label: str, reference: str) -> tuple[str, str]:
     return header, footer
 
 
+# BE-22: bounded concurrent Chromium renders per process. The
+# semaphore is held for the whole render (including a timed-out
+# render whose thread/Chromium may still be unwinding), so a hung
+# renderer consumes a slot instead of accumulating unboundedly.
+_pdf_render_semaphore = threading.BoundedSemaphore(
+    max(1, int(settings.PDF_MAX_CONCURRENT_RENDERS))
+)
+
+
 async def _render_pdf_async(
     html: str,
     output_path: Path,
     report_label: str = "Automated analysis report",
     reference: str = "",
 ) -> None:
-    from playwright.async_api import Error as PlaywrightError, async_playwright
-
     if len(html.encode("utf-8")) > settings.PDF_MAX_HTML_MB * 1024 * 1024:
         raise PdfRenderError("Report HTML exceeds the PDF size limit.")
     timeout_ms = settings.PDF_RENDER_TIMEOUT_MS
     header_template, footer_template = _pdf_header_footer(report_label, reference)
+    try:
+        # BE-22: one task-specific deadline for launch+render+close,
+        # not a fresh timeout per Playwright call.
+        await asyncio.wait_for(
+            _render_pdf_inner(
+                html, output_path, header_template, footer_template,
+                timeout_ms,
+            ),
+            timeout=timeout_ms / 1000 + 15,
+        )
+    except TimeoutError as exc:
+        raise PdfRenderError("PDF rendering timed out.") from exc
+
+
+async def _render_pdf_inner(
+    html: str,
+    output_path: Path,
+    header_template: str,
+    footer_template: str,
+    timeout_ms: int,
+) -> None:
+    from playwright.async_api import Error as PlaywrightError, async_playwright
+
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
@@ -2233,7 +2264,16 @@ async def _render_pdf_async(
                 args=["--disable-dev-shm-usage", "--no-first-run"],
             )
             try:
-                page = await browser.new_page()
+                # BE-22: report templates contain no script at all
+                # (verified: no <script> in this module); rendering
+                # with JavaScript disabled removes the injected-
+                # markup execution surface entirely. Playwright
+                # evaluate() below still works via CDP for the
+                # font/image readiness waits.
+                context = await browser.new_context(
+                    java_script_enabled=False
+                )
+                page = await context.new_page()
                 page.set_default_timeout(timeout_ms)
                 page.set_default_navigation_timeout(timeout_ms)
                 # Block every network request (M-12): report HTML is
@@ -2241,7 +2281,12 @@ async def _render_pdf_async(
                 # or an injection attempt from inside the worker.
                 async def _block_network(route):
                     url = route.request.url
-                    if url.startswith(("data:", "about:", "blob:")):
+                    # Explicit file: block (BE-22) on top of the
+                    # allowlist: local-file reads from report HTML
+                    # are never legitimate.
+                    if url.startswith("file:"):
+                        await route.abort()
+                    elif url.startswith(("data:", "about:", "blob:")):
                         await route.continue_()
                     else:
                         await route.abort()
@@ -2251,8 +2296,14 @@ async def _render_pdf_async(
                     await page.set_content(
                         html, wait_until="load", timeout=timeout_ms
                     )
-                    await page.evaluate("document.fonts.ready")
-                    await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
+                    # Best-effort readiness waits: with JavaScript
+                    # disabled evaluate may be unavailable, and the
+                    # load event above is the real gate.
+                    try:
+                        await page.evaluate("document.fonts.ready")
+                        await page.evaluate("Promise.all(Array.from(document.images, image => image.decode().catch(() => null)))")
+                    except PlaywrightError:
+                        pass
                     await page.pdf(
                         path=str(output_path),
                         format="A4",
@@ -2265,6 +2316,7 @@ async def _render_pdf_async(
                     )
                 finally:
                     await page.close()
+                    await context.close()
             finally:
                 await browser.close()
     except PlaywrightError as exc:
@@ -2277,7 +2329,54 @@ def render_pdf_local(
     report_label: str = "Automated analysis report",
     reference: str = "",
 ) -> None:
-    """Render with this process's Chromium (worker image only, D-06)."""
+    """Render with this process's Chromium (worker image only, D-06).
+
+    BE-22 residual: a thread timeout cannot kill a hung Chromium;
+    the render runs under the concurrency semaphore and the
+    executor is shut down without waiting, so the caller fails at
+    the deadline and the slot stays consumed until the thread
+    actually exits. Full subprocess isolation (killable process
+    group per render) remains future work; the Celery task time
+    limit is the outer bound in worker mode.
+    """
+    if not _pdf_render_semaphore.acquire(
+        timeout=settings.PDF_RENDER_TIMEOUT_MS / 1000 + 30
+    ):
+        raise PdfRenderError(
+            "Too many PDF renders in progress; try again shortly."
+        )
+    released = False
+
+    def release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            _pdf_render_semaphore.release()
+
+    try:
+        _render_pdf_local_bounded(
+            html, output_path, report_label, reference,
+            on_timeout=release_once,
+        )
+    except BaseException as exc:
+        # BE-H1: release unless the render thread is genuinely still
+        # running (outer deadline). The inner deadline raises
+        # PdfRenderError("...timed out") after the thread finished;
+        # keying release off the message text leaked the slot
+        # permanently after two slow renders.
+        if not getattr(exc, "render_thread_running", False):
+            release_once()
+        raise
+    release_once()
+
+
+def _render_pdf_local_bounded(
+    html: str,
+    output_path: Path,
+    report_label: str = "Automated analysis report",
+    reference: str = "",
+    on_timeout=None,
+) -> None:
     def run_with_subprocess_loop() -> None:
         loop = (
             asyncio.ProactorEventLoop()
@@ -2292,13 +2391,24 @@ def render_pdf_local(
             finally:
                 loop.close()
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="report-playwright") as worker:
-        try:
-            worker.submit(run_with_subprocess_loop).result(
-                timeout=settings.PDF_RENDER_TIMEOUT_MS / 1000 + 30
-            )
-        except TimeoutError as exc:
-            raise PdfRenderError("PDF rendering timed out.") from exc
+    worker = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="report-playwright"
+    )
+    future = worker.submit(run_with_subprocess_loop)
+    try:
+        future.result(timeout=settings.PDF_RENDER_TIMEOUT_MS / 1000 + 30)
+    except TimeoutError as exc:
+        if on_timeout is not None:
+            future.add_done_callback(lambda _f: on_timeout())
+        error = PdfRenderError("PDF rendering timed out.")
+        # BE-H1: only this outer deadline leaves the thread running;
+        # the slot is released by the completion callback above.
+        error.render_thread_running = True  # type: ignore[attr-defined]
+        raise error from exc
+    finally:
+        # Never block the caller on a hung render thread (the old
+        # context-manager exit waited for it, negating the timeout).
+        worker.shutdown(wait=False, cancel_futures=True)
 
 
 def _render_pdf_in_worker(
@@ -2319,7 +2429,13 @@ def _render_pdf_in_worker(
         return
     if len(html.encode("utf-8")) > settings.PDF_MAX_HTML_MB * 1024 * 1024:
         raise PdfRenderError("Report HTML exceeds the PDF size limit.")
-    html_path = output_path.with_suffix(".render.html")
+    # INF-M12: unique staging name per attempt (concurrent renders of
+    # the same report must not clobber each other) and the staged HTML
+    # survives failure/timeout so a redelivered task can still render;
+    # it is removed only on success (here or by the task itself).
+    html_path = output_path.with_name(
+        f".{output_path.stem}.{uuid.uuid4().hex}.render.html"
+    )
     html_path.write_text(html, encoding="utf-8")
     try:
         from app.tasks.report_tasks import render_pdf_task
@@ -2333,11 +2449,16 @@ def _render_pdf_in_worker(
                 propagate=True,
             )
         except Exception as exc:
+            logger.warning(
+                "PDF worker render failed; staged HTML kept for redelivery: %s",
+                html_path.name,
+            )
             raise PdfRenderError(
                 "PDF rendering on the worker queue failed or timed out."
             ) from exc
-    finally:
-        html_path.unlink(missing_ok=True)
+    except BaseException:
+        raise
+    html_path.unlink(missing_ok=True)
 
 
 def _make_environment() -> Environment:
@@ -2503,6 +2624,18 @@ def _normalize_training(training: Any) -> dict[str, Any]:
         normalized = {"model": _optional_text(row.get("model")) or "Unknown model"}
         for metric in normalized_metric_names:
             normalized[metric] = row.get(metric)
+        # ML-16/ML-17: keep the baseline marker and CV spread so the
+        # report never presents the dummy row as a candidate.
+        if isinstance(row.get("is_baseline"), bool):
+            normalized["is_baseline"] = row["is_baseline"]
+        if isinstance(row.get("selectable"), bool):
+            normalized["selectable"] = row["selectable"]
+        if isinstance(row.get("cv_metric_std"), dict):
+            normalized["cv_metric_std"] = {
+                str(name): value
+                for name, value in row["cv_metric_std"].items()
+                if _is_numeric_value(value)
+            }
         normalized_rows.append(normalized)
     result["results"] = normalized_rows
 
@@ -2839,6 +2972,11 @@ def _normalize_feature_selection(training: dict[str, Any]) -> dict[str, Any]:
         status_label = "Not applied: user opted out (baseline trained)"
     elif outcome == "baseline_after_selection_failures":
         status_label = "Not applied: baseline trained after selector failures"
+    elif outcome == "baseline_better_than_selector":
+        status_label = (
+            "Not applied: baseline beat the selector on the same "
+            "cross-validation folds and was kept"
+        )
     elif outcome in {"no_selection_required", "baseline_policy", "baseline_approved"}:
         status_label = "Not applied: baseline trained (no selector required)"
     elif summary.get("enabled") is False:

@@ -5,6 +5,7 @@ All results are JSON-serialisable dicts.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import pandas as pd
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
+from app.utils.csv_safety import sanitize_frame_for_csv
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.code_generator import generate_notebook
@@ -35,7 +37,10 @@ from app.core.model_selector import (
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.agents.pipeline_agent.tools import ToolValidationError, validate_tool_arguments
 from app.services import core_execution_service
-from app.core.artifact_signing import sign_artifact, verify_artifact
+from app.core.artifact_signing import (
+    publish_signed_artifact,
+    read_verified_artifact_bytes,
+)
 from app.services.core_execution_service import (
     CoreExecutionContext,
     ModelRegistryPersistenceError,
@@ -162,8 +167,14 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
     cache = _session_dir(session_id) / "raw.pkl"
     if cache.exists():
         try:
-            verify_artifact(cache, kind="dataset_cache")
-            return pd.read_pickle(cache)
+            data = read_verified_artifact_bytes(
+                cache, kind="dataset_cache",
+                expected_metadata={
+                    "session_id": str(session_id),
+                    "owner_id": str(session.user_id),
+                },
+            )
+            return pd.read_pickle(io.BytesIO(data))
         except Exception:
             logger.warning("Discarding unverified dataset cache and rebuilding it")
             cache.unlink(missing_ok=True)
@@ -179,10 +190,15 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
     tmp_cache = cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
     try:
         df.to_pickle(tmp_cache)
-        os.replace(tmp_cache, cache)
+        publish_signed_artifact(
+            tmp_cache, cache, kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
     finally:
         tmp_cache.unlink(missing_ok=True)
-    sign_artifact(cache, kind="dataset_cache")
     return df
 
 
@@ -372,7 +388,11 @@ def _tool_run_preprocessing(
                 cleaned_features[column] = values.replace([np.inf, -np.inf], np.nan)
         cleaned_data = cleaned_features.reset_index(drop=True)
         cleaned_data[target] = y.reset_index(drop=True).to_numpy()
-        cleaned_data.to_csv(cleaned_path, index=False, encoding="utf-8-sig")
+        # BE-41: this CSV is a user download; escape formula-leading
+        # text cells (shared safe_cell) before writing.
+        sanitize_frame_for_csv(cleaned_data).to_csv(
+            cleaned_path, index=False, encoding="utf-8-sig"
+        )
 
     prepared = TabularWorkflow().prepare_training_data(
         df,
@@ -415,7 +435,7 @@ def _tool_run_preprocessing(
     }
     if run_id:
         artifact_meta["run_id"] = run_id
-    create_artifact(
+    cleaned_artifact = create_artifact(
         db,
         session_id=session_id,
         artifact_type="cleaned_data",
@@ -423,12 +443,18 @@ def _tool_run_preprocessing(
         meta=artifact_meta,
     )
     update_session(db, session_id, target_column=target, task_type=None, status="preprocessed")
+    # Artifact ID/name only: absolute server paths must not reach the
+    # LLM provider through tool results (ML-2).
     return {
         "operations": all_ops,
         "preprocessing_config": preprocessing_config,
         "task_type": None,
         "task_type_status": "pending_training_inference",
-        "cleaned_data_path": str(cleaned_path),
+        "cleaned_data_artifact_id": (
+            str(cleaned_artifact.id)
+            if getattr(cleaned_artifact, "id", None) is not None else None
+        ),
+        "cleaned_data_name": cleaned_path.name,
     }
 
 
@@ -1287,6 +1313,7 @@ def _tool_generate_report(
     report_status = report_result.get("status")
     session = get_session(db, session_id)
     notebook_path = None
+    notebook_artifact_id = None
     notebook_error = None
     if session:
         metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
@@ -1336,12 +1363,17 @@ def _tool_generate_report(
             notebook_error = "The generated notebook file is missing."
 
         if notebook_path is not None:
-            create_artifact(
+            notebook_artifact = create_artifact(
                 db,
                 session_id=session_id,
                 artifact_type="notebook",
                 file_path=str(notebook_path),
                 meta={"run_id": run_id},
+            )
+            notebook_artifact_id = (
+                str(notebook_artifact.id)
+                if getattr(notebook_artifact, "id", None) is not None
+                else None
             )
 
     if (
@@ -1349,10 +1381,16 @@ def _tool_generate_report(
         and report_result.get("artifact_registered") is True
     ):
         update_session(db, session_id, status="reported")
+    # report_path/notebook_path stay for internal consumers only; the
+    # provider boundary strips every *_path key (ML-2), and artifact
+    # IDs/names are what the agent may reference.
     return {
         **report_result,
         "report_path": str(pdf_path) if pdf_path else None,
+        "report_name": Path(str(pdf_path)).name if pdf_path else None,
         "notebook_path": str(notebook_path) if notebook_path else None,
+        "notebook_artifact_id": notebook_artifact_id,
+        "notebook_name": notebook_path.name if notebook_path else None,
         "notebook_error": notebook_error,
     }
 
@@ -1417,7 +1455,7 @@ def _tool_propose_plan(
         for key in (
             "model_selection", "cv_folds", "cv_scoring",
             "tuning_enabled", "tuning_trials",
-            "split_strategy", "group_column", "time_column",
+            "split_strategy", "group_column", "time_column", "random_state",
         )
         if args.get(key) is not None
     }
@@ -1485,10 +1523,15 @@ def _tool_load_from_kaggle(session_id: str, args: dict, db: DBSession) -> dict:
     tmp_cache = raw_cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
     try:
         df.to_pickle(tmp_cache)
-        os.replace(tmp_cache, raw_cache)
+        publish_signed_artifact(
+            tmp_cache, raw_cache, kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
     finally:
         tmp_cache.unlink(missing_ok=True)
-    sign_artifact(raw_cache, kind="dataset_cache")
     dataset_metadata = dict(session.dataset_meta) if isinstance(session.dataset_meta, dict) else {}
     dataset_metadata.update(describe(df))
     dataset_metadata["original_filename"] = file_path.name
@@ -1573,7 +1616,7 @@ def _tool_rerun_pipeline(
     for key in (
         "model_selection", "cv_folds", "cv_scoring",
         "tuning_enabled", "tuning_trials",
-            "split_strategy", "group_column", "time_column",
+            "split_strategy", "group_column", "time_column", "random_state",
     ):
         if key in args:
             training_controls[key] = args[key]
@@ -1744,6 +1787,8 @@ def _tool_rerun_pipeline(
         "pdf_status": report_result.get("pdf_status", "not_run"),
         "report": report_result,
         "notebook_path": report_result.get("notebook_path"),
+        "notebook_artifact_id": report_result.get("notebook_artifact_id"),
+        "notebook_name": report_result.get("notebook_name"),
     }
 
 

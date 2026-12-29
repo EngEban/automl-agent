@@ -313,8 +313,16 @@ def test_kaggle_import_keeps_files_when_commit_succeeded_but_acknowledgement_was
         commit = db.commit
 
         def commit_then_raise():
+            # Fresh-review M3: the Kaggle attempt reservation commits
+            # its own audit-log row before staging. Only the final
+            # session/provenance commit loses its acknowledgement.
+            loses_ack = any(
+                isinstance(obj, (SessionModel, DatasetSource))
+                for obj in db.new
+            )
             commit()
-            raise RuntimeError("lost commit acknowledgement")
+            if loses_ack:
+                raise RuntimeError("lost commit acknowledgement")
 
         monkeypatch.setattr(db, "commit", commit_then_raise)
         created = session_service.create_session_from_kaggle(

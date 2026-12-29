@@ -47,6 +47,7 @@ const scorings = new Set<CvScoring>([
   "Accuracy",
   "F1_Weighted",
   "F1_Macro",
+  "Balanced_Accuracy",
   "R2",
   "RMSE",
   "MAE",

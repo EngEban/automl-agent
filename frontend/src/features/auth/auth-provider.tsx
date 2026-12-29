@@ -22,12 +22,16 @@ import {
 } from "@/lib/api/client";
 import {
   AUTH_BROADCAST_CHANNEL,
+  authSessionIdFromToken,
+  authSubjectFromToken,
+  authTokenIdentityMismatch,
   broadcastAuthSessionInvalidation,
   clearConfirmedInvalidSession,
   createAuthEpoch,
   handleConfirmedInvalidSessionStatus,
-  isAuthSessionInvalidationMessage,
+  shouldApplyAuthSessionInvalidation,
 } from "@/features/auth/auth-session-state";
+import { assertFields } from "@/lib/api/response-validation";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
 import type {
   AuthTokenResponse,
@@ -143,20 +147,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     refreshTimerRef.current = window.setTimeout(attempt, wait);
   }, [clearRefreshTimer]);
 
-  const adoptToken = useCallback((token: string, identity: boolean) => {
-    currentTokenRef.current = token;
-    if (identity || identityTokenRef.current === null) {
-      identityTokenRef.current = token;
-      setAccessToken(token);
-    }
-    scheduleProactiveRefresh(token);
-  }, [scheduleProactiveRefresh]);
-
   const invalidateConfirmedSession = useCallback((notifyOtherTabs = true) => {
     // CR4-13: wipe the previous owner's browser-storage residue
     // (agent draft/workspace, last-run ids, pending upload metadata)
     // so a shared browser retains nothing after logout/invalidation.
     clearOwnerBrowserStorage(userRef.current?.id);
+    // FE-M4: capture the sid before clearing so other tabs can tell
+    // whether this invalidation targets the session they still hold.
+    const invalidatedSessionId = authSessionIdFromToken(
+      currentTokenRef.current ?? identityTokenRef.current,
+    );
     epochRef.current.begin();
     sessionActiveRef.current = false;
     currentTokenRef.current = null;
@@ -168,9 +168,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAccessToken,
       setUser,
       setStatus,
-      notifyOtherTabs: notifyOtherTabs ? broadcastAuthSessionInvalidation : undefined,
+      notifyOtherTabs: notifyOtherTabs
+        ? () => broadcastAuthSessionInvalidation(undefined, invalidatedSessionId)
+        : undefined,
     });
   }, [clearRefreshTimer]);
+
+  const adoptToken = useCallback((token: string, identity: boolean): boolean => {
+    // FRESH-F1: a routine refresh (identity=false) must belong to the
+    // subject/session this tab already renders. A cross-tab account
+    // switch makes the refresh cookie mint another account's token;
+    // adopting it would leave UI/storage on the old account while
+    // requests run as the new one. Invalidate locally instead (the
+    // sid-tagged broadcast is ignored by the tab that switched), so
+    // the next sign-in/restore adopts one identity in full.
+    if (
+      !identity
+      && authTokenIdentityMismatch(
+        identityTokenRef.current ?? currentTokenRef.current,
+        token,
+      )
+    ) {
+      invalidateConfirmedSession();
+      return false;
+    }
+    currentTokenRef.current = token;
+    if (identity || identityTokenRef.current === null) {
+      identityTokenRef.current = token;
+      setAccessToken(token);
+    }
+    scheduleProactiveRefresh(token);
+    return true;
+  }, [invalidateConfirmedSession, scheduleProactiveRefresh]);
 
   const replaceUser = useCallback((nextUser: UserRead) => {
     // A late profile response for a previous identity must not
@@ -211,10 +240,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const currentUser = await apiRequest<UserRead>("/auth/me", {
           token: result.access_token,
           _allowRefresh: false,
+          validateResponse: (value) => assertFields(value, {
+            id: "nonempty-string", email: "nonempty-string", is_active: "boolean",
+          }),
         });
         if (!epochRef.current.isCurrent(epoch)) return null;
+        // FRESH-F1: token subject and /auth/me must agree, and a
+        // provably different identity (opaque-token path the callback
+        // guard cannot see) is adopted in full: previous owner's
+        // storage cleared and a new epoch begun so stale work for
+        // the old account cannot write into the new one.
+        const subject = authSubjectFromToken(result.access_token);
+        if (subject && subject !== currentUser.id) {
+          invalidateConfirmedSession();
+          return null;
+        }
+        const previousUserId = userRef.current?.id;
+        const identityChanged = previousUserId !== currentUser.id;
+        if (identityChanged && previousUserId) {
+          clearOwnerBrowserStorage(previousUserId);
+          epochRef.current.begin();
+        }
         sessionActiveRef.current = true;
-        const identityChanged = userRef.current?.id !== currentUser.id;
         userRef.current = currentUser;
         adoptToken(result.access_token, identityChanged);
         setUser(currentUser);
@@ -257,6 +304,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!isAuthResponse(result)) throw new Error("Unexpected session restoration response.");
       if (!epochRef.current.isCurrent(epoch)) return false;
       clearRefreshedAccessToken();
+      if (userRef.current && userRef.current.id !== result.user.id) {
+        clearOwnerBrowserStorage(userRef.current.id);
+      }
       sessionActiveRef.current = true;
       userRef.current = result.user;
       adoptToken(result.access_token, true);
@@ -289,7 +339,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!("BroadcastChannel" in globalThis)) return;
     const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
     channel.onmessage = (event: MessageEvent) => {
-      if (isAuthSessionInvalidationMessage(event.data)) invalidateConfirmedSession(false);
+      if (
+        shouldApplyAuthSessionInvalidation(
+          event.data,
+          currentTokenRef.current ?? identityTokenRef.current,
+        )
+      ) {
+        invalidateConfirmedSession(false);
+      }
     };
     return () => channel.close();
   }, [invalidateConfirmedSession]);
@@ -308,6 +365,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!isAuthResponse(result)) throw new Error("Unexpected authentication response.");
       if (!epochRef.current.isCurrent(epoch)) return;
       clearRefreshedAccessToken();
+      if (userRef.current && userRef.current.id !== result.user.id) {
+        clearOwnerBrowserStorage(userRef.current.id);
+      }
       sessionActiveRef.current = true;
       userRef.current = result.user;
       adoptToken(result.access_token, true);
@@ -316,6 +376,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (epochRef.current.isCurrent(epoch)) {
         clearRefreshedAccessToken();
+        clearOwnerBrowserStorage(userRef.current?.id);
         identityTokenRef.current = null;
         userRef.current = null;
         setAccessToken(null);
@@ -330,20 +391,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     apiRequest<RegisterResponse, RegisterRequest>("/auth/register", {
       method: "POST",
       body: details,
+      validateResponse: (value) => assertFields(value, { message: "nonempty-string" }),
     }), []);
 
   const logout = useCallback(async () => {
+    // FE-M4: capture the generation this logout belongs to. If a
+    // newer login/restore superseded it while the request was in
+    // flight, the completion must not sign out (or broadcast-sign-out)
+    // the newer session; the server already revoked only the old sid.
+    const epoch = epochRef.current.current();
+    const stillCurrent = () => epochRef.current.isCurrent(epoch);
     try {
       const result = await apiRequest<{ message: string; revoked?: boolean }>("/auth/logout", {
         method: "POST",
       });
       if (result.revoked !== true) return false;
-      invalidateConfirmedSession();
+      if (stillCurrent()) invalidateConfirmedSession();
       return true;
     } catch (error) {
       if (
         error instanceof ApiError
-        && handleConfirmedInvalidSessionStatus(error.status, invalidateConfirmedSession)
+        && handleConfirmedInvalidSessionStatus(error.status, () => {
+          if (stillCurrent()) invalidateConfirmedSession();
+        })
       ) {
         return false;
       }
@@ -368,8 +438,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const currentUser = await apiRequest<UserRead>("/auth/me", {
         token: candidate,
         _allowRefresh: false,
+        validateResponse: (value) => assertFields(value, {
+          id: "nonempty-string", email: "nonempty-string", is_active: "boolean",
+        }),
       });
       if (!epochRef.current.isCurrent(epoch)) return "unavailable";
+      // FRESH-F1: /auth/me answering for a different account than
+      // the one this tab renders means the token/cookie switched
+      // under us; never just swap the user under the old identity
+      // token and storage. Invalidate and let sign-in re-adopt.
+      const subject = authSubjectFromToken(candidate);
+      if (
+        (userRef.current && userRef.current.id !== currentUser.id)
+        || (subject && subject !== currentUser.id)
+      ) {
+        invalidateConfirmedSession();
+        return "invalid";
+      }
       userRef.current = currentUser;
       setUser(currentUser);
       setStatus("authenticated");

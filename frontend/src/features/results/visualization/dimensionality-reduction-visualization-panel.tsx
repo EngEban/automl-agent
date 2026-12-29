@@ -3,12 +3,12 @@
 import { useEffect, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
 import { Button } from "@/components/ui/button";
-import { SelectField } from "@/components/ui/form-controls";
+import { SelectField, TextInput } from "@/components/ui/form-controls";
 import { Card } from "@/components/ui/surfaces";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { DimensionalityReductionVisualization } from "@/types/api";
 import { getCompositeVisualization, getDimensionalityReductionVisualization } from "../results-api";
-import { clusterColor, compositeProjectionMatches, finiteValues, projectionDisplayState, projectionRange, selectComponent, type ComponentSelection } from "./dimensionality-reduction-visualization-state";
+import { clusterColor, compositeProjectionMatches, decimatePoints, finiteValues, projectionDisplayState, projectionRange, selectComponent, type ComponentSelection } from "./dimensionality-reduction-visualization-state";
 
 function format(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value)
@@ -17,7 +17,8 @@ function format(value: unknown): string {
 
 function Diagnostics({ data }: { data: DimensionalityReductionVisualization }) {
   const diagnostics = data.diagnostics;
-  const ratios = finiteValues(diagnostics.explained_variance_ratio);
+  // FE-5: bound diagnostics DOM for very wide component counts.
+  const ratios = finiteValues(diagnostics.explained_variance_ratio).slice(0, 100);
   const cumulative = finiteValues(diagnostics.cumulative_explained_variance);
   const eigenvalues = finiteValues(diagnostics.kernel_eigenvalues);
   if (typeof diagnostics.centered === "boolean") return <section className="results-section-card">
@@ -52,6 +53,7 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
   const [selection, setSelection] = useState<ComponentSelection>({ x: 0, y: null });
   const [state, setState] = useState<{ key: string; data?: DimensionalityReductionVisualization; error?: string } | null>(null);
   const [selectedRow, setSelectedRow] = useState<{ key: string; index: number } | null>(null);
+  const [rowInput, setRowInput] = useState("");
   const [attempt, setAttempt] = useState(0);
   const key = JSON.stringify([sessionId, runId, selection.x, selection.y, attempt]);
   const data = state?.key === key ? state.data : undefined;
@@ -83,11 +85,23 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
   const [minX, maxX] = projectionRange(points.map((point) => point.x));
   const [minY, maxY] = projectionRange(points.map((point) => point.y ?? 0));
   const active = selectedRow?.key === key ? points.find((point) => point.row_index === selectedRow.index) : undefined;
+  const renderedPoints = decimatePoints(points, undefined, active?.row_index);
   const options = names.map((name, index) => ({ label: name, value: String(index) }));
   const currentY = data?.y_index ?? selection.y ?? (names.length > 1 ? (selection.x === 0 ? 1 : 0) : null);
   function change(axis: "x" | "y", index: number) {
     setSelection((current) => selectComponent(names.length, current, axis, index));
     setSelectedRow(null);
+    setRowInput("");
+  }
+  function inspectRow(value: string) {
+    setRowInput(value);
+    const rowNumber = Number(value);
+    if (!Number.isInteger(rowNumber) || rowNumber < 1) {
+      setSelectedRow(null);
+      return;
+    }
+    const point = points.find((candidate) => candidate.row_index === rowNumber - 1);
+    setSelectedRow(point ? { key, index: point.row_index } : null);
   }
   return <Card className="visualization-card" id="dimensionality-reduction-visualization">
     <div className="results-section-heading"><div><span className="section-overline">VISUALIZATION LAB</span><h2>Dimensionality reduction</h2></div></div>
@@ -101,23 +115,32 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
     {data && <>
       <p>{data.estimator_name} · run <code>{data.run_id}</code> · {data.sample_count.toLocaleString()} of {data.row_count.toLocaleString()} fitted rows</p>
       {composition && "clustering_estimator_id" in data && <p>Clustering · {String(data.clustering_estimator_id)}</p>}
-      {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ color: clusterColor(id), marginRight: 12 }}>● {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
+      {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ marginInlineEnd: 12 }}><span aria-hidden="true" style={{ color: clusterColor(id) }}>●</span> {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
         {clusters.length > 24 && <span> +{clusters.length - 24} groups; inspect points for their labels</span>}</div>}
       {display === "empty" ? <Alert tone="info" title="No fitted points">The projection has no available sample points.</Alert> : <>
         {display === "single" && <p className="results-ranking-note">One component is available. The strip plot shows its distribution along the horizontal axis.</p>}
-        <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 720 340" role="img" aria-label="Bounded fitted component scatter plot">
+        {/* FE-24: points are clickable, so the SVG cannot be a single
+            role="img" (which hides interactive children from AT).
+            It is a labelled group; points are a pointer enhancement
+            and the row-number input below is the keyboard/AT path to
+            the same inspection. */}
+        <div className="visualization-chart-scroll"><svg className="visualization-chart" viewBox="0 0 720 340" role="group" aria-label={`Bounded fitted component scatter plot, ${renderedPoints.length} points. Use the fitted row number input below to inspect a point.`}>
           <path d="M 78 20 V 292 H 700" fill="none" stroke="currentColor" opacity=".55" />
           {[0, 0.25, 0.5, 0.75, 1].map((fraction) => <g key={fraction}>
             <text x={78 + fraction * 622} y="309" textAnchor="middle" fontSize="10">{format(minX + fraction * (maxX - minX))}</text>
             {data.y_index !== null && <text x="72" y={296 - fraction * 272} textAnchor="end" fontSize="10">{format(minY + fraction * (maxY - minY))}</text>}
           </g>)}
-          {points.map((point) => <circle key={point.row_index} cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "var(--chart-1)"} fillOpacity=".7" onClick={() => setSelectedRow({ key, index: point.row_index })}>
+          {renderedPoints.map((point) => <circle key={point.row_index} aria-hidden="true" focusable="false" cx={78 + (point.x - minX) / (maxX - minX) * 622} cy={20 + (1 - ((point.y ?? 0) - minY) / (maxY - minY)) * 272} r={active?.row_index === point.row_index ? 5 : 3.3} fill={composition && point.cluster_id !== undefined ? clusterColor(point.cluster_id) : "var(--chart-1)"} fillOpacity=".7" onClick={() => { setSelectedRow({ key, index: point.row_index }); setRowInput(String(point.row_index + 1)); }}>
             <title>{`Fitted row ${point.row_index + 1} · source ${String(point.source_row_id)} · X ${format(point.x)} · Y ${format(point.y)}${composition ? ` · cluster ${point.cluster_id}` : ""}`}</title>
           </circle>)}
           <text x="389" y="330" textAnchor="middle">{data.component_names[data.x_index]}</text>
           {data.y_index !== null && <text x="16" y="156" textAnchor="middle" transform="rotate(-90 16 156)">{data.component_names[data.y_index]}</text>}
         </svg></div>
-        <SelectField label="Inspect sampled row" value={active ? String(active.row_index) : ""} options={[{ label: "Choose a sampled row", value: "" }, ...points.map((point) => ({ label: `Fitted row ${point.row_index + 1}`, value: String(point.row_index) }))]} onChange={(event) => setSelectedRow(event.currentTarget.value === "" ? null : { key, index: Number(event.currentTarget.value) })} />
+        {renderedPoints.length < points.length && <p className="results-ranking-note">Showing {renderedPoints.length.toLocaleString()} of {points.length.toLocaleString()} sampled points (decimated for rendering). Row inspection below covers every sampled row.</p>}
+        <TextInput label="Inspect fitted row number" type="number" min={1} step={1} value={rowInput}
+          hint={`Enter a fitted row number present in the sample (1–${data.row_count.toLocaleString()}), or click a point.`}
+          onChange={(event) => inspectRow(event.currentTarget.value)} />
+        {rowInput && !active && <p className="results-ranking-note" role="status">That row is not in the bounded sample.</p>}
         {active && <p>Source row ID {String(active.source_row_id ?? "Unavailable")} · {data.component_names[data.x_index]} {format(active.x)}{data.y_index !== null && ` · ${data.component_names[data.y_index]} ${format(active.y)}`}{composition && ` · cluster ${active.cluster_id}`}</p>}
       </>}
       <Diagnostics data={data} />

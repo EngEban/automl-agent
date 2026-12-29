@@ -13,6 +13,12 @@ useDefault = true
 #    key-shaped value to prove error messages do not leak values. The
 #    test now uses a non-key-shaped value; this pattern only covers the
 #    historical synthetic assignment so PR-range scans stay clean.
+#    INF-21 watch: this regex is shape-based, not value-based, so it
+#    would also allowlist a real low-entropy secret that happens to
+#    match `secret = "<word>-<digits>-<word>"` in any file. Keep it
+#    only while PR-range scans still cover that historical commit;
+#    once the base of every open PR is past it, delete pattern 2
+#    (and this note) instead of letting it mask future secrets.
 [allowlist]
 description = "Idempotency-Key header name and historical synthetic test value"
 regexTarget = "line"

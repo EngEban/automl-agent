@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
@@ -111,9 +111,18 @@ def patch_password(payload: PasswordChangeRequest, request: Request, db: DB, cur
 
 
 @router.get("/sessions", response_model=list[AccountSessionRead])
-def get_sessions(request: Request, db: DB, current_user: CurrentUser):
+def get_sessions(
+    request: Request, db: DB, current_user: CurrentUser,
+    # BE-37 pagination must be capped at the API boundary too (the
+    # service clamp alone leaves the OpenAPI contract unbounded and
+    # silently accepts out-of-range values instead of 422).
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=100_000),
+):
     current_sid = _current_session_id(request, db, str(current_user.id))
-    return account_service.list_active_sessions(db, str(current_user.id), current_sid)
+    return account_service.list_active_sessions(
+        db, str(current_user.id), current_sid, limit=limit, offset=offset
+    )
 
 
 @router.delete("/sessions/{session_id}", response_model=dict)

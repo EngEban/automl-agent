@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
 // PUX-27: automated accessibility + mobile checks on the public
-// surfaces. axe-core ships transitively with eslint-plugin-jsx-a11y;
-// inject its bundle directly so no new dependency is introduced.
+// surfaces. axe-core is a direct devDependency (FE-4); inject its
+// bundle directly into the page.
 const axeSource = readFileSync(
   join(process.cwd(), "node_modules/axe-core/axe.min.js"),
   "utf8",
