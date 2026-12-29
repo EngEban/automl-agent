@@ -37,11 +37,11 @@ export function EmptyState({
   illustration,
   className,
 }: EmptyStateProps) {
-  const resolvedIllustration = illustration ?? (variant === "dataset" ? "/assets/illustrations/dataset-empty.svg" : undefined);
+  const resolvedIllustration = illustration ?? (variant === "dataset" ? "/images/identity/dataset-empty.webp" : undefined);
 
   return (
     <div className={cn("empty-state", `empty-state-${variant}`, className)}>
-      {resolvedIllustration ? <Image src={resolvedIllustration} width={180} height={130} alt="" aria-hidden="true" /> : <span className="empty-state-icon"><EmptyStateIcon variant={variant} /></span>}
+      {resolvedIllustration ? <Image src={resolvedIllustration} width={512} height={512} alt="" aria-hidden="true" /> : <span className="empty-state-icon"><EmptyStateIcon variant={variant} /></span>}
       <h3>{title}</h3>
       <p>{description}</p>
       {action}

@@ -494,7 +494,7 @@ def test_inference_batch_record_missing_column_rejected(store, tmp_path, monkeyp
     }
     model_version = SimpleNamespace(
         id=str(uuid.uuid4()), artifact_uri=str(tmp_path / "m.joblib"),
-        schema_json={}, model_name="fake",
+        schema_json={"a": "float64", "b": "float64"}, model_name="fake",
     )
     (tmp_path / "m.joblib").write_bytes(b"x")
     monkeypatch.setattr(
@@ -513,7 +513,11 @@ def test_inference_batch_record_missing_column_rejected(store, tmp_path, monkeyp
         inference_service, "_resolve_artifact_manifest",
         lambda *_a, **_k: (None, None, "classification"),
     )
-    with pytest.raises(inference_service.InvalidPredictionInput, match="record 1"):
+    # M8: batch JSON is schema-validated like single/CSV before predict.
+    with pytest.raises(
+        inference_service.InvalidPredictionInput,
+        match="All model input features are required",
+    ):
         inference_service.run_inference(
             object(), model_version.id,
             [{"a": 1, "b": 2}, {"a": 3}],

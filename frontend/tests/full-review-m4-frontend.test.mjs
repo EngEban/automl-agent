@@ -283,23 +283,24 @@ test("FE-16: heavy panels are dynamic; animated robot replaces stock illustratio
   assert.match(read("src/features/models/model-playground-page.tsx"), /model-comparison-panel/);
   assert.doesNotMatch(read("src/features/models/model-playground-page.tsx"), /import \{ ModelComparisonPanel \}/);
   assert.doesNotMatch(read("src/features/models/model-registry-page.tsx"), /image-panels/);
-  // Generic blue/purple stock illustrations replaced by the animated
-  // Carbon & Citrus robot component; no webp/png hero assets remain.
+  // Generic blue/purple stock illustrations and the inline SVG robot
+  // replaced by the Carbon & Citrus identity robot loop + poster.
   for (const name of ["01-hero-ai-agent", "03-ai-workspace"]) {
     assert.ok(!existsSync(join(rootDir, `public/images/automl-agent-illustrations/${name}.webp`)), name);
     assert.ok(!existsSync(join(rootDir, `public/images/automl-agent-illustrations/${name}.png`)), name);
   }
   assert.ok(!existsSync(join(rootDir, "public/images/automl-agent-illustrations/06-authentication.png")));
-  assert.match(read("src/features/onboarding/landing-page.tsx"), /MelyronRobot variant="hero"/);
-  assert.match(read("src/features/agent-workspace/agent-workspace-page.tsx"), /MelyronRobot variant="workspace"/);
-  const robotCss = read("src/components/shared/melyron-robot.module.css");
-  const robotTsx = read("src/components/shared/melyron-robot.tsx");
-  // v2: no text/words on or around the robot, pointer-follow + tap bounce.
-  assert.doesNotMatch(robotTsx, /<text[\s>]/);
-  assert.match(robotTsx, /--look-x/);
-  assert.match(robotCss, /robot-bounce/);
+  assert.match(read("src/features/onboarding/landing-page.tsx"), /MelyronRobotVideo variant="hero"/);
+  assert.match(read("src/features/agent-workspace/agent-workspace-page.tsx"), /MelyronRobotVideo variant="workspace"/);
+  assert.ok(!existsSync(join(srcDir, "components/shared/melyron-robot.tsx")));
+  const robotCss = read("src/components/shared/melyron-robot-video.module.css");
+  const robotTsx = read("src/components/shared/melyron-robot-video.tsx");
+  assert.match(robotTsx, /melyron-robot-idle-loop\.mp4/);
+  assert.match(robotTsx, /melyron-robot-poster\.webp/);
+  assert.match(robotTsx, /autoPlay/);
+  assert.match(robotTsx, /playsInline/);
+  assert.match(robotTsx, /prefers-reduced-motion: reduce/);
   assert.match(robotCss, /prefers-reduced-motion/);
-  assert.match(robotCss, /--brand-lemon/);
   assert.deepEqual(robotCss.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], []);
   assert.ok(existsSync(join(rootDir, "public/images/og-melyron.svg")));
   for (const path of ["public/assets/brand/brand-mark.svg", "src/app/icon.svg"]) {

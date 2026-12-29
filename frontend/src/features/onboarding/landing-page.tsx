@@ -5,7 +5,7 @@
 // key, and what V1 does not do — before creating an account.
 import Link from "next/link";
 import { BrandMark } from "@/components/shared/brand-mark";
-import { MelyronRobot } from "@/components/shared/melyron-robot";
+import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
 import { useAuth } from "@/features/auth/auth-provider";
 import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 
@@ -64,7 +64,7 @@ export function LandingPage() {
             </p>
           </div>
           <div className="landing-hero-image">
-            <MelyronRobot variant="hero" />
+            <MelyronRobotVideo variant="hero" />
           </div>
         </section>
         <section className="landing-cards" aria-label={t("landing.featuresLabel")}>

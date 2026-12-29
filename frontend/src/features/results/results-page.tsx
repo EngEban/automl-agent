@@ -65,7 +65,7 @@ import {
 const dateLabel = dateTimeLabel;
 
 const SESSION_PAGE_SIZE = 50;
-const RESULT_IMAGE = "/images/automl-agent-illustrations/04-results-analytics.webp";
+const RESULT_IMAGE = "/images/identity/results-analytics.webp";
 const EMPTY_MODELS: RegisteredModelVersion[] = [];
 const EMPTY_METRICS: Record<string, unknown> = {};
 const RESULT_READY_STATUSES = new Set(["succeeded", "partially_completed"]);

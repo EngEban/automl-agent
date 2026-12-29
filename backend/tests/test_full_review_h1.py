@@ -150,51 +150,72 @@ def _run_middleware(requests):
             *[one(payload, headers) for payload, headers in requests]
         )
 
-    return asyncio.run(main())
+    # Bounded: a middleware regression must fail, not hang CI.
+    return asyncio.run(asyncio.wait_for(main(), timeout=15))
 
 
-AUTH = [(b"authorization", b"Bearer test-token")]
+def _auth_headers():
+    # BE-M6: only a verifiably valid access token raises the ceiling;
+    # a forged Bearer/cookie value no longer counts as credentials.
+    from app.services.auth_service import create_access_token
+
+    token = create_access_token({"sub": "user-1", "type": "access"})
+    return [(b"authorization", f"Bearer {token}".encode())]
 
 
 def test_unauthenticated_upload_gets_lower_ceiling(monkeypatch):
     monkeypatch.setattr(settings, "MAX_UNAUTHENTICATED_BODY_MB", 1)
     payload = b"x" * (2 * MB)
     assert _run_middleware([(payload, [])]) == [413]
-    assert _run_middleware([(payload, AUTH)]) == [200]
-    cookie = [(b"cookie", b"automl_access=test-token")]
+    forged = [(b"authorization", b"Bearer test-token")]
+    assert _run_middleware([(payload, forged)]) == [413]
+    assert _run_middleware([(payload, _auth_headers())]) == [200]
+    from app.services.auth_service import create_access_token
+
+    token = create_access_token({"sub": "user-1", "type": "access"})
+    cookie = [(b"cookie", f"automl_access={token}".encode())]
     assert _run_middleware([(payload, cookie)]) == [200]
 
 
-def test_global_spool_budget_rejects_excess_with_429(monkeypatch):
-    from app.api.body_limit import BodyLimitMiddleware
+def _spool_scenario(first_payload, second_payload):
+    """Hold the first request mid-spool while a second one arrives.
 
-    monkeypatch.setattr(settings, "MAX_BODY_SPOOL_TOTAL_MB", 1)
-    monkeypatch.setattr(settings, "MAX_CONCURRENT_BODY_SPOOLS", 8)
+    BE-M6: the concurrency slot frees once spooling finishes and the
+    byte budget frees once the replay is consumed, so neither cap is
+    held through downstream processing any more. The caps therefore
+    only bite while the first body is still arriving (slow client),
+    which is what this scenario models: the first chunk is delivered,
+    then the client stalls until released. Bounded by wait_for so a
+    regression fails fast instead of hanging the suite.
+    """
+    from app.api.body_limit import BodyLimitMiddleware
 
     async def main():
         release = asyncio.Event()
-        entered = asyncio.Event()
+        spooling = asyncio.Event()
 
         async def app(scope, receive, send):
             while True:
                 msg = await receive()
                 if not msg.get("more_body"):
                     break
-            entered.set()
-            await release.wait()
             await send({"type": "http.response.start", "status": 200,
                         "headers": []})
             await send({"type": "http.response.body", "body": b"ok"})
 
-        def make(payload):
-            sent = [False]
+        def make(payload, *, slow=False):
+            calls = [0]
 
             async def receive():
-                if sent[0]:
-                    return {"type": "http.request", "body": b"",
-                            "more_body": False}
-                sent[0] = True
-                return {"type": "http.request", "body": payload,
+                calls[0] += 1
+                if calls[0] == 1:
+                    return {"type": "http.request", "body": payload,
+                            "more_body": slow}
+                if slow and calls[0] == 2:
+                    # First chunk reserved; stall mid-body.
+                    spooling.set()
+                    await release.wait()
+                return {"type": "http.request", "body": b"",
                         "more_body": False}
 
             statuses = []
@@ -206,84 +227,45 @@ def test_global_spool_budget_rejects_excess_with_429(monkeypatch):
             scope = {
                 "type": "http", "method": "POST",
                 "path": "/api/sessions/upload",
-                "headers": [(b"content-type", b"multipart/form-data")] + AUTH,
+                "headers": [(b"content-type", b"multipart/form-data")]
+                + _auth_headers(),
             }
             return BodyLimitMiddleware(app)(scope, receive, send), statuses
 
-        first, first_status = make(b"a" * (600 * 1024))
+        first, first_status = make(first_payload, slow=True)
         task = asyncio.create_task(first)
-        await entered.wait()  # first spool (600 KiB) is held downstream
-        second, second_status = make(b"b" * (600 * 1024))
-        await second  # 600+600 KiB exceeds the 1 MiB global budget
-        assert second_status == [429]
+        await spooling.wait()  # first spool holds slot + reserved bytes
+        second, second_status = make(second_payload)
+        await second
         release.set()
         await task
-        assert first_status == [200]
-        # Budget is released after completion: a new upload succeeds.
-        third, third_status = make(b"c" * (600 * 1024))
-        release.set()
+        # Caps are released after completion: a new upload succeeds.
+        third, third_status = make(second_payload)
         await third
-        assert third_status == [200]
+        return first_status, second_status, third_status
 
-    asyncio.run(main())
+    return asyncio.run(asyncio.wait_for(main(), timeout=15))
+
+
+def test_global_spool_budget_rejects_excess_with_429(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_BODY_SPOOL_TOTAL_MB", 1)
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_BODY_SPOOLS", 8)
+    # 600 KiB held mid-spool + 600 KiB arriving exceeds the 1 MiB budget.
+    first, second, third = _spool_scenario(
+        b"a" * (600 * 1024), b"b" * (600 * 1024)
+    )
+    assert first == [200]
+    assert second == [429]
+    assert third == [200]
 
 
 def test_spool_concurrency_cap_rejects_excess_with_429(monkeypatch):
-    from app.api.body_limit import BodyLimitMiddleware
-
     monkeypatch.setattr(settings, "MAX_BODY_SPOOL_TOTAL_MB", 64)
     monkeypatch.setattr(settings, "MAX_CONCURRENT_BODY_SPOOLS", 1)
-
-    async def main():
-        release = asyncio.Event()
-        entered = asyncio.Event()
-
-        async def app(scope, receive, send):
-            while True:
-                msg = await receive()
-                if not msg.get("more_body"):
-                    break
-            entered.set()
-            await release.wait()
-            await send({"type": "http.response.start", "status": 200,
-                        "headers": []})
-            await send({"type": "http.response.body", "body": b"ok"})
-
-        def make():
-            sent = [False]
-
-            async def receive():
-                if sent[0]:
-                    return {"type": "http.request", "body": b"",
-                            "more_body": False}
-                sent[0] = True
-                return {"type": "http.request", "body": b"small",
-                        "more_body": False}
-
-            statuses = []
-
-            async def send(msg):
-                if msg["type"] == "http.response.start":
-                    statuses.append(msg["status"])
-
-            scope = {
-                "type": "http", "method": "POST",
-                "path": "/api/sessions/upload",
-                "headers": [(b"content-type", b"multipart/form-data")] + AUTH,
-            }
-            return BodyLimitMiddleware(app)(scope, receive, send), statuses
-
-        first, first_status = make()
-        task = asyncio.create_task(first)
-        await entered.wait()
-        second, second_status = make()
-        await second
-        assert second_status == [429]
-        release.set()
-        await task
-        assert first_status == [200]
-
-    asyncio.run(main())
+    first, second, third = _spool_scenario(b"small", b"small")
+    assert first == [200]
+    assert second == [429]
+    assert third == [200]
 
 
 # --- BE-3: Excel / JSON parse preflight --------------------------------------

@@ -102,7 +102,7 @@ services:
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
-    entrypoint: ["sh", "-c", "umask 077; case \"$$REDIS_PASSWORD\" in *[[:space:]#\\\"]*) echo 'REDIS_PASSWORD must not contain whitespace, # or a double quote' >&2; exit 1;; esac; printf 'requirepass %s\nappendonly yes\nmaxmemory 512mb\nmaxmemory-policy noeviction\n' \"$$REDIS_PASSWORD\" > /tmp/redis.conf; exec docker-entrypoint.sh redis-server /tmp/redis.conf"]
+    entrypoint: ["sh", "-c", "umask 077; case \"$$REDIS_PASSWORD\" in *[[:space:]#\\\"]*) echo 'REDIS_PASSWORD must not contain whitespace, # or a double quote' >&2; exit 1;; esac; printf 'requirepass %s\nappendonly yes\nmaxmemory 512mb\nmaxmemory-policy noeviction\n' \"$$REDIS_PASSWORD\" > /tmp/redis.conf; chown redis:redis /tmp/redis.conf; exec docker-entrypoint.sh redis-server /tmp/redis.conf"]
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6479}:6379"
     volumes:

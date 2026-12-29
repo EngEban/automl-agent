@@ -36,7 +36,10 @@ class _FakePipeline:
         return self.named_steps["model"].predict_proba(features)
 
 
-def _persist_artifact(tmp_path: Path, monkeypatch, artifact, *, model_name="TestClassifier"):
+def _persist_artifact(
+    tmp_path: Path, monkeypatch, artifact, *, model_name="TestClassifier",
+    schema=None,
+):
     storage_root = tmp_path / "storage"
     storage_root.mkdir()
     artifact_path = storage_root / "models" / "model.pkl"
@@ -46,7 +49,15 @@ def _persist_artifact(tmp_path: Path, monkeypatch, artifact, *, model_name="Test
     model_version = SimpleNamespace(
         id="model-version-1",
         artifact_uri=str(artifact_path),
-        schema_json={"feature": "float64"},
+        # M8: batch inference validates records against schema_json,
+        # so the stub schema must match the artifact input columns.
+        schema_json=schema or {
+            column: "float64"
+            for column in (
+                artifact.get("input_columns", ["feature"])
+                if isinstance(artifact, dict) else ["feature"]
+            )
+        },
         model_name=model_name,
     )
     monkeypatch.setattr(
@@ -282,6 +293,7 @@ def test_prediction_batches_preserve_order_labels_and_transform_once_per_batch(
             "task_type": "classification",
             "input_columns": list(X.columns),
         },
+        schema={"number": "float64", "group": "object"},
     )
     monkeypatch.setattr(settings, "PREDICTION_BATCH_SIZE", 2)
 

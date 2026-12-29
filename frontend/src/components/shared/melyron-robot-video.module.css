@@ -1,0 +1,24 @@
+/* Melyron robot identity loop/poster. The artwork is a square dark
+   scene, so it renders as a rounded panel in both variants. */
+.robot {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: var(--radius-container);
+  background: var(--brand-carbon);
+}
+
+.workspace {
+  max-width: 240px;
+  margin-inline: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* JS already swaps in the poster; this guards any frame before the
+     matchMedia listener runs. */
+  video.robot {
+    display: none;
+  }
+}

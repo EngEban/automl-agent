@@ -47,7 +47,7 @@ import type { SessionListItem } from "@/types/api";
 import styles from "./reports-page.module.css";
 
 const SESSION_PAGE_SIZE = 20;
-const REPORT_IMAGE = "/images/automl-agent-illustrations/05-reports.webp";
+const REPORT_IMAGE = "/images/identity/reports.webp";
 
 interface PageRequest {
   offset: number;

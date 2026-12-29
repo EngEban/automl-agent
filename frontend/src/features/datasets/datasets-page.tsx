@@ -945,7 +945,7 @@ function DatasetsPageContent() {
                     ? "Datasets you archive will appear here. Their runs, models, and files stay available."
                     : "Upload a dataset to create a session. It will appear here without starting an analysis."}
                   action={<Button onClick={() => setImportDialogOpen(true)} leadingIcon={<Plus size={14} aria-hidden="true" />}>Import dataset</Button>}
-                  illustration="/images/automl-agent-illustrations/02-datasets.webp"
+                  illustration="/images/identity/datasets.webp"
                 />
               </Card>
             ) : null}

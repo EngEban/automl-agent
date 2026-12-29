@@ -1,6 +1,6 @@
 "use client";
 
-import { MelyronRobot } from "@/components/shared/melyron-robot";
+import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
 import dynamic from "next/dynamic";
 import { isRecord, UUID_PATTERN, dateLabel as sharedDateLabel } from "../../lib/shared.ts";
 
@@ -1423,7 +1423,7 @@ function AgentWorkspacePageContent() {
                 ) : (
                   <div className="agent-welcome">
                     <div className="agent-welcome-illustration">
-                      <MelyronRobot variant="workspace" />
+                      <MelyronRobotVideo variant="workspace" />
                     </div>
                     <span className="agent-welcome-icon"><Sparkles size={21} aria-hidden="true" /></span>
                     <span className="section-overline">READY TO EXPLORE</span>

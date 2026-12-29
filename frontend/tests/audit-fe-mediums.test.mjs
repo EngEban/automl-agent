@@ -45,16 +45,22 @@ function fakeJwt(payload) {
   return `${encode({ alg: "none" })}.${encode(payload)}.signature`;
 }
 
-// FE-M1: hero/agent illustrations are the inline robot, OG is a
+// FE-M1: hero/agent robot is the identity video loop, OG is a
 // tracked SVG, and no source references the removed webp files.
-test("FE-M1: no missing webp references; OG and remaining webp exist", () => {
+// Identity batch: page illustrations are the identity WebP set.
+test("FE-M1: no missing webp references; OG and identity webp exist", () => {
   const root = new URL("../", import.meta.url);
   for (const rel of [
     "public/images/og-melyron.svg",
-    "public/images/automl-agent-illustrations/02-datasets.webp",
-    "public/images/automl-agent-illustrations/04-results-analytics.webp",
-    "public/images/automl-agent-illustrations/05-reports.webp",
-    "src/components/shared/melyron-robot.tsx",
+    "public/images/identity/datasets.webp",
+    "public/images/identity/results-analytics.webp",
+    "public/images/identity/reports.webp",
+    "public/images/identity/ai-network.webp",
+    "public/images/identity/workflow.webp",
+    "public/images/identity/dataset-empty.webp",
+    "src/components/shared/melyron-robot-video.tsx",
+    "public/images/identity/melyron-robot-idle-loop.mp4",
+    "public/images/identity/melyron-robot-poster.webp",
   ]) {
     assert.equal(existsSync(new URL(rel, root)), true, rel);
   }
@@ -66,7 +72,7 @@ test("FE-M1: no missing webp references; OG and remaining webp exist", () => {
     "src/features/agent-workspace/agent-workspace-page.tsx",
   ]) {
     const source = readFileSync(new URL(rel, root), "utf8");
-    assert.match(source, /MelyronRobot/);
+    assert.match(source, /MelyronRobotVideo/);
     assert.doesNotMatch(source, /01-hero|03-ai-workspace/);
   }
 });

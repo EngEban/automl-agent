@@ -556,7 +556,17 @@ def test_fitted_selector_round_trips_and_prediction_reuses_it(monkeypatch, tmp_p
     monkeypatch.setattr(inference_service, "get_model_version", lambda *_: model_version)
     monkeypatch.setattr(inference_service, "_validated_artifact_path", lambda path: tmp_path / "selected-model.pkl")
 
-    records = X.iloc[:3].loc[:, list(reversed(X.columns))].to_dict(orient="records")
+    records = [
+        {
+            # M8: non-finite numerics are rejected; explicit null is
+            # the imputation signal (JSON has no NaN either).
+            key: (None if isinstance(value, float)
+                  and not np.isfinite(value) else value)
+            for key, value in record.items()
+        }
+        for record in X.iloc[:3].loc[:, list(reversed(X.columns))]
+        .to_dict(orient="records")
+    ]
     result = inference_service.run_inference(object(), "model-1", records)
 
     reloaded = joblib.load(artifact_path)

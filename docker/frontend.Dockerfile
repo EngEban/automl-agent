@@ -18,7 +18,8 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0 \
     PORT=3000
-RUN addgroup -S nodejs && adduser -S nextjs -G nodejs
+RUN apk upgrade --no-cache busybox \
+    && addgroup -S nodejs && adduser -S nextjs -G nodejs
 # INF-2/INF-12: standalone server + static assets + public/ (brand and
 # illustration files 404'd in compose when public/ was omitted). The
 # traced standalone bundle replaces the full node_modules copy, so

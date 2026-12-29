@@ -41,7 +41,7 @@ export function DesignSystemPreview() {
           </div>
           <div className="intro-illustration-card">
             <div className="illustration-caption"><span className="caption-dot" /> DATA → INSIGHT → MODEL</div>
-            <Image src="/assets/illustrations/ai-network.svg" width={460} height={360} alt="Connected dataset, analysis, and model nodes" priority />
+            <Image src="/images/identity/ai-network.webp" width={920} height={720} alt="Connected dataset, analysis, and model nodes" priority />
             <div className="illustration-footnote"><span>Composable workflow</span><ArrowUpRight size={15} aria-hidden="true" /></div>
           </div>
         </section>
@@ -136,7 +136,7 @@ export function DesignSystemPreview() {
               <div className="chart-container" role="note">Chart surface foundation · no data loaded</div>
             </Card>
             <Card>
-              <CardHeader><div><CardTitle>Empty state</CardTitle><CardDescription>Clear next steps with a small original SVG.</CardDescription></div></CardHeader>
+              <CardHeader><div><CardTitle>Empty state</CardTitle><CardDescription>Clear next steps with the Melyron identity illustration.</CardDescription></div></CardHeader>
               <EmptyState title="No dataset connected" description="A future session will show its real dataset profile here." action={<Button variant="outline" disabled>Connect a dataset</Button>} />
             </Card>
           </div>
@@ -149,11 +149,11 @@ export function DesignSystemPreview() {
         </section>
 
         <section className="preview-section" aria-labelledby="shell-title">
-          <div className="section-heading"><div><p className="section-overline">05 · LAYOUT</p><h2 id="shell-title">Workspace & visual foundations</h2></div><p>Shared shell, future auth composition, and original SVG assets.</p></div>
+          <div className="section-heading"><div><p className="section-overline">05 · LAYOUT</p><h2 id="shell-title">Workspace & visual foundations</h2></div><p>Shared shell, future auth composition, and identity assets.</p></div>
           <div className="preview-grid two-columns">
             <Card className="workflow-card">
-              <CardHeader><div><CardTitle>Analysis flow illustration</CardTitle><CardDescription>Original SVG prepared for future data and training flows.</CardDescription></div></CardHeader>
-              <Image src="/assets/illustrations/workflow.svg" width={440} height={230} alt="Three connected stages representing data preparation, model evaluation, and a reusable result" />
+              <CardHeader><div><CardTitle>Analysis flow illustration</CardTitle><CardDescription>Melyron identity illustration for data and training flows.</CardDescription></div></CardHeader>
+              <Image src="/images/identity/workflow.webp" width={880} height={460} alt="Three connected stages representing data preparation, model evaluation, and a reusable result" />
               <div className="workflow-caption"><span><Database size={15} /> Prepare</span><span><Cpu size={15} /> Evaluate</span><span><FileText size={15} /> Reuse</span></div>
             </Card>
             <Card className="auth-foundation-card">
