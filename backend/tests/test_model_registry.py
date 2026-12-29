@@ -57,7 +57,9 @@ def _training_result() -> dict:
 
 
 def _patch_training(monkeypatch, tmp_path, *, run):
-    session = SimpleNamespace(id="session-1", target_column="target")
+    # user_id mirrors the real Session model: artifact signing binds the
+    # sidecar metadata to the session owner (M2 owner binding).
+    session = SimpleNamespace(id="session-1", target_column="target", user_id="user-1")
     db = Mock()
     db.saved_artifacts = []
     db.training_result = _training_result()

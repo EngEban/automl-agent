@@ -31,7 +31,7 @@
 
 .brand {
   display: inline-flex;
-  min-height: 36px;
+  min-height: 40px;
   align-items: center;
   align-self: flex-start;
   border-radius: var(--radius-control-small);

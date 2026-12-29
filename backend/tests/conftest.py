@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 # Capture the CI-provided PostgreSQL URL before forcing the unit-suite
 # settings below. When it is present (GitHub Actions provides a disposable
@@ -34,7 +36,13 @@ os.environ["RESEND_API_KEY"] = ""
 os.environ["REGISTRATION_MODE"] = "open"
 os.environ["RATE_LIMIT_AUTH_PER_MINUTE"] = "10000"
 os.environ["RATE_LIMIT_EXPENSIVE_PER_MINUTE"] = "10000"
+os.environ["RATE_LIMIT_MUTATION_PER_MINUTE"] = "10000"
+os.environ["RATE_LIMIT_LOGIN_FAILURE_LIMIT"] = "10000"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+# BE-17: the production default rejects unsigned legacy artifacts;
+# see the autouse fixture at the end of this file for the explicit
+# test-process acknowledgement (kept out of the environment so
+# Settings constructions in security tests see secure defaults).
 
 _TEST_STORAGE_ROOT = Path(tempfile.gettempdir()) / f"melyron-backend-pytest-{os.getpid()}"
 for _setting_name, _directory_name in (
@@ -167,3 +175,19 @@ for _name in (
     "MELYRON_REPORT_FONT_DIR",
 ):
     os.environ.pop(_name, None)
+
+
+@pytest.fixture(autouse=True)
+def _allow_unsigned_legacy_artifacts_in_tests(monkeypatch):
+    """BE-17: parts of the suite fabricate unsigned legacy artifacts.
+
+    The test process explicitly acknowledges loading them on the
+    shared settings object; M2 tests monkeypatch it off to pin the
+    secure default, and fresh Settings() constructions (remote
+    validation tests) still see the secure env default.
+    """
+    from app.config.settings import settings
+
+    monkeypatch.setattr(
+        settings, "ALLOW_UNSIGNED_LEGACY_ARTIFACTS", True, raising=False
+    )

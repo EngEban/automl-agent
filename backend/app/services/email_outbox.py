@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
@@ -62,34 +62,55 @@ def enqueue_email(db: DBSession, kind: str, recipient: str, payload: dict) -> st
     return str(row.id)
 
 
-def _deliver(row: EmailOutbox) -> bool:
+def _deliver_snapshot(kind: str, recipient: str, payload_ciphertext: str) -> bool:
     from app.services import notification_service
 
     try:
         payload = json.loads(
-            _cipher().decrypt(row.payload_ciphertext.encode("ascii")).decode()
+            _cipher().decrypt(payload_ciphertext.encode("ascii")).decode()
         )
     except (InvalidToken, ValueError, UnicodeDecodeError):
         return False
-    sender = getattr(notification_service, _SENDERS[row.kind])
-    if row.kind == "completion":
+    sender = getattr(notification_service, _SENDERS[kind])
+    if kind == "completion":
         return bool(
             sender(
-                row.recipient,
+                recipient,
                 str(payload.get("session_id", "")),
                 str(payload.get("best_model", "")),
             )
         )
-    return bool(sender(row.recipient, str(payload.get("token", ""))))
+    return bool(sender(recipient, str(payload.get("token", ""))))
 
 
-def dispatch_pending(db: DBSession, *, limit: int = 50) -> dict[str, int]:
-    """Deliver due pending rows; retry failures with backoff."""
+def _deliver(row: EmailOutbox) -> bool:
+    return _deliver_snapshot(row.kind, row.recipient, row.payload_ciphertext)
+
+
+# BE-21: claim lease. A claimed row is status="sending" with
+# next_attempt_at = lease expiry. Delivery happens outside any DB
+# transaction/lock; each row is finalized in its own short update
+# conditional on still holding the claim (status + attempt count).
+# A process killed after the provider accepts but before finalize
+# leaves the row "sending" until the lease expires, then it is
+# redelivered exactly once more per kill — at-least-once with
+# duplicates bounded to rows in flight at the kill, never a batch
+# held under lock for the whole send loop.
+CLAIM_LEASE_SECONDS = 300
+
+
+def _claim_due(
+    db: DBSession, *, limit: int, lease_seconds: int
+) -> list[dict]:
+    """Claim due rows in one short transaction; return snapshots."""
     now = datetime.now(timezone.utc)
     rows = db.scalars(
         select(EmailOutbox)
         .where(
-            EmailOutbox.status == "pending",
+            or_(
+                EmailOutbox.status == "pending",
+                EmailOutbox.status == "sending",
+            ),
             (EmailOutbox.next_attempt_at.is_(None))
             | (EmailOutbox.next_attempt_at <= now),
         )
@@ -97,29 +118,85 @@ def dispatch_pending(db: DBSession, *, limit: int = 50) -> dict[str, int]:
         .limit(limit)
         .with_for_update(skip_locked=True)
     ).all()
-    counts = {"sent": 0, "retried": 0, "failed": 0}
+    claims = []
+    lease_until = now + timedelta(seconds=lease_seconds)
     for row in rows:
+        row.status = "sending"
         row.attempts += 1
-        if _deliver(row):
-            row.status = "sent"
-            row.sent_at = now
-            # Token payload is useless after delivery; erase it.
-            row.payload_ciphertext = ""
-            counts["sent"] += 1
-        elif row.attempts >= MAX_ATTEMPTS:
-            row.status = "failed"
-            row.last_error = "delivery_failed"
-            row.payload_ciphertext = ""
-            counts["failed"] += 1
-            logger.error(
-                "Email outbox %s permanently failed after %d attempts",
-                row.kind, row.attempts,
-            )
-        else:
-            row.next_attempt_at = now + timedelta(
-                minutes=min(60, 2**row.attempts)
-            )
-            row.last_error = "delivery_failed"
-            counts["retried"] += 1
+        row.next_attempt_at = lease_until
+        claims.append({
+            "id": str(row.id),
+            "kind": row.kind,
+            "recipient": row.recipient,
+            "payload_ciphertext": row.payload_ciphertext,
+            "attempts": row.attempts,
+        })
     db.commit()
+    return claims
+
+
+def _finalize_claim(
+    db: DBSession, claim: dict, delivered: bool
+) -> str:
+    """Per-row final update; returns sent|retried|failed|lost."""
+    now = datetime.now(timezone.utc)
+    values: dict = {}
+    if delivered:
+        outcome = "sent"
+        values = {
+            "status": "sent", "sent_at": now,
+            # Token payload is useless after delivery; erase it.
+            "payload_ciphertext": "", "next_attempt_at": None,
+        }
+    elif claim["attempts"] >= MAX_ATTEMPTS:
+        outcome = "failed"
+        values = {
+            "status": "failed", "last_error": "delivery_failed",
+            "payload_ciphertext": "", "next_attempt_at": None,
+        }
+    else:
+        outcome = "retried"
+        values = {
+            "status": "pending",
+            "next_attempt_at": now + timedelta(
+                minutes=min(60, 2 ** claim["attempts"])
+            ),
+            "last_error": "delivery_failed",
+        }
+    result = db.execute(
+        update(EmailOutbox)
+        .where(
+            EmailOutbox.id == claim["id"],
+            EmailOutbox.status == "sending",
+            EmailOutbox.attempts == claim["attempts"],
+        )
+        .values(**values)
+    )
+    db.commit()
+    if int(result.rowcount or 0) != 1:
+        return "lost"
+    if outcome == "failed":
+        logger.error(
+            "Email outbox %s permanently failed after %d attempts",
+            claim["kind"], claim["attempts"],
+        )
+    return outcome
+
+
+def dispatch_pending(
+    db: DBSession,
+    *,
+    limit: int = 50,
+    lease_seconds: int = CLAIM_LEASE_SECONDS,
+) -> dict[str, int]:
+    """Claim due rows, deliver outside locks, finalize per row."""
+    claims = _claim_due(db, limit=limit, lease_seconds=lease_seconds)
+    counts = {"sent": 0, "retried": 0, "failed": 0}
+    for claim in claims:
+        delivered = _deliver_snapshot(
+            claim["kind"], claim["recipient"], claim["payload_ciphertext"]
+        )
+        outcome = _finalize_claim(db, claim, delivered)
+        if outcome in counts:
+            counts[outcome] += 1
     return counts

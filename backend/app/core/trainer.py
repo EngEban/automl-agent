@@ -25,7 +25,8 @@ from sklearn.base import clone
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score, average_precision_score, balanced_accuracy_score,
-    confusion_matrix, ConfusionMatrixDisplay, f1_score, mean_absolute_error,
+    confusion_matrix, ConfusionMatrixDisplay, f1_score, log_loss,
+    mean_absolute_error,
     mean_squared_error, precision_recall_fscore_support, r2_score, roc_auc_score,
 )
 from sklearn.model_selection import (
@@ -481,6 +482,62 @@ def _split_data_after_training_inference(
     return X_train, X_test, y_train, y_test, task_type
 
 
+def _calibration_metrics(y_true, probs, labels):
+    """Brier / log loss / ECE / macro PR AUC for aligned probabilities.
+
+    Definitions mirror the image evaluation summary so modalities report
+    the same quantities: Brier is the mean squared error against the
+    one-hot target (binary: the positive-class Brier score, matching
+    sklearn), ECE uses 10 equal-width confidence bins on the argmax
+    prediction, and macro PR AUC averages per-class average precision
+    over classes present with both outcomes in ``y_true``.  Returns {}
+    when the rows are not valid probability distributions.
+    """
+    if not np.all(np.isfinite(probs)):
+        return {}
+    if np.any(probs < 0.0) or np.any(probs > 1.0):
+        return {}
+    if not np.allclose(probs.sum(axis=1), 1.0, atol=0.01):
+        return {}
+    true = pd.Series(y_true).to_numpy()
+    label_index = {label: index for index, label in enumerate(labels)}
+    if any(value not in label_index for value in true.tolist()):
+        return {}
+    true_index = np.asarray([label_index[value] for value in true.tolist()])
+    one_hot = np.zeros_like(probs)
+    one_hot[np.arange(len(true_index)), true_index] = 1.0
+    if len(labels) == 2:
+        brier = float(np.mean((probs[:, 1] - one_hot[:, 1]) ** 2))
+    else:
+        brier = float(np.mean(np.sum((probs - one_hot) ** 2, axis=1)))
+    metrics = {
+        "Brier_Score": brier,
+        "Log_Loss": float(log_loss(true, probs, labels=labels)),
+    }
+    predicted_index = np.argmax(probs, axis=1)
+    confidence = probs[np.arange(len(true_index)), predicted_index]
+    correct = (predicted_index == true_index).astype(float)
+    bin_index = np.minimum(9, (confidence * 10).astype(int))
+    ece = 0.0
+    for bucket in range(10):
+        mask = bin_index == bucket
+        if mask.any():
+            ece += float(mask.mean()) * abs(
+                float(correct[mask].mean()) - float(confidence[mask].mean())
+            )
+    metrics["Expected_Calibration_Error"] = float(ece)
+    per_class_ap = []
+    for index in range(len(labels)):
+        binary = (true_index == index).astype(int)
+        if 0 < binary.sum() < len(binary):
+            per_class_ap.append(
+                float(average_precision_score(binary, probs[:, index]))
+            )
+    if per_class_ap:
+        metrics["PR_AUC_Macro"] = float(np.mean(per_class_ap))
+    return metrics
+
+
 def _calculate_metrics(y_true, predictions, task_type, probabilities=None, classes=None):
     if task_type == "classification":
         metrics = {
@@ -491,12 +548,14 @@ def _calculate_metrics(y_true, predictions, task_type, probabilities=None, class
         }
         # Probability metrics are reported only when the fitted pipeline
         # exposes aligned class probabilities; they never affect selection.
+        # Holdout-only: cross-validation folds pass no probabilities.
         if probabilities is not None and classes is not None:
             try:
                 probs = np.asarray(probabilities, dtype=float)
                 labels = list(classes)
                 present = set(pd.Series(y_true).unique().tolist())
                 if probs.ndim == 2 and probs.shape == (len(y_true), len(labels)) and len(labels) >= 2:
+                    metrics.update(_calibration_metrics(y_true, probs, labels))
                     if len(labels) == 2 and present == set(labels):
                         positive = (pd.Series(y_true).to_numpy() == labels[1]).astype(int)
                         metrics["ROC_AUC"] = float(roc_auc_score(positive, probs[:, 1]))
@@ -505,6 +564,10 @@ def _calculate_metrics(y_true, predictions, task_type, probabilities=None, class
                         metrics["ROC_AUC"] = float(
                             roc_auc_score(y_true, probs, multi_class="ovr", average="macro", labels=labels)
                         )
+                        if "PR_AUC_Macro" in metrics:
+                            # Multiclass PR AUC is the macro one-vs-rest
+                            # value, matching image evaluation.
+                            metrics["PR_AUC"] = metrics["PR_AUC_Macro"]
             except (TypeError, ValueError):
                 pass
         return metrics
@@ -514,13 +577,46 @@ def _calculate_metrics(y_true, predictions, task_type, probabilities=None, class
     return {"R2": r2_value if np.isfinite(r2_value) else 0.0, "RMSE": rmse, "MAE": mae}
 
 
+_PROBABILITY_METRIC_NAMES = (
+    "ROC_AUC", "PR_AUC", "PR_AUC_Macro", "Brier_Score", "Log_Loss",
+    "Expected_Calibration_Error",
+)
+
+
 def _probability_metric_notes(y_true, probabilities, classes, target_encoder=None):
     """Explain probability-metric availability and the positive label (CR29)."""
-    notes: dict[str, Any] = {"positive_label": None, "unavailable": {}}
+    notes: dict[str, Any] = {
+        "positive_label": None,
+        "unavailable": {},
+        # ML-7: threshold tuning is not performed; predictions use the
+        # estimator default (argmax / 0.5).  Tuning a threshold on the
+        # holdout would leak, and a validation-based threshold needs a
+        # separate split the tabular flow does not currently reserve.
+        "threshold_tuning": {
+            "performed": False,
+            "note": (
+                "No decision-threshold tuning was performed; predictions "
+                "use the estimator default threshold. Calibration "
+                "metrics describe the reported probabilities only."
+            ),
+        },
+        "definitions": {
+            "Brier_Score": (
+                "Mean squared probability error (binary: positive "
+                "class; multiclass: summed over classes). Lower is better."
+            ),
+            "Log_Loss": "Mean negative log probability of the true class. Lower is better.",
+            "Expected_Calibration_Error": (
+                "10-bin confidence calibration error of the argmax "
+                "prediction. Lower is better."
+            ),
+            "PR_AUC_Macro": "Macro one-vs-rest average precision over classes present in the holdout.",
+        },
+    }
     if probabilities is None or classes is None:
         notes["unavailable"] = {
-            "ROC_AUC": "The fitted model does not expose class probabilities.",
-            "PR_AUC": "The fitted model does not expose class probabilities.",
+            name: "The fitted model does not expose class probabilities."
+            for name in _PROBABILITY_METRIC_NAMES
         }
         return notes
     labels = list(classes)
@@ -540,15 +636,12 @@ def _probability_metric_notes(y_true, probabilities, classes, target_encoder=Non
                 "The holdout does not contain both classes, so ROC/PR AUC "
                 "are undefined for this split."
             )
-            notes["unavailable"] = {"ROC_AUC": reason, "PR_AUC": reason}
+            notes["unavailable"] = {
+                "ROC_AUC": reason, "PR_AUC": reason, "PR_AUC_Macro": reason,
+            }
     elif present != set(labels):
         notes["unavailable"] = {
             "ROC_AUC": "The holdout is missing at least one training class.",
-            "PR_AUC": "PR_AUC is reported for binary classification only.",
-        }
-    else:
-        notes["unavailable"] = {
-            "PR_AUC": "PR_AUC is reported for binary classification only.",
         }
     return notes
 
@@ -690,9 +783,45 @@ def _suggest_catalog_tuning_parameters(trial, spec, min_fold_train_rows: int) ->
     return params
 
 
-def _validated_cv_scoring(task_type: str, requested_scoring: str | None) -> str:
-    default = "F1_Weighted" if task_type == "classification" else "R2"
-    scoring = requested_scoring or default
+def _imbalance_stats(y) -> dict[str, float] | None:
+    """Class-imbalance statistics, or None when classes are balanced.
+
+    One criterion shared by class weighting and the default selection
+    metric: imbalance ratio >= 3, or a minority share below 80% of the
+    uniform share (so a balanced 10-class target is not "imbalanced").
+    """
+    counts = pd.Series(y).value_counts(dropna=False)
+    if len(counts) < 2 or not counts.iloc[-1]:
+        return None
+    imbalance_ratio = float(counts.iloc[0] / counts.iloc[-1])
+    minority_percentage = float(counts.iloc[-1] / counts.sum() * 100)
+    uniform_share = 100.0 / len(counts)
+    if imbalance_ratio < 3 and minority_percentage >= 0.8 * uniform_share:
+        return None
+    return {
+        "imbalance_ratio": imbalance_ratio,
+        "minority_class_percentage": minority_percentage,
+        "class_count": int(len(counts)),
+    }
+
+
+def _validated_cv_scoring(
+    task_type: str, requested_scoring: str | None, y_train=None
+) -> str:
+    # ML-6: weighted F1 rewards majority-class performance, so on an
+    # imbalanced target with no user-chosen metric the default selection
+    # metric is macro F1, which weights every class equally.  An explicit
+    # user choice always wins.
+    if requested_scoring:
+        scoring = requested_scoring
+    elif task_type == "classification":
+        scoring = (
+            "F1_Macro"
+            if y_train is not None and _imbalance_stats(y_train) is not None
+            else "F1_Weighted"
+        )
+    else:
+        scoring = "R2"
     supported = _CLASSIFICATION_SCORING if task_type == "classification" else _REGRESSION_SCORING
     if scoring not in supported:
         choices = ", ".join(sorted(supported))
@@ -700,6 +829,41 @@ def _validated_cv_scoring(task_type: str, requested_scoring: str | None) -> str:
             f"cv_scoring '{scoring}' is not compatible with {task_type}. Choose one of: {choices}."
         )
     return scoring
+
+
+def _selection_metric_disclosure(
+    task_type: str,
+    requested_scoring: str | None,
+    primary_metric: str,
+    y_train,
+) -> dict[str, Any]:
+    """Record why the selection metric is what it is (ML-6)."""
+    stats = _imbalance_stats(y_train) if task_type == "classification" else None
+    if requested_scoring:
+        source = "user_selected"
+        note = f"Selection metric {primary_metric} was chosen explicitly."
+    elif task_type == "classification" and stats is not None:
+        source = "default_imbalanced_macro_f1"
+        note = (
+            "No selection metric was chosen and the training classes are "
+            f"imbalanced ({stats['imbalance_ratio']:.1f}:1), so models were "
+            "selected by macro F1, which weights every class equally, "
+            "instead of weighted F1, which favours the majority class."
+        )
+    else:
+        source = "default"
+        note = f"Default selection metric {primary_metric} was used."
+    disclosure: dict[str, Any] = {
+        "metric": primary_metric,
+        "source": source,
+        "note": note,
+    }
+    if stats is not None:
+        disclosure["imbalance_ratio"] = round(stats["imbalance_ratio"], 3)
+        disclosure["minority_class_percentage"] = round(
+            stats["minority_class_percentage"], 2
+        )
+    return disclosure
 
 
 def apply_training_class_weights(candidates, y_train, task_type):
@@ -711,16 +875,13 @@ def _apply_training_class_weights(candidates, y_train, task_type):
     """Enable built-in balancing only when the training labels are imbalanced."""
     if task_type != "classification":
         return candidates, None
-    counts = pd.Series(y_train).value_counts(dropna=False)
-    if len(counts) < 2 or not counts.iloc[-1]:
-        return candidates, None
-    imbalance_ratio = float(counts.iloc[0] / counts.iloc[-1])
-    minority_percentage = float(counts.iloc[-1] / counts.sum() * 100)
     # CR27: compare the minority share with the uniform share 100/n_classes;
     # a perfectly balanced 10-class target (10% minority) is not imbalanced.
-    uniform_share = 100.0 / len(counts)
-    if imbalance_ratio < 3 and minority_percentage >= 0.8 * uniform_share:
+    stats = _imbalance_stats(y_train)
+    if stats is None:
         return candidates, None
+    imbalance_ratio = stats["imbalance_ratio"]
+    minority_percentage = stats["minority_class_percentage"]
 
     balanced = []
     adjusted_models = []
@@ -844,13 +1005,17 @@ def _rfe_telemetry_record(
 
 
 def feature_selection_summary(
-    pipeline: Pipeline, *, fit_rows: int
+    pipeline: Pipeline,
+    *,
+    fit_rows: int,
+    fit_partition: str = "training_partition_excluding_holdout",
 ) -> dict[str, Any]:
     """Public fitted-selector summary shared by training and notebooks."""
     if "feature_selection" not in getattr(pipeline, "named_steps", {}):
         return {"enabled": False}
     return _feature_selection_summary(
-        pipeline, fit_rows=fit_rows, include_scores=True
+        pipeline, fit_rows=fit_rows, include_scores=True,
+        fit_partition=fit_partition,
     )
 
 
@@ -860,6 +1025,7 @@ def _feature_selection_summary(
     fit_rows: int,
     include_scores: bool,
     fold: int | None = None,
+    fit_partition: str = "training_partition_excluding_holdout",
 ) -> dict[str, Any]:
     selector: TrainingFeatureSelector = pipeline.named_steps["feature_selection"]
     if selector.method == "sfs":
@@ -867,6 +1033,7 @@ def _feature_selection_summary(
             selector,
             fit_rows=fit_rows,
             fold=fold,
+            fit_partition=fit_partition,
         )
     preprocessor = pipeline.named_steps["prep"]
     names = [str(value) for value in preprocessor.get_feature_names_out()]
@@ -974,7 +1141,7 @@ def _feature_selection_summary(
         },
         "convergence": _l1_convergence_record(selector, scope="final_fit"),
         "rfe_telemetry": _rfe_telemetry_record(selector, scope="final_fit"),
-        "fit_partition": "training_partition_excluding_holdout",
+        "fit_partition": fit_partition,
         "fit_rows": int(fit_rows),
         "original_source_features": int(len(getattr(preprocessor, "feature_columns", []))),
         "input_features": int(selector.n_features_in_),
@@ -998,6 +1165,7 @@ def _sfs_feature_selection_summary(
     *,
     fit_rows: int,
     fold: int | None,
+    fit_partition: str = "training_partition_excluding_holdout",
 ) -> dict[str, Any]:
     """Report SFS order and candidate-CV telemetry without inventing importances."""
     telemetry = dict(selector.sfs_telemetry_)
@@ -1083,7 +1251,7 @@ def _sfs_feature_selection_summary(
             ),
             "estimator_fit_budget": SFS_MAX_ESTIMATOR_FITS,
         },
-        "fit_partition": "training_partition_excluding_holdout",
+        "fit_partition": fit_partition,
         "fit_rows": int(fit_rows),
         "original_source_features": int(selector.n_features_in_),
         "input_features": int(selector.n_features_in_),
@@ -1261,16 +1429,7 @@ def _tune_with_optuna(
         for train_indices, _ in splitter.split(X_train, y_train, groups=groups)
     )
 
-    def objective(trial):
-        _raise_if_cancelled(cancel_check)
-        params = _suggest_catalog_tuning_parameters(
-            trial,
-            spec,
-            min_fold_train_rows,
-        )
-
-        trial_model = _clone_or_copy(model)
-        trial_model.set_params(**params)
+    def evaluate(candidate) -> float:
         cv_options = {"projected_rows": projected_rows}
         if feature_selection_config is not None:
             cv_options.update({
@@ -1291,7 +1450,7 @@ def _tune_with_optuna(
             cv_options["groups"] = groups
         metrics = _cross_validation_metrics(
             preprocessor,
-            trial_model,
+            candidate,
             X_train,
             y_train,
             task_type,
@@ -1300,41 +1459,39 @@ def _tune_with_optuna(
         )
         return _selection_score(metrics, primary_metric)
 
+    def objective(trial):
+        _raise_if_cancelled(cancel_check)
+        params = _suggest_catalog_tuning_parameters(
+            trial,
+            spec,
+            min_fold_train_rows,
+        )
+        trial_model = _clone_or_copy(model)
+        trial_model.set_params(**params)
+        return evaluate(trial_model)
+
     try:
+        # ML-14 / CR7: always evaluate the true untuned defaults on the
+        # same CV folds as the baseline value.  Enqueueing the defaults
+        # as trial 0 only worked when every default was a scalar inside
+        # the search space (RandomForest max_depth=None never enqueued),
+        # which made the first tuned trial masquerade as the default and
+        # discarded genuine first-trial improvements.
+        default_value = evaluate(_clone_or_copy(model))
         study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings.RANDOM_STATE))
-        # CR7: the untuned defaults compete as trial 0, so tuning can never
-        # silently deliver a worse model than the CV-selected default.
-        try:
-            current_params = model.get_params(deep=False)
-            default_trial = {
-                name: current_params[name]
-                for name in spec.tuning_parameters
-                if name in current_params
-                and isinstance(current_params[name], (int, float, str))
-                and not isinstance(current_params[name], bool)
-            }
-            if len(default_trial) == len(spec.tuning_parameters):
-                study.enqueue_trial(default_trial)
-        except Exception:
-            logger.warning("Could not enqueue default tuning trial", exc_info=False)
         # Timeout scales with training size instead of a fixed 60s that a
         # single large trial could ignore entirely.
         timeout = int(min(600, max(60, 60 + len(X_train) // 500)))
-        study.optimize(objective, n_trials=int(n_trials) + 1, timeout=timeout)
+        study.optimize(objective, n_trials=int(n_trials), timeout=timeout)
         trials = list(getattr(study, "trials", []) or [])
         completed = [
             trial for trial in trials
             if getattr(trial, "value", None) is not None
             and np.isfinite(trial.value)
         ]
-        if trials and not completed:
+        if not completed:
             return _clone_or_copy(model), {}
-        default_value = (
-            completed[0].value
-            if trials and getattr(trials[0], "value", None) is not None
-            else None
-        )
-        if default_value is not None and study.best_value <= default_value:
+        if study.best_value <= default_value:
             return _clone_or_copy(model), {}
         best_params = dict(study.best_params)
         tuned_model = _clone_or_copy(model)
@@ -1617,7 +1774,10 @@ def train_and_evaluate(
             target_encoder.transform(y_test), index=y_test.index, name=y.name
         )
         y = pd.Series(target_encoder.transform(y), index=y.index, name=y.name)
-    primary_metric = _validated_cv_scoring(task_type, cv_scoring)
+    primary_metric = _validated_cv_scoring(task_type, cv_scoring, y_train)
+    selection_metric_disclosure = _selection_metric_disclosure(
+        task_type, cv_scoring, primary_metric, y_train
+    )
     if tuning_enabled is False and tuning_trials is not None:
         raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
     effective_trials = int(tuning_trials or 10)
@@ -1904,7 +2064,12 @@ def train_and_evaluate(
         y_test, holdout_predictions, task_type,
         probabilities=holdout_probabilities, classes=holdout_classes,
     )
-    feature_selection = (
+    # ML-9: this summary describes the evaluation pipeline (training
+    # partition only).  The delivered production pipeline is refit on
+    # all rows below and can select different features, so the headline
+    # summary is recomputed from it after the refit; this one is kept,
+    # separately labelled, as evaluation_summary.
+    evaluation_feature_selection = (
         _feature_selection_summary(
             evaluation_pipeline,
             fit_rows=len(X_train),
@@ -1913,6 +2078,7 @@ def train_and_evaluate(
         if feature_selection_config is not None
         else {"enabled": False}
     )
+    feature_selection = evaluation_feature_selection
     if feature_selection_config is not None:
         feature_selection["cross_validation_folds"] = best_fold_selection
         feature_selection["cross_validation_fit_rows"] = int(len(X_train))
@@ -2040,6 +2206,30 @@ def train_and_evaluate(
             "fallback_to_evaluation_pipeline": True,
             "fallback_error_type": type(exc).__name__,
         })
+    if feature_selection_config is not None:
+        production_summary = _feature_selection_summary(
+            production_pipeline,
+            fit_rows=int(production_fit["fit_rows"]),
+            include_scores=True,
+            fit_partition=(
+                "training_partition_excluding_holdout"
+                if production_fit["fallback_to_evaluation_pipeline"]
+                else "all_rows_after_evaluation"
+            ),
+        )
+        cv_records = {
+            key: evaluation_feature_selection.pop(key)
+            for key in list(evaluation_feature_selection)
+            if key.startswith("cross_validation_")
+            or key == "sfs_run_telemetry"
+        }
+        evaluation_feature_selection["summary_scope"] = "evaluation_pipeline"
+        feature_selection = {
+            **production_summary,
+            "summary_scope": "production_refit",
+            "evaluation_summary": evaluation_feature_selection,
+            **cv_records,
+        }
     fitted_selector = production_pipeline.named_steps.get("feature_selection")
     if fitted_selector is not None and fitted_selector.method == "sfs":
         fitted_preprocessing = list(
@@ -2106,6 +2296,7 @@ def train_and_evaluate(
             {k: v for k, v in split_metadata.items() if k != "method"}
         )
     evaluation["production_fit"] = production_fit
+    evaluation["selection_metric_disclosure"] = selection_metric_disclosure
     if task_type == "classification":
         evaluation["probability_metrics"] = _probability_metric_notes(
             y_test, holdout_probabilities, holdout_classes,
@@ -2143,6 +2334,7 @@ def train_and_evaluate(
         "best_score": float(best_score),
         "metric": primary_metric,
         "selection_metric": primary_metric,
+        "selection_metric_disclosure": selection_metric_disclosure,
         "cv_selection_score": float(best_score),
         "metric_names": metric_names,
         "evaluation": evaluation,

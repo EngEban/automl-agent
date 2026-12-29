@@ -187,7 +187,7 @@
 
 .page :global(.model-registry-lifecycle-actions .button),
 .page :global(.model-registry-table .button) {
-  min-height: 32px;
+  min-height: 40px;
   padding-inline: 9px;
   border-radius: var(--radius-control-small);
   font-size: 12px;
@@ -218,7 +218,7 @@
 }
 
 .page :global(.model-registry-pagination .button) {
-  min-height: 36px;
+  min-height: 40px;
   padding-inline: 13px;
   font-size: 12px;
 }
@@ -303,7 +303,7 @@
 }
 
 .page :global(.runs-history-row-actions .button) {
-  min-height: 32px;
+  min-height: 40px;
   padding-inline: 9px;
   font-size: 12px;
 }

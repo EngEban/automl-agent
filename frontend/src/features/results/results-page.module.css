@@ -36,7 +36,7 @@
 }
 
 .page :global(.results-selected-run-line code) { color: var(--text-primary); font-size: 11px; }
-.page :global(.results-selected-run-line .button) { min-height: 32px; padding-inline: 12px; font-size: 11px; }
+.page :global(.results-selected-run-line .button) { min-height: 40px; padding-inline: 12px; font-size: 11px; }
 
 .page :global(.results-run-card),
 .page :global(.results-overview-card),
@@ -100,7 +100,7 @@
 .page :global(.results-artifact-icon) { width: 40px; height: 40px; border-color: color-mix(in srgb, var(--chart-1) 26%, var(--border)); border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--chart-1) 11%, var(--surface)); color: var(--accent-text); }
 .page :global(.results-artifact-list strong) { font-size: 13px; }
 .page :global(.results-artifact-list small) { font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.page :global(.results-artifact-list .button) { min-height: 36px; padding-inline: 12px; font-size: 11px; }
+.page :global(.results-artifact-list .button) { min-height: 40px; padding-inline: 12px; font-size: 11px; }
 .page :global(.results-empty-state h2), .page :global(.results-empty-card .empty-state h3) { font-family: var(--font-family-display); font-size: 19px; }
 .page :global(.results-empty-state p), .page :global(.results-empty-card .empty-state p) { font-size: 13px; }
 
@@ -143,7 +143,7 @@
 /* Direct Colab/Kaggle notebook handoff (Carbon & Citrus) */
 .page :global(.notebook-handoff) { display: grid; gap: 12px; min-width: 0; }
 .page :global(.notebook-handoff-actions) { justify-content: flex-start; flex-wrap: wrap; gap: 9px; }
-.page :global(.notebook-handoff-actions .button) { min-height: 38px; padding-inline: 14px; font-size: 12px; }
+.page :global(.notebook-handoff-actions .button) { min-height: 40px; padding-inline: 14px; font-size: 12px; }
 .page :global(.notebook-handoff-status) { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .page :global(.notebook-handoff-status-row) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .page :global(.notebook-handoff-connections) { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
@@ -154,14 +154,14 @@
 .page :global(.notebook-handoff-connect h3 svg) { color: var(--accent-text); flex: 0 0 auto; }
 .page :global(.notebook-handoff-connect p) { margin: 0; max-width: 82ch; color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
 .page :global(.notebook-handoff-steps) { display: grid; gap: 6px; margin: 0; padding-inline-start: 20px; color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
-.page :global(.notebook-handoff-settings-link) { justify-self: start; min-height: 36px; padding-inline: 13px; font-size: 12px; }
+.page :global(.notebook-handoff-settings-link) { justify-self: start; min-height: 40px; padding-inline: 13px; font-size: 12px; }
 .page :global(.notebook-handoff-form) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; align-items: start; }
 .page :global(.notebook-handoff-warning) { grid-column: 1 / -1; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-failed) 34%, var(--border)); border-inline-start: 3px solid var(--status-failed); border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--status-failed) 5%, var(--surface)); }
 .page :global(.notebook-handoff-connect-actions) { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
 .page :global(.notebook-handoff-form .notebook-handoff-connect-actions) { grid-column: 1 / -1; }
-.page :global(.notebook-handoff-connect-actions .button) { min-height: 38px; padding-inline: 14px; font-size: 12px; }
+.page :global(.notebook-handoff-connect-actions .button) { min-height: 40px; padding-inline: 14px; font-size: 12px; }
 .page :global(.notebook-handoff-manual) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; color: var(--text-secondary); font-size: 12px; }
-.page :global(.notebook-handoff-manual .button) { min-height: 32px; padding-inline: 9px; font-size: 12px; color: var(--accent-text); }
+.page :global(.notebook-handoff-manual .button) { min-height: 40px; padding-inline: 9px; font-size: 12px; color: var(--accent-text); }
 .page :global(.notebook-handoff-dataset) { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 
 @media (max-width: 900px) {
@@ -175,7 +175,7 @@
   .page :global(.results-session-select) { grid-template-columns: minmax(0, 1fr); }
   .page :global(.results-session-select > .button) { justify-self: start; }
   .page :global(.results-section-heading), .page :global(.results-run-heading), .page :global(.results-overview-heading) { flex-direction: column; }
-  .page :global(.results-section-caption) { text-align: left; }
+  .page :global(.results-section-caption) { text-align: start; }
   .page :global(.results-run-card), .page :global(.results-section-card), .page :global(.results-overview-card) { padding: 16px; }
   .page :global(.results-artifact-list li) { grid-template-columns: auto minmax(0, 1fr); }
   .page :global(.results-artifact-list li > .button) { grid-column: 2; justify-self: start; }

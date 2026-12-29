@@ -178,7 +178,7 @@ def test_synthetic_training_checkpoint_roundtrip(tmp_path):
     assert len(result.history) == 2
     assert len(epochs_seen) == 2
     assert all(record.val_loss is not None for record in result.history)
-    assert result.best_metric_name == "val_loss"
+    assert result.best_metric_name == "val_macro_f1"  # ML-12
     assert result.checkpoint.format == "pytorch_state_dict"
     assert result.checkpoint.sha256 == sha256_file(tmp_path / "best.pt")
     assert result.checkpoint.size_bytes == (tmp_path / "best.pt").stat().st_size

@@ -286,7 +286,9 @@ def test_chi2_full_trainer_run_keeps_fold_fits_and_reports_metadata(monkeypatch)
     assert result["best_model"].named_steps["feature_selection"].method == "chi2"
     assert selection["enabled"] is True
     assert selection["method"] == "chi2"
-    assert selection["fit_partition"] == "training_partition_excluding_holdout"
+    assert selection["fit_partition"] == "all_rows_after_evaluation"
+    assert selection["evaluation_summary"]["fit_partition"] == (
+        "training_partition_excluding_holdout")
     assert selection["retained_features"] >= 1
     assert len(selection["cross_validation_folds"]) >= 2
     assert all(

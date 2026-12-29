@@ -1424,9 +1424,10 @@ function AgentWorkspacePageContent() {
                   <div className="agent-welcome">
                     <Image
                       className="agent-welcome-illustration"
-                      src="/images/automl-agent-illustrations/03-ai-workspace.png"
+                      src="/images/automl-agent-illustrations/03-ai-workspace.webp"
                       width={815}
                       height={296}
+                      sizes="(max-width: 900px) 100vw, 720px"
                       alt=""
                       aria-hidden="true"
                     />

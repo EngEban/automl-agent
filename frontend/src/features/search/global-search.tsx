@@ -27,12 +27,28 @@ export function GlobalSearch() {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
-  const [state, setState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [state, setState] = useState<"idle" | "loading" | "ready" | "partial" | "error">("idle");
   const requestRef = useRef(0);
+  // FE-8: label the shortcut for the platform the user is on.
+  const [isMac] = useState(
+    () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform),
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        // FE-8: do not hijack Ctrl/Cmd+K while the user is typing in
+        // a field (it is insert-link / delete-line in editors).
+        const target = event.target as HTMLElement | null;
+        if (
+          target
+          && (target.isContentEditable
+            || target.tagName === "INPUT"
+            || target.tagName === "TEXTAREA"
+            || target.tagName === "SELECT")
+        ) {
+          return;
+        }
         event.preventDefault();
         setOpen(true);
       }
@@ -46,9 +62,14 @@ export function GlobalSearch() {
     const trimmed = query.trim();
     if (trimmed.length < 2) return;
     const request = ++requestRef.current;
+    // FE-8: the AbortController must live in the effect scope so the
+    // cleanup can actually abort the in-flight requests. Previously
+    // it was created inside the timeout callback and its cleanup was
+    // returned from that callback (dead code), so superseded
+    // searches kept running to completion.
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setState("loading");
-      const controller = new AbortController();
       Promise.allSettled([
         listAgentSessions(accessToken, 5, 0, controller.signal, false, trimmed),
         listModelRegistry(accessToken, {
@@ -91,14 +112,16 @@ export function GlobalSearch() {
           }
         }
         setHits(next);
-        setState(
-          datasets.status === "rejected" && models.status === "rejected" && runs.status === "rejected"
-            ? "error" : "ready",
-        );
+        // FE-8: a partial failure (one source down) is surfaced
+        // instead of silently presenting incomplete results.
+        const rejected = [datasets, models, runs].filter((r) => r.status === "rejected").length;
+        setState(rejected === 3 ? "error" : rejected > 0 ? "partial" : "ready");
       });
-      return () => controller.abort();
     }, 300);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [open, query, accessToken]);
 
   const icons = { dataset: Database, model: Boxes, run: Activity };
@@ -107,7 +130,7 @@ export function GlobalSearch() {
       <button type="button" className="global-search-trigger" onClick={() => setOpen(true)} aria-label={t("nav.search")}>
         <Search size={16} aria-hidden="true" />
         <span>{t("nav.search")}</span>
-        <kbd>Ctrl K</kbd>
+        <kbd>{isMac ? "⌘ K" : "Ctrl K"}</kbd>
       </button>
       <Modal open={open} onClose={() => setOpen(false)} title={t("nav.search")}>
         <div className="global-search">
@@ -117,12 +140,13 @@ export function GlobalSearch() {
             type="search"
             value={query}
             autoFocus
-            placeholder="Dataset, model, or run name…"
+            placeholder={t("search.placeholder")}
             onChange={(event) => setQuery(event.currentTarget.value)}
           />
-          {state === "loading" && <p role="status">Searching…</p>}
-          {state === "error" && <p role="alert">Search is unavailable right now. Try again shortly.</p>}
-          {state === "ready" && query.trim().length >= 2 && hits.length === 0 && <p>No matches for “{query.trim()}”.</p>}
+          {state === "loading" && <p role="status">{t("search.searching")}</p>}
+          {state === "error" && <p role="alert">{t("search.unavailable")}</p>}
+          {state === "partial" && <p role="status">{t("search.partial")}</p>}
+          {(state === "ready" || state === "partial") && query.trim().length >= 2 && hits.length === 0 && <p>{t("search.noMatches")} “{query.trim()}”.</p>}
           {query.trim().length >= 2 && hits.length > 0 && (
             <ul className="global-search-results">
               {hits.map((hit) => {

@@ -10,6 +10,9 @@ export interface ComparisonRow {
 
 export const METRIC_DIRECTIONS: Record<string, "higher" | "lower"> = {
   Accuracy: "higher", F1_Weighted: "higher", F1_Macro: "higher",
+  ROC_AUC: "higher", PR_AUC: "higher", PR_AUC_Macro: "higher",
+  Brier_Score: "lower", Log_Loss: "lower",
+  Expected_Calibration_Error: "lower",
   R2: "higher", MAE: "lower", MSE: "lower", RMSE: "lower",
 };
 
@@ -77,6 +80,12 @@ export function metricLabel(metric: string): string {
   const names: Record<string, string> = {
     F1_Weighted: "F1 weighted",
     F1_Macro: "F1 macro",
+    ROC_AUC: "ROC AUC",
+    PR_AUC: "PR AUC",
+    PR_AUC_Macro: "PR AUC macro",
+    Brier_Score: "Brier score",
+    Log_Loss: "Log loss",
+    Expected_Calibration_Error: "Expected calibration error",
     R2: "R²",
   };
   return names[metric] ?? metric.replaceAll("_", " ");

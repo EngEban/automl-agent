@@ -115,7 +115,7 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
     {data && <>
       <p>{data.estimator_name} · run <code>{data.run_id}</code> · {data.sample_count.toLocaleString()} of {data.row_count.toLocaleString()} fitted rows</p>
       {composition && "clustering_estimator_id" in data && <p>Clustering · {String(data.clustering_estimator_id)}</p>}
-      {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ color: clusterColor(id), marginRight: 12 }}>● {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
+      {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ marginInlineEnd: 12 }}><span aria-hidden="true" style={{ color: clusterColor(id) }}>●</span> {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
         {clusters.length > 24 && <span> +{clusters.length - 24} groups; inspect points for their labels</span>}</div>}
       {display === "empty" ? <Alert tone="info" title="No fitted points">The projection has no available sample points.</Alert> : <>
         {display === "single" && <p className="results-ranking-note">One component is available. The strip plot shows its distribution along the horizontal axis.</p>}

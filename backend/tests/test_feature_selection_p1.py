@@ -296,8 +296,14 @@ def test_resolved_config_persisted_before_training_and_updated(store, monkeypatc
     assert record["outcome"] == "selector_applied"
     assert record["execution"] == result["feature_selection_execution"]
     assert record["execution"]["policy"]["applied"] is True
+    # ML-8: attempts end with the baseline comparison record; the
+    # effective selector attempt carries the applied configuration.
+    selector_attempt = next(
+        a for a in result["feature_selection_execution"]["attempts"]
+        if a["final_effective_method"]
+    )
     assert experiment.config_json["feature_selection"]["top_k"] == (
-        result["feature_selection_execution"]["attempts"][-1]["configuration"]["top_k"]
+        selector_attempt["configuration"]["top_k"]
     )
     assert experiment.config_json["feature_selection"]["method"] == "univariate_test"
 

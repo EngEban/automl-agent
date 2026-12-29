@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { ResultsReportsPage } from "@/features/results/results-reports-page";
 import { UUID_PATTERN } from "../../../lib/shared.ts";
 import { redirect } from "next/navigation";
@@ -13,6 +14,8 @@ function validatedQueryValue(value: string | string[] | undefined): { id: string
     ? { id: candidate, invalid: false }
     : { id: null, invalid: true };
 }
+
+export const metadata: Metadata = { title: "Results & reports" };
 
 export default async function WorkspaceResultsRoute({
   searchParams,

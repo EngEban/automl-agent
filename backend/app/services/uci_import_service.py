@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from app.core.artifact_signing import sign_artifact, verify_artifact
+from app.core.artifact_signing import (
+    publish_signed_artifact,
+    read_verified_artifact_bytes,
+)
 from app.config.settings import settings
 from app.core.uci_import import (
     UCIDatasetUnsupported,
@@ -228,17 +231,14 @@ def _store_preview_locked(
             os.fsync(temporary.fileno())
         os.chmod(temporary_path, 0o600)
         final_path = directory / f"{prefix}-{preview_id}.pkl"
-        os.replace(temporary_path, final_path)
+        # BE-15: sign the temp file bound to its final owner-scoped
+        # name, then publish data+sidecar atomically (never an
+        # unsigned published preview).
+        publish_signed_artifact(
+            temporary_path, final_path, kind="uci_preview",
+            metadata={"owner_id": str(user_id)},
+        )
         temporary_path = None
-        try:
-            sign_artifact(final_path, kind="uci_preview")
-        except Exception:
-            # Never leave an unsigned orphan counting against the cap.
-            final_path.unlink(missing_ok=True)
-            final_path.with_name(final_path.name + ".sig.json").unlink(
-                missing_ok=True
-            )
-            raise
     except Exception:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -265,10 +265,6 @@ def _consume_preview(
     if len(matches) != 1:
         raise UCIPreviewNotFound
     path = matches[0]
-    try:
-        verify_artifact(path, kind="uci_preview")
-    except Exception as exc:
-        raise UCIPreviewNotFound from exc
     # Expiry from mtime before unpickling anything (CR3-11).
     try:
         if time.time() - path.stat().st_mtime > UCI_PREVIEW_TTL_SECONDS:
@@ -277,15 +273,21 @@ def _consume_preview(
             raise UCIPreviewNotFound
     except OSError as exc:
         raise UCIPreviewNotFound from exc
+    # BE-15: read+verify from one handle, claim by atomic rename so
+    # only one consumer wins, then deserialize the verified bytes —
+    # a swap between verify and load can no longer be unpickled.
+    try:
+        data = read_verified_artifact_bytes(path, kind="uci_preview")
+    except Exception as exc:
+        raise UCIPreviewNotFound from exc
     claimed_path = directory / f".{preview_id}.{uuid.uuid4().hex}.consuming"
     try:
         os.replace(path, claimed_path)
     except OSError as exc:
         raise UCIPreviewNotFound from exc
     try:
-        with claimed_path.open("rb") as source:
-            stored_user_id, expires_at, result = pickle.load(source)
-    except (OSError, EOFError, pickle.PickleError, ValueError, TypeError) as exc:
+        stored_user_id, expires_at, result = pickle.loads(data)
+    except (EOFError, pickle.PickleError, ValueError, TypeError) as exc:
         claimed_path.unlink(missing_ok=True)
         raise UCIPreviewNotFound from exc
     if expires_at <= time.time():

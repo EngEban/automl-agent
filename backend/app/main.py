@@ -21,7 +21,7 @@ from app.api.body_limit import BodyLimitMiddleware
 from app.services.rate_limit import (
     check_rate_limit_detailed,
     limit_for_path,
-    request_identity,
+    request_identities,
 )
 from app.services.session_service import reconcile_abandoned_uploads
 from app.utils.logging import configure_logging, request_id_var
@@ -127,9 +127,9 @@ async def record_operational_metrics(request, call_next):
 @app.middleware("http")
 async def rate_limit_sensitive_requests(request, call_next):
     peer = request.client.host if request.client else "unknown"
-    client_id = request_identity(peer, request.headers)
     if limit_for_path(request.url.path, request.method) is None:
         return await call_next(request)
+    client_ip, user_id = request_identities(peer, request.headers)
     # The sliding-window check is a synchronous Redis round-trip;
     # keep it off the event loop (P-01) so a slow Redis cannot stall
     # unrelated requests, health, or SSE.
@@ -137,7 +137,9 @@ async def rate_limit_sensitive_requests(request, call_next):
         check_rate_limit_detailed,
         path=request.url.path,
         method=request.method,
-        client_id=client_id,
+        client_id=client_ip,
+        ip=client_ip,
+        user_id=user_id,
     )
     if not allowed:
         from fastapi.responses import JSONResponse

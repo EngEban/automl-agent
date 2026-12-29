@@ -299,3 +299,51 @@ def verify_connection() -> None:
     logger.info(
         "User-managed Pipeline Agent providers are resolved for each owned session."
     )
+
+
+def extract_usage(response: Any) -> dict[str, Any]:
+    """Token usage from a provider response (ML-13 accounting).
+
+    Handles OpenAI-style ``usage.prompt_tokens/completion_tokens``,
+    Anthropic-style ``input_tokens/output_tokens``, and Ollama-style
+    ``prompt_eval_count/eval_count``, as attributes or dict keys.
+    ``estimated`` is True when the provider reported no usage at all;
+    the caller then estimates from message size so the budget still
+    bounds the turn.
+    """
+    usage = _value(response, "usage")
+
+    def count(*names: str) -> int | None:
+        for source in (usage, response):
+            if source is None:
+                continue
+            for name in names:
+                value = _value(source, name)
+                if isinstance(value, (int, float)) and not isinstance(
+                    value, bool
+                ) and value >= 0:
+                    return int(value)
+        return None
+
+    prompt = count("prompt_tokens", "input_tokens", "prompt_eval_count")
+    completion = count(
+        "completion_tokens", "output_tokens", "eval_count"
+    )
+    total = count("total_tokens")
+    if prompt is None and completion is None and total is None:
+        return {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated": True,
+        }
+    prompt = prompt or 0
+    completion = completion or 0
+    if total is None:
+        total = prompt + completion
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "estimated": False,
+    }

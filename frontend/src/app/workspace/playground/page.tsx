@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { ModelPlaygroundPage } from "@/features/models/model-playground-page";
 import { UUID_PATTERN } from "../../../lib/shared.ts";
 
 type SearchParams = Record<string, string | string[] | undefined>;
+
+export const metadata: Metadata = { title: "Playground" };
 
 export default async function WorkspacePlaygroundRoute({
   searchParams,

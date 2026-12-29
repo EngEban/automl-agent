@@ -108,6 +108,14 @@ class ImageAugmentationConfig(BaseModel):
     color_jitter_contrast: float = Field(default=0.2, ge=0.0, le=1.0)
     color_jitter_saturation: float = Field(default=0.2, ge=0.0, le=1.0)
     random_resized_crop_scale_min: float = Field(default=0.8, gt=0.0, le=1.0)
+    # ML-10: flip/rotation/crop can change the label (text, laterality,
+    # defect position, small objects).  The crop can be disabled, and
+    # label_safety_confirmed records that the user confirmed these
+    # transforms preserve the label for this dataset; unconfirmed
+    # configurations carry an explicit warning in provenance/agent
+    # recommendations instead of silently assuming safety.
+    random_resized_crop_enabled: bool = True
+    label_safety_confirmed: bool = False
 
 
 class ImagePreprocessingConfig(BaseModel):
@@ -234,7 +242,9 @@ class ImageTrainingConfig(BaseModel):
     label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
     class_weighting: Literal["none", "balanced"] = "none"
     freeze_backbone_epochs: int = Field(default=0, ge=0, le=200)
-    early_stopping_patience: Optional[int] = Field(default=None, ge=1, le=100)
+    # ML-12: sane default patience (was None = never stop); explicit
+    # null still disables early stopping.
+    early_stopping_patience: Optional[int] = Field(default=5, ge=1, le=100)
     early_stopping_min_delta: float = Field(default=0.0, ge=0.0, le=1000.0)
     device: Literal["auto", "cpu", "cuda"] = "auto"
     seed: int = Field(default=42, ge=0, le=2**31 - 1)

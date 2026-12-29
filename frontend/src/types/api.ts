@@ -1274,6 +1274,8 @@ export interface ImageTrainingConfig {
       color_jitter_contrast: number;
       color_jitter_saturation: number;
       random_resized_crop_scale_min: number;
+      random_resized_crop_enabled?: boolean;
+      label_safety_confirmed?: boolean;
     };
   };
   splits: {

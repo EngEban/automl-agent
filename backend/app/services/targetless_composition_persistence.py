@@ -179,9 +179,21 @@ def persist_clustering_stage(
     result_digest = _sha256_file(pending_result)
     checkpoint("clustering artifact publication")
     os.replace(pending_model, model_path)
-    sign_artifact(model_path, kind="targetless_artifact")
+    sign_artifact(
+        model_path, kind="targetless_artifact",
+        metadata={
+            "session_id": session_id, "run_id": run_id,
+            "owner_id": str(run.requested_by),
+        },
+    )
     os.replace(pending_result, result_path)
-    sign_artifact(result_path, kind="targetless_artifact")
+    sign_artifact(
+        result_path, kind="targetless_artifact",
+        metadata={
+            "session_id": session_id, "run_id": run_id,
+            "owner_id": str(run.requested_by),
+        },
+    )
     result = Artifact(
         session_id=session_id,
         artifact_type="targetless_result",

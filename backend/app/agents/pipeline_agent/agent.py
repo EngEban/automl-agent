@@ -16,6 +16,7 @@ from app.agents.pipeline_agent.llm import (
     MalformedAgentResponse,
     chat,
     extract_message,
+    extract_usage,
 )
 from app.agents.pipeline_agent.memory import (
     _strip_raw_rows,
@@ -436,9 +437,33 @@ async def run_agent(
     terminal_status = "completed"
     cancellation_observed = False
     failure_code: str | None = None
+    # ML-13: per-turn token budget accounting.
+    token_budget = int(settings.AGENT_TURN_TOKEN_BUDGET)
+    token_usage = {
+        "budget": token_budget,
+        "used": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "estimated_calls": 0,
+        "llm_calls": 0,
+    }
 
     for iteration in range(1, settings.AGENT_MAX_ITERATIONS + 1):
         iterations = iteration
+        if token_usage["used"] >= token_budget:
+            terminal_status = (
+                "partial_success"
+                if any(item.get("success") for item in completed)
+                else "incomplete"
+            )
+            failure_code = "token_budget_exceeded"
+            final_content = (
+                "The request stopped because the Agent reached its "
+                f"per-turn token budget ({token_budget} tokens). "
+                "Confirmed earlier tool results were preserved: "
+                + _confirmed_result_summary(completed)
+            )
+            break
         if is_cancellation_requested(run_id):
             terminal_status = "cancelled"
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
@@ -483,8 +508,46 @@ async def run_agent(
             final_content = "The run was cancelled at a safe checkpoint. Completed results remain available."
             break
 
+        usage = extract_usage(response)
+        token_usage["llm_calls"] += 1
+        if usage["estimated"]:
+            # Provider reported no usage: estimate ~4 chars/token over
+            # the request messages plus the response content so the
+            # budget still bounds the turn.
+            estimated = max(
+                1,
+                len(json.dumps(messages, ensure_ascii=False, default=str))
+                // 4
+                + len(model_message.get("content") or "") // 4,
+            )
+            usage = {
+                "prompt_tokens": estimated,
+                "completion_tokens": 0,
+                "total_tokens": estimated,
+                "estimated": True,
+            }
+            token_usage["estimated_calls"] += 1
+        token_usage["prompt_tokens"] += int(usage["prompt_tokens"])
+        token_usage["completion_tokens"] += int(usage["completion_tokens"])
+        token_usage["used"] += int(usage["total_tokens"])
+
         content = model_message.get("content") or ""
         tool_calls = model_message.get("tool_calls") or []
+        if tool_calls and token_usage["used"] >= token_budget:
+            terminal_status = (
+                "partial_success"
+                if any(item.get("success") for item in completed)
+                else "incomplete"
+            )
+            failure_code = "token_budget_exceeded"
+            final_content = (
+                "The request stopped because the Agent reached its "
+                f"per-turn token budget ({token_budget} tokens; "
+                f"{token_usage['used']} used). No further tools were "
+                "executed. Confirmed earlier tool results were "
+                "preserved: " + _confirmed_result_summary(completed)
+            )
+            break
         if not tool_calls:
             if plan.requires_expensive_execution and not any(
                 item.get("success") is True and item.get("name") in _EXPENSIVE_TOOLS
@@ -830,6 +893,7 @@ async def run_agent(
         "tool_calls": all_tool_calls,
         "tool_results": completed,
         "iterations": iterations,
+        "token_usage": token_usage,
         "mode": mode,
         "intent": plan.intent,
         "request_plan": plan.to_prompt_dict(),

@@ -225,9 +225,12 @@ def test_optuna_trials_only_receive_training_partition(monkeypatch):
 
     class Study:
         best_params = {"n_estimators": 50, "max_depth": 3, "min_samples_split": 2}
+        trials = []
+        best_value = None
 
         def optimize(self, objective, **_kwargs):
             self.best_value = objective(Trial())
+            self.trials = [SimpleNamespace(value=self.best_value)]
 
     monkeypatch.setattr(trainer, "_cross_validation_metrics", fake_cv)
     monkeypatch.setattr(trainer.optuna, "create_study", lambda **_kwargs: Study())
@@ -692,6 +695,12 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
     blueprint = object()
     saved = []
     artifact_metadata = []
+    artifact_paths = []
+
+    def fake_create_artifact(*_args, **kwargs):
+        artifact_metadata.append(kwargs.get("meta"))
+        artifact_paths.append(kwargs.get("file_path"))
+        return SimpleNamespace(id=f"artifact-{len(artifact_paths)}")
     monkeypatch.setattr(executor, "_load_raw", lambda *_args: frame)
     monkeypatch.setattr(executor, "_session_dir", lambda *_args: tmp_path)
     monkeypatch.setattr(
@@ -703,11 +712,7 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
     monkeypatch.setattr(executor, "_load_state", lambda *_args: {})
     monkeypatch.setattr(executor, "_save_state", lambda *_args: None)
     monkeypatch.setattr(executor, "create_operation", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        executor,
-        "create_artifact",
-        lambda *_args, **kwargs: artifact_metadata.append(kwargs.get("meta")),
-    )
+    monkeypatch.setattr(executor, "create_artifact", fake_create_artifact)
     monkeypatch.setattr(executor, "update_session", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         executor.joblib, "dump", lambda artifact, path: saved.append((artifact, path))
@@ -731,7 +736,14 @@ def test_agent_preprocessing_step_does_not_fit_a_full_dataset_transformer(
         )
         for run_id in ("run-one", "run-two")
     ]
-    run_paths = [Path(result["cleaned_data_path"]) for result in run_results]
+    # ML-2: tool results carry the artifact id/name only, never the
+    # absolute server path; run scoping is asserted on the registered
+    # artifact paths instead.
+    for run_result in run_results:
+        assert "cleaned_data_path" not in run_result
+        assert run_result["cleaned_data_name"] == "cleaned_data.csv"
+        assert run_result["cleaned_data_artifact_id"] is not None
+    run_paths = [Path(path) for path in artifact_paths[1:]]
     assert run_paths[0] != run_paths[1]
     for run_id, path in zip(("run-one", "run-two"), run_paths, strict=False):
         assert path == tmp_path / "training_runs" / hashlib.sha256(run_id.encode()).hexdigest() / "cleaned_data.csv"

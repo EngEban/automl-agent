@@ -48,7 +48,7 @@ docker compose -f docker/docker-compose.yml run --rm --user root \
 
 The `../backend/storage` bind mount has the same requirement on
 Linux hosts: the directory must be writable by uid 10001 before
-`docker compose up`, e.g. `sudo chown -R 10001:10001 backend/storage`
+`docker compose --env-file .env -f docker/docker-compose.yml up`, e.g. `sudo chown -R 10001:10001 backend/storage`
 from the repository root. Without it the API/workers start but
 uploads, reports, and model writes fail with permission errors.
 
@@ -71,9 +71,9 @@ isolated database, unpack storage, run migrations, verify
 
 ## Deploy / migration gate (M-11)
 1. Confirm the latest scheduled backup succeeded (or run one).
-2. `docker compose --profile migrate run --rm autodata-migrate`
+2. `docker compose --env-file .env -f docker/docker-compose.yml --profile migrate run --rm autodata-migrate`
    (explicit step; compose no longer migrates on every `up`).
-3. `docker compose up -d` and check `/ready`.
+3. `docker compose --env-file .env -f docker/docker-compose.yml up -d` and check `/ready`.
 Migrations must stay additive/expand-contract so the previous
 image can run against the new schema during rollback. Create
 indexes on large tables with `CREATE INDEX CONCURRENTLY` in a

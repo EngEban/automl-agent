@@ -3,8 +3,8 @@ Melyron - Generated illustration set
 This package contains five individual crops from one coherent generated illustration sheet.
 All files use a light blue/purple 3D illustration style and a pale background (not transparent).
 
-Recommended web assets: use the .webp versions for smaller downloads.
-Use the .png versions when you prefer lossless images.
+Web assets are .webp only (FE-16); the former .png copies and the unused
+06-authentication.png were removed.
 
 Files:
 01-hero-ai-agent      -> Hero / welcome area

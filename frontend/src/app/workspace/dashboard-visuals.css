@@ -45,7 +45,7 @@
 .dashboard-panel-heading h2, .dashboard-section-heading h2 { margin: 0; color: var(--text-primary); font-size: 19px; font-weight: 700; letter-spacing: -.035em; }
 .dashboard-panel-heading p, .dashboard-muted { margin: 3px 0 0; color: var(--text-muted); font-size: 12px; }
 .dashboard-table-scroll { width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
-.dashboard-table { width: 100%; min-width: 530px; border-collapse: collapse; color: var(--text-secondary); font-size: 12px; text-align: left; }
+.dashboard-table { width: 100%; min-width: 530px; border-collapse: collapse; color: var(--text-secondary); font-size: 12px; text-align: start; }
 .dashboard-table th, .dashboard-table td { padding: 12px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .dashboard-table thead th { background: var(--surface-muted); color: var(--text-muted); font: 600 11px/1.4 var(--font-family-mono); white-space: nowrap; }
 .dashboard-table tbody tr:last-child > * { border-bottom: 0; }
@@ -84,16 +84,16 @@
 .dashboard-donut-total { fill: var(--text-primary); font: 800 22px var(--font-family-display); }
 .dashboard-donut-label { fill: var(--text-muted); font: 600 9px var(--font-family-mono); }
 .dashboard-legend { display: grid; flex: 1; gap: 2px; min-width: 0; margin: 0; padding: 0; list-style: none; }
-.dashboard-legend-item { display: flex; width: 100%; align-items: center; gap: 7px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); font-size: 12px; text-align: left; cursor: default; }
+.dashboard-legend-item { display: flex; width: 100%; align-items: center; gap: 7px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); font-size: 12px; text-align: start; cursor: default; }
 .dashboard-legend-item:hover, .dashboard-legend-item:focus-visible { background: var(--surface-muted); }
-.dashboard-legend-item b { margin-left: auto; color: var(--text-primary); font: 600 11px var(--font-family-mono); }
+.dashboard-legend-item b { margin-inline-start: auto; color: var(--text-primary); font: 600 11px var(--font-family-mono); }
 .dashboard-activity-list, .dashboard-start-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .dashboard-activity-list li { display: grid; grid-template-columns: 32px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid var(--border); }
 .dashboard-activity-marker { display: grid; width: 32px; height: 32px; place-items: center; border: 1px solid var(--border); border-radius: 9px; background: var(--brand-soft); color: var(--accent-text); }
 .dashboard-activity-copy { display: grid; min-width: 0; gap: 2px; }
 .dashboard-activity-copy strong, .dashboard-start-list strong { color: var(--text-primary); font-size: 14px; font-weight: 650; }
 .dashboard-activity-copy span, .dashboard-start-list p { margin: 0; color: var(--text-muted); font-size: 12px; }
-.dashboard-activity-list time { color: var(--text-muted); font: 10px/1.4 var(--font-family-mono); text-align: right; }
+.dashboard-activity-list time { color: var(--text-muted); font: 10px/1.4 var(--font-family-mono); text-align: end; }
 .dashboard-start-list li { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 12px 0; border-top: 1px solid var(--border); }
 .dashboard-step { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid color-mix(in srgb, var(--brand-lemon) 45%, var(--border)); border-radius: 50%; background: var(--brand-soft); color: var(--accent-text); font: 600 12px var(--font-family-mono); }
 .dashboard-datasets { display: grid; gap: 12px; }
@@ -126,7 +126,7 @@
   .dashboard-start-list li { grid-template-columns: 28px minmax(0, 1fr); }
   .dashboard-start-list li .button { grid-column: 2; justify-self: start; }
   .dashboard-activity-list li { grid-template-columns: 32px minmax(0, 1fr); }
-  .dashboard-activity-list time { grid-column: 2; text-align: left; }
+  .dashboard-activity-list time { grid-column: 2; text-align: start; }
   .dashboard-section-heading, .dashboard-error-row { align-items: flex-start; flex-direction: column; }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
@@ -19,6 +19,8 @@ import { isNavigationItemActive, navigationGroups, type NavigationItemKey } from
 import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 import type { TranslationKey } from "@/features/i18n/locale";
 import { GlobalSearch } from "@/features/search/global-search";
+import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
+import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
 
@@ -136,19 +138,34 @@ const themeOptions: Array<{ value: ThemePreference; labelKey: TranslationKey; ic
 function ThemeSelector() {
   const { preference, setPreference } = useTheme();
   const { t } = useLocale();
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // FE-13: roving tabindex + arrow/Home/End selection, RTL-aware.
+  function onKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
+    const next = nextRadioIndex(
+      event.key, index, themeOptions.length, elementDirection(event.currentTarget),
+    );
+    if (next < 0) return;
+    event.preventDefault();
+    setPreference(themeOptions[next].value);
+    optionRefs.current[next]?.focus();
+  }
 
   return (
     <fieldset className="theme-selector">
       <legend>{t("shell.appearance")}</legend>
       <div className="theme-options" role="radiogroup" aria-label="Theme preference">
-        {themeOptions.map(({ value, labelKey, icon: Icon }) => (
+        {themeOptions.map(({ value, labelKey, icon: Icon }, index) => (
           <button
             key={value}
+            ref={(node) => { optionRefs.current[index] = node; }}
             className="theme-option"
             type="button"
             role="radio"
             aria-checked={preference === value}
+            tabIndex={preference === value ? 0 : -1}
             onClick={() => setPreference(value)}
+            onKeyDown={(event) => onKeyDown(event, index)}
           >
             <Icon size={14} strokeWidth={1.8} aria-hidden="true" />
             <span>{t(labelKey)}</span>
@@ -164,6 +181,8 @@ function UserMenu() {
   const { t } = useLocale();
   const { isAuthenticated, user, logout } = useAuth();
   const [logoutError, setLogoutError] = useState("");
+  const menuRef = useRef<HTMLDetailsElement | null>(null);
+  useDismissibleDetails(menuRef);
   const accountLabel = user?.email ?? "Guest";
   const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
 
@@ -182,8 +201,9 @@ function UserMenu() {
   }
 
   return (
-    <details className="user-menu">
-      <summary className="user-menu-trigger" aria-label={t("shell.openMenu")}>
+    <details className="user-menu" ref={menuRef}>
+      {/* FE-14: the accessible name identifies whose menu this is. */}
+      <summary className="user-menu-trigger" aria-label={`${t("shell.openMenu")} (${accountLabel})`}>
         <span className="user-avatar" aria-hidden="true">{avatarLabel}</span>
         <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small>{accountLabel}</small></span>
         <ChevronRight className="user-menu-chevron" size={15} aria-hidden="true" />
@@ -269,8 +289,33 @@ export function AppShell({
       }
     };
     void load();
-    const interval = window.setInterval(load, 30_000);
-    return () => { cancelled = true; window.clearInterval(interval); };
+    // FE-9: do not poll in hidden tabs; refresh immediately when
+    // the tab becomes visible again.
+    let interval: number | null = null;
+    const startInterval = () => {
+      if (interval === null) interval = window.setInterval(load, 30_000);
+    };
+    const stopInterval = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopInterval();
+      } else {
+        void load();
+        startInterval();
+      }
+    };
+    if (document.visibilityState !== "hidden") startInterval();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      stopInterval();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [accessToken, embedded]);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -324,7 +369,8 @@ export function AppShell({
 
   return (
     <div className={cn("app-frame", collapsed && "sidebar-collapsed", mobileOpen && "mobile-nav-open")}>
-      <a className="skip-link" href="#workspace-content">Skip to content</a>
+      {/* FE-11: the single localized skip link lives in the root
+          layout and targets #workspace-content on workspace routes. */}
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation" tabIndex={mobileOpen ? 0 : -1} />
       <WorkspaceSidebar activeRuns={activeRuns} sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
       <div className="app-main-column">

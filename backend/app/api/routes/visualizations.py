@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import math
 import threading
@@ -14,7 +15,7 @@ import pandas as pd
 import numpy as np
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 
-from app.core.artifact_signing import verify_artifact
+from app.core.artifact_signing import read_verified_artifact_bytes
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.db import crud
@@ -62,9 +63,9 @@ def _owned_session(session_id: str, db: DB, current_user: CurrentUser):
 # unpickle the full dataset on every request. Keyed by
 # (session, mtime, size) so a replaced dataset reloads; bounded by
 # both entry count and estimated bytes. Signature verification
-# still runs on every load (cache hit included) via verify_artifact
-# on the file before the cached frame is returned.
-_frame_cache: "OrderedDict[tuple[str, int, int], tuple[pd.DataFrame, int]]" = OrderedDict()
+# still runs on every load (cache hit included) on the exact bytes
+# that would be deserialized, before the cached frame is returned.
+_frame_cache: "OrderedDict[tuple[str, str, int], tuple[pd.DataFrame, int]]" = OrderedDict()
 _frame_cache_lock = threading.Lock()
 _frame_cache_bytes = 0
 
@@ -86,15 +87,19 @@ def _owned_raw_path(session_id: str) -> Path:
 def _load_owned_frame(session_id: str) -> pd.DataFrame:
     raw_path = _owned_raw_path(session_id)
     try:
-        stat = raw_path.stat()
-        verify_artifact(raw_path, kind="dataset_cache")
+        # BE-15: verified bytes are the bytes deserialized below;
+        # the frame-cache key is their content hash.
+        data = read_verified_artifact_bytes(
+            raw_path, kind="dataset_cache",
+            expected_metadata={"session_id": str(session_id)},
+        )
     except HTTPException:
         raise
     except Exception as exc:
         logger.warning("Visualization dataset could not be read (error_type=%s)", type(exc).__name__)
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.") from exc
     capacity = int(settings.VISUALIZATION_FRAME_CACHE_ENTRIES)
-    key = (session_id, stat.st_mtime_ns, stat.st_size)
+    key = (session_id, hashlib.sha256(data).hexdigest(), len(data))
     if capacity > 0:
         with _frame_cache_lock:
             cached = _frame_cache.get(key)
@@ -104,7 +109,7 @@ def _load_owned_frame(session_id: str) -> pd.DataFrame:
                 # working frame; cached blocks stay untouched.
                 return cached[0].copy(deep=False)
     try:
-        frame = pd.read_pickle(raw_path)
+        frame = pd.read_pickle(io.BytesIO(data))
     except Exception as exc:
         logger.warning("Visualization dataset could not be read (error_type=%s)", type(exc).__name__)
         raise HTTPException(status_code=409, detail="The saved dataset is unavailable for visualization.") from exc
@@ -115,7 +120,7 @@ def _load_owned_frame(session_id: str) -> pd.DataFrame:
         try:
             estimated = int(frame.memory_usage(deep=True).sum())
         except Exception:
-            estimated = stat.st_size
+            estimated = len(data)
         max_bytes = int(settings.VISUALIZATION_FRAME_CACHE_MAX_MB) * 1024 * 1024
         if max_bytes <= 0 or estimated <= max_bytes:
             with _frame_cache_lock:

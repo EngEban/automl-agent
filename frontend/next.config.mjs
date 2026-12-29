@@ -28,9 +28,12 @@ const securityHeaders = [
       // deliberately (documented in REPAIR_PROGRAM_AR.md CR4-18);
       // connect/img destinations are pinned below.
       "script-src 'self' 'unsafe-inline'",
-      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-      "img-src 'self' data: blob: https://*.googleusercontent.com",
-      "font-src 'self' data: https://fonts.gstatic.com",
+      // FE-18: fonts are self-hosted via next/font and no Google
+      // avatar/content images are loaded, so the former Google
+      // Fonts / user-content origins are removed from the CSP.
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
       `connect-src 'self' ${apiOrigin()}`,
       "frame-ancestors 'none'",
       "base-uri 'self'",

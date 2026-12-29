@@ -18,7 +18,7 @@ export interface EvaluationData {
 }
 
 export interface FeatureSelectionExecutionSummary {
-  outcome: "selector_applied" | "selector_applied_after_fallback" | "baseline_policy" | "baseline_approved" | "baseline_after_selection_failures" | "no_selection_required" | "opted_out";
+  outcome: "selector_applied" | "selector_applied_after_fallback" | "baseline_policy" | "baseline_approved" | "baseline_after_selection_failures" | "baseline_better_than_selector" | "no_selection_required" | "opted_out";
   source: "simple_agent_auto_policy" | "advanced_recommendation";
   fallbackUsed: boolean;
   policyRuleId: string | null;
@@ -63,6 +63,7 @@ export function readFeatureSelectionExecution(
     "baseline_policy",
     "baseline_approved",
     "baseline_after_selection_failures",
+    "baseline_better_than_selector",
     "no_selection_required",
     "opted_out",
   ]);

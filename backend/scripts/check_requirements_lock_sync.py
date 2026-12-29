@@ -128,6 +128,13 @@ def main(argv: list[str] | None = None) -> int:
                 backend_dir / "requirements-dev.txt",
                 backend_dir / "requirements-dev.lock.txt",
             ),
+            # INF-11: the migrate image installs a hashed subset of
+            # the runtime lock; every subset pin must match the
+            # single source of truth (backend/requirements.lock.txt).
+            (
+                backend_dir.parent / "docker" / "migrate-requirements.lock.txt",
+                backend_dir / "requirements.lock.txt",
+            ),
         ]
     )
 

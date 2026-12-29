@@ -17,7 +17,7 @@
 
 .page :global(.runs-history-status-option) {
   display: inline-flex;
-  min-height: 35px;
+  min-height: 40px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
@@ -171,7 +171,7 @@
 }
 
 .page :global(.runs-history-row-actions .button) {
-  min-height: 30px;
+  min-height: 40px;
   padding-inline: 8px;
   border-radius: var(--radius-control-small);
   font-size: 12px;
@@ -184,7 +184,7 @@
 }
 
 .page :global(.runs-history-pagination .button) {
-  min-height: 36px;
+  min-height: 40px;
   padding-inline: 13px;
   font-size: 12px;
 }
@@ -207,7 +207,7 @@
   }
 
   .page :global(.runs-history-status-option) {
-    min-height: 34px;
+    min-height: 40px;
     padding-inline: 10px;
   }
 

@@ -578,7 +578,9 @@ def test_l1_full_trainer_run_reports_resolved_classification_configuration(monke
     selection = result["feature_selection"]
     assert result["best_model"].named_steps["feature_selection"].method == "l1_model"
     assert selection["enabled"] is True
-    assert selection["fit_partition"] == "training_partition_excluding_holdout"
+    assert selection["fit_partition"] == "all_rows_after_evaluation"
+    assert selection["evaluation_summary"]["fit_partition"] == (
+        "training_partition_excluding_holdout")
     assert selection["retained_features"] >= 1
     assert selection["configuration"]["C"] == 1.0
     assert selection["configuration"]["alpha"] is None
@@ -784,13 +786,17 @@ def test_l1_final_fit_retry_is_recorded_separately_from_clean_cv_folds(monkeypat
     assert aggregate["total_retries"] == 0
     assert aggregate["folds_with_convergence_warning"] == 0
     assert aggregate["max_iteration_budget"] == 1000
-    final_record = selection["convergence"]
+    # The retry happened on the evaluation-pipeline final fit; the
+    # production refit (headline summary) converged cleanly.
+    final_record = selection["evaluation_summary"]["convergence"]
     assert final_record["fit_scope"] == "final_fit"
     assert final_record["attempts"] == 2
     assert final_record["convergence_warning"] is True
     assert final_record["attempt_max_iters"] == [1000, 4000]
     assert final_record["retry_max_iter"] == 4000
-    assert selection["configuration"]["convergence_attempts"] == 2
+    assert selection["evaluation_summary"]["configuration"][
+        "convergence_attempts"] == 2
+    assert selection["convergence"]["attempts"] == 1
 
 
 def test_l1_convergence_failure_in_one_fold_aborts_training(monkeypatch):

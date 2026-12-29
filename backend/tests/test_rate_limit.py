@@ -38,8 +38,14 @@ def test_remote_import_and_provider_test_paths_are_limited():
         "/api/settings/ai-providers/profiles/abc/test-connection",
     ):
         assert limit_for_path(path, "POST") is not None, path
-    # Ordinary session mutations stay unlimited.
-    assert limit_for_path("/api/sessions/abc/archive", "POST") is None
+    # Ordinary session mutations get the default mutation ceiling
+    # (BE-10), not the expensive limit and not unlimited.
+    from app.config.settings import settings
+
+    assert (
+        limit_for_path("/api/sessions/abc/archive", "POST")
+        == settings.RATE_LIMIT_MUTATION_PER_MINUTE
+    )
 
 
 def test_sliding_window_blocks_after_limit(monkeypatch):

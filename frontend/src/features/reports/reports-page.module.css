@@ -26,11 +26,11 @@
 .page :global(.reports-create-controls .field-label), .page :global(.reports-filters .field-label) { font-size: 12px; }
 .page :global(.reports-create-actions .button), .page :global(.reports-generation-error > .button) { min-height: 40px; padding-inline: 15px; font-size: 12px; }
 .page :global(.reports-generation-success) { gap: 10px; font-size: 12px; }
-.page :global(.reports-generation-success .button) { min-height: 36px; font-size: 11px; }
+.page :global(.reports-generation-success .button) { min-height: 40px; font-size: 11px; }
 .page :global(.reports-toolbar-heading) { align-items: flex-start; gap: 14px; }
 .page :global(.reports-toolbar-heading > div) { gap: 6px; }
 .page :global(.reports-toolbar-actions) { flex-wrap: wrap; gap: 10px; }
-.page :global(.reports-toolbar-actions .button) { min-height: 36px; padding-inline: 12px; font-size: 11px; }
+.page :global(.reports-toolbar-actions .button) { min-height: 40px; padding-inline: 12px; font-size: 11px; }
 .page :global(.reports-count), .page :global(.reports-data-note), .page :global(.reports-pagination-note) { font-size: 11px; line-height: 1.55; }
 .page :global(.reports-filters) { grid-template-columns: minmax(0, 1.2fr) minmax(220px, 0.8fr); gap: 13px; }
 .page :global(.reports-list), .page :global(.reports-loading-list) { gap: 11px; }
@@ -45,19 +45,19 @@
 .page :global(.reports-record-copy small) { font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
 .page :global(.reports-record-copy code) { max-width: 100%; padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--radius-control-small); background: var(--surface-muted); font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
 .page :global(.reports-record-actions), .page :global(.reports-format-actions) { justify-content: flex-start; gap: 7px; }
-.page :global(.reports-record-actions .button) { min-height: 35px; padding-inline: 10px; font-size: 12px; }
+.page :global(.reports-record-actions .button) { min-height: 40px; padding-inline: 10px; font-size: 12px; }
 .page :global(.reports-empty-card .empty-state) { padding: clamp(24px, 4vw, 42px); }
 .page :global(.reports-empty-card .empty-state h3) { color: var(--text-primary); font-family: var(--font-family-display); font-size: 20px; }
 .page :global(.reports-empty-card .empty-state p) { font-size: 13px; line-height: 1.65; }
 .page :global(.reports-pagination) { flex-wrap: wrap; padding: 4px 2px; }
 .page :global(.reports-pagination p) { color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
-.page :global(.reports-pagination .button) { min-height: 38px; font-size: 11px; }
+.page :global(.reports-pagination .button) { min-height: 40px; font-size: 11px; }
 .page :global(.reports-detail-content) { gap: 18px; }
 .page :global(.reports-detail-heading h3) { color: var(--text-primary); font-family: var(--font-family-display); font-size: 17px; }
 .page :global(.reports-detail-list) { gap: 12px; }
 .page :global(.reports-detail-list dt), .page :global(.reports-detail-list dd) { font-size: 12px; line-height: 1.5; }
 .page :global(.reports-detail-note) { font-size: 11px; }
-.page :global(.reports-modal-actions .button) { min-height: 36px; padding-inline: 12px; font-size: 11px; }
+.page :global(.reports-modal-actions .button) { min-height: 40px; padding-inline: 12px; font-size: 11px; }
 .page :global(.reports-pdf-frame) { min-height: 420px; border-radius: var(--radius-control); background: var(--surface-muted); }
 
 @media (max-width: 980px) {
@@ -73,7 +73,7 @@
   .page :global(.reports-report-card) { grid-template-columns: minmax(0, 1fr); }
   .page :global(.reports-record-actions) { grid-column: 1; }
   .page :global(.reports-detail-list > div) { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .page :global(.reports-detail-list dd) { text-align: left; }
+  .page :global(.reports-detail-list dd) { text-align: start; }
   .page :global(.reports-pdf-frame) { min-height: 320px; }
 }
 

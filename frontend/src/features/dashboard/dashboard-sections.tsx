@@ -136,12 +136,12 @@ export function RecentAnalyses({ runs, state }: { runs: DashboardRecentRun[]; st
             return <tr key={run.id}>
               <th scope="row"><span className="dashboard-dataset-name">{run.session_name || "Dataset unavailable"} {run.modality === "image" && <Badge tone="blue">Image</Badge>}</span>
                 <Link className="dashboard-run-id" href={"/workspace/results?session_id=" + encodeURIComponent(run.session_id) + "&run_id=" + encodeURIComponent(run.id)} title={run.id}>Run {shortId(run.id)}</Link></th>
-              <td><StatusChip status={run.status} /></td>
-              <td><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
+              <td data-label="Status"><StatusChip status={run.status} /></td>
+              <td data-label="Progress"><div className={"dashboard-progress" + (status.tone === "running" ? " is-live" : "")}>
                 <span className="dashboard-progress-track" aria-hidden="true"><span style={{ width: (progress ?? 0) + "%" }} /></span>
                 <span>{progress === null ? "—" : Math.round(progress) + "%"}</span>
               </div></td>
-              <td><time dateTime={validDate(run.created_at)}>{formatTimestamp(run.created_at)}</time>
+              <td data-label="Time"><time dateTime={validDate(run.created_at)}>{formatTimestamp(run.created_at)}</time>
                 <small>Updated {formatTimestamp(run.updated_at)}</small></td>
             </tr>;
           })}</tbody>
@@ -276,10 +276,10 @@ function SessionRow({ session }: { session: DashboardSession }) {
         <span className="dashboard-dataset-name bidi-isolate" dir="auto">{session.name}</span>
         <span className="dashboard-dataset-meta">{rowSummary}{!isImage && columnCount !== null && ` · ${columnCount} columns`}</span>
       </th>
-      <td><Badge tone={status.tone}>{status.label}</Badge></td>
-      <td>{isImage ? "Class folders" : session.target_column || "—"}</td>
-      <td>{isImage ? "Image classification" : session.task_type || "—"}</td>
-      <td><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
+      <td data-label="Status"><Badge tone={status.tone}>{status.label}</Badge></td>
+      <td data-label="Target">{isImage ? "Class folders" : session.target_column || "—"}</td>
+      <td data-label="Task type">{isImage ? "Image classification" : session.task_type || "—"}</td>
+      <td data-label="Last updated / created"><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time><span className="dashboard-date-kind">{session.updated_at ? "Updated" : "Created"}</span></td>
     </tr>
   );
 }

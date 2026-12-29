@@ -153,7 +153,7 @@ def test_near_duplicates_do_not_leak_across_splits():
         cls = "a" if index % 2 == 0 else "b"
         items.append(ManifestImage(
             f"{cls}/{index}.png", cls, f"{index + 1:064x}",
-            phash="0000000000000000" if index < 2 else f"{index * 7919:016x}"))
+            phash="0123456789abcdef" if index < 2 else f"{index * 7919:016x}"))
     result = split_images(items, ImageSplitConfig())
     homes = {
         split for split, group in result.splits.items()

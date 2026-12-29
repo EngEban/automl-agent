@@ -35,6 +35,26 @@ from app.db.models import User
 from app.services import session_service, uci_import_service
 
 
+@pytest.fixture(autouse=True)
+def _restore_address_space_limit():
+    """Direct _uci_fetch_worker calls set RLIMIT_AS in-process.
+
+    The worker is designed for a subprocess; calling it here leaked
+    a 1 GiB address-space cap into every later test in the process.
+    """
+    try:
+        import resource
+    except ImportError:
+        yield
+        return
+    original = resource.getrlimit(resource.RLIMIT_AS)
+    yield
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, original)
+    except (OSError, ValueError):
+        pass
+
+
 def _dataset(
     *,
     features=None,

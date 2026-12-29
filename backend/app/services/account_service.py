@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
+import threading
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
@@ -14,8 +15,12 @@ from app.db.models import (
     AIProviderProfile,
     AnalysisRun,
     Artifact,
+    DatasetImportJob,
     DatasetSource,
+    EmailOutbox,
     ModelVersion,
+    NotebookOAuthState,
+    NotebookProviderConnection,
     RefreshSession,
     Session,
     User,
@@ -165,6 +170,7 @@ def change_password(
             revoked_at=now,
             refresh_request_hash=None,
             refresh_response_ciphertext=None,
+            refresh_response_expires_at=None,
         )
     )
     db.commit()
@@ -208,6 +214,7 @@ def revoke_session(db: DBSession, user_id: str, session_id: str, current_session
         row.revoked_at = datetime.now(timezone.utc)
         row.refresh_request_hash = None
         row.refresh_response_ciphertext = None
+        row.refresh_response_expires_at = None
         db.commit()
     return True
 
@@ -221,7 +228,7 @@ def revoke_other_sessions(db: DBSession, user_id: str, current_session_id: str) 
             RefreshSession.id != current_session_id,
             RefreshSession.revoked_at.is_(None),
         )
-        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None)
+        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None, refresh_response_expires_at=None)
     )
     db.commit()
     return int(result.rowcount or 0)
@@ -261,6 +268,11 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
         .order_by(Session.created_at.asc()).limit(cap + 1)
     ).all())
     session_owner = {str(row.id): str(row.user_id) for row in sessions}
+    # BE-11: precompute lookup maps; the projections below used to
+    # rescan sessions/assignments per row (quadratic at the caps).
+    session_modality = {
+        str(row.id): getattr(row, "modality", "tabular") for row in sessions
+    }
     runs, truncated_runs = _bounded(db.scalars(
         select(AnalysisRun)
         .where(AnalysisRun.requested_by == user_id)
@@ -290,6 +302,11 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
         select(UserAgentProviderAssignment)
         .where(UserAgentProviderAssignment.user_id == user_id).limit(cap + 1)
     ).all())
+    roles_by_profile: dict[str, list[str]] = {}
+    for assignment in assignments:
+        roles_by_profile.setdefault(str(assignment.profile_id), []).append(
+            assignment.agent_role
+        )
     truncated = {
         "datasets": truncated_datasets,
         "dataset_sources": truncated_sources,
@@ -343,7 +360,7 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "id": str(row.id),
                 "dataset_id": str(row.session_id),
                 "modality": _safe_export_label(
-                    next((getattr(s, "modality", "tabular") for s in sessions if str(s.id) == str(row.session_id)), "tabular"), 20
+                    session_modality.get(str(row.session_id), "tabular"), 20
                 ),
                 "execution_kind": _safe_export_label(
                     (row.config_json or {}).get("execution_kind") if isinstance(row.config_json, dict) else None, 50
@@ -377,13 +394,67 @@ def export_user_metadata(db: DBSession, user_id: str) -> dict[str, Any]:
                 "model": _safe_export_label(profile.model_identifier),
                 "credential_configured": profile.credential_configured,
                 "assigned_roles": sorted(
-                    assignment.agent_role for assignment in assignments
-                    if str(assignment.profile_id) == str(profile.id)
+                    roles_by_profile.get(str(profile.id), [])
                 ),
             }
             for profile in profiles
         ],
     }
+
+
+def _wipe_account_secrets(db: DBSession, user: User) -> None:
+    """Erase every stored secret for a deactivating/deleting account.
+
+    BE-30: deactivate wiped AI-provider credentials and assignments
+    but left notebook Google/Kaggle connection secrets, notebook
+    OAuth state, pending email-outbox token payloads and import-job
+    secrets; schedule-deletion did not even delete assignments.
+    Both paths now share this wipe. Outbox rows have no user_id, so
+    pending/sending rows addressed to the current or pending email
+    are deleted (their payloads carry live one-time tokens).
+    """
+    recipients = {
+        value for value in (user.email, user.pending_email) if value
+    }
+    user.pending_email = None
+    db.execute(
+        delete(UserAgentProviderAssignment).where(
+            UserAgentProviderAssignment.user_id == user.id
+        )
+    )
+    db.execute(
+        update(AIProviderProfile)
+        .where(AIProviderProfile.user_id == user.id)
+        .values(
+            credential_ciphertext=None,
+            credential_key_version=None,
+            connection_status=None,
+            connection_error_code=None,
+            last_connection_checked_at=None,
+        )
+    )
+    db.execute(
+        delete(NotebookProviderConnection).where(
+            NotebookProviderConnection.user_id == user.id
+        )
+    )
+    db.execute(
+        delete(NotebookOAuthState).where(
+            NotebookOAuthState.user_id == user.id
+        )
+    )
+    if recipients:
+        db.execute(
+            delete(EmailOutbox).where(
+                EmailOutbox.recipient.in_(recipients),
+                EmailOutbox.status.in_(("pending", "sending")),
+            )
+        )
+    db.execute(
+        update(DatasetImportJob)
+        .where(DatasetImportJob.user_id == user.id)
+        .values(secret_ciphertext=None, secret_key_version=None)
+    )
 
 
 def deactivate_account(db: DBSession, user_id: str, password: str, confirmation: str) -> None:
@@ -410,20 +481,9 @@ def deactivate_account(db: DBSession, user_id: str, password: str, confirmation:
     db.execute(
         update(RefreshSession)
         .where(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None))
-        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None)
+        .values(revoked_at=now, refresh_request_hash=None, refresh_response_ciphertext=None, refresh_response_expires_at=None)
     )
-    db.execute(delete(UserAgentProviderAssignment).where(UserAgentProviderAssignment.user_id == user.id))
-    db.execute(
-        update(AIProviderProfile)
-        .where(AIProviderProfile.user_id == user.id)
-        .values(
-            credential_ciphertext=None,
-            credential_key_version=None,
-            connection_status=None,
-            connection_error_code=None,
-            last_connection_checked_at=None,
-        )
-    )
+    _wipe_account_secrets(db, user)
     db.commit()
 
 
@@ -464,26 +524,71 @@ def schedule_account_deletion(
         update(RefreshSession)
         .where(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None))
         .values(revoked_at=now, refresh_request_hash=None,
-                refresh_response_ciphertext=None)
+                refresh_response_ciphertext=None,
+                refresh_response_expires_at=None)
     )
-    db.execute(
-        update(AIProviderProfile)
-        .where(AIProviderProfile.user_id == user.id)
-        .values(credential_ciphertext=None, credential_key_version=None,
-                connection_status=None, connection_error_code=None,
-                last_connection_checked_at=None)
-    )
+    _wipe_account_secrets(db, user)
     db.commit()
     return now
+
+
+# BE-11: single-flight export builds per user (refcounted registry,
+# same pattern as report locks). The synchronous ZIP build is also
+# covered by the expensive-GET rate limit (M1); moving it to an
+# async job with a download token remains future work — until then
+# one build per user per process plus the quota bound is the cap.
+_export_flights_guard = threading.Lock()
+_export_flights: dict[str, list] = {}
+
+
+def _acquire_export_flight(user_id: str):
+    """Return a release callable, or None if a build is in flight."""
+    key = str(user_id)
+    with _export_flights_guard:
+        entry = _export_flights.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+        lock = entry[0]
+    if not lock.acquire(blocking=False):
+        with _export_flights_guard:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                _export_flights.pop(key, None)
+        return None
+
+    def release() -> None:
+        lock.release()
+        with _export_flights_guard:
+            current = _export_flights.get(key)
+            if current is not None and current[0] is lock:
+                current[1] -= 1
+                if current[1] <= 0:
+                    _export_flights.pop(key, None)
+
+    return release
 
 
 def build_export_archive(db: DBSession, user_id: str):
     """ZIP with metadata JSON + the user's own dataset/artifact files.
 
-    Bounded by the storage quota; credentials/tokens/paths outside
-    the user's session directories are never included (M-09).
-    Returns a Path to a temp file the caller must delete.
+    Bounded by the storage quota and single-flight per user
+    (BE-11); credentials/tokens/paths outside the user's session
+    directories are never included (M-09). Returns a Path to a
+    temp file the caller must delete.
     """
+    release = _acquire_export_flight(user_id)
+    if release is None:
+        raise AccountServiceError(
+            429,
+            "An account export is already being prepared. "
+            "Wait for it to finish before requesting another.",
+        )
+    try:
+        return _build_export_archive(db, user_id)
+    finally:
+        release()
+
+
+def _build_export_archive(db: DBSession, user_id: str):
     import json
     import tempfile
     import zipfile
@@ -499,7 +604,7 @@ def build_export_archive(db: DBSession, user_id: str):
         "Credentials, tokens and push subscriptions are excluded."
     )
     session_ids = [
-        str(row.id)
+        str(row)
         for row in db.scalars(
             select(Session.id).where(Session.user_id == user_id)
         ).all()

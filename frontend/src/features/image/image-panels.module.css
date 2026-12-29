@@ -1,9 +1,5 @@
 /* Carbon & Citrus tokens only (globals.css variables); no hard-coded palette. */
 .panel { display: grid; gap: 16px; }
-.switch { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-muted); flex-wrap: wrap; }
-.switch button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 14px; border-radius: var(--radius-control-small); cursor: pointer; font: inherit; }
-.switch button[aria-pressed="true"] { background: var(--brand-lemon); color: var(--on-color); font-weight: 600; }
-.switch button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .metric { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; background: var(--surface); }
 .metric span { color: var(--text-muted); font-size: .82rem; display: block; }

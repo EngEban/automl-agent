@@ -342,7 +342,15 @@ def test_simple_agent_applies_resolved_selector_and_persists_actual_method(
     assert "fallback_attempts" not in execution["policy"]
     assert "benchmark_reference" not in execution["policy"]
     assert execution["effective"]["original_feature_mapping"]["available"] is True
-    assert execution["attempts"][-1]["status"] == "selector_applied"
+    # ML-8: selector compared against the baseline on the same folds
+    # and kept because it scored better; both attempts are recorded.
+    assert [a["status"] for a in execution["attempts"]] == [
+        "selector_applied", "baseline_compared_not_selected",
+    ]
+    comparison = execution["baseline_comparison"]
+    assert comparison["selected"] == "selector"
+    assert comparison["selector_cv_score"] >= comparison["baseline_cv_score"]
+    assert comparison["same_cv_folds"] is True
     assert execution["selector_timing"]["fit_calls"] > 0
     assert model.metrics_json["feature_selection_execution"] == execution
     assert experiment.config_json["feature_selection_execution"] == execution
@@ -390,12 +398,13 @@ def test_simple_agent_advances_only_after_typed_selector_failure_and_discards_fa
         )
 
     execution = result["feature_selection_execution"]
-    assert calls == ["univariate_test", "variance_filter"]
+    assert calls == ["univariate_test", "variance_filter", "baseline"]
     assert execution["outcome"] == "selector_applied"
     assert execution["effective"]["method"] == "variance_filter"
     assert [attempt["status"] for attempt in execution["attempts"]] == [
         "selector_failed",
         "selector_applied",
+        "baseline_compared_not_selected",
     ]
     assert execution["attempts"][0]["failure_category"] == "selector_failed_safely"
     assert all(event.payload.get("model") != "discarded-attempt" for event in events)

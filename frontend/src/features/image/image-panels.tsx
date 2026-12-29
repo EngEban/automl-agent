@@ -6,7 +6,7 @@
  * parallel image section.  Carbon & Citrus tokens + shared UI controls.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ImageIcon, Images, Play, Square, Table2, Upload } from "lucide-react";
+import { Play, Square, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { createPollLoop, type PollLoop } from "@/lib/polling";
 import { Alert, EmptyState, Skeleton } from "@/components/ui/feedback";
@@ -67,7 +67,6 @@ import {
   topConfusions,
   validateImageConfig,
   type EpochPoint,
-  type ModalityFilter,
 } from "@/features/image/image-state";
 import { isApiCancelled } from "@/lib/api/client";
 import { shortId } from "@/lib/shared";
@@ -93,37 +92,6 @@ import { createMutationGuard, mutationIdentity } from "@/lib/mutation-identity";
 
 const errorMessage = apiErrorMessage;
 
-export function ModalitySwitch({
-  value,
-  onChange,
-  includeAll = true,
-  label = "Dataset modality",
-}: {
-  value: ModalityFilter;
-  onChange: (value: ModalityFilter) => void;
-  includeAll?: boolean;
-  label?: string;
-}) {
-  const options: Array<{ value: ModalityFilter; label: string; icon: typeof Table2 }> = [
-    ...(includeAll ? [{ value: "all" as const, label: "All", icon: Images }] : []),
-    { value: "tabular", label: "Tabular", icon: Table2 },
-    { value: "image", label: "Image", icon: ImageIcon },
-  ];
-  return (
-    <div className={styles.switch} role="group" aria-label={label}>
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          aria-pressed={value === option.value}
-          onClick={() => onChange(option.value)}
-        >
-          <option.icon size={14} aria-hidden="true" /> {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 export function ImageDatasetPanel({
   token,
@@ -881,7 +849,7 @@ export function ImageTrainingPanel({
           options={[
             { label: "Stratified (seeded)", value: "stratified" },
             { label: "Group (filename groups stay together)", value: "group" },
-            { label: "Time (filename dates, chronological)", value: "time" },
+            { label: "Time (per-class chronological, filename-inferred dates)", value: "time" },
             { label: "Source split (recorded train/val/test)", value: "source_split" },
           ]}
           onChange={(event) => update({
@@ -921,8 +889,16 @@ export function ImageTrainingPanel({
           </>
         )}
         <p className="image-note">Group split keeps each filename-prefix group in one split. A filename prefix is not a verified patient/entity ID — for medical data, name files so the prefix is the patient ID, or leakage can still occur.</p>
-        <TextInput label="Horizontal flip probability" type="number" step="0.05" min={0} max={1} value={config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:Number(event.currentTarget.value),rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
-        <TextInput label="Rotation degrees" type="number" step="1" min={0} max={180} value={config.preprocessing.augmentation?.rotation_degrees ?? 15} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:Number(event.currentTarget.value),color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8}}})} />
+        <TextInput label="Horizontal flip probability" type="number" step="0.05" min={0} max={1} value={config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:Number(event.currentTarget.value),rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8,random_resized_crop_enabled:config.preprocessing.augmentation?.random_resized_crop_enabled ?? true,label_safety_confirmed:config.preprocessing.augmentation?.label_safety_confirmed ?? false}}})} />
+        <TextInput label="Rotation degrees" type="number" step="1" min={0} max={180} value={config.preprocessing.augmentation?.rotation_degrees ?? 15} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:Number(event.currentTarget.value),color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8,random_resized_crop_enabled:config.preprocessing.augmentation?.random_resized_crop_enabled ?? true,label_safety_confirmed:config.preprocessing.augmentation?.label_safety_confirmed ?? false}}})} />
+        <CheckboxField label="Random resized crop" checked={config.preprocessing.augmentation?.random_resized_crop_enabled ?? true} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8,random_resized_crop_enabled:event.currentTarget.checked,label_safety_confirmed:config.preprocessing.augmentation?.label_safety_confirmed ?? false}}})} />
+        <CheckboxField label="Flip, rotation, and crop preserve the label for this dataset" checked={config.preprocessing.augmentation?.label_safety_confirmed ?? false} onChange={(event)=>update({preprocessing:{...config.preprocessing,augmentation:{horizontal_flip_p:config.preprocessing.augmentation?.horizontal_flip_p ?? 0.5,rotation_degrees:config.preprocessing.augmentation?.rotation_degrees ?? 15,color_jitter_brightness:config.preprocessing.augmentation?.color_jitter_brightness ?? 0.2,color_jitter_contrast:config.preprocessing.augmentation?.color_jitter_contrast ?? 0.2,color_jitter_saturation:config.preprocessing.augmentation?.color_jitter_saturation ?? 0.2,random_resized_crop_scale_min:config.preprocessing.augmentation?.random_resized_crop_scale_min ?? 0.8,random_resized_crop_enabled:config.preprocessing.augmentation?.random_resized_crop_enabled ?? true,label_safety_confirmed:event.currentTarget.checked}}})} />
+        {!config.preprocessing.augmentation?.label_safety_confirmed && (
+          <p className="image-note">Augmentation warning: horizontal flip, rotation, and random resized crop can change the label for some datasets (text, laterality, orientation-sensitive features, or small objects a crop can remove). Confirm they preserve the label above, or disable them (flip probability 0, rotation 0, crop off).</p>
+        )}
+        {config.splits.strategy === "time" && (
+          <p className="image-note">Time split is per-class chronological using filename-inferred dates: each class fills train/validation/test in date order. It is not a single global time cutoff, and filename dates may not be the true capture dates.</p>
+        )}
         <SelectField
           label="Device"
           value={config.device}

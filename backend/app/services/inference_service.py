@@ -496,6 +496,14 @@ def _validated_artifact_path(artifact_uri: str) -> Path:
 _artifact_cache: OrderedDict[tuple[str, str, int], object] = OrderedDict()
 _artifact_cache_lock = threading.Lock()
 _artifact_cache_bytes = 0
+# BE-16: global bound on concurrent artifact loads in the API
+# process. Each load holds the verified bytes plus the deserialized
+# pipeline in RAM; without this, N concurrent predictions on large
+# models multiply that by N. Cache hits still verify (and thus
+# read) the bytes, so they take the semaphore too.
+_load_semaphore = threading.BoundedSemaphore(
+    max(1, int(settings.INFERENCE_MAX_CONCURRENT_LOADS))
+)
 
 
 def _load_artifact_cached(artifact_path: Path):
@@ -505,12 +513,21 @@ def _load_artifact_cached(artifact_path: Path):
     reloaded; eviction is LRU bounded by INFERENCE_MODEL_CACHE_ENTRIES
     (0 disables caching). Verification runs on every call (CR2-10).
     """
+    with _load_semaphore:
+        return _load_artifact_bounded(artifact_path)
+
+
+def _load_artifact_bounded(artifact_path: Path):
     # Single-open verified bytes (L-04): the deserialized bytes are
-    # exactly the bytes whose signature was checked.
+    # exactly the bytes whose signature was checked. BE-16: the API
+    # inference cap is far below the 2 GiB storage artifact ceiling.
     import hashlib
     import io
 
-    data = read_verified_artifact_bytes(artifact_path, kind="supervised_model")
+    data = read_verified_artifact_bytes(
+        artifact_path, kind="supervised_model",
+        max_bytes=int(settings.INFERENCE_MAX_ARTIFACT_MB) * 1024 * 1024,
+    )
     capacity = int(settings.INFERENCE_MODEL_CACHE_ENTRIES)
     if capacity <= 0:
         return joblib.load(io.BytesIO(data))

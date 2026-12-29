@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 import re
+import threading
 import requests
 import zipfile
 from pathlib import Path
@@ -163,6 +164,74 @@ def _safe_extract_zip(zip_path: Path, destination: Path, max_extracted_bytes: in
                             f"Extraction exceeded the {_MAX_EXTRACTED_BYTES / (1024**3):.0f} GiB limit."
                         )
                     dst.write(chunk)
+
+
+def _tree_bytes(root: Path) -> int:
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            if path.is_file() and not path.is_symlink():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+class _DestinationQuotaWatchdog:
+    """Filesystem quota guard for a download destination (BE-13).
+
+    The size cap used to depend on monkey-patching the SDK's
+    ``download_file``/``iter_content``; an SDK change that writes
+    through another path bypassed it until the post-download check
+    (after the bytes already hit disk). This watchdog polls the
+    destination tree during the download and truncates the largest
+    file back to the cap when exceeded, and the caller deletes
+    everything new and errors afterwards — so the cap holds on disk
+    regardless of which SDK code path wrote the bytes.
+    """
+
+    def __init__(self, destination: Path, cap: int, baseline: int):
+        self.destination = destination
+        self.cap = cap
+        self.baseline = baseline
+        self.exceeded = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="kaggle-quota-watchdog", daemon=True
+        )
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        return False
+
+    def _run(self) -> None:
+        while not self._stop.wait(0.02):
+            if _tree_bytes(self.destination) - self.baseline > self.cap:
+                self.exceeded.set()
+                self._truncate_largest()
+
+    def _truncate_largest(self) -> None:
+        largest: Path | None = None
+        largest_size = 0
+        for path in self.destination.rglob("*"):
+            try:
+                if path.is_file() and not path.is_symlink():
+                    size = path.stat().st_size
+                    if size > largest_size:
+                        largest, largest_size = path, size
+            except OSError:
+                continue
+        if largest is not None and largest_size > self.cap:
+            try:
+                with largest.open("r+b") as handle:
+                    handle.truncate(self.cap)
+            except OSError:
+                pass
 
 
 class KaggleConnector(DataSourceConnector):
@@ -372,10 +441,21 @@ class KaggleConnector(DataSourceConnector):
     ) -> Path:
         self._assert_declared_size(reference, cap)
         self._download_cap_bytes = cap
+        baseline = _tree_bytes(destination)
+        preexisting = {
+            path for path in destination.rglob("*") if path.is_file()
+        }
+        watchdog = _DestinationQuotaWatchdog(destination, cap, baseline)
         try:
-            self.api.dataset_download_files(
-                reference, path=str(destination), unzip=False,
-            )
+            with watchdog:
+                self.api.dataset_download_files(
+                    reference, path=str(destination), unzip=False,
+                )
+        except KaggleDownloadError:
+            for path in destination.rglob("*"):
+                if path.is_file() and path not in preexisting:
+                    path.unlink(missing_ok=True)
+            raise
         except requests.Timeout as exc:
             raise KaggleSourceTimeout(
                 "The Kaggle dataset request timed out."
@@ -399,6 +479,19 @@ class KaggleConnector(DataSourceConnector):
             ) from exc
         finally:
             self._download_cap_bytes = None
+        # BE-13 post-check: whatever path the SDK wrote through, the
+        # destination may not hold more than cap new bytes. Delete
+        # the new files and error rather than leaving them on disk.
+        if watchdog.exceeded.is_set() or (
+            _tree_bytes(destination) - baseline > cap
+        ):
+            for path in destination.rglob("*"):
+                if path.is_file() and path not in preexisting:
+                    path.unlink(missing_ok=True)
+            raise KaggleDownloadError(
+                "The Kaggle dataset exceeds the maximum download size "
+                f"of {cap // (1024 * 1024)} MB."
+            )
         zip_candidates = sorted(destination.glob("*.zip"))
         if len(zip_candidates) > 1:
             raise KaggleDownloadError(

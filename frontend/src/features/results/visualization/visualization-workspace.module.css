@@ -40,7 +40,7 @@
   background: color-mix(in srgb, var(--surface-muted) 76%, var(--surface));
 }
 
-.chartOption { min-width: 0; min-height: 35px; justify-content: center; padding: 6px 8px; border-radius: var(--radius-control-small); font-size: 11px; line-height: 1.3; text-align: center; white-space: normal; }
+.chartOption { min-width: 0; min-height: 40px; justify-content: center; padding: 6px 8px; border-radius: var(--radius-control-small); font-size: 11px; line-height: 1.3; text-align: center; white-space: normal; }
 .chartOption:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
 
 .labLayout {
@@ -55,7 +55,7 @@
 .optionsPanel { display: grid; gap: 13px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-card); background: color-mix(in srgb, var(--surface-muted) 56%, var(--surface)); }
 .optionsHeading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .optionsHeading h3 { margin: 0; color: var(--text-primary); font-family: var(--font-family-display); font-size: 15px; letter-spacing: -0.02em; }
-.optionsHeading button { min-height: 32px; padding-inline: 9px; font-size: 12px; }
+.optionsHeading button { min-height: 40px; padding-inline: 9px; font-size: 12px; }
 
 .optionsPanel :global(.visualization-toolbar) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -68,7 +68,7 @@
 
 .optionsPanel :global(.visualization-toolbar > .field) { min-width: 0; }
 .optionsPanel :global(.visualization-toolbar .field-label) { font-size: 11px; line-height: 1.35; }
-.optionsPanel :global(.visualization-toolbar .input) { min-height: 38px; font-size: 12px; }
+.optionsPanel :global(.visualization-toolbar .input) { min-height: 40px; font-size: 12px; }
 .optionsPanel :global(.visualization-toolbar > .field:first-child:last-child) { grid-column: 1 / -1; }
 
 .optionsPanel :global(.visualization-feature-fieldset) {
@@ -85,7 +85,7 @@
 
 .optionsPanel :global(.visualization-actions) { align-items: flex-start; flex-direction: column; gap: 10px; margin: 0; padding-top: 12px; border-top: 1px solid var(--border); }
 .optionsPanel :global(.visualization-chart-note) { color: var(--text-secondary); font-size: 11px; line-height: 1.55; }
-.optionsPanel :global(.visualization-actions .button) { min-height: 32px; padding-inline: 10px; font-size: 12px; }
+.optionsPanel :global(.visualization-actions .button) { min-height: 40px; padding-inline: 10px; font-size: 12px; }
 
 .sampleCard { display: grid; gap: 7px; padding: 13px; border: 1px solid color-mix(in srgb, var(--chart-2) 25%, var(--border)); border-radius: var(--radius-control); background: color-mix(in srgb, var(--chart-2) 7%, var(--surface)); }
 .sampleCardLabel { color: var(--accent-text); font-family: var(--font-family-mono); font-size: 12px; letter-spacing: 0.04em; }
@@ -94,7 +94,7 @@
 
 .plotColumn :global(.visualization-chart-header) { align-items: flex-start; gap: 12px; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }
 .plotColumn :global(.visualization-export-actions) { gap: 6px; }
-.plotColumn :global(.visualization-export-actions .button) { min-height: 34px; padding-inline: 10px; font-size: 12px; }
+.plotColumn :global(.visualization-export-actions .button) { min-height: 40px; padding-inline: 10px; font-size: 12px; }
 .plotColumn :global(.visualization-readouts) { gap: 8px; margin: 0; }
 .plotColumn :global(.visualization-readouts > div) { min-width: 105px; padding: 9px 11px; border-radius: var(--radius-control-small); background: color-mix(in srgb, var(--surface-muted) 80%, var(--surface)); }
 .plotColumn :global(.visualization-readouts dt) { font-size: 12px; }

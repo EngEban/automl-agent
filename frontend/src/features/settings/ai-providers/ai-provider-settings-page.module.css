@@ -18,7 +18,7 @@
 
 .page :global(.account-settings-nav a) {
   display: inline-flex;
-  min-height: 38px;
+  min-height: 40px;
   align-items: center;
   padding: 0 13px;
   border: 1px solid transparent;
@@ -115,7 +115,7 @@
 .page :global(.provider-capability-block) { display: grid; gap: 9px; padding-top: 14px; border-top: 1px solid var(--border); }
 .page :global(.provider-subheading) { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .page :global(.provider-subheading strong) { color: var(--text-secondary); font-size: 12px; font-weight: 600; }
-.page :global(.provider-subheading > span) { color: var(--text-muted); font-family: var(--font-family-mono); font-size: 12px; text-align: right; }
+.page :global(.provider-subheading > span) { color: var(--text-muted); font-family: var(--font-family-mono); font-size: 12px; text-align: end; }
 .page :global(.provider-capability-list) { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 7px 14px; margin: 0; padding: 0; list-style: none; }
 .page :global(.provider-capability-list li) { display: flex; align-items: center; justify-content: space-between; gap: 9px; min-width: 0; color: var(--text-secondary); font-size: 12px; }
 .page :global(.provider-capability-list .badge) { flex: 0 0 auto; font-size: 12px; }
@@ -191,7 +191,7 @@
   .page :global(.provider-profile-head) { grid-template-columns: auto minmax(0, 1fr); }
   .page :global(.provider-profile-status) { grid-column: 2; }
   .page :global(.provider-subheading) { align-items: flex-start; flex-direction: column; gap: 4px; }
-  .page :global(.provider-subheading > span) { text-align: left; }
+  .page :global(.provider-subheading > span) { text-align: start; }
   .page :global(.provider-empty-card) { grid-template-columns: minmax(0, 1fr); }
   .page :global(.provider-profile-actions .button) { flex: 1 1 145px; }
   .page :global(.provider-section-heading h2) { font-size: 18px; }

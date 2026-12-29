@@ -5,10 +5,13 @@
 # bindings. ENVIRONMENT and all passwords must be set explicitly in
 # ../.env; compose refuses to start without them.
 #
-# Migrations are an explicit deploy step (M-11), not automatic:
+# Migrations are an explicit deploy step (M-11), not automatic.
+# Run from the repository root; -f and --env-file are both required
+# because this file lives in docker/ while .env lives at the root
+# (compose otherwise looks for interpolation values in docker/.env):
 #   1. take a backup (see docs/operations/RUNBOOKS.md)
-#   2. docker compose --profile migrate run --rm autodata-migrate
-#   3. docker compose up -d
+#   2. docker compose --env-file .env -f docker/docker-compose.yml --profile migrate run --rm autodata-migrate
+#   3. docker compose --env-file .env -f docker/docker-compose.yml up -d
 x-app-env: &app-env
   ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT explicitly in .env (development or production)}
   DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
@@ -34,8 +37,16 @@ x-hardening: &hardening
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # INF-10: digest-pinned (same digest as docker-compose.e2e.yml;
+    # Dependabot docker ecosystem proposes digest updates).
+    image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
     restart: unless-stopped
+    # INF-16: drop all capabilities; the entrypoint starts as root,
+    # chowns the data dir and gosu-drops to the postgres user, which
+    # needs exactly this set.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -58,8 +69,13 @@ services:
       start_period: 10s
 
   redis:
-    image: redis:7-alpine
+    # INF-10: digest-pinned (same digest as docker-compose.e2e.yml).
+    image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
     restart: unless-stopped
+    # INF-16: entrypoint chowns /data then gosu-drops to redis.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     # Authenticated, AOF-persistent, no eviction of broker/lease keys.
     # In production do not publish this port at all (remove ports:).
     command: >
@@ -89,6 +105,9 @@ services:
       context: ..
       dockerfile: docker/migrate.Dockerfile
     restart: "no"
+    <<: *hardening
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
     env_file:
       - ../.env
     environment:
@@ -108,7 +127,7 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=256m,mode=1777"]
     ports:
       - "127.0.0.1:8100:8000"
     env_file:
@@ -138,11 +157,21 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=training --concurrency=${TRAINING_WORKER_CONCURRENCY:-2}
+    # INF-7: override the inherited API /health image healthcheck;
+    # probe this worker only (-d), not any worker via broadcast.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     env_file:
       - ../.env
-    environment: *app-env
+    environment:
+      <<: *app-env
+      CELERY_WORKER_PROFILE: training
     volumes:
       - ../backend/storage:/app/storage
       - backups:/backups
@@ -167,11 +196,21 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=imports,agent,light --concurrency=${LIGHT_WORKER_CONCURRENCY:-2}
+    # INF-7: override the inherited API /health image healthcheck;
+    # probe this worker only (-d), not any worker via broadcast.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     env_file:
       - ../.env
-    environment: *app-env
+    environment:
+      <<: *app-env
+      CELERY_WORKER_PROFILE: light
     volumes:
       - ../backend/storage:/app/storage
       - backups:/backups
@@ -193,8 +232,14 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
     command: celery -A app.worker.worker:celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    # INF-7: beat serves no HTTP and answers no celery ping;
+    # disable the inherited API healthcheck instead of reporting
+    # permanently unhealthy. Liveness = process + scheduled-task
+    # effects (backup/maintenance freshness in RUNBOOKS).
+    healthcheck:
+      disable: true
     env_file:
       - ../.env
     environment: *app-env
@@ -219,14 +264,15 @@ services:
     restart: unless-stopped
     <<: *hardening
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
     ports:
       - "127.0.0.1:3000:3000"
     mem_limit: 512m
     cpus: 1.0
     pids_limit: 256
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:

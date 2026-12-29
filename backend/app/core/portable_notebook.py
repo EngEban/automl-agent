@@ -1345,6 +1345,28 @@ def _union_components(keys, links):
     return components
 
 
+def duplicate_components(items):
+    """Exact + near-duplicate (phash Hamming <= 4) components (ML-11)."""
+    links = [(index, f"sha:{item['sha256']}")
+             for index, item in enumerate(items)]
+    # Degenerate all-0/all-1 average hashes (solid images) carry no
+    # spatial information and do not link near-duplicates.
+    hashed = [(index, item["phash"]) for index, item in enumerate(items)
+              if item.get("phash")
+              and item["phash"] not in {"0000000000000000",
+                                        "ffffffffffffffff"}]
+    if len(hashed) <= 4000:
+        for a in range(len(hashed)):
+            for b in range(a + 1, len(hashed)):
+                if bin(int(hashed[a][1], 16)
+                       ^ int(hashed[b][1], 16)).count("1") <= 4:
+                    links.append((hashed[a][0], f"near:{hashed[b][0]}"))
+                    links.append((hashed[b][0], f"near:{hashed[b][0]}"))
+    else:
+        links.extend((index, f"phash:{phash}") for index, phash in hashed)
+    return list(_union_components(list(range(len(items))), links).values())
+
+
 def split_images(items):
     """Split mirroring the backend rules per strategy (ML-4).
 
@@ -1367,21 +1389,21 @@ def split_images(items):
         )
     if strategy == "source_split":
         splits = {name: [] for name in SPLIT_NAMES}
-        # Duplicate bytes across recorded splits move together to train,
-        # exactly as the backend does, so they cannot leak.
-        hash_splits = {}
+        # A duplicate component (exact or near) spanning recorded
+        # splits moves together to train, exactly as the backend does.
         for item in items:
-            if item.get("source_split") in SPLIT_NAMES:
-                hash_splits.setdefault(item["sha256"], set()).add(
-                    item["source_split"])
-        for item in items:
-            target = item.get("source_split")
-            if target not in SPLIT_NAMES:
+            if item.get("source_split") not in SPLIT_NAMES:
                 raise ValueError(
                     "source_split requires train/val/test folders or a "
                     "labels manifest with a split column.")
-            if len(hash_splits.get(item["sha256"], set())) > 1:
-                target = "train"
+        forced_train = set()
+        if group_duplicates:
+            for component in duplicate_components(items):
+                recorded = {items[i].get("source_split") for i in component}
+                if len(recorded) > 1:
+                    forced_train.update(component)
+        for index, item in enumerate(items):
+            target = "train" if index in forced_train else item["source_split"]
             splits[target].append(item)
         if not splits["test"] and not splits["val"]:
             raise ValueError(
@@ -1422,12 +1444,8 @@ def split_images(items):
                 "filenames for at least 80% of images."
             )
         if group_duplicates:
-            components = _union_components(
-                list(range(len(items))),
-                ((index, item["sha256"]) for index, item in enumerate(items)),
-            )
             groups = [[items[index] for index in indices]
-                      for indices in components.values()]
+                      for indices in duplicate_components(items)]
         else:
             groups = [[item] for item in items]
         dated_groups = []
@@ -1481,11 +1499,19 @@ def split_images(items):
         if len(grouped) < 3:
             raise ValueError("Group split needs at least 3 distinct groups.")
         if group_duplicates:
-            components = _union_components(
-                list(grouped),
-                ((key, item["sha256"])
-                 for key, group in grouped.items() for item in group),
-            )
+            index_by_id = {id(item): i for i, item in enumerate(items)}
+            key_by_index = {}
+            for key, group in grouped.items():
+                for item in group:
+                    key_by_index[index_by_id[id(item)]] = key
+            links = [(key, f"sha:{item['sha256']}")
+                     for key, group in grouped.items() for item in group]
+            for component in duplicate_components(items):
+                if len(component) > 1:
+                    marker = f"component:{min(component)}"
+                    links.extend((key_by_index[i], marker)
+                                 for i in component)
+            components = _union_components(list(grouped), links)
         else:
             components = {key: [key] for key in grouped}
         merged = {}
@@ -1533,30 +1559,19 @@ def split_images(items):
         targets = {name: dict(global_targets) for name in CLASS_NAMES}
     remaining = {name: dict(targets[name]) for name in CLASS_NAMES}
     global_remaining = None if stratify else _class_targets(len(items), ratios)
-    if group_duplicates and any(item.get("phash") for item in items):
-        links = [(index, f"sha:{item['sha256']}")
-                 for index, item in enumerate(items)]
-        hashed = [(index, item["phash"]) for index, item in enumerate(items)
-                  if item.get("phash")]
-        if len(hashed) <= 4000:
-            for a in range(len(hashed)):
-                for b in range(a + 1, len(hashed)):
-                    if bin(int(hashed[a][1], 16)
-                           ^ int(hashed[b][1], 16)).count("1") <= 4:
-                        links.append((hashed[a][0], f"near:{hashed[b][0]}"))
-                        links.append((hashed[b][0], f"near:{hashed[a][0]}"))
-        else:
-            links.extend((index, f"phash:{phash}") for index, phash in hashed)
-        components = _union_components(list(range(len(items))), links)
-        groups = {
-            f"component:{root}": [items[index] for index in indices]
-            for root, indices in components.items()
-        }
+    component_size_by_path = {}
+    if group_duplicates:
+        groups = {}
+        for indices in duplicate_components(items):
+            group = [items[index] for index in indices]
+            groups[f"component:{indices[0]}"] = group
+            for item in group:
+                component_size_by_path[item["relative_path"]] = len(group)
     else:
         groups = {}
         for item in items:
-            key = item["sha256"] if group_duplicates else item["relative_path"]
-            groups.setdefault(key, []).append(item)
+            groups.setdefault(item["relative_path"], []).append(item)
+            component_size_by_path[item["relative_path"]] = 1
 
     def seeded_order(key):
         return hashlib.sha256(
@@ -1597,15 +1612,12 @@ def split_images(items):
             remaining[item["class_name"]][chosen] -= 1
     # Repair pass, as in the backend: no positive-ratio split empty, and
     # every class with enough images present in every positive split.
-    hash_counts = {}
-    for item in items:
-        hash_counts[item["sha256"]] = hash_counts.get(item["sha256"], 0) + 1
-
     def movable(split, class_name):
         for item in splits[split]:
             if class_name is not None and item["class_name"] != class_name:
                 continue
-            if group_duplicates and hash_counts[item["sha256"]] > 1:
+            if group_duplicates and component_size_by_path.get(
+                    item["relative_path"], 1) > 1:
                 continue
             donor_class_count = sum(
                 1 for other in splits[split]
@@ -1670,15 +1682,25 @@ def build_train_transform():
 
     pre = CONFIG["preprocessing"]
     aug = pre["augmentation"]
+    if aug.get("random_resized_crop_enabled", True):
+        geometry = [transforms.RandomResizedCrop(
+            pre["image_size"],
+            scale=(aug["random_resized_crop_scale_min"], 1.0),
+            ratio=(0.9, 1.1),
+            interpolation=_interpolation(pre["interpolation"]),
+        )]
+    else:
+        geometry = [
+            transforms.Resize(
+                int(round(pre["image_size"] * 1.14)),
+                interpolation=_interpolation(pre["interpolation"]),
+            ),
+            transforms.CenterCrop(pre["image_size"]),
+        ]
     return transforms.Compose(
         [
             transforms.Lambda(convert_to_rgb),
-            transforms.RandomResizedCrop(
-                pre["image_size"],
-                scale=(aug["random_resized_crop_scale_min"], 1.0),
-                ratio=(0.9, 1.1),
-                interpolation=_interpolation(pre["interpolation"]),
-            ),
+            *geometry,
             transforms.RandomHorizontalFlip(p=aug["horizontal_flip_p"]),
             transforms.RandomRotation(aug["rotation_degrees"]),
             transforms.ColorJitter(
@@ -1839,7 +1861,7 @@ print("Device:", device)
 items, dataset_fingerprint = discover_dataset()
 splits = split_images(items)
 has_val = bool(splits["val"])
-monitor_name = "val_loss" if has_val else "train_loss"
+monitor_name = "val_macro_f1" if has_val else "train_macro_f1"
 
 train_dataset = ImageDataset(splits["train"], build_train_transform())
 val_dataset = ImageDataset(splits["val"], build_eval_transform()) if has_val else None
@@ -1857,10 +1879,24 @@ if hasattr(criterion, "to"):
     criterion = criterion.to(device)
 
 
+def macro_f1(y_true, y_pred):
+    f1s = []
+    for index in range(len(CLASS_NAMES)):
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == index and p == index)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != index and p == index)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == index and p != index)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1s.append(2 * precision * recall / (precision + recall)
+                   if precision + recall else 0.0)
+    return sum(f1s) / len(f1s)
+
+
 def run_epoch(loader, optimizer=None):
     training = optimizer is not None
     model.train(training)
     total_loss = correct = seen = 0
+    epoch_true, epoch_pred = [], []
     for inputs, targets in loader:
         inputs, targets = inputs.to(device), targets.to(device)
         if training:
@@ -1872,9 +1908,12 @@ def run_epoch(loader, optimizer=None):
                 loss.backward()
                 optimizer.step()
         total_loss += float(loss.detach().cpu()) * len(targets)
-        correct += int((logits.argmax(dim=1) == targets).sum().cpu())
+        predictions = logits.argmax(dim=1)
+        correct += int((predictions == targets).sum().cpu())
+        epoch_true.extend(int(v) for v in targets.detach().cpu())
+        epoch_pred.extend(int(v) for v in predictions.detach().cpu())
         seen += len(targets)
-    return total_loss / seen, correct / seen
+    return total_loss / seen, correct / seen, macro_f1(epoch_true, epoch_pred)
 
 
 history = []
@@ -1896,15 +1935,17 @@ for epoch in range(CONFIG["epochs"]):
         train_dataset, batch_size=CONFIG["batch_size"], shuffle=True,
         generator=generator,
     )
-    train_loss, train_accuracy = run_epoch(train_loader, optimizer)
-    val_loss = val_accuracy = None
+    train_loss, train_accuracy, train_macro_f1 = run_epoch(train_loader, optimizer)
+    val_loss = val_accuracy = val_macro_f1 = None
     if val_dataset is not None:
         val_loader = DataLoader(
             val_dataset, batch_size=CONFIG["batch_size"], shuffle=False
         )
-        val_loss, val_accuracy = run_epoch(val_loader)
-    monitor_value = val_loss if has_val else train_loss
-    improved = best_value is None or monitor_value < best_value - CONFIG.get(
+        val_loss, val_accuracy, val_macro_f1 = run_epoch(val_loader)
+    # Checkpoint selection / early stopping monitor macro-F1; the
+    # validation split is reused for selection (test stays untouched).
+    monitor_value = val_macro_f1 if has_val else train_macro_f1
+    improved = best_value is None or monitor_value > best_value + CONFIG.get(
         "early_stopping_min_delta", 0.0
     )
     if improved:
@@ -1920,7 +1961,9 @@ for epoch in range(CONFIG["epochs"]):
         {
             "epoch": epoch, "train_loss": train_loss,
             "train_accuracy": train_accuracy, "val_loss": val_loss,
-            "val_accuracy": val_accuracy, "is_best": improved,
+            "val_accuracy": val_accuracy,
+            "train_macro_f1": train_macro_f1,
+            "val_macro_f1": val_macro_f1, "is_best": improved,
         }
     )
     print(

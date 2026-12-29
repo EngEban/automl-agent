@@ -18,7 +18,10 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from app.core.artifact_signing import sign_artifact, verify_artifact
+from app.core.artifact_signing import (
+    read_verified_artifact_bytes,
+    sign_artifact,
+)
 from app.config.settings import settings
 
 UCI_HOST = "archive.ics.uci.edu"
@@ -290,7 +293,10 @@ def fetch_uci_dataset(reference: UCIReference) -> UCIImportResult:
         receiver, sender = context.Pipe(duplex=False)
         process = context.Process(
             target=_uci_fetch_worker,
-            args=(reference.kind, reference.value, str(output_path), max_bytes, sender),
+            args=(
+                reference.kind, reference.value, str(output_path),
+                max_bytes, sender, True,
+            ),
         )
         outcome: dict[str, Any] | None = None
         started = False
@@ -321,10 +327,12 @@ def fetch_uci_dataset(reference: UCIReference) -> UCIImportResult:
         if not output_path.is_file() or output_path.stat().st_size > max_bytes:
             raise UCIImportTooLarge
         try:
-            verify_artifact(output_path, kind="uci_worker_result")
-            with output_path.open("rb") as source:
-                result = pickle.load(source)
-        except (OSError, EOFError, pickle.PickleError) as exc:
+            data = read_verified_artifact_bytes(
+                output_path, kind="uci_worker_result",
+                max_bytes=max_bytes,
+            )
+            result = pickle.loads(data)
+        except Exception as exc:
             raise UCIImportFailure from exc
         if not isinstance(result, UCIImportResult):
             raise UCIImportFailure
@@ -355,14 +363,19 @@ def _uci_fetch_worker(
     output_path: str,
     max_bytes: int,
     connection: Any,
+    in_subprocess: bool = False,
 ) -> None:
-    try:
-        import resource
+    # The address-space cap lowers the hard limit irreversibly, so
+    # it must only run in the spawned worker process; direct
+    # in-process calls (tests) must not cap the host process.
+    if in_subprocess:
+        try:
+            import resource
 
-        _limit = max(1024**3, max_bytes * 8)
-        resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
-    except Exception:
-        pass
+            _limit = max(1024**3, max_bytes * 8)
+            resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
+        except Exception:
+            pass
     try:
         download_state = _install_bounded_uci_transport(max_bytes)
     except Exception:

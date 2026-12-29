@@ -56,9 +56,10 @@ export function LandingPage() {
             </p>
           </div>
           <Image
-            src="/images/automl-agent-illustrations/01-hero-ai-agent.png"
-            width={640}
-            height={480}
+            src="/images/automl-agent-illustrations/01-hero-ai-agent.webp"
+            width={815}
+            height={306}
+            sizes="(max-width: 900px) 100vw, 560px"
             alt=""
             aria-hidden="true"
             priority

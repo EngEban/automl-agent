@@ -5,6 +5,7 @@ All results are JSON-serialisable dicts.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -35,7 +36,10 @@ from app.core.model_selector import (
 from app.core.run_lifecycle import ACTIVE_RUN_STATUSES
 from app.agents.pipeline_agent.tools import ToolValidationError, validate_tool_arguments
 from app.services import core_execution_service
-from app.core.artifact_signing import sign_artifact, verify_artifact
+from app.core.artifact_signing import (
+    publish_signed_artifact,
+    read_verified_artifact_bytes,
+)
 from app.services.core_execution_service import (
     CoreExecutionContext,
     ModelRegistryPersistenceError,
@@ -162,8 +166,14 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
     cache = _session_dir(session_id) / "raw.pkl"
     if cache.exists():
         try:
-            verify_artifact(cache, kind="dataset_cache")
-            return pd.read_pickle(cache)
+            data = read_verified_artifact_bytes(
+                cache, kind="dataset_cache",
+                expected_metadata={
+                    "session_id": str(session_id),
+                    "owner_id": str(session.user_id),
+                },
+            )
+            return pd.read_pickle(io.BytesIO(data))
         except Exception:
             logger.warning("Discarding unverified dataset cache and rebuilding it")
             cache.unlink(missing_ok=True)
@@ -179,10 +189,15 @@ def _load_raw(db: DBSession, session_id: str) -> pd.DataFrame:
     tmp_cache = cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
     try:
         df.to_pickle(tmp_cache)
-        os.replace(tmp_cache, cache)
+        publish_signed_artifact(
+            tmp_cache, cache, kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
     finally:
         tmp_cache.unlink(missing_ok=True)
-    sign_artifact(cache, kind="dataset_cache")
     return df
 
 
@@ -1503,10 +1518,15 @@ def _tool_load_from_kaggle(session_id: str, args: dict, db: DBSession) -> dict:
     tmp_cache = raw_cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
     try:
         df.to_pickle(tmp_cache)
-        os.replace(tmp_cache, raw_cache)
+        publish_signed_artifact(
+            tmp_cache, raw_cache, kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
     finally:
         tmp_cache.unlink(missing_ok=True)
-    sign_artifact(raw_cache, kind="dataset_cache")
     dataset_metadata = dict(session.dataset_meta) if isinstance(session.dataset_meta, dict) else {}
     dataset_metadata.update(describe(df))
     dataset_metadata["original_filename"] = file_path.name

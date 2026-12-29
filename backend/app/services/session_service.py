@@ -24,7 +24,7 @@ import numpy as np
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session as DBSession
 
-from app.core.artifact_signing import sign_artifact
+from app.core.artifact_signing import publish_signed_artifact
 from app.config.settings import settings
 from app.core.data_loader import (
     SUPPORTED_EXTENSIONS,
@@ -1990,7 +1990,10 @@ def _finish_create(
     # imports for this owner cannot both pass. The pre-check avoids
     # writing a cache for an already-full account; the exact check
     # after writing accounts for the real pickle/upload bytes.
-    existing_bytes = user_storage_usage_bytes(db, user_id)
+    # BE-26: authoritative check under the user lock must not read the
+    # process-local TTL cache (another process may have written since);
+    # force a fresh walk. Pre-checks elsewhere may use the cache.
+    existing_bytes = user_storage_usage_bytes(db, user_id, force=True)
     if existing_bytes >= settings.MAX_STORAGE_BYTES_PER_USER:
         raise DatasetQuotaExceeded(
             "Storage quota reached "
@@ -2000,10 +2003,20 @@ def _finish_create(
     session_id = forced_id or str(uuid.uuid4())
     sdir = _session_dir(session_id)
 
-    # Save the raw dataset
+    # Save the raw dataset (temp -> sign -> atomic publish, BE-15)
     try:
-        df.to_pickle(sdir / "raw.pkl")
-        sign_artifact(sdir / "raw.pkl", kind="dataset_cache")
+        tmp_cache = sdir / f".raw-{uuid.uuid4().hex}.pkl"
+        try:
+            df.to_pickle(tmp_cache)
+            publish_signed_artifact(
+                tmp_cache, sdir / "raw.pkl", kind="dataset_cache",
+                metadata={
+                    "session_id": str(session_id),
+                    "owner_id": str(user_id),
+                },
+            )
+        finally:
+            tmp_cache.unlink(missing_ok=True)
     except Exception:
         shutil.rmtree(sdir, ignore_errors=True)
         raise
@@ -2070,8 +2083,18 @@ def persist_legacy_analysis_dataset(
         raise ValueError("The analysis session is no longer available.")
 
     session_dir = _session_dir(session_id)
-    df.to_pickle(session_dir / "raw.pkl")
-    sign_artifact(session_dir / "raw.pkl", kind="dataset_cache")
+    tmp_cache = session_dir / f".raw-{uuid.uuid4().hex}.pkl"
+    try:
+        df.to_pickle(tmp_cache)
+        publish_signed_artifact(
+            tmp_cache, session_dir / "raw.pkl", kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
+    finally:
+        tmp_cache.unlink(missing_ok=True)
     metadata = describe(df)
     prior_metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
     original_filename = prior_metadata.get("original_filename")

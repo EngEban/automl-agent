@@ -420,11 +420,36 @@ def _latest_task_artifact(
     artifact = crud.latest_artifact(db, run.session_id, artifact_type)
     if artifact is None:
         raise HTTPException(status_code=404, detail=f"{label} not found")
-    return resolve_artifact_path(
+    path = resolve_artifact_path(
         artifact.file_path,
         artifact_label=label,
         permitted_root=permitted_root,
     )
+    # BE-18: flat shared-root files must carry this run's identity
+    # (legacy model/report names are task-id based; standard reports
+    # record their storage_id). A row pointing at another run's
+    # flat file is a 404, not a download.
+    meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+    stem = path.stem
+    storage_id = meta.get("storage_id")
+    if isinstance(storage_id, str) and storage_id:
+        if not stem.startswith(storage_id):
+            raise HTTPException(status_code=404, detail=f"{label} not found")
+        return path
+    # Identity-bearing names (task/run UUIDs) must be this run's;
+    # legacy human names without an identity remain downloadable.
+    tokens = re.findall(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        stem,
+    )
+    allowed = {
+        value for value in (run.task_id, str(run.id))
+        if isinstance(value, str) and value
+    }
+    if tokens and not any(token in allowed for token in tokens):
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+    return path
 
 
 @router.get("/download/report/{task_id}")

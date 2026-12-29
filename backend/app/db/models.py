@@ -103,6 +103,11 @@ class RefreshSession(Base):
     refresh_response_ciphertext: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True
     )
+    # BE-19: replay window for the ciphertext above (it contains a
+    # live refresh token); cleared by maintenance once past.
+    refresh_response_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True

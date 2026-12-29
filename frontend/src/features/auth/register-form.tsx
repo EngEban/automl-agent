@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { CheckboxField, PasswordInput, TextInput } from "@/components/ui/form-controls";
+import { CheckboxField, focusFirstInvalidField, PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { AuthError, PasswordStrength } from "@/features/auth/auth-form-parts";
 import { useAuth } from "@/features/auth/auth-provider";
 import { authErrorMessage } from "@/features/auth/auth-utils";
@@ -23,7 +23,7 @@ export function RegisterForm({ destination }: { destination: string }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
-  const [fieldErrors, setFieldErrors] = useState<{ email?: string; password?: string; confirmation?: string }>({});
+  const [fieldErrors, setFieldErrors] = useState<{ email?: string; password?: string; confirmation?: string; invite?: string; terms?: string }>({});
   const [requestError, setRequestError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
@@ -48,9 +48,10 @@ export function RegisterForm({ destination }: { destination: string }) {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const form = event.currentTarget;
     if (submitLock.current) return;
     const normalizedEmail = email.trim();
-    const nextErrors: { email?: string; password?: string; confirmation?: string } = {};
+    const nextErrors: { email?: string; password?: string; confirmation?: string; invite?: string; terms?: string } = {};
     if (!isValidEmail(normalizedEmail)) nextErrors.email = t("auth.common.validEmail");
     const passwordError = validatePassword(password);
     if (passwordError) {
@@ -59,17 +60,21 @@ export function RegisterForm({ destination }: { destination: string }) {
         : t("auth.common.passwordTooShort");
     }
     if (confirmation !== password) nextErrors.confirmation = t("auth.common.passwordMismatch");
-    if (!termsAccepted) {
-      setRequestError(t("auth.register.acceptTermsError"));
-      return;
-    }
+    // FE-12: validate everything atomically and report every field
+    // error at once, instead of returning early on terms/invite and
+    // hiding the email/password errors computed above.
     if (registrationMode === "invite" && !inviteCode.trim()) {
-      setRequestError(t("auth.register.inviteRequiredError"));
-      return;
+      nextErrors.invite = t("auth.register.inviteRequiredError");
+    }
+    if (!termsAccepted) {
+      nextErrors.terms = t("auth.register.acceptTermsError");
     }
     setFieldErrors(nextErrors);
     setRequestError("");
-    if (Object.keys(nextErrors).length) return;
+    if (Object.keys(nextErrors).length) {
+      focusFirstInvalidField(form);
+      return;
+    }
 
     submitLock.current = true;
     setSubmitting(true);
@@ -87,6 +92,7 @@ export function RegisterForm({ destination }: { destination: string }) {
           ...(map.email ? { email: map.email } : {}),
           ...(map.password ? { password: map.password } : {}),
         }));
+        focusFirstInvalidField(form);
       }
       setRequestError(authErrorMessage(error, "register", locale));
     } finally {
@@ -151,16 +157,27 @@ export function RegisterForm({ destination }: { destination: string }) {
         {registrationMode === "invite" && (
           <TextInput
             label={t("auth.register.inviteCode")}
+            name="invite-code"
+            autoComplete="off"
             value={inviteCode}
-            onChange={(event) => setInviteCode(event.target.value)}
+            onChange={(event) => {
+              setInviteCode(event.target.value);
+              setFieldErrors((current) => ({ ...current, invite: undefined }));
+            }}
             placeholder={t("auth.register.invitePlaceholder")}
+            error={fieldErrors.invite}
             required
           />
         )}
         <CheckboxField
           label={t("auth.register.termsAccept")}
+          name="terms-accepted"
           checked={termsAccepted}
-          onChange={(event) => setTermsAccepted(event.currentTarget.checked)}
+          onChange={(event) => {
+            setTermsAccepted(event.currentTarget.checked);
+            setFieldErrors((current) => ({ ...current, terms: undefined }));
+          }}
+          error={fieldErrors.terms}
           required
         />
         <p className="auth-switch-copy">

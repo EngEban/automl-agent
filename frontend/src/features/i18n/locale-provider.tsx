@@ -1,6 +1,8 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
+import { usePathname } from "next/navigation";
 import {
   directionForLocale,
   formatDate,
@@ -73,20 +75,50 @@ export function useLocale(): LocaleContextValue {
   return useContext(LocaleContext);
 }
 
+/**
+ * FE-11: the one skip link for the whole app, localized. Workspace
+ * routes skip the sidebar/header to the AppShell <main>; every
+ * other route skips to the root content wrapper.
+ */
+export function SkipLink() {
+  const { t } = useLocale();
+  const pathname = usePathname();
+  const href = pathname?.startsWith("/workspace")
+    ? "#workspace-content"
+    : "#main-content";
+  return <a className="skip-link" href={href}>{t("shell.skip")}</a>;
+}
+
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale, t } = useLocale();
+  const options = ["en", "ar"] as const;
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // FE-13: radio-group keyboard model — roving tabindex, arrows
+  // move and select (direction-aware), Home/End jump.
+  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const next = nextRadioIndex(
+      event.key, index, options.length, elementDirection(event.currentTarget),
+    );
+    if (next < 0) return;
+    event.preventDefault();
+    setLocale(options[next]);
+    optionRefs.current[next]?.focus();
+  }
   return (
     <fieldset className="language-switcher">
       <legend>{t("shell.language")}</legend>
       <div role="radiogroup" aria-label={t("shell.language")}>
-        {(["en", "ar"] as const).map((value) => (
+        {options.map((value, index) => (
           <button
             key={value}
+            ref={(node) => { optionRefs.current[index] = node; }}
             type="button"
             role="radio"
             aria-checked={locale === value}
+            tabIndex={locale === value ? 0 : -1}
             lang={value}
             onClick={() => setLocale(value)}
+            onKeyDown={(event) => onKeyDown(event, index)}
           >
             {value === "en" ? "English" : "العربية"}
           </button>

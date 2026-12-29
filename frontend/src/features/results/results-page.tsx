@@ -303,6 +303,8 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
               <>The approved selector failed, so the planned fallback <strong>{autoPolicy.effectiveMethod?.replaceAll("_", " ") ?? "selector"}</strong> was applied instead.</>
             ) : autoPolicy.outcome === "baseline_after_selection_failures" ? (
               <>Selector attempts failed and the baseline pipeline was used.</>
+            ) : autoPolicy.outcome === "baseline_better_than_selector" ? (
+              <>The proposed selector was compared with the no-selector baseline on the same cross-validation folds; the baseline scored better and was kept.</>
             ) : autoPolicy.outcome === "baseline_approved" ? (
               <>The approved recommendation kept the baseline pipeline.</>
             ) : autoPolicy.outcome === "no_selection_required" ? (

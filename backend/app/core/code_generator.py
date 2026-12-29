@@ -114,13 +114,28 @@ def _notebook_fs_markdown(
             f"recorded parameters `{json.dumps(selector_config, sort_keys=True)}`."
         )
         if summary.get("input_features") is not None:
-            lines.append(
-                f"- Fitted on the training partition only "
-                f"({summary.get('fit_rows', 'unknown')} rows): "
-                f"{summary.get('input_features')} transformed features in, "
-                f"{summary.get('retained_features', 'unknown')} retained. "
-                "Holdout rows were excluded from selection."
-            )
+            # ML-9: the headline summary describes the delivered
+            # production refit (all rows after evaluation); the
+            # evaluation-pipeline selection reproduced below is the
+            # separately labelled evaluation_summary.
+            evaluation_summary = summary.get("evaluation_summary")
+            if isinstance(evaluation_summary, dict) and evaluation_summary:
+                lines.append(
+                    "- Delivered model: selector refit on all rows after "
+                    f"evaluation ({summary.get('fit_rows', 'unknown')} rows): "
+                    f"{summary.get('input_features')} transformed features in, "
+                    f"{summary.get('retained_features', 'unknown')} retained. "
+                    "The evaluation-pipeline selection (training partition "
+                    "only, holdout excluded) is reproduced and checked below."
+                )
+            else:
+                lines.append(
+                    f"- Fitted on the training partition only "
+                    f"({summary.get('fit_rows', 'unknown')} rows): "
+                    f"{summary.get('input_features')} transformed features in, "
+                    f"{summary.get('retained_features', 'unknown')} retained. "
+                    "Holdout rows were excluded from selection."
+                )
         if summary.get("method") == "sfs":
             lines.append(
                 "- SFS has no importance ranking; the recorded selection "
@@ -132,6 +147,13 @@ def _notebook_fs_markdown(
             "- Not applied: the user opted out of automatic feature "
             f"selection ({opt_out.get('reason') or 'recorded opt-out'}). "
             "This notebook reproduces the baseline pipeline."
+        )
+    elif execution.get("outcome") == "baseline_better_than_selector":
+        lines.append(
+            "- Not applied: the proposed selector was compared with the "
+            "no-selector baseline on the same cross-validation folds and "
+            "the baseline scored better, so it was kept. This notebook "
+            "reproduces the baseline pipeline."
         )
     elif execution.get("outcome") == "baseline_after_selection_failures":
         lines.append(
@@ -318,6 +340,15 @@ def generate_notebook(
             "recreate its split without leaking."
         )
     summary = feature_selection if isinstance(feature_selection, dict) else {}
+    # ML-9: the notebook refits the evaluation pipeline, so its expected
+    # selection comes from the evaluation summary, not the production
+    # refit summary.
+    evaluation_summary = summary.get("evaluation_summary")
+    expected_summary = (
+        evaluation_summary
+        if isinstance(evaluation_summary, dict) and evaluation_summary
+        else summary
+    )
     recorded = {
         "target_column": str(target_column),
         "task_type": task_type,
@@ -339,10 +370,10 @@ def generate_notebook(
             for key in ("cv_folds", "cv_scoring")
             if controls.get(key) is not None
         },
-        "expected_selected_feature_names": summary.get("selected_feature_names"),
-        "expected_selection_order": summary.get("selection_order"),
-        "expected_retained_features": summary.get("retained_features"),
-        "expected_input_features": summary.get("input_features"),
+        "expected_selected_feature_names": expected_summary.get("selected_feature_names"),
+        "expected_selection_order": expected_summary.get("selection_order"),
+        "expected_retained_features": expected_summary.get("retained_features"),
+        "expected_input_features": expected_summary.get("input_features"),
     }
     recorded_json = json.dumps(recorded, ensure_ascii=False, sort_keys=True)
 

@@ -91,9 +91,18 @@ def test_playwright_resources_close_when_rendering_raises(tmp_path, monkeypatch)
         async def close(self):
             closed.append("page")
 
-    class Browser:
+    class Context:
         async def new_page(self):
             return Page()
+
+        async def close(self):
+            closed.append("context")
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            # BE-22: reports render with JavaScript disabled.
+            assert kwargs.get("java_script_enabled") is False
+            return Context()
 
         async def close(self):
             closed.append("browser")
@@ -117,7 +126,7 @@ def test_playwright_resources_close_when_rendering_raises(tmp_path, monkeypatch)
     with pytest.raises(report_generator.PdfRenderError, match="render failed"):
         report_generator._render_pdf_in_worker("<html></html>", tmp_path / "report.pdf")
 
-    assert closed == ["page", "browser", "playwright"]
+    assert closed == ["page", "context", "browser", "playwright"]
 
 
 def test_failed_pdf_render_removes_temporary_file_and_does_not_return_success(

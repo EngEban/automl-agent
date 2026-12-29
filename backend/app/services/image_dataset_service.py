@@ -851,7 +851,8 @@ def create_image_session_from_zip(
             raise DatasetQuotaExceeded(
                 "Dataset quota reached. Delete an existing dataset before importing another."
             )
-        existing_bytes = user_storage_usage_bytes(db, user_id)
+        # BE-26: fresh usage under the user lock (see session_service).
+        existing_bytes = user_storage_usage_bytes(db, user_id, force=True)
         incoming_bytes = sum(
             path.stat().st_size
             for path in session_dir.rglob("*")
@@ -1146,7 +1147,7 @@ def clone_image_session(
         raise DatasetQuotaExceeded("Dataset quota reached.")
     incoming = sum(p.stat().st_size for p in source_dir.rglob("*")
                    if p.is_file() and not p.is_symlink())
-    if user_storage_usage_bytes(db, user_id) + incoming > settings.MAX_STORAGE_BYTES_PER_USER:
+    if user_storage_usage_bytes(db, user_id, force=True) + incoming > settings.MAX_STORAGE_BYTES_PER_USER:
         raise DatasetQuotaExceeded("Storage quota reached.")
     new_id = str(uuid.uuid4())
     dest = SESSIONS_DIR / new_id
@@ -1164,7 +1165,7 @@ def clone_image_session(
         shutil.copytree(source_images, dest / IMAGES_DIRNAME, symlinks=True)
         actual = sum(p.stat().st_size for p in dest.rglob("*")
                      if p.is_file() and not p.is_symlink())
-        if user_storage_usage_bytes(db, user_id) + actual > settings.MAX_STORAGE_BYTES_PER_USER:
+        if user_storage_usage_bytes(db, user_id, force=True) + actual > settings.MAX_STORAGE_BYTES_PER_USER:
             raise DatasetQuotaExceeded("Storage quota reached.")
         meta = dict(session.dataset_meta or {})
         source = dict(meta.get("source") or {})

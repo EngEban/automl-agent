@@ -96,12 +96,21 @@ def test_docker_installs_from_hashed_lock():
 
 
 def test_migrate_image_pins_match_requirements():
+    # INF-11: pins live in the hashed subset lock (single source:
+    # backend/requirements.lock.txt), not as unhashed pip arguments.
     migrate = _read("docker/migrate.Dockerfile")
+    assert "pip install --require-hashes -r migrate-requirements.lock.txt" in migrate
+    assert "USER melyron" in migrate
+    # app/__init__.py installs the Pillow guard; alembic/env.py loads
+    # app.config.settings (cryptography) — both must ship.
+    assert "app/pillow_guard.py" in migrate
+    subset = _read("docker/migrate-requirements.lock.txt")
+    assert "cryptography==" in subset
     requirements = _read("backend/requirements.txt")
     for package in ("alembic", "sqlalchemy", "psycopg2-binary", "pydantic-settings"):
         match = re.search(rf"^{re.escape(package)}==([\d.]+)", requirements, re.M)
         assert match, package
-        assert f"{package}=={match.group(1)}" in migrate, package
+        assert f"{package}=={match.group(1)}" in subset, package
 
 
 # --- D-03: Dependabot covers every ecosystem ----------------------------------

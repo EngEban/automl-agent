@@ -9,9 +9,11 @@ and retry lifecycle differ from Agent Model Registry persistence.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -22,7 +24,11 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
 from app.core.artifact_manifest import build_training_manifest
-from app.core.artifact_signing import sign_artifact, verify_artifact
+from app.core.artifact_signing import (
+    publish_signed_artifact,
+    read_verified_artifact_bytes,
+    sign_artifact,
+)
 from app.core import preprocessing as prep_mod
 from app.core import trainer as trainer_mod
 from app.core.data_loader import load_from_path, load_from_url
@@ -450,8 +456,15 @@ def load_dataset(db: DBSession, session_id: str) -> pd.DataFrame:
     cache = _session_dir(session_id) / "raw.pkl"
     if cache.exists():
         try:
-            verify_artifact(cache, kind="dataset_cache")
-            return pd.read_pickle(cache)
+            # BE-15: deserialize the verified bytes, never reopen.
+            data = read_verified_artifact_bytes(
+                cache, kind="dataset_cache",
+                expected_metadata={
+                    "session_id": str(session_id),
+                    "owner_id": str(session.user_id),
+                },
+            )
+            return pd.read_pickle(io.BytesIO(data))
         except Exception:
             logger.warning("Discarding unverified dataset cache and rebuilding it")
             cache.unlink(missing_ok=True)
@@ -460,8 +473,20 @@ def load_dataset(db: DBSession, session_id: str) -> pd.DataFrame:
         if session.source_type == "url"
         else load_from_path(session.source_path)
     )
-    frame.to_pickle(cache)
-    sign_artifact(cache, kind="dataset_cache")
+    # BE-15: temp -> sign (bound to final path/owner/session) ->
+    # atomic publish; never publish unsigned then sign in place.
+    tmp_cache = cache.with_name(f".raw-{uuid.uuid4().hex}.pkl")
+    try:
+        frame.to_pickle(tmp_cache)
+        publish_signed_artifact(
+            tmp_cache, cache, kind="dataset_cache",
+            metadata={
+                "session_id": str(session_id),
+                "owner_id": str(session.user_id),
+            },
+        )
+    finally:
+        tmp_cache.unlink(missing_ok=True)
     return frame
 
 
@@ -551,6 +576,7 @@ def _run_selector_attempt_plan(
     training_function: Callable[..., dict[str, Any]] | None,
     attempts: list[dict[str, Any]],
     log_label: str,
+    compare_with_baseline: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute a planned selector chain with recorded, non-silent fallback.
 
@@ -560,6 +586,14 @@ def _run_selector_attempt_plan(
     (mutated in place so failure records keep what actually happened), and
     progress events from failed attempts are never relayed. A single-attempt
     plan (manual proposal) keeps plain manual failure semantics.
+
+    ML-8: with ``compare_with_baseline`` (Simple Auto, where the user did
+    not choose a selector) a successful selector is additionally compared
+    against the no-selector baseline trained with identical options, so
+    both use the same deterministic CV folds and selection metric.  The
+    better CV score is kept (ties keep the selector); both scores are
+    recorded.  The holdout never decides.  Advanced approved
+    recommendations execute exactly as approved, without comparison.
     """
     totals = {
         "fit_calls": 0,
@@ -642,6 +676,37 @@ def _run_selector_attempt_plan(
         actual_feature_selection = candidate_training.get("feature_selection") or {}
         is_baseline = attempt["method"] == "baseline"
         actually_applied = bool(actual_feature_selection.get("enabled"))
+        baseline_attempt = next(
+            (item for item in attempt_plan[index:]
+             if item["method"] == "baseline"),
+            None,
+        )
+        if (
+            compare_with_baseline
+            and actually_applied
+            and not is_baseline
+            and baseline_attempt is not None
+        ):
+            return _compare_selector_with_baseline(
+                selector_training=candidate_training,
+                selector_record=attempt_record,
+                selector_timing=timing,
+                selector_progress=attempt_progress,
+                baseline_attempt=baseline_attempt,
+                baseline_index=attempt_plan.index(baseline_attempt) + 1,
+                X=X, y=y, preprocessor=preprocessor,
+                task_type=task_type,
+                target_is_categorical=target_is_categorical,
+                target_name=target_name,
+                cancel_callback=cancel_callback,
+                relay_progress=relay_progress,
+                run_id=run_id,
+                trainer_options=trainer_options,
+                training_function=training_function,
+                attempts=attempts,
+                totals=totals,
+                add_timing=add_timing,
+            )
         attempt_record.update({
             "status": "selector_applied" if actually_applied else (
                 "baseline_used" if is_baseline else "training_succeeded_without_selector_record"
@@ -659,6 +724,148 @@ def _run_selector_attempt_plan(
     raise RuntimeError(
         "Feature Selection exhausted its planned attempts without a baseline attempt."
     )
+
+
+def _cv_comparison_score(training: Mapping[str, Any]) -> float | None:
+    """Selection-metric CV score oriented so higher is better."""
+    metric = training.get("selection_metric") or training.get("metric")
+    value = training.get("cv_selection_score", training.get("best_score"))
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    if score != score or score in {float("inf"), float("-inf")}:
+        return None
+    return -score if metric in {"RMSE", "MAE"} else score
+
+
+def _compare_selector_with_baseline(
+    *,
+    selector_training: dict[str, Any],
+    selector_record: dict[str, Any],
+    selector_timing: dict[str, Any],
+    selector_progress: list[tuple[str, dict[str, Any]]],
+    baseline_attempt: dict[str, Any],
+    baseline_index: int,
+    X: pd.DataFrame,
+    y: pd.Series,
+    preprocessor: Any,
+    task_type: str | None,
+    target_is_categorical: bool | None,
+    target_name: str | None,
+    cancel_callback: Callable[[], bool] | None,
+    relay_progress: Callable[[str, dict[str, Any]], None],
+    run_id: str | None,
+    trainer_options: Mapping[str, Any],
+    training_function: Callable[..., dict[str, Any]] | None,
+    attempts: list[dict[str, Any]],
+    totals: dict[str, Any],
+    add_timing: Callable[[Mapping[str, Any]], None],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """ML-8: keep whichever of selector/baseline wins on identical CV."""
+    selector_score = _cv_comparison_score(selector_training)
+    metric = (
+        selector_training.get("selection_metric")
+        or selector_training.get("metric")
+    )
+    baseline_attempts: list[dict[str, Any]] = []
+    baseline_training: dict[str, Any] | None = None
+    baseline_error_type: str | None = None
+    baseline_progress: list[tuple[str, dict[str, Any]]] = []
+    try:
+        baseline_training, baseline_totals = _run_selector_attempt_plan(
+            [baseline_attempt],
+            X=X, y=y, preprocessor=preprocessor, task_type=task_type,
+            target_is_categorical=target_is_categorical,
+            target_name=target_name, cancel_callback=cancel_callback,
+            relay_progress=lambda et, d: baseline_progress.append((et, d)),
+            run_id=run_id,
+            trainer_options=trainer_options,
+            training_function=training_function,
+            attempts=baseline_attempts,
+            log_label="Automatic Feature Selection baseline comparison",
+        )
+        for key in ("fit_calls", "transform_calls"):
+            totals[key] += int(baseline_totals.get(key, 0))
+        add_timing(baseline_totals)
+    except trainer_mod.TrainingCancelled:
+        raise
+    except Exception as exc:  # comparison must not sink a good selector
+        baseline_error_type = type(exc).__name__
+        logger.warning(
+            "Baseline comparison training failed; keeping the selector "
+            "(error_type=%s)", baseline_error_type,
+        )
+    baseline_score = (
+        _cv_comparison_score(baseline_training)
+        if baseline_training is not None else None
+    )
+    baseline_wins = (
+        baseline_training is not None
+        and selector_score is not None
+        and baseline_score is not None
+        and baseline_score > selector_score + 1e-12
+    )
+    comparison: dict[str, Any] = {
+        "metric": metric,
+        "selector_method": selector_record["method"],
+        "selector_cv_score": (
+            selector_training.get("cv_selection_score")
+            if selector_score is not None else None
+        ),
+        "baseline_cv_score": (
+            baseline_training.get("cv_selection_score")
+            if baseline_training is not None and baseline_score is not None
+            else None
+        ),
+        "same_cv_folds": True,
+        "cv_folds": (
+            (selector_training.get("training_controls") or {}).get("cv_folds")
+        ),
+        "selected": "baseline" if baseline_wins else "selector",
+        "decision_basis": "cross_validation_only_holdout_not_used",
+    }
+    if baseline_error_type is not None:
+        comparison["baseline_comparison_error_type"] = baseline_error_type
+    elif baseline_score is None or selector_score is None:
+        comparison["baseline_comparison_unavailable"] = (
+            "cv_score_unavailable"
+        )
+
+    selector_record.update({
+        "status": (
+            "selector_not_selected_baseline_better"
+            if baseline_wins else "selector_applied"
+        ),
+        "selector_timing": selector_timing,
+        "final_effective_method": not baseline_wins,
+        "cv_score": comparison["selector_cv_score"],
+        "selection_metric": metric,
+    })
+    attempts.append(selector_record)
+    if baseline_attempts:
+        baseline_record = baseline_attempts[-1]
+        baseline_record["attempt"] = baseline_index
+        baseline_record.update({
+            "status": (
+                "baseline_used" if baseline_wins
+                else "baseline_compared_not_selected"
+            ),
+            "final_effective_method": baseline_wins,
+            "cv_score": comparison["baseline_cv_score"],
+            "selection_metric": metric,
+        })
+        attempts.append(baseline_record)
+    winner = baseline_training if baseline_wins else selector_training
+    assert winner is not None
+    winner["feature_selection_baseline_comparison"] = comparison
+    for event_type, details in (
+        baseline_progress if baseline_wins else selector_progress
+    ):
+        relay_progress(event_type, details)
+    totals["fit_seconds"] = round(totals["fit_seconds"], 6)
+    totals["transform_seconds"] = round(totals["transform_seconds"], 6)
+    return winner, totals
 
 
 def execute_training(
@@ -1075,11 +1282,20 @@ def _execute_training(
                 training_function=training_function,
                 attempts=attempts,
                 log_label="Automatic Feature Selection",
+                compare_with_baseline=True,
             )
             actual_feature_selection = training.get("feature_selection") or {}
             actual_applied = bool(actual_feature_selection.get("enabled"))
+            baseline_comparison = training.get(
+                "feature_selection_baseline_comparison"
+            )
             if actual_applied:
                 outcome = "selector_applied"
+            elif (
+                isinstance(baseline_comparison, dict)
+                and baseline_comparison.get("selected") == "baseline"
+            ):
+                outcome = "baseline_better_than_selector"
             elif attempts and any(item["status"] == "selector_failed" for item in attempts):
                 outcome = "baseline_after_selection_failures"
             elif auto_policy_resolution.policy_rule_id in {"R0", "R1"}:
@@ -1099,6 +1315,7 @@ def _execute_training(
                 "resolver_execution_seconds": resolver_execution_seconds,
                 "attempts": attempts,
                 "outcome": outcome,
+                "baseline_comparison": baseline_comparison,
                 "effective": {
                     "applied": actual_applied,
                     "method": actual_feature_selection.get("method"),
@@ -1583,7 +1800,12 @@ def _execute_training(
     sign_artifact(
         model_artifact_path,
         kind="supervised_model",
-        metadata={"task_type": task_type},
+        metadata={
+            "task_type": task_type,
+            "session_id": str(session.id),
+            "run_id": str(run.id),
+            "owner_id": str(session.user_id),
+        },
     )
     (session_dir / "training_results.json").write_text(
         json.dumps(

@@ -40,16 +40,23 @@ import { formatBytes, shortId } from "../../lib/shared.ts";
 import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
 import { currentLocale, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import { Modal } from "@/components/ui/modal";
+import { useDismissibleDetailsByClass } from "@/components/ui/use-dismissible-details";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
 import { DatasetVersionsImportsPanel } from "@/features/datasets/dataset-versions-imports-panel";
 import type { DatasetImportJobInfo } from "@/features/datasets/dataset-api";
 import { buildAsyncImportRequest } from "@/features/datasets/dataset-lifecycle-state";
 import { ImportJobStatus } from "@/features/datasets/import-job-status";
-import {
-  ImageDatasetPanel,
-  ImageTrainingPanel,
-  ModalitySwitch,
-} from "@/features/image/image-panels";
+import dynamic from "next/dynamic";
+import { ModalitySwitch } from "@/features/image/modality-switch";
+// FE-16: image panels are heavy and only mount for image sessions.
+const ImageDatasetPanel = dynamic(
+  () => import("@/features/image/image-panels").then((m) => m.ImageDatasetPanel),
+  { loading: () => <Skeleton /> },
+);
+const ImageTrainingPanel = dynamic(
+  () => import("@/features/image/image-panels").then((m) => m.ImageTrainingPanel),
+  { loading: () => <Skeleton /> },
+);
 import {
   createImageSample,
   importImageFromKaggle,
@@ -265,6 +272,9 @@ function DatasetDetails({
 
 function DatasetsPageContent() {
   const { accessToken, logout } = useAuth();
+  // FE-14: row "More" menus close on Escape / outside press, and
+  // opening one closes the others.
+  useDismissibleDetailsByClass("datasets-row-more");
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -862,17 +872,17 @@ function DatasetsPageContent() {
                             <span className="datasets-name bidi-isolate" dir="auto" title={session.name}>{session.name}</span>
                             <code className="datasets-session-id" title={session.id}>Session {shortId(session.id)}</code>
                           </th>
-                          <td>
+                          <td data-label="Source">
                             <Badge className="datasets-source-badge" tone={sessionModality(session) === "image" ? "brand" : "neutral"}>
                               {sessionModality(session) === "image" ? "Image" : "Tabular"}
                             </Badge>{" "}
                             <Badge className="datasets-source-badge" tone="neutral">{session.source_type ?? "Unknown source"}</Badge>
                           </td>
-                          <td><Badge tone={statusTone(session.status)} marker="dot">{session.status.replaceAll("_", " ")}</Badge></td>
-                          <td>{session.target_column || <span className="datasets-muted">—</span>}</td>
-                          <td>{sessionModality(session) === "image" ? "image classification" : session.task_type || <span className="datasets-muted">—</span>}</td>
-                          <td><time dateTime={session.created_at}>{formatDate(session.created_at)}</time></td>
-                          <td>
+                          <td data-label="Status"><Badge tone={statusTone(session.status)} marker="dot">{session.status.replaceAll("_", " ")}</Badge></td>
+                          <td data-label="Target">{session.target_column || <span className="datasets-muted">—</span>}</td>
+                          <td data-label="Task type">{sessionModality(session) === "image" ? "image classification" : session.task_type || <span className="datasets-muted">—</span>}</td>
+                          <td data-label="Created"><time dateTime={session.created_at}>{formatDate(session.created_at)}</time></td>
+                          <td data-label="Actions">
                             <div className="datasets-row-actions">
                               {!isArchivedDataset(session) && (
                                 <Link

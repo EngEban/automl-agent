@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/feedback";
-import { PasswordInput, TextInput } from "@/components/ui/form-controls";
+import { focusFirstInvalidField, PasswordInput, TextInput } from "@/components/ui/form-controls";
 import { useAuth } from "@/features/auth/auth-provider";
 import { AuthError } from "@/features/auth/auth-form-parts";
 import { authErrorMessage } from "@/features/auth/auth-utils";
@@ -58,6 +58,16 @@ export function LoginForm({
     ?? (googleErrorCode ? googleAuthErrorMessage(googleErrorCode, locale) : "");
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [recoveryBusy, setRecoveryBusy] = useState<"reset" | "resend" | null>(null);
+  // FE-7: capture the one-time reset token in memory and strip it
+  // from the URL/history immediately on mount, not only after a
+  // successful reset, so it cannot leak via history, screenshots,
+  // or a copied link while the form is open.
+  const [capturedResetToken] = useState(resetToken);
+  useEffect(() => {
+    // Runs once with the token present; after the replace the
+    // server prop is null and this is a no-op.
+    if (resetToken) router.replace("/login");
+  }, [resetToken, router]);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [resetError, setResetError] = useState("");
@@ -108,7 +118,10 @@ export function LoginForm({
     if (!password) nextErrors.password = t("auth.login.enterPassword");
     setFieldErrors(nextErrors);
     setRequestError("");
-    if (Object.keys(nextErrors).length) return;
+    if (Object.keys(nextErrors).length) {
+      focusFirstInvalidField(event.currentTarget); // sync path: currentTarget still set
+      return;
+    }
 
     submitLock.current = true;
     setSubmitting(true);
@@ -149,7 +162,7 @@ export function LoginForm({
 
   async function handleResetSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!resetToken || resetSubmitting) return;
+    if (!capturedResetToken || resetSubmitting) return;
     const validation = validateNewPassword(newPassword, confirmPassword, locale);
     setResetError(validation ?? "");
     if (validation) return;
@@ -157,11 +170,10 @@ export function LoginForm({
     try {
       await apiRequest<{ message: string }, { token: string; password: string }>(
         PASSWORD_RESET_COMPLETE_PATH,
-        { method: "POST", body: { token: resetToken, password: newPassword } },
+        { method: "POST", body: { token: capturedResetToken, password: newPassword } },
       );
       setResetDone(true);
-      // Drop the one-time token from the URL/history.
-      router.replace("/login");
+      // The token was already stripped from the URL on mount (FE-7).
     } catch {
       setResetError(t("auth.reset.invalidLink"));
     } finally {
@@ -169,7 +181,7 @@ export function LoginForm({
     }
   }
 
-  if (resetToken && !resetDone) {
+  if (capturedResetToken && !resetDone) {
     return (
       <div className="auth-form-content-inner">
         <div className="auth-page-heading">

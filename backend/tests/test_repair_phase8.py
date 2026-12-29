@@ -79,6 +79,7 @@ def _remote_config(**overrides):
         PROVIDER_CREDENTIAL_ENCRYPTION_KEY=Fernet.generate_key().decode(),
         NOTEBOOK_HANDOFF_ENCRYPTION_KEY=Fernet.generate_key().decode(),
         ARTIFACT_SIGNING_KEY="a" * 48,
+        ALLOW_UNSIGNED_LEGACY_ARTIFACTS=False,
         JWT_ACCESS_KEY="1" * 48,
         JWT_REFRESH_KEY="2" * 48,
         JWT_EMAIL_KEY="3" * 48,
@@ -199,7 +200,9 @@ def test_rate_limit_trusted_proxy_and_identity(monkeypatch):
     from app.services.rate_limit import request_identity, trusted_client_ip
 
     monkeypatch.setattr(settings, "TRUSTED_PROXY_IPS", "10.0.0.0/8")
-    assert trusted_client_ip("10.0.0.5", "1.2.3.4, 10.0.0.5") == "1.2.3.4"
+    # BE-8: parsed from the right by trusted-hop count; the spoofable
+    # leftmost entry is ignored, the proxy-appended client IP wins.
+    assert trusted_client_ip("10.0.0.5", "9.9.9.9, 1.2.3.4") == "1.2.3.4"
     assert trusted_client_ip("9.9.9.9", "1.2.3.4") == "9.9.9.9"
     token = auth_service.create_access_token({"sub": "user-1", "type": "access"})
     identity = request_identity("9.9.9.9", {"authorization": f"Bearer {token}"})

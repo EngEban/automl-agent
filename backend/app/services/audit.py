@@ -19,20 +19,26 @@ def record_audit(
     detail: dict | None = None,
     commit: bool = False,
 ) -> None:
-    """Best-effort audit row; never breaks the audited operation."""
+    """Best-effort audit row; never breaks the audited operation.
+
+    BE-45/BE-23: the insert runs in a SAVEPOINT. The old code called
+    ``db.rollback()`` on failure, discarding the caller's whole
+    transaction (including the audited change itself when audit ran
+    before commit). Now only the audit insert is rolled back.
+    """
     try:
-        db.add(
-            AuditLog(
-                actor_user_id=str(actor_user_id) if actor_user_id else None,
-                event=event[:64],
-                target=(target or None) and str(target)[:128],
-                detail_json=detail,
+        with db.begin_nested():
+            db.add(
+                AuditLog(
+                    actor_user_id=str(actor_user_id) if actor_user_id else None,
+                    event=event[:64],
+                    target=(target or None) and str(target)[:128],
+                    detail_json=detail,
+                )
             )
-        )
-        if commit:
-            db.commit()
-        else:
             db.flush()
     except Exception as exc:  # audit must not take down auth flows
-        db.rollback()
         logger.warning("Audit write failed (error_type=%s)", type(exc).__name__)
+        return
+    if commit:
+        db.commit()

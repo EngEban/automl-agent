@@ -171,6 +171,30 @@ def _active_refresh_session(db, session_id: str, user_id: str) -> RefreshSession
     return row
 
 
+def _stored_refresh_response(row, now: datetime) -> dict | None:
+    """Replayable refresh response, only inside its idempotency window.
+
+    BE-19: the ciphertext contains a live refresh token, so it expires
+    after REFRESH_IDEMPOTENCY_WINDOW_SECONDS and is cleared on first
+    sight past expiry (maintenance clears it even without a replay).
+    Legacy rows with ciphertext but no expiry are treated as expired.
+    Clearing is staged on the row; the caller's commit persists it.
+    """
+    if not row.refresh_response_ciphertext:
+        return None
+    expires_at = getattr(row, "refresh_response_expires_at", None)
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at is None or expires_at <= now:
+        row.refresh_response_ciphertext = None
+        row.refresh_request_hash = None
+        row.refresh_response_expires_at = None
+        return None
+    return auth_service.decrypt_refresh_response(
+        row.refresh_response_ciphertext
+    )
+
+
 def _queue_email(db, kind: str, recipient: str, token: str) -> None:
     """Enqueue via the outbox (M-01) and nudge the delivery task."""
     email_outbox.enqueue_email(db, kind, recipient, {"token": token})
@@ -362,6 +386,20 @@ def complete_password_reset(payload: PasswordResetRequest, db: DB):
 
 @router.post("/login", response_model=Token)
 def login(payload: UserLogin, response: Response, db: DB):
+    # Per-account failure bucket (BE-7): IP rotation cannot reset it.
+    from app.services.rate_limit import (
+        clear_login_failures,
+        login_failure_status,
+        record_login_failure,
+    )
+
+    allowed, retry_after = login_failure_status(payload.email)
+    if not allowed:
+        raise HTTPException(
+            429,
+            "Too many failed login attempts. Please wait and try again.",
+            headers={"Retry-After": str(max(1, retry_after))},
+        )
     user = get_user_by_email(db, payload.email)
     if not user or not user.hashed_password:
         # Spend the same bcrypt time as a real verification so response
@@ -369,13 +407,16 @@ def login(payload: UserLogin, response: Response, db: DB):
         auth_service.verify_password(
             payload.password, auth_service.DUMMY_PASSWORD_HASH
         )
+        record_login_failure(payload.email)
         raise HTTPException(401, "Invalid credentials")
     if not auth_service.verify_password(payload.password, user.hashed_password):
+        record_login_failure(payload.email)
         raise HTTPException(401, "Invalid credentials")
     if user.deactivated_at is not None:
         raise HTTPException(403, "This account has been deactivated")
     if not user.is_active:
         raise HTTPException(403, "Please verify your email first")
+    clear_login_failures(payload.email)
         
     access_token, _refresh_token = _issue_login_tokens(db, response, user)
     return {"access_token": access_token, "token_type": "bearer", "user": user}
@@ -640,13 +681,8 @@ def refresh_session(request: Request, response: Response, db: DB):
     now = datetime.now(timezone.utc)
 
     if presented_hash == row.current_jti_hash:
-        if (
-            row.refresh_request_hash == request_hash
-            and row.refresh_response_ciphertext
-        ):
-            stored = auth_service.decrypt_refresh_response(
-                row.refresh_response_ciphertext
-            )
+        if row.refresh_request_hash == request_hash:
+            stored = _stored_refresh_response(row, now)
             if stored:
                 access_token = stored.get("access_token")
                 refresh_token = stored.get("refresh_token")
@@ -676,18 +712,16 @@ def refresh_session(request: Request, response: Response, db: DB):
             "access_token": access_token,
             "refresh_token": rotated_refresh_token,
         })
+        row.refresh_response_expires_at = now + timedelta(
+            seconds=settings.REFRESH_IDEMPOTENCY_WINDOW_SECONDS
+        )
         row.updated_at = now
         db.commit()
         _set_auth_cookies(response, access_token, rotated_refresh_token)
         return {"access_token": access_token, "token_type": "bearer", "user": user}
 
-    if (
-        row.refresh_request_hash == request_hash
-        and row.refresh_response_ciphertext
-    ):
-        stored = auth_service.decrypt_refresh_response(
-            row.refresh_response_ciphertext
-        )
+    if row.refresh_request_hash == request_hash:
+        stored = _stored_refresh_response(row, now)
         if stored:
             access_token = stored.get("access_token")
             refresh_token = stored.get("refresh_token")

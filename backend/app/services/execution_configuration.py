@@ -193,7 +193,10 @@ def validate_execution_configuration(
             "to numeric measurements or choose classification."
         )
 
-    scoring = trainer._validated_cv_scoring(task_type, source_options.cv_scoring)
+    # ML-6: resolve the same imbalance-aware default the trainer will use.
+    scoring = trainer._validated_cv_scoring(
+        task_type, source_options.cv_scoring, y_train
+    )
     if source_options.tuning_enabled is False and source_options.tuning_trials is not None:
         raise ValueError("tuning_trials cannot be set when tuning_enabled is false.")
     effective_trials = int(source_options.tuning_trials or 10)

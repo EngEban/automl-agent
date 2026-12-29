@@ -401,7 +401,8 @@ def test_group_split_duplicate_linkage_is_transitive():
     linked = {_split_of(result, path) for path in
               ("cats/a-1.png", "dogs/b-1.png", "cats/b-2.png", "dogs/c-1.png")}
     assert len(linked) == 1
-    assert result.provenance()["duplicate_grouping"] == "union_find_exact_hash"
+    assert result.provenance()["duplicate_grouping"] == (
+        "union_find_exact_and_near_duplicate_phash")
 
 
 def test_time_split_duplicates_and_undated_never_leak():

@@ -322,6 +322,7 @@ def training_curves(history: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "train_accuracy": [],
         "val_loss": [],
         "val_accuracy": [],
+        "val_macro_f1": [],
         "best_epoch": None,
     }
     by_epoch: dict[Any, dict[str, Any]] = {}
@@ -339,6 +340,7 @@ def training_curves(history: Sequence[dict[str, Any]]) -> dict[str, Any]:
         curves["train_accuracy"].append(record.get("train_accuracy"))
         curves["val_loss"].append(record.get("val_loss"))
         curves["val_accuracy"].append(record.get("val_accuracy"))
+        curves["val_macro_f1"].append(record.get("val_macro_f1"))
         if record.get("is_best"):
             curves["best_epoch"] = record.get("epoch")
     return curves

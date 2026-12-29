@@ -20,6 +20,13 @@ _ENV_FILE = (
 )
 
 class Settings(BaseSettings):
+    # extra="ignore" is deliberate (INF-14): the shared root .env also
+    # carries non-Settings keys for compose/tooling (POSTGRES_*,
+    # REDIS_PASSWORD, API_WORKERS, ...), and extra="forbid" makes
+    # pydantic-settings reject the whole file over those keys
+    # (verified: ValidationError extra_forbidden on POSTGRES_USER).
+    # Unknown-variable typos are instead caught by the documented
+    # .env.example subset; revisit if Settings ever gets its own file.
     model_config = SettingsConfigDict(
         env_file=_ENV_FILE,
         env_file_encoding="utf-8",
@@ -57,6 +64,33 @@ class Settings(BaseSettings):
     # Only peers in this comma-separated CIDR/IP list may assert the
     # client IP via X-Forwarded-For (H-03). Empty = never trust it.
     TRUSTED_PROXY_IPS: str = ""
+    # Number of trusted proxies that append to X-Forwarded-For (BE-8).
+    # The client IP is read that many entries from the RIGHT of the
+    # header, so client-supplied (spoofed) prefix entries are ignored.
+    # 1 = one reverse proxy in front of the API (the usual deployment);
+    # 0 = never trust the header even from a listed peer.
+    TRUSTED_PROXY_HOPS: int = Field(default=1, ge=0, le=10)
+    # Celery child recycling (BE-27): long-lived training children leak
+    # fragmentation/native memory across jobs; recycle by task count
+    # and RSS. CELERY_WORKER_PROFILE selects the queue family this
+    # process serves (compose sets it per worker service); memory is
+    # KiB per child (Celery's unit), sized under each service's
+    # mem_limit / concurrency in docker-compose.yml.
+    CELERY_WORKER_PROFILE: str = Field(
+        default="light", pattern="^(training|light)$"
+    )
+    CELERY_TRAINING_WORKER_MAX_TASKS_PER_CHILD: int = Field(
+        default=20, gt=0, le=100_000
+    )
+    CELERY_TRAINING_WORKER_MAX_MEMORY_PER_CHILD_KB: int = Field(
+        default=1_500_000, gt=0
+    )
+    CELERY_LIGHT_WORKER_MAX_TASKS_PER_CHILD: int = Field(
+        default=200, gt=0, le=100_000
+    )
+    CELERY_LIGHT_WORKER_MAX_MEMORY_PER_CHILD_KB: int = Field(
+        default=750_000, gt=0
+    )
     RUN_WORKER_HEARTBEAT_SECONDS: float = Field(default=10, gt=0, le=120)
     RUN_WORKER_LEASE_SECONDS: int = Field(default=45, gt=0, le=600)
 
@@ -68,6 +102,11 @@ class Settings(BaseSettings):
     # ---------- Agent Logic Limits ----------
     AGENT_MAX_ITERATIONS: int = Field(default=8, gt=0, le=32)
     AGENT_MAX_TOOL_CALLS: int = Field(default=12, gt=0, le=64)
+    # ML-13: per-turn LLM token budget.  Usage is accounted after every
+    # provider response (estimated from message size when the provider
+    # reports none) and the turn stops before further LLM/tool work
+    # once the budget is crossed.
+    AGENT_TURN_TOKEN_BUDGET: int = Field(default=200_000, gt=0, le=2_000_000)
     
     # Timeouts (Adjusted for large datasets)
     AGENT_LLM_TIMEOUT_SECONDS: int = 300       
@@ -104,6 +143,31 @@ class Settings(BaseSettings):
     MAX_DATASET_CELLS: int = Field(default=20_000_000, gt=0, le=200_000_000)
     RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, gt=0, le=10_000)
     RATE_LIMIT_EXPENSIVE_PER_MINUTE: int = Field(default=60, gt=0, le=10_000)
+    # Default ceiling for every other authenticated mutation (BE-10):
+    # generous, but no mutating route is unbounded.
+    RATE_LIMIT_MUTATION_PER_MINUTE: int = Field(default=300, gt=0, le=100_000)
+    # Per-account login failures (BE-7): keyed by email hash, so IP
+    # rotation does not reset the budget. A successful login clears it.
+    RATE_LIMIT_LOGIN_FAILURE_LIMIT: int = Field(default=15, gt=0, le=10_000)
+    RATE_LIMIT_LOGIN_FAILURE_WINDOW_SECONDS: int = Field(
+        default=900, gt=0, le=86_400
+    )
+    # Bound on the in-process fallback buckets when Redis is absent
+    # locally (BE-28); expired buckets are pruned, oldest evicted.
+    RATE_LIMIT_LOCAL_MAX_BUCKETS: int = Field(default=10_000, gt=0, le=1_000_000)
+    # URL dataset download bounds (BE-12): a total monotonic deadline
+    # across redirects plus a minimum average throughput after a grace
+    # period, so a trickling source cannot hold a worker indefinitely
+    # under the per-read timeout.
+    URL_DOWNLOAD_TOTAL_TIMEOUT_SECONDS: int = Field(
+        default=900, gt=0, le=86_400
+    )
+    URL_DOWNLOAD_MIN_THROUGHPUT_BPS: int = Field(default=32_768, ge=0)
+    URL_DOWNLOAD_THROUGHPUT_GRACE_SECONDS: int = Field(
+        default=30, ge=0, le=3_600
+    )
+    # SQLite (local/desktop) lock wait (BE-24).
+    SQLITE_BUSY_TIMEOUT_MS: int = Field(default=5_000, ge=0, le=120_000)
     # Request-body ceilings enforced before multipart/JSON parsing (H-02).
     MAX_REQUEST_BODY_MB: int = Field(default=16, gt=0, le=1_024)
     MAX_UPLOAD_REQUEST_BODY_MB: int = Field(default=560, gt=0, le=4_096)
@@ -140,6 +204,12 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=300)
     DB_POOL_RECYCLE_SECONDS: int = Field(default=1800, gt=0, le=86_400)
     DB_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, gt=0, le=3_600_000)
+    # BE-23: a statement timeout alone does not bound lock waits or
+    # idle-in-transaction sessions holding locks/snapshots open.
+    DB_LOCK_TIMEOUT_MS: int = Field(default=5_000, gt=0, le=600_000)
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: int = Field(
+        default=60_000, gt=0, le=3_600_000
+    )
     SSE_MAX_STREAMS_PER_USER: int = Field(default=4, gt=0, le=100)
     SSE_MAX_DURATION_SECONDS: int = Field(default=3600, gt=0, le=86_400)
     SSE_REVALIDATE_SECONDS: int = Field(default=60, gt=0, le=3600)
@@ -156,6 +226,9 @@ class Settings(BaseSettings):
     # PDF rendering bounds (M-12).
     PDF_RENDER_TIMEOUT_MS: int = Field(default=60_000, gt=0, le=600_000)
     PDF_MAX_HTML_MB: int = Field(default=32, gt=0, le=256)
+    # BE-22: Chromium renders are the heaviest per-request work in
+    # the process; bound how many run at once per process.
+    PDF_MAX_CONCURRENT_RENDERS: int = Field(default=2, gt=0, le=16)
     # PDF rendering location (D-06): "local" renders in-process
     # (needs Chromium in this image); "worker" dispatches rendering
     # to the light Celery queue so the API image ships without
@@ -276,6 +349,12 @@ class Settings(BaseSettings):
     # memory when one artifact can be hundreds of MB. 0 disables the
     # byte bound (entry bound still applies).
     INFERENCE_MODEL_CACHE_MAX_MB: int = Field(default=512, ge=0, le=65_536)
+    # BE-16: API-process inference loads the whole artifact into RAM
+    # (verified bytes + deserialized pipeline). Cap it well below the
+    # 2 GiB storage artifact ceiling and bound concurrent loads;
+    # larger models must be served by a worker, not the API process.
+    INFERENCE_MAX_ARTIFACT_MB: int = Field(default=512, gt=0, le=16_384)
+    INFERENCE_MAX_CONCURRENT_LOADS: int = Field(default=2, gt=0, le=32)
     # Bounded visualization frame cache (P-04), keyed by
     # (session, mtime, size); 0 entries disables it.
     VISUALIZATION_FRAME_CACHE_ENTRIES: int = Field(default=2, ge=0, le=32)
@@ -356,8 +435,17 @@ class Settings(BaseSettings):
     AUTH_COOKIE_SAMESITE: str | None = None
     AUTH_COOKIE_DOMAIN: str | None = None
     REFRESH_RESPONSE_ENCRYPTION_KEY: str | None = None
+    # How long the encrypted refresh response may be replayed for an
+    # idempotent retry (BE-19). After this window the ciphertext (which
+    # contains a live refresh token) is cleared, not retained.
+    REFRESH_IDEMPOTENCY_WINDOW_SECONDS: int = Field(default=120, gt=0, le=3_600)
     ARTIFACT_SIGNING_KEY: str | None = None
     REQUIRE_SIGNED_ARTIFACTS: bool = False
+    # BE-17: unsigned legacy artifacts are rejected by default even
+    # locally. Loading them (pickle = code execution) requires this
+    # explicit acknowledgement AND REQUIRE_SIGNED_ARTIFACTS=false,
+    # and is refused at startup on remotely accessible deployments.
+    ALLOW_UNSIGNED_LEGACY_ARTIFACTS: bool = False
     ALLOW_LOCAL_PROVIDER_ENDPOINTS: bool = False
     ENABLE_API_DOCS: bool = False
     # /metrics follows the API-docs pattern: on for local deployments,
@@ -398,6 +486,45 @@ class Settings(BaseSettings):
     EMAIL_FROM: str = "onboarding@resend.dev"
     EMAIL_FROM_NAME: str = "Melyron Support"
     EMAIL_VERIFY_SUBJECT: str = "Verify your Melyron Account"
+
+    @field_validator("REGISTRATION_MODE")
+    @classmethod
+    def validate_registration_mode(cls, value: str) -> str:
+        # Fail at startup (BE-25): an unknown mode previously fell
+        # through route checks unpredictably instead of refusing to boot.
+        mode = str(value).strip().lower()
+        if mode not in {"open", "invite", "closed"}:
+            raise ValueError(
+                "REGISTRATION_MODE must be one of: open, invite, closed."
+            )
+        return mode
+
+    @field_validator("AUTH_COOKIE_SAMESITE")
+    @classmethod
+    def validate_cookie_samesite(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        same_site = str(value).strip().lower()
+        if not same_site:
+            return None
+        if same_site not in {"lax", "strict", "none"}:
+            raise ValueError("AUTH_COOKIE_SAMESITE must be lax, strict, or none.")
+        return same_site
+
+    @model_validator(mode="after")
+    def derive_storage_subdirs(self) -> "Settings":
+        # BE-25: setting STORAGE_DIR alone must move the subdirs with
+        # it. Only dirs the operator did not set explicitly (init or
+        # env) are derived; explicit UPLOAD_DIR etc. always win.
+        for field, name in (
+            ("UPLOAD_DIR", "uploads"),
+            ("REPORT_DIR", "reports"),
+            ("FIGURE_DIR", "figures"),
+            ("MODEL_DIR", "models"),
+        ):
+            if field not in self.model_fields_set:
+                object.__setattr__(self, field, self.STORAGE_DIR / name)
+        return self
 
     @field_validator("DEPLOYMENT_MODE")
     @classmethod
@@ -530,12 +657,36 @@ def validate_security_settings(config: Settings) -> None:
             "single-tenant install, use DEPLOYMENT_MODE=local with "
             "DEPLOYMENT_LOCAL_ACKNOWLEDGED=true instead."
         )
+    if remote and config.ALLOW_UNSIGNED_LEGACY_ARTIFACTS:
+        # BE-17: same posture as ALLOW_LOCAL_PROVIDER_ENDPOINTS; an
+        # unsigned pickle must never become loadable on a hosted
+        # deployment by copying a local .env line.
+        raise RuntimeError(
+            "ALLOW_UNSIGNED_LEGACY_ARTIFACTS must not be true for any "
+            "remotely accessible deployment. Retrain or re-export "
+            "unsigned artifacts with a supported Melyron release."
+        )
     algorithm = config.ALGORITHM.strip().upper()
     if algorithm not in _ALLOWED_JWT_ALGORITHMS:
         raise RuntimeError("ALGORITHM must be one of HS256, HS384, or HS512.")
 
     if remote and config.REGISTRATION_MODE.strip().lower() == "open" and not config.ALLOW_PUBLIC_REGISTRATION:
         raise RuntimeError("Open registration remotely requires ALLOW_PUBLIC_REGISTRATION=true as an explicit opt-in.")
+    # SameSite=None cookies are rejected by browsers without Secure
+    # and would otherwise silently break (or weaken) auth (BE-25).
+    # Effective Secure mirrors _cookie_options: explicit value wins,
+    # otherwise remote deployments default to Secure.
+    same_site_value = (config.AUTH_COOKIE_SAMESITE or "").strip().lower()
+    effective_secure = (
+        config.AUTH_COOKIE_SECURE
+        if config.AUTH_COOKIE_SECURE is not None
+        else remote
+    )
+    if same_site_value == "none" and not effective_secure:
+        raise RuntimeError(
+            "AUTH_COOKIE_SAMESITE=none (SameSite=None) requires "
+            "AUTH_COOKIE_SECURE=true."
+        )
     if remote:
         secret_key = config.SECRET_KEY.strip()
         if len(secret_key) < 32 or _PLACEHOLDER_SECRET.search(secret_key):
@@ -572,6 +723,20 @@ def validate_security_settings(config: Settings) -> None:
             "RESEND_API_KEY is required for any remotely accessible "
             "deployment (email verification and password reset)."
         )
+
+    if remote:
+        # Public URLs are baked into email links, OAuth redirects and
+        # cookie decisions; plain HTTP remotely leaks tokens (BE-25).
+        for name, value in (
+            ("APP_BASE_URL", config.APP_BASE_URL),
+            ("FRONTEND_URL", config.FRONTEND_URL),
+        ):
+            parsed_url = urlsplit(value or "")
+            if parsed_url.scheme != "https" or not parsed_url.hostname:
+                raise RuntimeError(
+                    f"{name} must be an https:// URL for any remotely "
+                    "accessible deployment."
+                )
 
     enc_key = (config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or "").strip()
     if not enc_key:

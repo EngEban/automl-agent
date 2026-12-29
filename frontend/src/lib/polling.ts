@@ -7,6 +7,11 @@
  * Errors back off exponentially up to a cap and stop after a bounded
  * number of consecutive failures; `run` returning false (terminal
  * state) or `stop()` ends the loop.
+ *
+ * FE-9: polling pauses while the tab is hidden (no timer runs, no
+ * requests fire) and refreshes immediately when the tab becomes
+ * visible again, instead of burning quota in background tabs and
+ * showing stale state on return. Visibility is injectable for tests.
  */
 export interface PollLoopOptions {
   intervalMs: number;
@@ -18,6 +23,23 @@ export interface PollLoopOptions {
   onGiveUp?: (error: unknown) => void;
   setTimeoutFn?: (callback: () => void, ms: number) => unknown;
   clearTimeoutFn?: (handle: unknown) => void;
+  /** Defaults to document.visibilityState when available. */
+  isVisible?: () => boolean;
+  /** Subscribe to visibility changes; returns an unsubscribe fn. */
+  subscribeVisibility?: (onChange: (visible: boolean) => void) => () => void;
+}
+
+function defaultIsVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+function defaultSubscribeVisibility(
+  onChange: (visible: boolean) => void,
+): () => void {
+  if (typeof document === "undefined") return () => undefined;
+  const listener = () => onChange(document.visibilityState !== "hidden");
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
 }
 
 export interface PollLoop {
@@ -34,16 +56,47 @@ export function createPollLoop(options: PollLoopOptions): PollLoop {
   const clearTimeoutFn = options.clearTimeoutFn
     ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
+  const isVisible = options.isVisible ?? defaultIsVisible;
+  const subscribeVisibility = options.subscribeVisibility ?? defaultSubscribeVisibility;
+
   let stopped = true;
   let timer: unknown = null;
   let consecutiveErrors = 0;
+  let unsubscribeVisibility: (() => void) | null = null;
+  // True when a scheduled attempt was deferred because the tab is
+  // hidden; the next visible transition runs it immediately.
+  let pendingWhileHidden = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  };
 
   const schedule = (delayMs: number) => {
     if (stopped) return;
+    if (!isVisible()) {
+      pendingWhileHidden = true;
+      return;
+    }
     timer = setTimeoutFn(() => {
       timer = null;
       void attempt();
     }, delayMs);
+  };
+
+  const onVisibilityChange = (visible: boolean) => {
+    if (stopped) return;
+    if (!visible) {
+      if (timer !== null) pendingWhileHidden = true;
+      clearTimer();
+      return;
+    }
+    if (pendingWhileHidden) {
+      pendingWhileHidden = false;
+      void attempt();
+    }
   };
 
   const attempt = async (): Promise<void> => {
@@ -78,14 +131,16 @@ export function createPollLoop(options: PollLoopOptions): PollLoop {
       if (!stopped) return;
       stopped = false;
       consecutiveErrors = 0;
+      pendingWhileHidden = false;
+      unsubscribeVisibility = subscribeVisibility(onVisibilityChange);
       schedule(options.intervalMs);
     },
     stop: () => {
       stopped = true;
-      if (timer !== null) {
-        clearTimeoutFn(timer);
-        timer = null;
-      }
+      pendingWhileHidden = false;
+      clearTimer();
+      unsubscribeVisibility?.();
+      unsubscribeVisibility = null;
     },
     get running() {
       return !stopped;

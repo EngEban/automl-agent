@@ -401,7 +401,9 @@ def test_report_path_is_rate_limited():
     from app.services.rate_limit import limit_for_path
 
     assert limit_for_path("/api/artifacts/abc/report", "POST") is not None
-    assert limit_for_path("/api/artifacts/abc/report", "GET") is None
+    # BE-9: the report GET is an expensive download and is limited too
+    # (previously the check sat below the mutating-method gate).
+    assert limit_for_path("/api/artifacts/abc/report", "GET") is not None
 
 
 def test_report_concurrent_generation_rejected(store, monkeypatch):
@@ -769,8 +771,10 @@ def test_preview_signing_failure_leaves_no_orphan(tmp_path, monkeypatch):
     from app.services import uci_import_service as svc
 
     monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+    # M2: signing+publishing is one atomic publish_signed_artifact
+    # call; a failure there must still leave no orphan temp/preview.
     monkeypatch.setattr(
-        svc, "sign_artifact",
+        svc, "publish_signed_artifact",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sign failed")),
     )
     with pytest.raises(RuntimeError):

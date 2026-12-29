@@ -33,7 +33,37 @@ celery_app = Celery(
     ],
 )
 
+def worker_recycling_config(profile: str | None = None) -> dict[str, int]:
+    """Child recycling per queue family (BE-27).
+
+    Celery conf is per worker process, and compose runs training and
+    light queues in separate processes, so the profile (set via
+    CELERY_WORKER_PROFILE in compose) selects the limits. Training
+    children recycle sooner and at a higher RSS ceiling; light
+    children handle many small tasks.
+    """
+    selected = (profile or settings.CELERY_WORKER_PROFILE or "light").lower()
+    if selected == "training":
+        return {
+            "worker_max_tasks_per_child": (
+                settings.CELERY_TRAINING_WORKER_MAX_TASKS_PER_CHILD
+            ),
+            "worker_max_memory_per_child": (
+                settings.CELERY_TRAINING_WORKER_MAX_MEMORY_PER_CHILD_KB
+            ),
+        }
+    return {
+        "worker_max_tasks_per_child": (
+            settings.CELERY_LIGHT_WORKER_MAX_TASKS_PER_CHILD
+        ),
+        "worker_max_memory_per_child": (
+            settings.CELERY_LIGHT_WORKER_MAX_MEMORY_PER_CHILD_KB
+        ),
+    }
+
+
 celery_app.conf.update(
+    **worker_recycling_config(),
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",

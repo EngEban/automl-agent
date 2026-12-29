@@ -670,17 +670,54 @@ def _pinned_url(parsed, pinned_ip: str, port: int, default_port: int) -> str:
     ))
 
 
-def download_url_to_temp(url: str, content, max_bytes: int | None = None) -> str:
+def download_url_to_temp(
+    url: str,
+    content,
+    max_bytes: int | None = None,
+    *,
+    transport=None,
+    clock=None,
+) -> str:
     """Download a URL into a size-bounded temp file (SSRF-hardened).
 
     Shared by tabular URL import and image ZIP URL import; callers pass
     their own ceiling.  Returns the final URL after redirects.
+
+    BE-12: bounded by a total monotonic deadline across redirects and
+    a minimum average throughput after a grace period, on top of the
+    per-read timeout — a source trickling one chunk per read window
+    cannot hold the worker indefinitely. ``transport``/``clock`` are
+    test seams only.
     """
     if max_bytes is None:
         max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    monotonic = clock or time.monotonic
+    started_at = monotonic()
+    total_timeout = float(settings.URL_DOWNLOAD_TOTAL_TIMEOUT_SECONDS)
+    min_throughput = float(settings.URL_DOWNLOAD_MIN_THROUGHPUT_BPS)
+    grace = float(settings.URL_DOWNLOAD_THROUGHPUT_GRACE_SECONDS)
+
+    def _check_deadline(downloaded: int) -> None:
+        elapsed = monotonic() - started_at
+        if elapsed > total_timeout:
+            raise DataSourceTimeout(
+                "The remote dataset source timed out "
+                f"(exceeded the {int(total_timeout)}s download deadline)."
+            )
+        if (
+            min_throughput > 0
+            and elapsed > grace
+            and downloaded / elapsed < min_throughput
+        ):
+            raise DataSourceTimeout(
+                "The remote dataset source is too slow "
+                f"(below {int(min_throughput)} bytes/s average throughput)."
+            )
+
     current_url = url
     downloaded_bytes = 0
     for redirect_number in range(MAX_REDIRECTS + 1):
+        _check_deadline(downloaded_bytes)
         _validate_remote_file_type(current_url)
         pinned_ip = _validate_remote_url(current_url)
         parsed = urlparse(current_url)
@@ -720,6 +757,7 @@ def download_url_to_temp(url: str, content, max_bytes: int | None = None) -> str
                 ),
                 follow_redirects=False,
                 trust_env=False,
+                transport=transport,
                 limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
             ) as client:
                 with client.stream(
@@ -762,6 +800,7 @@ def download_url_to_temp(url: str, content, max_bytes: int | None = None) -> str
                         if not chunk:
                             continue
                         downloaded_bytes += len(chunk)
+                        _check_deadline(downloaded_bytes)
                         if downloaded_bytes > max_bytes:
                             raise DataLoadError(
                                 f"File exceeds {max_bytes // (1024 * 1024)} MB."

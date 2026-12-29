@@ -42,7 +42,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    MPLCONFIGDIR=/tmp/matplotlib \
     PATH="/opt/venv/bin:$PATH"
+# INF-16: MPLCONFIGDIR points at the writable tmpfs /tmp; the
+# default ~/.config/matplotlib is on the read-only root filesystem
+# in compose, so matplotlib font-cache writes would fail/warn.
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
@@ -69,6 +73,9 @@ RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app
     && useradd --create-home --uid 10001 melyron \
     && chown -R melyron:melyron /app /backups
 USER melyron
+# API liveness only. Worker/beat services inherit this image but do
+# not serve HTTP: compose overrides it per service (celery inspect
+# ping for workers, disabled for beat — INF-7).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
 
 EXPOSE 8000
