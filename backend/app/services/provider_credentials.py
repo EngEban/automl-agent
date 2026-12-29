@@ -22,16 +22,23 @@ def _fernet() -> MultiFernet:
         )
     try:
         keys = [Fernet(configured_key.strip().encode("ascii"))]
-        previous = settings.PROVIDER_CREDENTIAL_PREVIOUS_KEYS or ""
-        for raw in previous.split(","):
-            if raw.strip():
-                keys.append(Fernet(raw.strip().encode("ascii")))
-        return MultiFernet(keys)
     except (ValueError, TypeError, UnicodeEncodeError):
         raise ProviderCredentialConfigurationError(
             "Provider credential encryption is misconfigured. Set a valid "
             "Fernet key in PROVIDER_CREDENTIAL_ENCRYPTION_KEY."
         ) from None
+    previous = settings.PROVIDER_CREDENTIAL_PREVIOUS_KEYS or ""
+    for raw in previous.split(","):
+        if not raw.strip():
+            continue
+        try:
+            keys.append(Fernet(raw.strip().encode("ascii")))
+        except (ValueError, TypeError, UnicodeEncodeError):
+            raise ProviderCredentialConfigurationError(
+                "Provider credential encryption is misconfigured. Set valid "
+                "Fernet keys in PROVIDER_CREDENTIAL_PREVIOUS_KEYS."
+            ) from None
+    return MultiFernet(keys)
 
 
 def encrypt_provider_credential(credential: str) -> tuple[str, str]:

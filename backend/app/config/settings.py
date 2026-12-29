@@ -505,6 +505,11 @@ def validate_security_settings(config: Settings) -> None:
                 "(URL-safe Base64 encoding of 32 bytes)."
             )
         _validate_fernet_key(enc_key, "PROVIDER_CREDENTIAL_ENCRYPTION_KEY")
+    # Rotation keys decrypt old credentials via MultiFernet; a malformed
+    # entry must fail at startup, not when a credential is first used.
+    for prev in (config.PROVIDER_CREDENTIAL_PREVIOUS_KEYS or "").split(","):
+        if prev.strip():
+            _validate_fernet_key(prev.strip(), "PROVIDER_CREDENTIAL_PREVIOUS_KEYS")
 
     artifact_key = (config.ARTIFACT_SIGNING_KEY or "").strip()
     if remote:
@@ -539,13 +544,16 @@ def validate_security_settings(config: Settings) -> None:
             "credential key)."
         )
     if handoff_key:
-        first = handoff_key.split(",")[0].strip()
-        if first == enc_key:
+        # Comma-separated rotation list: active key first, older keys
+        # decrypt-only. Every entry must be a valid Fernet key.
+        entries = [entry.strip() for entry in handoff_key.split(",") if entry.strip()]
+        if entries and entries[0] == enc_key:
             raise RuntimeError(
                 "NOTEBOOK_HANDOFF_ENCRYPTION_KEY must differ from "
                 "PROVIDER_CREDENTIAL_ENCRYPTION_KEY."
             )
-        _validate_fernet_key(first, "NOTEBOOK_HANDOFF_ENCRYPTION_KEY")
+        for entry in entries:
+            _validate_fernet_key(entry, "NOTEBOOK_HANDOFF_ENCRYPTION_KEY")
     for prev in (config.NOTEBOOK_HANDOFF_PREVIOUS_KEYS or "").split(","):
         if prev.strip():
             _validate_fernet_key(prev.strip(), "NOTEBOOK_HANDOFF_PREVIOUS_KEYS")
