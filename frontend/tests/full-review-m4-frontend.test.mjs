@@ -298,7 +298,7 @@ test("FE-16: heavy panels are dynamic; animated robot replaces stock illustratio
   assert.match(robotCss, /prefers-reduced-motion/);
   assert.match(robotCss, /--brand-lemon/);
   assert.deepEqual(robotCss.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], []);
-  assert.ok(existsSync(join(rootDir, "public/images/og-melyron.png")));
+  assert.ok(existsSync(join(rootDir, "public/images/og-melyron.svg")));
   for (const path of ["public/assets/brand/brand-mark.svg", "src/app/icon.svg"]) {
     assert.doesNotMatch(read(path), /c2pa/i, path);
   }
