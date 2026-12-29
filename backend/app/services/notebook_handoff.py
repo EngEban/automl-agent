@@ -169,6 +169,9 @@ def _encryption_key() -> str | None:
 
 def _fernet_for(key: str, context: str | None = None) -> Fernet | None:
     try:
+        # A malformed configured key must fail clearly, never silently
+        # encrypt via the derived-key path below (Gate 6).
+        Fernet(key.encode("ascii"))
         if context:
             # Per-user/provider derived key (AAD equivalent): a
             # ciphertext transplanted to another user/provider row
