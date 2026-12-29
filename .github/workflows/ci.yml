@@ -1,19 +1,35 @@
 name: CI
 on:
+  # INF-H4: feature-branch pushes run CI directly (the stacked
+  # review/Gate branches are pushed without PRs, so main+PR-only
+  # triggers meant no CI at all on them). workflow_dispatch allows
+  # a manual run on any branch; the weekly schedule re-runs the
+  # security job (pip-audit/gitleaks) so a newly disclosed advisory
+  # in an unchanged dependency is still caught.
   push:
+    branches: [main, "feature/**"]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # INF-H4: group by head SHA so a feature-branch push and its PR
+  # event for the same commit cancel each other instead of running
+  # every job twice (main/scheduled runs never cancel, see below).
+  group: ci-${{ github.event.pull_request.head.sha || github.sha }}
+  # INF-18: never cancel a main run mid-flight (its result is the
+  # record for that commit); other runs cancel superseded pushes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16-alpine
+        # INF-10: digest-pinned, same digest as the compose files.
+        image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
         env:
           POSTGRES_USER: melyron
           POSTGRES_PASSWORD: melyron-ci-only
@@ -23,8 +39,17 @@ jobs:
           --health-cmd "pg_isready -U melyron -d melyron_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
         ports: ["6379:6379"]
+        # INF-18: healthcheck so jobs do not race a half-started
+        # Redis. No requirepass: GitHub service containers take no
+        # command override, the instance is ephemeral on the runner
+        # loopback, and the suite runs Celery on memory:// (see
+        # backend/tests/conftest.py); compose Redis stays
+        # authenticated. Revisit if a test needs a real broker.
+        options: >-
+          --health-cmd "redis-cli ping | grep -q PONG"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,6 +57,10 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements-dev.lock.txt
+      # INF-5: Dependabot bumps requirements.txt pins while CI/Docker
+      # install only the hashed locks; fail fast on any drift so a
+      # bumped pin is never merged without its regenerated lock.
+      - run: python backend/scripts/check_requirements_lock_sync.py
       - run: pip install --require-hashes -r backend/requirements-dev.lock.txt
       - run: python -m ruff check app tests
         working-directory: backend
@@ -39,7 +68,12 @@ jobs:
         working-directory: backend
       - run: python scripts/check_api_docs.py
         working-directory: backend
-      - run: python -m pytest -q -p no:cacheprovider --cov=app --cov-report=xml --cov-report=term
+      # INF-13: coverage floor. Measured 79.21% (branch) locally on
+      # 2026-12-29 without the PostgreSQL tests CI runs here, so CI
+      # should measure the same or higher; 75 leaves ~4 points of
+      # margin for environment variance while still failing a real
+      # coverage regression. Raise as coverage improves.
+      - run: python -m pytest -q -p no:cacheprovider --cov=app --cov-report=xml --cov-report=term --cov-fail-under=75
         working-directory: backend
         env:
           TEST_DATABASE_URL: postgresql+psycopg2://melyron:melyron-ci-only@localhost:5432/melyron_test
@@ -57,7 +91,12 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
+      # INF-18: --ignore-scripts so a compromised transitive
+      # dependency cannot run install hooks in CI. Safe here: the
+      # frontend Dockerfile already installs this way and its image
+      # builds/serves in the docker job, and Playwright browsers are
+      # installed explicitly below (no postinstall needed).
+      - run: npm ci --ignore-scripts
         working-directory: frontend
       - run: node --test
         working-directory: frontend
@@ -83,35 +122,150 @@ jobs:
       # migrate image has no Pillow). Checker fails if Pillow broken.
       - run: docker run --rm -v "$PWD/scripts/security/verify_pillow_imagemath_absent.py:/tmp/verify.py:ro" --entrypoint python melyron-backend:ci /tmp/verify.py
       - run: docker run --rm -v "$PWD/scripts/security/verify_pillow_imagemath_absent.py:/tmp/verify.py:ro" --entrypoint python melyron-worker:ci /tmp/verify.py
+      # INF-3: the worker image must actually launch Chromium and
+      # render a PDF (same launch args as report_generator), not
+      # merely contain the browser download.
+      - name: Worker image renders a PDF with Chromium (INF-3)
+        run: |
+          docker run --rm --entrypoint python melyron-worker:ci -c '
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(
+                  args=["--disable-dev-shm-usage", "--no-first-run"]
+              )
+              page = browser.new_page()
+              page.set_content("<h1>melyron ci pdf smoke</h1>")
+              page.pdf(path="/tmp/ci-smoke.pdf", format="A4")
+              browser.close()
+          data = open("/tmp/ci-smoke.pdf", "rb").read()
+          assert data.startswith(b"%PDF"), data[:16]
+          print(f"PDF smoke OK: {len(data)} bytes")
+          '
+      # INF-2/INF-12: standalone frontend image must serve the app
+      # and the public/ assets that used to 404 in compose.
+      - name: Frontend image serves app and public assets (INF-2)
+        run: |
+          docker run -d --name melyron-frontend-ci -p 127.0.0.1:13001:3000 melyron-frontend:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:13001/ >/dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:13001/ >/dev/null || { docker logs melyron-frontend-ci; exit 1; }
+          curl -fsS http://127.0.0.1:13001/assets/brand/brand-mark.svg >/dev/null || { docker logs melyron-frontend-ci; exit 1; }
+          docker rm -f melyron-frontend-ci
+      # INF-8: the root compose stack (docker/docker-compose.yml) was
+      # never boot-tested — only the e2e stack was — which hid a
+      # migrate image that could not import the app. Validate the
+      # compose file, run the explicit migration step, boot the full
+      # stack and probe backend /ready, the frontend, and a worker
+      # ping. CI-only random secrets in a throwaway .env.
+      - name: Root compose stack boots (INF-8)
+        run: |
+          set -o pipefail
+          compose="docker compose --env-file .env -f docker/docker-compose.yml"
+          pg_password="$(openssl rand -hex 16)"
+          redis_password="$(openssl rand -hex 16)"
+          secret_key="$(openssl rand -hex 32)"
+          signing_key="$(openssl rand -hex 32)"
+          backup_passphrase="$(openssl rand -hex 24)"
+          provider_key="$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+          for value in "$pg_password" "$redis_password" "$secret_key" "$signing_key" "$backup_passphrase" "$provider_key"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "ENVIRONMENT=development"
+            echo "DEPLOYMENT_MODE=auto"
+            echo "APP_BASE_URL=http://localhost:8100"
+            echo "FRONTEND_URL=http://localhost:3000"
+            echo 'CORS_ORIGINS=["http://localhost:3000"]'
+            echo "POSTGRES_USER=melyron"
+            echo "POSTGRES_PASSWORD=$pg_password"
+            echo "POSTGRES_DB=melyron"
+            echo "REDIS_PASSWORD=$redis_password"
+            echo "SECRET_KEY=$secret_key"
+            echo "ARTIFACT_SIGNING_KEY=$signing_key"
+            echo "PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$provider_key"
+            echo "BACKUP_PASSPHRASE=$backup_passphrase"
+            echo "REGISTRATION_MODE=closed"
+          } > .env
+          $compose config -q
+          # Bind-mounted storage must be writable by uid 10001 (the
+          # container user); the runner keeps group access, others
+          # get nothing (INF-18, was chmod -R a+rwX).
+          sudo chown -R "10001:$(id -g)" backend/storage
+          chmod -R g+rwX,o-rwx backend/storage
+          $compose --profile migrate run --rm autodata-migrate
+          $compose up -d
+          ready=""
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8100/ready >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$ready" ]; then
+            echo "::error::Root compose backend did not become ready"
+            $compose ps -a
+            $compose logs --tail=200
+            exit 1
+          fi
+          curl -fsS --max-time 5 http://127.0.0.1:8100/ready
+          echo
+          frontend=""
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:3000/ >/dev/null 2>&1; then
+              frontend=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$frontend" ]; then
+            echo "::error::Root compose frontend did not serve"
+            $compose ps -a
+            $compose logs --tail=200 frontend backend
+            exit 1
+          fi
+          $compose exec -T autodata-worker celery -A app.worker.worker:celery_app inspect ping --timeout=10 | grep -q pong
+          $compose ps -a
+      - if: failure()
+        run: docker compose --env-file .env -f docker/docker-compose.yml logs --tail=200 || true
+      - if: always()
+        run: |
+          docker compose --env-file .env -f docker/docker-compose.yml down -v || true
+          rm -f .env
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: |
+          seeded_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$seeded_password"
           {
             echo "MELYRON_E2E_POSTGRES_PASSWORD=$(openssl rand -hex 16)"
             echo "MELYRON_E2E_REDIS_PASSWORD=$(openssl rand -hex 16)"
             echo "MELYRON_E2E_SECRET_KEY=$(openssl rand -hex 32)"
             echo "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
             echo "MELYRON_E2E_ARTIFACT_DIR=$RUNNER_TEMP/melyron-e2e-artifacts"
+            echo "MELYRON_E2E_SEEDED_EMAIL=e2e-seeded@example.com"
+            echo "MELYRON_E2E_SEEDED_PASSWORD=$seeded_password"
           } >> "$GITHUB_ENV"
-          # docker-compose.e2e.yml puts every service on an
-          # internal:true network. On Linux Docker silently does not
-          # publish ports for containers whose only network is
-          # internal, so 127.0.0.1:18100 refused connections while
-          # the API was healthy inside its container (Docker Desktop
-          # on Windows publishes anyway, which hid this locally).
-          # CI-only override: same stack, non-internal default net.
-          printf 'networks:\n  default:\n    internal: false\n' > docker/docker-compose.e2e.ci.yml
+          # INF-9: docker-compose.e2e.yml splits its networks itself
+          # (internal for postgres/redis/migrate/seed, non-internal
+          # edge for the port-publishing mock/API namespace), so CI
+          # no longer generates an override file.
           mkdir -p "$RUNNER_TEMP/melyron-e2e-artifacts"
           # The API/worker containers run as uid 10001 and must create
           # subdirectories inside this bind-mounted runner directory.
-          chmod 777 "$RUNNER_TEMP/melyron-e2e-artifacts"
-      - run: docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml up -d --build
+          # INF-18: owner=container uid, group=runner, others none
+          # (was chmod 777).
+          sudo chown "10001:$(id -g)" "$RUNNER_TEMP/melyron-e2e-artifacts"
+          chmod 770 "$RUNNER_TEMP/melyron-e2e-artifacts"
+      - run: docker compose -f docker/docker-compose.e2e.yml up -d --build
       - name: Wait for E2E API and worker readiness
         run: |
-          compose="docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml"
+          compose="docker compose -f docker/docker-compose.e2e.yml"
           $compose ps -a
           ready=""
           last_ready="no response yet"
@@ -134,21 +288,23 @@ jobs:
             fi
             # Fail fast with diagnostics if a required long-running
             # container died instead of waiting five minutes blindly.
-            # e2e-migrate is one-shot: exiting 0 is success, so only a
-            # non-zero exit code is a failure.
+            # e2e-migrate/e2e-seed are one-shot: exiting 0 is success,
+            # so only a non-zero exit code is a failure.
             if $compose ps -a --format '{{.Service}} {{.State}}' | grep -E '^(e2e-api|e2e-mock-provider) (exited|dead)'; then
               echo "::error::A required E2E container exited before API readiness"
               $compose ps -a
-              $compose logs --tail=200 e2e-migrate e2e-api e2e-worker e2e-mock-provider
+              $compose logs --tail=200 e2e-migrate e2e-seed e2e-api e2e-worker e2e-mock-provider
               exit 1
             fi
-            migrate_exit="$($compose ps -a --format '{{.Service}} {{.ExitCode}}' | awk '$1 == "e2e-migrate" {print $2}')"
-            if [ -n "$migrate_exit" ] && [ "$migrate_exit" != "0" ]; then
-              echo "::error::E2E migration failed with exit code $migrate_exit"
-              $compose ps -a
-              $compose logs --tail=200 e2e-migrate e2e-api e2e-worker e2e-mock-provider
-              exit 1
-            fi
+            for one_shot in e2e-migrate e2e-seed; do
+              one_shot_exit="$($compose ps -a --format '{{.Service}} {{.ExitCode}}' | awk -v svc="$one_shot" '$1 == svc {print $2}')"
+              if [ -n "$one_shot_exit" ] && [ "$one_shot_exit" != "0" ]; then
+                echo "::error::E2E one-shot $one_shot failed with exit code $one_shot_exit"
+                $compose ps -a
+                $compose logs --tail=200 e2e-migrate e2e-seed e2e-api e2e-worker e2e-mock-provider
+                exit 1
+              fi
+            done
             sleep 5
           done
           if [ -z "$ready" ]; then
@@ -169,23 +325,44 @@ jobs:
             exit 1
           fi
           for i in $(seq 1 30); do
-            if docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
+            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
               break
             fi
             sleep 5
           done
-          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
+          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
+      # INF-18: --ignore-scripts so a compromised transitive
+      # dependency cannot run install hooks in CI. Safe here: the
+      # frontend Dockerfile already installs this way and its image
+      # builds/serves in the docker job, and Playwright browsers are
+      # installed explicitly below (no postinstall needed).
+      - run: npm ci --ignore-scripts
         working-directory: frontend
-      - run: npx playwright install --with-deps chromium
+      # INF-18: cache the downloaded Chromium keyed on the lockfile
+      # (the Playwright version pin lives there); apt deps still
+      # install every run via install-deps on a cache hit.
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('frontend/package-lock.json') }}
+      - if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
         working-directory: frontend
       - name: Run Playwright E2E
         working-directory: frontend
+        env:
+          E2E_PRODUCT_WORKFLOW: "1"
+          E2E_SEEDED_EMAIL: ${{ env.MELYRON_E2E_SEEDED_EMAIL }}
+          E2E_SEEDED_PASSWORD: ${{ env.MELYRON_E2E_SEEDED_PASSWORD }}
         run: |
           set +e
           npm run e2e 2>&1 | tee "$RUNNER_TEMP/playwright-e2e.log"
@@ -206,8 +383,8 @@ jobs:
           if-no-files-found: ignore
       - if: failure()
         run: |
-          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml ps -a
-          docker compose -f docker/docker-compose.e2e.yml -f docker/docker-compose.e2e.ci.yml logs
+          docker compose -f docker/docker-compose.e2e.yml ps -a
+          docker compose -f docker/docker-compose.e2e.yml logs
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -226,8 +403,14 @@ jobs:
       # Pillow release yet and the app does not use PIL.ImageMath; remove
       # this ignore as soon as a fixed Pillow version is available.
       - run: pip-audit -r backend/requirements.lock.txt --ignore-vuln CVE-2026-137940
+      # INF-18: audit the dev lock too — pytest/ruff/pyright/
+      # pip-audit itself run in CI with the repo checked out, so a
+      # vulnerable dev-only package is still CI supply chain. Same
+      # Pillow ignore (the dev lock includes the runtime lock).
+      - run: pip-audit -r backend/requirements-dev.lock.txt --ignore-vuln CVE-2026-137940
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
       - run: npm audit --audit-level=moderate
         working-directory: frontend
+
