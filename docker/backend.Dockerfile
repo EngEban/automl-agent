@@ -64,7 +64,6 @@ RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app
     && useradd --create-home --uid 10001 melyron \
     && chown -R melyron:melyron /app
 USER melyron
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
 
 EXPOSE 8000
 # API_WORKERS (P-02): multiple uvicorn processes per container;
@@ -74,6 +73,9 @@ EXPOSE 8000
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-2}"]
 
 FROM runtime-base AS runtime
+# HTTP healthcheck lives only on the API image: workers/beat serve no
+# HTTP and get real checks from compose (Gate 8).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
 
 FROM runtime-base AS runtime-worker
 USER root

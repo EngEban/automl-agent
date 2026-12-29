@@ -36,6 +36,11 @@ def render_pdf_task(
 
     source = _storage_path(html_path)
     destination = _storage_path(output_path)
-    html = source.read_text(encoding="utf-8")
-    render_pdf_local(html, destination, report_label, reference)
-    return {"status": "ok", "bytes": destination.stat().st_size}
+    try:
+        html = source.read_text(encoding="utf-8")
+        render_pdf_local(html, destination, report_label, reference)
+        return {"status": "ok", "bytes": destination.stat().st_size}
+    finally:
+        # The staged HTML contains user report data; remove it even
+        # if the dispatching API process died before its own cleanup.
+        source.unlink(missing_ok=True)
