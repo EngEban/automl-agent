@@ -60,9 +60,14 @@ COPY scripts/security/verify_pillow_imagemath_absent.py /tmp/verify_pillow_image
 RUN python /tmp/verify_pillow_imagemath_absent.py && rm /tmp/verify_pillow_imagemath_absent.py
 COPY backend/ ./
 
-RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models \
+# INF-4: /backups exists in the image owned by uid 10001 so a fresh
+# named volume mounted there inherits that ownership instead of
+# root:root (the services run read-only as melyron and cannot chown
+# it at runtime). Pre-existing root-owned volumes need the one-time
+# chown in docs/operations/RUNBOOKS.md.
+RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models /backups \
     && useradd --create-home --uid 10001 melyron \
-    && chown -R melyron:melyron /app
+    && chown -R melyron:melyron /app /backups
 USER melyron
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
 
@@ -78,5 +83,12 @@ FROM runtime-base AS runtime
 FROM runtime-base AS runtime-worker
 USER root
 COPY --from=builder /ms-playwright /ms-playwright
-RUN chown -R melyron:melyron /ms-playwright
+# INF-3: Chromium's system libraries (libnss3, libatk, libdrm, libgbm,
+# libxkbcommon, libasound, ...) are not in the slim runtime base, so
+# the downloaded browser could not launch at all. Install the exact
+# apt dependency set for the pinned Playwright version instead of a
+# hand-maintained package list that drifts across Debian releases.
+RUN playwright install-deps chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && chown -R melyron:melyron /ms-playwright
 USER melyron

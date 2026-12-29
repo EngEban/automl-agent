@@ -3,6 +3,7 @@ Application configuration.
 Values are read from environment variables (or a .env file).
 """
 from pathlib import Path
+import logging
 import os
 import re
 from urllib.parse import urlsplit
@@ -106,6 +107,30 @@ class Settings(BaseSettings):
     # Request-body ceilings enforced before multipart/JSON parsing (H-02).
     MAX_REQUEST_BODY_MB: int = Field(default=16, gt=0, le=1_024)
     MAX_UPLOAD_REQUEST_BODY_MB: int = Field(default=560, gt=0, le=4_096)
+    # Global body-spool budget (BE-1): the body-limit middleware runs
+    # before auth/rate-limiting, so per-request ceilings alone let many
+    # concurrent unauthenticated bodies fill RAM/disk. These bound the
+    # total spooled bytes and concurrent spools per API process
+    # (multiply by API_WORKERS for the host-wide worst case), and cap
+    # requests carrying no credentials at the small JSON ceiling even
+    # on upload routes. Excess is rejected 429/413, never queued.
+    MAX_BODY_SPOOL_TOTAL_MB: int = Field(default=1_120, gt=0, le=65_536)
+    MAX_CONCURRENT_BODY_SPOOLS: int = Field(default=32, gt=0, le=1_024)
+    MAX_UNAUTHENTICATED_BODY_MB: int = Field(default=16, gt=0, le=1_024)
+    # Parse preflight caps (BE-3): Excel/JSON materialization is bounded
+    # before pandas sees the payload. XLSX is a zip: entry count and
+    # total uncompressed size are checked from the central directory.
+    # JSON/JSONL rows are counted/capped before the full frame is built;
+    # non-array JSON (column/split orientations) cannot be streamed, so
+    # it gets a byte ceiling instead.
+    MAX_XLSX_ZIP_ENTRIES: int = Field(default=1_000, gt=0, le=100_000)
+    MAX_XLSX_UNCOMPRESSED_BYTES: int = Field(
+        default=512 * 1024 * 1024, gt=0, le=16 * 1024 * 1024 * 1024
+    )
+    MAX_JSON_ROWS: int = Field(default=1_000_000, gt=0, le=100_000_000)
+    MAX_JSON_NONARRAY_BYTES: int = Field(
+        default=64 * 1024 * 1024, gt=0, le=4 * 1024 * 1024 * 1024
+    )
     # Per-run artifact ceiling + post-run quota enforcement (H-04).
     MAX_RUN_ARTIFACT_BYTES: int = Field(
         default=2 * 1024 * 1024 * 1024, gt=0, le=64 * 1024 * 1024 * 1024)
@@ -305,6 +330,14 @@ class Settings(BaseSettings):
     # ---------- App Settings ----------
     APP_NAME: str = "Melyron"
     ENVIRONMENT: str = "development"
+    # Deployment posture (BE-2). "auto" (default) keeps the historical
+    # inference from ENVIRONMENT + public URLs, so local dev is
+    # unchanged. "remote" forces the hardened posture regardless of
+    # URLs. "local" forces the local posture even with public URLs and
+    # therefore requires DEPLOYMENT_LOCAL_ACKNOWLEDGED=true, so it can
+    # never be enabled by a stray copy-pasted env line.
+    DEPLOYMENT_MODE: str = "auto"
+    DEPLOYMENT_LOCAL_ACKNOWLEDGED: bool = False
     APP_BASE_URL: str = "http://localhost:8100"
     FRONTEND_URL: str = "http://localhost:3000"
 
@@ -366,6 +399,16 @@ class Settings(BaseSettings):
     EMAIL_FROM_NAME: str = "Melyron Support"
     EMAIL_VERIFY_SUBJECT: str = "Verify your Melyron Account"
 
+    @field_validator("DEPLOYMENT_MODE")
+    @classmethod
+    def validate_deployment_mode(cls, value: str) -> str:
+        mode = str(value).strip().lower()
+        if mode not in {"auto", "local", "remote"}:
+            raise ValueError(
+                "DEPLOYMENT_MODE must be one of: auto, local, remote."
+            )
+        return mode
+
     @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES")
     @classmethod
     def cap_legacy_access_lifetime(cls, value: int) -> int:
@@ -426,10 +469,19 @@ def _is_local_url(value: str) -> bool:
 def is_remote_deployment(config: Settings) -> bool:
     """True unless this is explicitly local/test with only local origins.
 
-    Security validation must not depend on one exact ENVIRONMENT string:
-    staging/prod/unknown names, or any non-local public URL/CORS origin,
-    are treated as remotely accessible.
+    DEPLOYMENT_MODE (BE-2) overrides inference: "remote" always uses
+    the hardened posture, "local" always uses the local posture
+    (validate_security_settings requires an explicit acknowledgement
+    for it). "auto" keeps inference: security validation must not
+    depend on one exact ENVIRONMENT string — staging/prod/unknown
+    names, or any non-local public URL/CORS origin, are treated as
+    remotely accessible.
     """
+    mode = (config.DEPLOYMENT_MODE or "auto").strip().lower()
+    if mode == "remote":
+        return True
+    if mode == "local":
+        return False
     if config.ENVIRONMENT.strip().lower() not in _LOCAL_ENVIRONMENTS:
         return True
     urls = [config.APP_BASE_URL, config.FRONTEND_URL, *config.CORS_ORIGINS]
@@ -446,8 +498,38 @@ def _validate_fernet_key(value: str, name: str) -> None:
         ) from None
 
 
+logger = logging.getLogger(__name__)
+
+
 def validate_security_settings(config: Settings) -> None:
     remote = is_remote_deployment(config)
+    mode = (config.DEPLOYMENT_MODE or "auto").strip().lower()
+    if mode == "local":
+        # Forcing local posture disables remote hardening (secure
+        # cookies, key requirements, docs/metrics gating); require a
+        # deliberate acknowledgement and leave an audit trail (BE-2).
+        if not config.DEPLOYMENT_LOCAL_ACKNOWLEDGED:
+            raise RuntimeError(
+                "DEPLOYMENT_MODE=local forces the local security posture "
+                "and requires DEPLOYMENT_LOCAL_ACKNOWLEDGED=true. Set "
+                "DEPLOYMENT_MODE=remote (or auto) for any remotely "
+                "accessible deployment."
+            )
+        logger.warning(
+            "DEPLOYMENT_MODE=local acknowledged: remote-deployment "
+            "hardening is disabled by explicit operator choice."
+        )
+    if remote and config.ALLOW_LOCAL_PROVIDER_ENDPOINTS:
+        # Loopback provider endpoints are an SSRF surface on a hosted
+        # deployment; the flag must never silently re-enable them
+        # (BE-5). Isolated single-tenant installs use
+        # DEPLOYMENT_MODE=local with its acknowledgement instead.
+        raise RuntimeError(
+            "ALLOW_LOCAL_PROVIDER_ENDPOINTS must not be true for any "
+            "remotely accessible deployment. For an isolated "
+            "single-tenant install, use DEPLOYMENT_MODE=local with "
+            "DEPLOYMENT_LOCAL_ACKNOWLEDGED=true instead."
+        )
     algorithm = config.ALGORITHM.strip().upper()
     if algorithm not in _ALLOWED_JWT_ALGORITHMS:
         raise RuntimeError("ALGORITHM must be one of HS256, HS384, or HS512.")

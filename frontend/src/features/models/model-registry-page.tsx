@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { currentLocale, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import type { FormEvent } from "react";
 import Link from "next/link";
 import { ChevronLeft, ChevronRight, Database, RefreshCw, Search } from "lucide-react";
@@ -74,7 +75,7 @@ function formatDate(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    : formatDateForLocale(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function ModelVersionRow({

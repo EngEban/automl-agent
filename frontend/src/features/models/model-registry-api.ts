@@ -41,7 +41,7 @@ export function promoteModelVersion(
 ): Promise<ModelRegistryItem> {
   return apiRequest<ModelRegistryItem>(
     `/models/${encodeURIComponent(modelVersionId)}/promote`,
-    { token, method: "POST" },
+    { token, method: "POST", validateResponse: (value) => assertFields(value, { id: "string", version: "number" }) },
   );
 }
 
@@ -51,7 +51,7 @@ export function archiveModelVersion(
 ): Promise<ModelRegistryItem> {
   return apiRequest<ModelRegistryItem>(
     `/models/${encodeURIComponent(modelVersionId)}/archive`,
-    { token, method: "POST" },
+    { token, method: "POST", validateResponse: (value) => assertFields(value, { id: "string", version: "number" }) },
   );
 }
 
@@ -61,6 +61,6 @@ export function restoreModelVersion(
 ): Promise<ModelRegistryItem> {
   return apiRequest<ModelRegistryItem>(
     `/models/${encodeURIComponent(modelVersionId)}/restore`,
-    { token, method: "POST" },
+    { token, method: "POST", validateResponse: (value) => assertFields(value, { id: "string", version: "number" }) },
   );
 }

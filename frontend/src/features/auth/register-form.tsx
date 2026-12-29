@@ -12,11 +12,13 @@ import { authErrorMessage } from "@/features/auth/auth-utils";
 import { isValidEmail, validatePassword } from "@/lib/validation";
 import { ApiError } from "@/lib/api/errors";
 import { apiRequest } from "@/lib/api/client";
+import { useLocale } from "@/features/i18n/locale-provider";
 
 
 
 export function RegisterForm({ destination }: { destination: string }) {
   const router = useRouter();
+  const { t, locale } = useLocale();
   const { isAuthenticated, register } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -49,16 +51,20 @@ export function RegisterForm({ destination }: { destination: string }) {
     if (submitLock.current) return;
     const normalizedEmail = email.trim();
     const nextErrors: { email?: string; password?: string; confirmation?: string } = {};
-    if (!isValidEmail(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
+    if (!isValidEmail(normalizedEmail)) nextErrors.email = t("auth.common.validEmail");
     const passwordError = validatePassword(password);
-    if (passwordError) nextErrors.password = passwordError;
-    if (confirmation !== password) nextErrors.confirmation = "Passwords do not match.";
+    if (passwordError) {
+      nextErrors.password = passwordError.includes("72 bytes")
+        ? t("auth.common.passwordTooLong")
+        : t("auth.common.passwordTooShort");
+    }
+    if (confirmation !== password) nextErrors.confirmation = t("auth.common.passwordMismatch");
     if (!termsAccepted) {
-      setRequestError("Please accept the Beta terms and privacy notice to register.");
+      setRequestError(t("auth.register.acceptTermsError"));
       return;
     }
     if (registrationMode === "invite" && !inviteCode.trim()) {
-      setRequestError("Enter your Beta invite code to register.");
+      setRequestError(t("auth.register.inviteRequiredError"));
       return;
     }
     setFieldErrors(nextErrors);
@@ -82,7 +88,7 @@ export function RegisterForm({ destination }: { destination: string }) {
           ...(map.password ? { password: map.password } : {}),
         }));
       }
-      setRequestError(authErrorMessage(error, "register"));
+      setRequestError(authErrorMessage(error, "register", locale));
     } finally {
       submitLock.current = false;
       setSubmitting(false);
@@ -92,16 +98,16 @@ export function RegisterForm({ destination }: { destination: string }) {
   return (
     <div className="auth-form-content-inner">
       <div className="auth-page-heading">
-        <span className="auth-form-eyebrow">A CLEARER WAY TO BUILD</span>
-        <h1>Create your account</h1>
-        <p>Start exploring data and building better models.</p>
+        <span className="auth-form-eyebrow">{t("auth.register.eyebrow")}</span>
+        <h1>{t("auth.register.title")}</h1>
+        <p>{t("auth.register.subtitle")}</p>
       </div>
 
       {requestError && <AuthError message={requestError} />}
 
       <form className="auth-form auth-register-form" onSubmit={handleSubmit} noValidate>
         <TextInput
-          label="Email address"
+          label={t("auth.common.email")}
           type="email"
           name="email"
           autoComplete="email"
@@ -116,10 +122,10 @@ export function RegisterForm({ destination }: { destination: string }) {
           required
         />
         <PasswordInput
-          label="Password"
+          label={t("auth.common.password")}
           name="new-password"
           autoComplete="new-password"
-          placeholder="Create a password"
+          placeholder={t("auth.register.passwordPlaceholder")}
           value={password}
           onChange={(event) => {
             setPassword(event.target.value);
@@ -130,10 +136,10 @@ export function RegisterForm({ destination }: { destination: string }) {
         />
         <PasswordStrength password={password} />
         <PasswordInput
-          label="Confirm password"
+          label={t("auth.common.confirmPassword")}
           name="confirm-password"
           autoComplete="new-password"
-          placeholder="Enter your password again"
+          placeholder={t("auth.register.confirmPlaceholder")}
           value={confirmation}
           onChange={(event) => {
             setConfirmation(event.target.value);
@@ -144,30 +150,30 @@ export function RegisterForm({ destination }: { destination: string }) {
         />
         {registrationMode === "invite" && (
           <TextInput
-            label="Beta invite code"
+            label={t("auth.register.inviteCode")}
             value={inviteCode}
             onChange={(event) => setInviteCode(event.target.value)}
-            placeholder="Your invite code"
+            placeholder={t("auth.register.invitePlaceholder")}
             required
           />
         )}
         <CheckboxField
-          label="I accept the Beta terms and privacy notice"
+          label={t("auth.register.termsAccept")}
           checked={termsAccepted}
           onChange={(event) => setTermsAccepted(event.currentTarget.checked)}
           required
         />
         <p className="auth-switch-copy">
-          Read the <Link href="/terms">Beta terms</Link> and <Link href="/privacy">privacy notice</Link> before registering.
+          {t("auth.register.readPrefix")} <Link href="/terms">{t("auth.register.termsLink")}</Link> {t("auth.register.readMiddle")} <Link href="/privacy">{t("auth.register.privacyLink")}</Link> {t("auth.register.readSuffix")}
         </p>
         {registrationMode === "closed" ? (
-          <p role="status">Registration is currently closed — Melyron is in private Beta. Existing accounts can sign in.</p>
+          <p role="status">{t("auth.register.closed")}</p>
         ) : (
-          <Button className="auth-submit" type="submit" loading={submitting}>Create account</Button>
+          <Button className="auth-submit" type="submit" loading={submitting}>{t("auth.common.createAccount")}</Button>
         )}
       </form>
 
-      <p className="auth-switch-copy">Already have an account? <Link href={`/login?next=${encodeURIComponent(destination)}`}>Sign in</Link></p>
+      <p className="auth-switch-copy">{t("auth.register.alreadyHave")} <Link href={`/login?next=${encodeURIComponent(destination)}`}>{t("auth.common.signIn")}</Link></p>
     </div>
   );
 }

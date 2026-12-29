@@ -1,3 +1,4 @@
+import { currentLocale, formatDate, formatNumber } from "../i18n/locale.ts";
 export type DashboardLoadState = "loading" | "ready" | "error";
 export type DashboardContentState = DashboardLoadState | "empty";
 
@@ -35,11 +36,10 @@ export function dashboardWeeklyActivity(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
 
-  const weekday = new Intl.DateTimeFormat(undefined, { weekday: "short" });
   return Array.from({ length: 7 }, (_, index) => {
     const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (6 - index));
     const key = localDayKey(date);
-    return { key, label: weekday.format(date), value: counts.get(key) ?? 0 };
+    return { key, label: formatDate(currentLocale(), date, { weekday: "short" }), value: counts.get(key) ?? 0 };
   });
 }
 
@@ -74,7 +74,7 @@ export function dashboardMetricValues(
 ): { datasets: string; runs: string; completed: string; failed: string; active: string; models: string } {
   const format = (value: number | null | undefined) => state === "loading" ? "—"
     : state === "error" || summary === null ? "Unavailable"
-    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? new Intl.NumberFormat().format(value) : "—";
+    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? formatNumber(currentLocale(), value) : "—";
   return {
     datasets: format(summary?.datasets_total),
     runs: format(summary?.runs_total),

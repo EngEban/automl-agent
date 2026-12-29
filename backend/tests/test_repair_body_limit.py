@@ -90,8 +90,11 @@ def test_concurrent_uploads_and_oversized_and_disconnect():
         async def send(m):
             if m["type"] == "http.response.start":
                 statuses.append(m["status"])
+        # Authenticated: unauthenticated uploads get the lower BE-1
+        # ceiling, so the upload-ceiling assertion needs credentials.
         scope = {"type": "http", "method": "POST", "path": "/api/sessions/upload",
-                 "headers": [(b"content-type", b"multipart/form-data")]}
+                 "headers": [(b"content-type", b"multipart/form-data"),
+                             (b"authorization", b"Bearer test-token")]}
         await BodyLimitMiddleware(app)(scope, receive, send)
         return statuses[0], sum(len(c) for c in got)
 

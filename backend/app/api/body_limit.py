@@ -6,11 +6,32 @@ the ceiling is crossed — so Starlette never spools an unbounded
 multipart body to disk and JSON predict/chat bodies are bounded
 too. Upload routes get the larger upload ceiling; everything
 else gets the small JSON ceiling.
+
+This middleware necessarily runs before authentication and rate
+limiting, so per-request ceilings alone are not enough (BE-1):
+many concurrent unauthenticated bodies could each spool up to the
+upload ceiling. Three extra bounds apply per API process:
+
+- a global spool byte budget across all in-flight bodies
+  (``MAX_BODY_SPOOL_TOTAL_MB``), held until the downstream app
+  finishes with the replayed body;
+- a concurrency cap on simultaneous spools
+  (``MAX_CONCURRENT_BODY_SPOOLS``);
+- a much lower ceiling for requests carrying no credentials at
+  all (``MAX_UNAUTHENTICATED_BODY_MB``), even on upload routes.
+  Credential *presence* only selects the ceiling; validity is
+  still decided by the auth dependency downstream, and the
+  global budget bounds abuse with forged credentials.
+
+Excess is rejected immediately (429 for budget/concurrency, 413
+for a per-request ceiling) rather than queued, so a flood cannot
+hold connections open waiting for spool space.
 """
 from __future__ import annotations
 
 import json
 import re
+import threading
 
 from app.config.settings import settings
 
@@ -29,8 +50,27 @@ _UPLOAD_PATTERNS = (
     re.compile(r"^/api/predict/[^/]+/batch-csv$"),
 )
 
+# Access-cookie name issued by the auth routes (app.api.csrf).
+_ACCESS_COOKIE = "automl_access"
 
-def body_limit_bytes(path: str, method: str = "POST", content_type: str = "") -> int:
+
+def _has_credentials(headers: dict[str, str]) -> bool:
+    authorization = headers.get("authorization", "").strip()
+    if authorization.lower().startswith("bearer ") and authorization[7:].strip():
+        return True
+    for part in headers.get("cookie", "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == _ACCESS_COOKIE and value.strip():
+            return True
+    return False
+
+
+def body_limit_bytes(
+    path: str,
+    method: str = "POST",
+    content_type: str = "",
+    authenticated: bool = True,
+) -> int:
     normalized = path
     if normalized.startswith("/api/v1/"):
         normalized = "/api/" + normalized[len("/api/v1/"):]
@@ -42,8 +82,48 @@ def body_limit_bytes(path: str, method: str = "POST", content_type: str = "") ->
         and method.upper() == "POST"
         and content_type.lower().startswith("multipart/form-data")
     ):
+        if not authenticated:
+            return settings.MAX_UNAUTHENTICATED_BODY_MB * 1024 * 1024
         return settings.MAX_UPLOAD_REQUEST_BODY_MB * 1024 * 1024
     return settings.MAX_REQUEST_BODY_MB * 1024 * 1024
+
+
+class _SpoolBudget:
+    """Process-wide accounting for in-flight spooled bodies (BE-1).
+
+    Thread-safe because multiple event loops/threads may share the
+    process in tests and embedded deployments; limits are read from
+    settings on every admission so operators (and tests) can tune
+    them without rebuilding the middleware.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._bytes = 0
+
+    def try_acquire_slot(self) -> bool:
+        with self._lock:
+            if self._active >= settings.MAX_CONCURRENT_BODY_SPOOLS:
+                return False
+            self._active += 1
+            return True
+
+    def try_reserve(self, amount: int) -> bool:
+        budget = settings.MAX_BODY_SPOOL_TOTAL_MB * 1024 * 1024
+        with self._lock:
+            if self._bytes + amount > budget:
+                return False
+            self._bytes += amount
+            return True
+
+    def release(self, amount: int) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            self._bytes = max(0, self._bytes - amount)
+
+
+_SPOOL_BUDGET = _SpoolBudget()
 
 
 class BodyLimitMiddleware:
@@ -70,6 +150,7 @@ class BodyLimitMiddleware:
             scope.get("path", ""),
             scope.get("method", ""),
             headers.get("content-type", ""),
+            authenticated=_has_credentials(headers),
         )
         declared = headers.get("content-length")
         if declared is not None:
@@ -80,24 +161,30 @@ class BodyLimitMiddleware:
             except ValueError:
                 await self._reject(send, limit, status=400)
                 return
+        if not _SPOOL_BUDGET.try_acquire_slot():
+            await self._reject_budget(send)
+            return
         import tempfile
 
         spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
         received = 0
+        reserved = 0
         try:
             while True:
                 message = await receive()
                 if message.get("type") == "http.disconnect":
-                    spool.close()
                     return
                 if message.get("type") != "http.request":
                     continue
                 chunk = message.get("body") or b""
                 received += len(chunk)
                 if received > limit:
-                    spool.close()
                     await self._reject(send, limit)
                     return
+                if chunk and not _SPOOL_BUDGET.try_reserve(len(chunk)):
+                    await self._reject_budget(send)
+                    return
+                reserved += len(chunk)
                 spool.write(chunk)
                 if not message.get("more_body"):
                     break
@@ -121,11 +208,26 @@ class BodyLimitMiddleware:
             await self.app(scope, replay_receive, send)
         finally:
             spool.close()
+            _SPOOL_BUDGET.release(reserved)
 
     async def _reject(self, send, limit: int, status: int = 413) -> None:
-        body = json.dumps(
-            {"detail": f"Request body exceeds the {limit // (1024 * 1024)} MB limit."}
-        ).encode()
+        await self._send_json(
+            send,
+            status,
+            {"detail": f"Request body exceeds the {limit // (1024 * 1024)} MB limit."},
+        )
+
+    async def _reject_budget(self, send) -> None:
+        await self._send_json(
+            send,
+            429,
+            {"detail": "Too many concurrent uploads. Please retry shortly."},
+            extra_headers=[(b"retry-after", b"5")],
+        )
+
+    @staticmethod
+    async def _send_json(send, status: int, payload: dict, extra_headers=()) -> None:
+        body = json.dumps(payload).encode()
         await send(
             {
                 "type": "http.response.start",
@@ -133,9 +235,8 @@ class BodyLimitMiddleware:
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode()),
+                    *extra_headers,
                 ],
             }
         )
         await send({"type": "http.response.body", "body": body})
-
-

@@ -19,6 +19,7 @@ import {
 } from "@/features/auth/auth-recovery";
 import { buildGoogleLoginStartUrl, googleAuthErrorMessage } from "@/features/auth/google-auth";
 import { isValidEmail } from "@/lib/validation";
+import { useLocale } from "@/features/i18n/locale-provider";
 
 
 
@@ -42,6 +43,7 @@ export function LoginForm({
   googleErrorCode?: string | null;
 }) {
   const router = useRouter();
+  const { t, locale } = useLocale();
   const { status, isAuthenticated, login, verifySession } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -49,9 +51,11 @@ export function LoginForm({
   const [requestError, setRequestError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [googleRedirecting, setGoogleRedirecting] = useState(() => googleResult === "success");
-  const [googleMessage, setGoogleMessage] = useState(() => (
-    googleErrorCode ? googleAuthErrorMessage(googleErrorCode) : ""
-  ));
+  // null means "show the message derived from the Google error code",
+  // so switching language re-translates it.
+  const [googleMessage, setGoogleMessage] = useState<string | null>(null);
+  const googleErrorText = googleMessage
+    ?? (googleErrorCode ? googleAuthErrorMessage(googleErrorCode, locale) : "");
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [recoveryBusy, setRecoveryBusy] = useState<"reset" | "resend" | null>(null);
   const [newPassword, setNewPassword] = useState("");
@@ -72,14 +76,14 @@ export function LoginForm({
     googleRestoreStarted.current = true;
     void verifySession().then((restored) => {
       if (restored !== "verified") {
-        setGoogleMessage("Google sign-in completed, but the application session could not be restored. Please try again.");
+        setGoogleMessage(t("auth.login.googleRestoreFailed"));
       }
       setGoogleRedirecting(false);
     }).catch(() => {
-      setGoogleMessage("We could not confirm your Google sign-in. Please try again.");
+      setGoogleMessage(t("auth.login.googleConfirmFailed"));
       setGoogleRedirecting(false);
     });
-  }, [googleResult, verifySession]);
+  }, [googleResult, verifySession, t]);
 
   function continueWithGoogle() {
     if (googleSubmitLock.current || submitting || googleRedirecting || isAuthenticated) return;
@@ -91,7 +95,7 @@ export function LoginForm({
     } catch {
       googleSubmitLock.current = false;
       setGoogleRedirecting(false);
-      setGoogleMessage("Google sign-in could not be started. Please try again.");
+      setGoogleMessage(t("auth.login.googleStartFailed"));
     }
   }
 
@@ -100,8 +104,8 @@ export function LoginForm({
     if (submitLock.current) return;
     const nextErrors: { email?: string; password?: string } = {};
     const normalizedEmail = email.trim();
-    if (!isValidEmail(normalizedEmail)) nextErrors.email = "Enter a valid email address.";
-    if (!password) nextErrors.password = "Enter your password.";
+    if (!isValidEmail(normalizedEmail)) nextErrors.email = t("auth.common.validEmail");
+    if (!password) nextErrors.password = t("auth.login.enterPassword");
     setFieldErrors(nextErrors);
     setRequestError("");
     if (Object.keys(nextErrors).length) return;
@@ -111,7 +115,7 @@ export function LoginForm({
     try {
       await login({ email: normalizedEmail, password });
     } catch (error) {
-      setRequestError(authErrorMessage(error, "login"));
+      setRequestError(authErrorMessage(error, "login", locale));
     } finally {
       submitLock.current = false;
       setSubmitting(false);
@@ -125,7 +129,7 @@ export function LoginForm({
     if (!isValidEmail(normalizedEmail)) {
       setFieldErrors((current) => ({
         ...current,
-        email: "Enter your email address first, then request a new link.",
+        email: t("auth.login.emailFirst"),
       }));
       return;
     }
@@ -137,7 +141,7 @@ export function LoginForm({
       );
       setRecoveryMessage(result.message);
     } catch {
-      setRequestError("We could not send that email. Please try again shortly.");
+      setRequestError(t("auth.login.sendFailed"));
     } finally {
       setRecoveryBusy(null);
     }
@@ -146,7 +150,7 @@ export function LoginForm({
   async function handleResetSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!resetToken || resetSubmitting) return;
-    const validation = validateNewPassword(newPassword, confirmPassword);
+    const validation = validateNewPassword(newPassword, confirmPassword, locale);
     setResetError(validation ?? "");
     if (validation) return;
     setResetSubmitting(true);
@@ -159,9 +163,7 @@ export function LoginForm({
       // Drop the one-time token from the URL/history.
       router.replace("/login");
     } catch {
-      setResetError(
-        "This reset link is invalid or has expired. Request a new one below.",
-      );
+      setResetError(t("auth.reset.invalidLink"));
     } finally {
       setResetSubmitting(false);
     }
@@ -171,36 +173,36 @@ export function LoginForm({
     return (
       <div className="auth-form-content-inner">
         <div className="auth-page-heading">
-          <span className="auth-form-eyebrow">ACCOUNT RECOVERY</span>
-          <h1>Set a new password</h1>
-          <p>Choose a new password for your Melyron account.</p>
+          <span className="auth-form-eyebrow">{t("auth.reset.eyebrow")}</span>
+          <h1>{t("auth.reset.title")}</h1>
+          <p>{t("auth.reset.subtitle")}</p>
         </div>
         {resetError && <AuthError message={resetError} />}
         <form className="auth-form" onSubmit={handleResetSubmit} noValidate>
           <PasswordInput
-            label="New password"
+            label={t("auth.reset.newPassword")}
             name="new-password"
             autoComplete="new-password"
-            placeholder="At least 8 characters"
+            placeholder={t("auth.reset.newPasswordPlaceholder")}
             value={newPassword}
             onChange={(event) => setNewPassword(event.target.value)}
             required
           />
           <PasswordInput
-            label="Confirm new password"
+            label={t("auth.common.confirmPassword")}
             name="confirm-password"
             autoComplete="new-password"
-            placeholder="Repeat your new password"
+            placeholder={t("auth.reset.confirmPlaceholder")}
             value={confirmPassword}
             onChange={(event) => setConfirmPassword(event.target.value)}
             required
           />
           <Button className="auth-submit" type="submit" loading={resetSubmitting}>
-            Update password
+            {t("auth.reset.updateButton")}
           </Button>
         </form>
         <p className="auth-switch-copy">
-          Link expired? <Link href="/login">Back to sign in</Link> and request a new one.
+          {t("auth.reset.linkExpired")} <Link href="/login">{t("auth.reset.backToSignIn")}</Link> {t("auth.reset.requestNew")}
         </p>
       </div>
     );
@@ -210,19 +212,19 @@ export function LoginForm({
   return (
     <div className="auth-form-content-inner">
       <div className="auth-page-heading">
-        <span className="auth-form-eyebrow">YOUR WORKSPACE AWAITS</span>
-        <h1>Welcome back</h1>
-        <p>Sign in to continue your data science work.</p>
+        <span className="auth-form-eyebrow">{t("auth.login.eyebrow")}</span>
+        <h1>{t("auth.login.title")}</h1>
+        <p>{t("auth.login.subtitle")}</p>
       </div>
 
-      {verified && <Alert tone="success" title="Email verified">Your account is active. You can sign in now.</Alert>}
-      {deactivated && <Alert tone="warning" title="Account deactivated">Your account has been deactivated and you have been signed out. Contact support if you need help restoring access.</Alert>}
-      {emailChanged && <Alert tone="success" title="Email updated">Your email address has been changed. Sign in with the new address.</Alert>}
-      {resetDone && <Alert tone="success" title="Password updated">Sign in with your new password.</Alert>}
-      {recoveryMessage && <Alert tone="info" title="Check your inbox">{recoveryMessage}</Alert>}
-      {registered && <Alert tone="success" title="Account created">Email verification is required before sign-in. Check your inbox for the verification link.</Alert>}
-      {googleResult === "success" && googleRedirecting && <Alert tone="info" title="Finishing Google sign-in">Restoring your secure application session…</Alert>}
-      {googleMessage && <Alert tone="error" title="Google sign-in could not continue">{googleMessage}</Alert>}
+      {verified && <Alert tone="success" title={t("auth.login.verifiedTitle")}>{t("auth.login.verifiedBody")}</Alert>}
+      {deactivated && <Alert tone="warning" title={t("auth.login.deactivatedTitle")}>{t("auth.login.deactivatedBody")}</Alert>}
+      {emailChanged && <Alert tone="success" title={t("auth.login.emailChangedTitle")}>{t("auth.login.emailChangedBody")}</Alert>}
+      {resetDone && <Alert tone="success" title={t("auth.login.resetDoneTitle")}>{t("auth.login.resetDoneBody")}</Alert>}
+      {recoveryMessage && <Alert tone="info" title={t("auth.login.checkInboxTitle")}>{recoveryMessage}</Alert>}
+      {registered && <Alert tone="success" title={t("auth.login.registeredTitle")}>{t("auth.login.registeredBody")}</Alert>}
+      {googleResult === "success" && googleRedirecting && <Alert tone="info" title={t("auth.login.googleFinishingTitle")}>{t("auth.login.googleFinishingBody")}</Alert>}
+      {googleErrorText && <Alert tone="error" title={t("auth.login.googleErrorTitle")}>{googleErrorText}</Alert>}
       {requestError && <AuthError message={requestError} />}
 
       <Button
@@ -234,13 +236,13 @@ export function LoginForm({
         onClick={continueWithGoogle}
       >
         <span className="google-auth-mark" aria-hidden="true">G</span>
-        Continue with Google
+        {t("auth.login.googleButton")}
       </Button>
-      <div className="auth-method-divider" role="separator"><span>or continue with email</span></div>
+      <div className="auth-method-divider" role="separator"><span>{t("auth.login.emailDivider")}</span></div>
 
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         <TextInput
-          label="Email address"
+          label={t("auth.common.email")}
           type="email"
           name="email"
           autoComplete="email"
@@ -255,10 +257,10 @@ export function LoginForm({
           required
         />
         <PasswordInput
-          label="Password"
+          label={t("auth.common.password")}
           name="password"
           autoComplete="current-password"
-          placeholder="Enter your password"
+          placeholder={t("auth.login.passwordPlaceholder")}
           value={password}
           onChange={(event) => {
             setPassword(event.target.value);
@@ -268,7 +270,7 @@ export function LoginForm({
           required
         />
         <Button className="auth-submit" type="submit" loading={submitting} disabled={status === "loading" && !submitting}>
-          Sign in
+          {t("auth.common.signIn")}
         </Button>
       </form>
 
@@ -280,7 +282,7 @@ export function LoginForm({
           disabled={recoveryBusy !== null}
           onClick={() => void requestRecovery("reset")}
         >
-          Forgot password?
+          {t("auth.login.forgotPassword")}
         </Button>
         <Button
           type="button"
@@ -289,11 +291,11 @@ export function LoginForm({
           disabled={recoveryBusy !== null}
           onClick={() => void requestRecovery("resend")}
         >
-          Resend verification email
+          {t("auth.login.resendVerification")}
         </Button>
       </div>
 
-      <p className="auth-switch-copy">New to Melyron? <Link href={`/register?next=${encodeURIComponent(destination)}`}>Create an account</Link></p>
+      <p className="auth-switch-copy">{t("auth.login.newToMelyron")} <Link href={`/register?next=${encodeURIComponent(destination)}`}>{t("auth.common.createAccount")}</Link></p>
     </div>
   );
 }

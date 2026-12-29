@@ -105,6 +105,19 @@ celery_app.conf.update(
         settings.CELERY_TASK_TIME_LIMIT_SECONDS,
         settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
     ),
+    # Redis visibility timeout (BE-4): with task_acks_late, a task
+    # still running when the visibility timeout expires is redelivered
+    # to another worker and executed twice. The Redis default (3600s)
+    # is below the ~2h hard limit, so set it above the hard limit
+    # plus an hour of ack/redelivery margin. Derived from the same
+    # settings as task_time_limit so the two can never drift apart.
+    broker_transport_options={
+        "visibility_timeout": max(
+            settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+            settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
+        )
+        + 3600,
+    },
 )
 
 

@@ -38,6 +38,7 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import { getSessionQuota } from "@/features/image/image-api";
 import { formatBytes, shortId } from "../../lib/shared.ts";
 import type { SessionDeletePreview, SessionDetails, SessionListItem } from "@/types/api";
+import { currentLocale, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import { Modal } from "@/components/ui/modal";
 import { FeatureExplorationPanel } from "@/features/datasets/feature-exploration-panel";
 import { DatasetVersionsImportsPanel } from "@/features/datasets/dataset-versions-imports-panel";
@@ -124,7 +125,7 @@ function formatDate(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    : formatDateForLocale(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function formatFileSize(bytes: number): string {

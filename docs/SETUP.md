@@ -134,6 +134,8 @@ From the repository root, `docker/docker-compose.yml` builds and starts the full
 
 Migrations are an explicit step, never automatic: take a backup, run `docker compose --profile migrate run --rm autodata-migrate`, then `docker compose up -d`. It changes the configured database schema; review the target database and migration procedure above before using it.
 
+On Linux, `backend/storage` (bind-mounted into the API/workers) must be writable by uid 10001, the non-root container user: `sudo chown -R 10001:10001 backend/storage` once before the first `up`. Scheduled backups write to the `backups` volume at `/backups` (compose pins `BACKUP_DIR` there; the image creates it owned by uid 10001, and `docs/operations/RUNBOOKS.md` covers fixing a pre-existing root-owned volume). `BACKUP_PASSPHRASE` must still be set in `.env` or backups refuse to run.
+
 ## Tests and quality checks
 
 These commands inspect or build the checked-out code; they do not start live AI providers. From `backend/`:
@@ -172,6 +174,13 @@ script. Declared npm scripts are `dev`, `build`, `start`, `lint`,
 Remote/staging/Beta deployments must set distinct `SECRET_KEY`,
 `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`, and `ARTIFACT_SIGNING_KEY` values.
 Unsigned legacy model artifacts are rejected remotely; retrain or re-export
-them. `ALLOW_LOCAL_PROVIDER_ENDPOINTS` and `ENABLE_API_DOCS` default to
-false and should only be enabled for isolated/single-tenant deployments.
+them. `DEPLOYMENT_MODE` selects the security posture: `auto` (default)
+infers local vs remote from `ENVIRONMENT` and the public URLs, `remote`
+forces the hardened posture, and `local` forces the local posture and
+requires `DEPLOYMENT_LOCAL_ACKNOWLEDGED=true` (isolated single-tenant
+installs only). `ALLOW_LOCAL_PROVIDER_ENDPOINTS` defaults to false and
+startup refuses it on any remotely accessible deployment; loopback
+provider endpoints are available only under the local posture.
+`ENABLE_API_DOCS` defaults to false and should only be enabled for
+isolated/single-tenant deployments.
 See `docs/hardening/EXECUTION_STATUS.md` and `docs/operations/RUNBOOKS.md`.

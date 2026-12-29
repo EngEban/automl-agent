@@ -26,6 +26,7 @@ import {
 import { modelRegistryFailureMessage } from "@/features/models/model-registry-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse } from "@/types/api";
+import { currentLocale, formatNumber } from "../i18n/locale.ts";
 
 const MAX_BATCH_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_ROWS = MAX_BATCH_CSV_ROWS;
@@ -82,7 +83,7 @@ function batchFailureMessage(error: unknown): string {
 }
 
 function formatPercent(value: number): string {
-  return new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 2 }).format(value);
+  return formatNumber(currentLocale(), value, { style: "percent", maximumFractionDigits: 2 });
 }
 
 function formatDisplayResult(result: PlaygroundResult | undefined): string {

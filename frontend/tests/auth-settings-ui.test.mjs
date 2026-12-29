@@ -25,7 +25,7 @@ test("PUX-08: registration keeps email/password rules and adds Beta consent", ()
   assert.match(registerForm, /validatePassword\(password\)/);
   assert.match(registerForm, /confirmation !== password/);
   assert.match(registerForm, /terms_accepted: termsAccepted/);
-  assert.match(registerForm, /Beta terms/);
+  assert.match(registerForm, /auth\.register\.termsLink/); // FE-2: copy lives in the i18n dictionary
   assert.match(registerForm, /login\?registered=1&next=/);
   assert.doesNotMatch(registerForm, /label="(?:Full )?Name"/i);
 });

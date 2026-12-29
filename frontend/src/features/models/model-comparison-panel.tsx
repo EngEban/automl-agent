@@ -33,6 +33,7 @@ import {
 } from "@/features/models/model-playground-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage } from "@/types/api";
+import { currentLocale, formatNumber } from "../i18n/locale.ts";
 
 const PAGE_SIZE = 100;
 
@@ -65,14 +66,14 @@ interface ModelComparisonPanelProps {
 
 function formatRequestTime(requestMs?: number): string {
   if (requestMs === undefined || !Number.isFinite(requestMs)) return "Unavailable";
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(requestMs)} ms`;
+  return `${formatNumber(currentLocale(), requestMs, { maximumFractionDigits: 1 })} ms`;
 }
 
 function formatProbability(probability: number): string {
-  return new Intl.NumberFormat(undefined, {
+  return formatNumber(currentLocale(), probability, {
     style: "percent",
     maximumFractionDigits: 2,
-  }).format(probability);
+  });
 }
 
 function modelNameFromList(page: ModelRegistryPage | undefined, modelId: string): string {

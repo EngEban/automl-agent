@@ -27,7 +27,8 @@ function Set-MelyronE2EEnvironmentFromFile {
         "MELYRON_E2E_REDIS_PASSWORD",
         "MELYRON_E2E_SECRET_KEY",
         "MELYRON_E2E_PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
-        "MELYRON_E2E_ARTIFACT_DIR"
+        "MELYRON_E2E_ARTIFACT_DIR",
+        "MELYRON_E2E_SEEDED_PASSWORD"
     )
     foreach ($name in $required) {
         if (-not $values.ContainsKey($name) -or [string]::IsNullOrWhiteSpace($values[$name])) {

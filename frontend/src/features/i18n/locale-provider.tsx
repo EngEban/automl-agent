@@ -3,6 +3,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import {
   directionForLocale,
+  formatDate,
+  formatNumber,
   readLocale,
   translate,
   writeLocale,
@@ -14,12 +16,16 @@ interface LocaleContextValue {
   locale: Locale;
   setLocale: (locale: Locale) => void;
   t: (key: TranslationKey) => string;
+  formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string;
+  formatDate: (value: Date | string | number, options?: Intl.DateTimeFormatOptions) => string;
 }
 
 const LocaleContext = createContext<LocaleContextValue>({
   locale: "en",
   setLocale: () => undefined,
   t: (key) => translate("en", key),
+  formatNumber: (value, options) => formatNumber("en", value, options),
+  formatDate: (value, options) => formatDate("en", value, options),
 });
 
 const LOCALE_EVENT = "melyron-locale-change";
@@ -51,7 +57,13 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<LocaleContextValue>(
-    () => ({ locale, setLocale, t: (key) => translate(locale, key) }),
+    () => ({
+      locale,
+      setLocale,
+      t: (key) => translate(locale, key),
+      formatNumber: (value, options) => formatNumber(locale, value, options),
+      formatDate: (value, options) => formatDate(locale, value, options),
+    }),
     [locale, setLocale],
   );
   return <LocaleContext.Provider value={value}>{children}</LocaleContext.Provider>;

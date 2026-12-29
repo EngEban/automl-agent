@@ -41,6 +41,10 @@ const securityHeaders = [
 ];
 
 const nextConfig = {
+  // INF-12: standalone output lets the Docker runner ship only the
+  // traced runtime files (no devDependencies, no npm as PID 1); the
+  // runner copies public/ and .next/static alongside server.js.
+  output: "standalone",
   async headers() {
     return [{ source: "/(.*)", headers: securityHeaders }];
   },

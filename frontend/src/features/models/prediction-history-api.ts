@@ -1,4 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
+import { assertFields, assertPage } from "@/lib/api/response-validation";
 
 export type PredictionHistoryOperationType = "single" | "comparison" | "batch";
 export type PredictionHistoryOperationStatus = "success" | "partial" | "failed";
@@ -110,6 +111,7 @@ export function createPredictionHistory(
     token,
     body: payload,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, { id: "string", models: "array" }),
   });
 }
 
@@ -125,6 +127,7 @@ export function listPredictionHistory(
     token,
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertPage(value),
   });
 }
 
@@ -138,6 +141,7 @@ export function listPredictionHistoryModelVersions(
     token,
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertPage(value),
   });
 }
 
@@ -150,6 +154,7 @@ export function getPredictionHistoryDetail(
     token,
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, { id: "string", models: "array" }),
   });
 }
 

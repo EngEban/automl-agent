@@ -71,8 +71,13 @@ def openai_chat_completions_url(endpoint: PinnedEndpoint) -> str:
 
 
 def _local_endpoints_allowed() -> bool:
-    """Loopback providers are a local-dev feature, not a hosted default."""
-    return settings.ALLOW_LOCAL_PROVIDER_ENDPOINTS or not is_remote_deployment(settings)
+    """Loopback providers are a local-dev feature, not a hosted default.
+
+    ALLOW_LOCAL_PROVIDER_ENDPOINTS never overrides a remote posture
+    (BE-5): startup validation rejects that combination, and this
+    check stays safe even if settings are mutated at runtime.
+    """
+    return not is_remote_deployment(settings)
 
 
 def _parsed_endpoint(provider_id: str, endpoint_url: str):
@@ -119,8 +124,8 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         raise ProviderManagementError(
             "local_endpoint_disabled",
             "Local provider endpoints are disabled in hosted deployments. "
-            "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
-            "single-tenant deployment.",
+            "They are available only in an isolated single-tenant "
+            "deployment running with DEPLOYMENT_MODE=local.",
             422,
         )
     if host in _BLOCKED_METADATA_NAMES or host.endswith((".internal", ".localhost", ".local")):

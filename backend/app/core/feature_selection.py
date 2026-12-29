@@ -1059,31 +1059,71 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         # numeric/encoded, else scale-free normalized variance — never by
         # raw variance, which is a units contest.
         ranking = _normalized_variance(means, active_variances)
-        if y is not None:
-            try:
-                y_values = np.asarray(y, dtype=float).reshape(-1)
-            except (TypeError, ValueError):
-                # Categorical labels: rank by correlation with class codes.
-                codes, _uniques = pd.factorize(np.asarray(y).reshape(-1))
-                y_values = codes.astype(float) if (codes >= 0).all() else None
-            if y_values is not None and len(y_values) == self.n_samples_fit_ and np.isfinite(y_values).all():
-                y_centered = y_values - y_values.mean()
-                y_norm = float(np.sqrt(y_centered @ y_centered))
-                if y_norm > 0:
+        if y is not None and len(np.asarray(y).reshape(-1)) == self.n_samples_fit_:
+            # ML-3: Pearson correlation against factorized label codes is
+            # meaningless for multiclass targets (the ranking changes when
+            # class labels are permuted).  Rank multiclass features by the
+            # strongest one-vs-rest correlation instead, which is label-
+            # permutation invariant; binary classification and regression
+            # keep plain |Pearson correlation with the target|.
+            codes = None
+            n_classes = 0
+            if self.task_type == "classification":
+                factorized, uniques = pd.factorize(np.asarray(y).reshape(-1))
+                if (factorized >= 0).all():
+                    codes, n_classes = factorized, len(uniques)
+            if codes is not None and n_classes > 2:
+                ranking = np.zeros(len(indices), dtype=float)
+                block = 1000
+                for class_code in range(n_classes):
+                    indicator = (codes == class_code).astype(float)
+                    centered = indicator - indicator.mean()
+                    norm = float(np.sqrt(centered @ centered))
+                    if norm == 0:
+                        continue
                     target_corr = np.zeros(len(indices), dtype=float)
-                    block = 1000
                     for start in range(0, self.n_samples_fit_, block):
                         stop = min(self.n_samples_fit_, start + block)
                         chunk = X[start:stop][:, indices]
                         dense = chunk.toarray() if sparse.issparse(chunk) else np.asarray(chunk, dtype=float)
-                        target_corr += (dense - means).T @ y_centered[start:stop]
-                    denom = np.sqrt(active_variances * self.n_samples_fit_) * y_norm
-                    ranking = np.abs(np.divide(
+                        target_corr += (dense - means).T @ centered[start:stop]
+                    denom = np.sqrt(active_variances * self.n_samples_fit_) * norm
+                    class_ranking = np.abs(np.divide(
                         target_corr, denom,
                         out=np.zeros_like(target_corr), where=denom > 0,
                     ))
-                    self.scores_[indices] = ranking
-                    self.score_kind_ = "abs_target_correlation"
+                    ranking = np.maximum(ranking, class_ranking)
+                self.scores_[indices] = ranking
+                self.score_kind_ = "max_one_vs_rest_abs_correlation"
+            else:
+                try:
+                    y_values = np.asarray(y, dtype=float).reshape(-1)
+                except (TypeError, ValueError):
+                    # Binary categorical labels: correlation with the
+                    # two class codes, magnitude invariant to coding.
+                    y_values = (
+                        codes.astype(float)
+                        if codes is not None and n_classes == 2
+                        else None
+                    )
+                if y_values is not None and np.isfinite(y_values).all():
+                    y_centered = y_values - y_values.mean()
+                    y_norm = float(np.sqrt(y_centered @ y_centered))
+                    if y_norm > 0:
+                        target_corr = np.zeros(len(indices), dtype=float)
+                        block = 1000
+                        for start in range(0, self.n_samples_fit_, block):
+                            stop = min(self.n_samples_fit_, start + block)
+                            chunk = X[start:stop][:, indices]
+                            dense = chunk.toarray() if sparse.issparse(chunk) else np.asarray(chunk, dtype=float)
+                            target_corr += (dense - means).T @ y_centered[start:stop]
+                        denom = np.sqrt(active_variances * self.n_samples_fit_) * y_norm
+                        ranking = np.abs(np.divide(
+                            target_corr, denom,
+                            out=np.zeros_like(target_corr), where=denom > 0,
+                        ))
+                        self.scores_[indices] = ranking
+                        self.score_kind_ = "abs_target_correlation"
         ranked_local = sorted(range(len(indices)), key=lambda local: (-ranking[local], int(indices[local])))
         kept_local: list[int] = []
         for local in ranked_local:

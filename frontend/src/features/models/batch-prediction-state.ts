@@ -1,3 +1,5 @@
+import { csvCell } from "../../lib/csv.ts";
+
 export interface ParsedBatchCsv {
   columns: string[];
   rows: string[][];
@@ -190,7 +192,6 @@ export function buildBatchPredictionCsv(
   const probabilitiesColumn = outputColumn("Class probabilities");
   const statusColumn = outputColumn("Prediction status");
   const errorColumn = outputColumn("Prediction error");
-  const csvCell = (cell: string) => /[",\r\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell;
 
   const output = [
     [...columns, rowNumberColumn, predictionColumn, probabilitiesColumn, statusColumn, errorColumn],

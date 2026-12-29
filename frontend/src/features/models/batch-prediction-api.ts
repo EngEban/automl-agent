@@ -1,4 +1,5 @@
 import { apiRequest } from "@/lib/api/client";
+import { assertFields } from "@/lib/api/response-validation";
 
 export interface BatchCsvPredictionRow {
   row_number: number;
@@ -37,6 +38,7 @@ export function predictCsvBatch(
       signal,
       timeoutMs: 300_000,
       onUploadProgress,
+      validateResponse: (value) => assertFields(value, { model_version_id: "string", rows: "array", input_columns: "array" }),
     },
   );
 }

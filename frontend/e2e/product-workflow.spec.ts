@@ -1,36 +1,42 @@
 import { expect, test } from "@playwright/test";
 
-// Real product journey against the isolated e2e stack. Opt-in because it
-// needs REGISTRATION_MODE=open (or a seeded account) on the e2e backend:
-//   E2E_PRODUCT_WORKFLOW=1 npm run e2e
-// Registration always requires email verification before login, so a
-// freshly registered account can never complete this journey. Seed a
-// verified account in the disposable e2e database and pass it via
-// E2E_SEEDED_EMAIL / E2E_SEEDED_PASSWORD to exercise upload + listing.
+// Real product journey against the isolated e2e stack. Registration
+// always requires email verification before login, so a freshly
+// registered account can never complete this journey; the stack seeds
+// a verified account (backend/scripts/e2e_seed_user.py, the e2e-seed
+// compose service) and passes it via E2E_SEEDED_EMAIL /
+// E2E_SEEDED_PASSWORD.
+//
+// INF-1: locally this stays opt-in (E2E_PRODUCT_WORKFLOW=1), but in CI
+// it must run -- a missing flag or missing seeded credentials is a
+// hard failure, never a skip-as-pass.
 const enabled = process.env.E2E_PRODUCT_WORKFLOW === "1";
 const seededEmail = process.env.E2E_SEEDED_EMAIL;
 const seededPassword = process.env.E2E_SEEDED_PASSWORD;
 const API = "http://127.0.0.1:18100";
 
-test.skip(!enabled, "set E2E_PRODUCT_WORKFLOW=1 with an open-registration e2e backend");
+if (process.env.CI && !enabled) {
+  throw new Error(
+    "E2E_PRODUCT_WORKFLOW=1 must be set in CI so the product journey " +
+      "actually runs instead of skipping as a pass (INF-1).",
+  );
+}
+if (enabled && (!seededEmail || !seededPassword)) {
+  throw new Error(
+    "E2E_PRODUCT_WORKFLOW=1 requires E2E_SEEDED_EMAIL and " +
+      "E2E_SEEDED_PASSWORD for the seeded verified e2e account.",
+  );
+}
 
-test("register, upload a dataset, and see the session", async ({ request }) => {
-  const email = seededEmail ?? `e2e-${Date.now()}@example.com`;
-  const password = seededPassword ?? "E2e-password-123!";
-  if (!seededEmail) {
-    const register = await request.post(`${API}/api/auth/register`, {
-      data: { email, password, terms_accepted: true },
-    });
-    expect([200, 201]).toContain(register.status());
-  }
+test.skip(!enabled, "set E2E_PRODUCT_WORKFLOW=1 with the seeded e2e account");
 
+test("seeded login, upload a dataset, and see the session", async ({ request }) => {
   const login = await request.post(`${API}/api/auth/login`, {
-    data: { email, password },
+    data: { email: seededEmail, password: seededPassword },
   });
-  // Email verification may gate login on some stacks; either a session
-  // cookie or a verification-required response proves the auth path.
-  expect([200, 401, 403]).toContain(login.status());
-  test.skip(login.status() !== 200, "login gated by email verification on this stack");
+  // The seeded account is verified, so login must succeed outright;
+  // a verification gate here means the seed did not run.
+  expect(login.status()).toBe(200);
 
   // Mutating cookie-authenticated requests need the CSRF double-submit
   // header and an allowed Origin, exactly as the web client sends them.

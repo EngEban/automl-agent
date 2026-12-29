@@ -27,10 +27,32 @@ Set new `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`; put the old key in comma-separated
 - Failed deployment: roll back image/config, keep DB migrations additive; restore backup only into isolated target first.
 
 ## Scheduled encrypted backup (H-05)
-Set `BACKUP_DIR` (e.g. `/backups`, the compose volume), a strong
-`BACKUP_PASSPHRASE`, and optionally `BACKUP_OFFSITE_DIR` (mounted
-object storage / synced directory). Celery beat then runs
-`maintenance.backup` every `BACKUP_INTERVAL_HOURS` (default 24h =
+In docker compose `BACKUP_DIR` is pinned to `/backups` (the `backups`
+volume mounted on the worker/beat services) by
+`docker/docker-compose.yml`, overriding any empty value in `.env`;
+outside compose, set `BACKUP_DIR` explicitly (empty disables). Set a
+strong `BACKUP_PASSPHRASE` either way, and optionally
+`BACKUP_OFFSITE_DIR` (mounted object storage / synced directory).
+
+Volume ownership (INF-4): the backend image creates `/backups` owned
+by uid 10001 (`melyron`), so a fresh `backups` volume inherits that
+ownership. A volume created by an older image is root-owned and the
+read-only, non-root workers cannot write to it; fix it once with:
+
+```bash
+# --cap-add CHOWN: the service drops ALL capabilities by default.
+docker compose -f docker/docker-compose.yml run --rm --user root \
+  --cap-add CHOWN --entrypoint chown \
+  autodata-worker-light -R melyron:melyron /backups
+```
+
+The `../backend/storage` bind mount has the same requirement on
+Linux hosts: the directory must be writable by uid 10001 before
+`docker compose up`, e.g. `sudo chown -R 10001:10001 backend/storage`
+from the repository root. Without it the API/workers start but
+uploads, reports, and model writes fail with permission errors.
+
+Celery beat runs `maintenance.backup` every `BACKUP_INTERVAL_HOURS` (default 24h =
 RPO). Each archive is `pg_dump` custom format (or the SQLite file)
 + storage tar with a SHA-256 manifest, Fernet-encrypted with a
 PBKDF2-derived key; retention is `BACKUP_RETENTION_DAYS` (newest

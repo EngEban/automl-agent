@@ -64,7 +64,7 @@
   align-items: center;
   overflow: hidden;
   padding: clamp(28px, 5vw, 58px) clamp(26px, 5vw, 58px) 26px;
-  border-left: 1px solid color-mix(in srgb, var(--sidebar-heading) 11%, transparent);
+  border-inline-start: 1px solid color-mix(in srgb, var(--sidebar-heading) 11%, transparent);
   background:
     radial-gradient(ellipse at 82% 15%, color-mix(in srgb, var(--brand-orange) 13%, transparent), transparent 42%),
     radial-gradient(ellipse at 28% 86%, color-mix(in srgb, var(--brand-lemon) 9%, transparent), transparent 44%),

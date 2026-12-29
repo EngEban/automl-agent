@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { currentLocale, formatNumber, formatDate as formatDateForLocale } from "../i18n/locale.ts";
 import type { FormEvent } from "react";
 import { ChevronLeft, ChevronRight, CircleHelp, Play, RotateCcw } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -80,19 +81,19 @@ interface ExplanationState {
 
 function formatDate(value: string): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Date unavailable" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : formatDateForLocale(currentLocale(), date, { dateStyle: "medium" });
 }
 
 function formatRequestTime(elapsedMs?: number): string {
   if (elapsedMs === undefined || !Number.isFinite(elapsedMs)) return "Unavailable";
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(elapsedMs)} ms`;
+  return `${formatNumber(currentLocale(), elapsedMs, { maximumFractionDigits: 1 })} ms`;
 }
 
 function formatProbability(probability: number): string {
-  return new Intl.NumberFormat(undefined, {
+  return formatNumber(currentLocale(), probability, {
     style: "percent",
     maximumFractionDigits: 2,
-  }).format(probability);
+  });
 }
 
 function PlaygroundResultCard({
@@ -152,7 +153,7 @@ function formatExplanationScore(value: number, scoreType: LocalPredictionExplana
 
 function formatContribution(value: number, scoreType: LocalPredictionExplanation["score_type"]): string {
   const formatted = scoreType === "class_probability"
-    ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(Math.abs(value) * 100)
+    ? formatNumber(currentLocale(), Math.abs(value) * 100, { maximumFractionDigits: 2 })
     : formatRegressionPrediction(Math.abs(value));
   const sign = value > 0 ? "+" : "-";
   return scoreType === "class_probability" ? `${sign}${formatted} pp` : `${sign}${formatted}`;

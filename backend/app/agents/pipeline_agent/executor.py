@@ -415,7 +415,7 @@ def _tool_run_preprocessing(
     }
     if run_id:
         artifact_meta["run_id"] = run_id
-    create_artifact(
+    cleaned_artifact = create_artifact(
         db,
         session_id=session_id,
         artifact_type="cleaned_data",
@@ -423,12 +423,18 @@ def _tool_run_preprocessing(
         meta=artifact_meta,
     )
     update_session(db, session_id, target_column=target, task_type=None, status="preprocessed")
+    # Artifact ID/name only: absolute server paths must not reach the
+    # LLM provider through tool results (ML-2).
     return {
         "operations": all_ops,
         "preprocessing_config": preprocessing_config,
         "task_type": None,
         "task_type_status": "pending_training_inference",
-        "cleaned_data_path": str(cleaned_path),
+        "cleaned_data_artifact_id": (
+            str(cleaned_artifact.id)
+            if getattr(cleaned_artifact, "id", None) is not None else None
+        ),
+        "cleaned_data_name": cleaned_path.name,
     }
 
 
@@ -1287,6 +1293,7 @@ def _tool_generate_report(
     report_status = report_result.get("status")
     session = get_session(db, session_id)
     notebook_path = None
+    notebook_artifact_id = None
     notebook_error = None
     if session:
         metadata = session.dataset_meta if isinstance(session.dataset_meta, dict) else {}
@@ -1336,12 +1343,17 @@ def _tool_generate_report(
             notebook_error = "The generated notebook file is missing."
 
         if notebook_path is not None:
-            create_artifact(
+            notebook_artifact = create_artifact(
                 db,
                 session_id=session_id,
                 artifact_type="notebook",
                 file_path=str(notebook_path),
                 meta={"run_id": run_id},
+            )
+            notebook_artifact_id = (
+                str(notebook_artifact.id)
+                if getattr(notebook_artifact, "id", None) is not None
+                else None
             )
 
     if (
@@ -1349,10 +1361,16 @@ def _tool_generate_report(
         and report_result.get("artifact_registered") is True
     ):
         update_session(db, session_id, status="reported")
+    # report_path/notebook_path stay for internal consumers only; the
+    # provider boundary strips every *_path key (ML-2), and artifact
+    # IDs/names are what the agent may reference.
     return {
         **report_result,
         "report_path": str(pdf_path) if pdf_path else None,
+        "report_name": Path(str(pdf_path)).name if pdf_path else None,
         "notebook_path": str(notebook_path) if notebook_path else None,
+        "notebook_artifact_id": notebook_artifact_id,
+        "notebook_name": notebook_path.name if notebook_path else None,
         "notebook_error": notebook_error,
     }
 
@@ -1744,6 +1762,8 @@ def _tool_rerun_pipeline(
         "pdf_status": report_result.get("pdf_status", "not_run"),
         "report": report_result,
         "notebook_path": report_result.get("notebook_path"),
+        "notebook_artifact_id": report_result.get("notebook_artifact_id"),
+        "notebook_name": report_result.get("notebook_name"),
     }
 
 

@@ -24,6 +24,7 @@ import {
   historyStatusLabel,
 } from "@/features/models/prediction-history-state";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
+import { currentLocale, formatNumber, formatDate } from "../i18n/locale.ts";
 
 const HISTORY_PAGE_SIZE = 20;
 
@@ -51,13 +52,13 @@ function formatTimestamp(value: string): string {
   const timestamp = new Date(value);
   return Number.isNaN(timestamp.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(timestamp);
+    : formatDate(currentLocale(), timestamp, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function formatDuration(value: number | null | undefined): string {
   return value === null || value === undefined
     ? "Unavailable"
-    : `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ms`;
+    : `${formatNumber(currentLocale(), value, { maximumFractionDigits: 1 })} ms`;
 }
 
 function statusTone(status: string): "green" | "amber" | "red" | "neutral" {
@@ -109,7 +110,7 @@ function HistoryResult({ detail }: { detail: PredictionHistoryDetail }) {
                     {model.result.class_labels.map((label, index) => (
                       <li key={`${typeof label}:${String(label)}:${index}`}>
                         <span>{displayScalar(label)}</span>
-                        <strong>{new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 2 }).format(model.result!.probabilities![index])}</strong>
+                        <strong>{formatNumber(currentLocale(), model.result!.probabilities![index], { style: "percent", maximumFractionDigits: 2 })}</strong>
                       </li>
                     ))}
                   </ul>

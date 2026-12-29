@@ -17,7 +17,11 @@ from app.agents.pipeline_agent.llm import (
     chat,
     extract_message,
 )
-from app.agents.pipeline_agent.memory import format_tool_result, load_history
+from app.agents.pipeline_agent.memory import (
+    _strip_raw_rows,
+    format_tool_result,
+    load_history,
+)
 from app.agents.pipeline_agent.planning import RequestPlan, prepare_request_plan
 from app.agents.pipeline_agent.prompts import build_system_prompt
 from app.agents.pipeline_agent.tools import (
@@ -250,7 +254,8 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
             "target", "target_column", "task_type", "best_model", "best_score",
             "metric", "results", "evaluation", "final_test_metrics",
             "anomaly_summary", "estimator_id", "dimensionality_reduction_summary",
-            "report_status", "pdf_status", "report_path", "training_controls",
+            "report_status", "pdf_status", "report_name",
+            "notebook_artifact_id", "notebook_name", "training_controls",
             "preprocessing_config", "feature_selection_execution",
             "modality", "architecture", "training_run_id", "plan_id",
             "accuracy", "macro_f1", "total_images", "class_count",
@@ -258,7 +263,12 @@ def _confirmed_result_summary(results: list[dict[str, Any]]) -> str:
             if key in payload and payload[key] is not None:
                 summary[key] = payload[key]
         summaries.append(summary)
-    return json.dumps(summaries, ensure_ascii=False, separators=(",", ":"), default=str)[:5000]
+    # This text is shown to the user and replayed to the provider as
+    # history; strip any nested *_path keys/path-like values (ML-2).
+    return json.dumps(
+        _strip_raw_rows(summaries), ensure_ascii=False,
+        separators=(",", ":"), default=str,
+    )[:5000]
 
 
 def _clarification(result: dict[str, Any]) -> str:

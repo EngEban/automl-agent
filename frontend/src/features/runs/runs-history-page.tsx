@@ -31,6 +31,7 @@ import {
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import type { RunHistoryItem, RunHistoryPage } from "@/types/api";
 import styles from "./runs-history-page.module.css";
+import { currentLocale, formatDate } from "../i18n/locale.ts";
 
 const PAGE_SIZE = 25;
 
@@ -84,7 +85,7 @@ function dateTimeLabel(value: string): string {
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime())
     ? "Date unavailable"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
+    : formatDate(currentLocale(), parsed, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function rerunErrorMessage(error: unknown): string {

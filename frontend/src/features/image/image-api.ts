@@ -1,7 +1,10 @@
 /** Image classification API client over the existing authenticated client. */
 import { apiDownloadFile, apiRequest } from "@/lib/api/client";
 import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
-import { assertArray, assertRecord } from "@/lib/api/response-validation";
+import { assertArray, assertFields, assertPage, assertRecord } from "@/lib/api/response-validation";
+
+const validateSessionDetails = (value: unknown) =>
+  assertFields(value, { id: "string", name: "string", status: "string" });
 import type { UploadProgress } from "@/lib/api/upload-transport";
 import { uploadTimeoutMs } from "@/features/dashboard/upload-operation";
 import type {
@@ -42,7 +45,7 @@ export function uploadImageDataset(
       timeoutMs: uploadTimeoutMs(values.file.size),
       onUploadProgress,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateSessionDetails,
     }));
 }
 
@@ -53,7 +56,7 @@ export function getImageSummary(
 ): Promise<ImageDatasetMeta> {
   return apiRequest<ImageDatasetMeta>(
     `/sessions/${encodeURIComponent(sessionId)}/image-summary`,
-    { token, signal },
+    { token, signal, validateResponse: (value) => assertFields(value, { classes: "array", total_images: "number" }) },
   );
 }
 
@@ -91,7 +94,7 @@ export function startImageTraining(
         // 15s default turned slow acceptance into duplicate retries.
         timeoutMs: 60_000,
         headers: { "Idempotency-Key": key },
-        validateResponse: (value) => assertRecord(value),
+        validateResponse: (value) => assertFields(value, { run_id: "string", status: "string" }),
       },
     ),
   );
@@ -105,6 +108,7 @@ export function getRunStatus(
   return apiRequest<AnalysisRunStatus>(`/runs/${encodeURIComponent(runId)}`, {
     token,
     signal,
+    validateResponse: (value) => assertFields(value, { id: "string", status: "string" }),
   });
 }
 
@@ -118,7 +122,7 @@ export function getRunEvents(
   if (cursor) query.set("cursor", cursor);
   return apiRequest<RunEventHistoryPage>(
     `/runs/${encodeURIComponent(runId)}/events/history?${query.toString()}`,
-    { token, signal, validateResponse: (value) => assertRecord(value) },
+    { token, signal, validateResponse: (value) => assertFields(value, { items: "array", has_more: "boolean" }) },
   );
 }
 
@@ -147,6 +151,7 @@ export function listImageRegistryModels(
   return apiRequest<ModelRegistryPage>(`/models?${params.toString()}`, {
     token,
     signal,
+    validateResponse: (value) => assertPage(value),
   });
 }
 
@@ -175,7 +180,7 @@ export function predictImageSingle(
   form.append("file", file);
   return apiRequest<ImagePredictionResponse>(
     `/predict/image/${encodeURIComponent(modelVersionId)}/single`,
-    { method: "POST", token, body: form, signal, timeoutMs: 120_000 },
+    { method: "POST", token, body: form, signal, timeoutMs: 120_000, validateResponse: (value) => assertFields(value, { model_version_id: "string", class_names: "array", predictions: "array" }) },
   );
 }
 
@@ -189,7 +194,7 @@ export function predictImageBatch(
   for (const file of files) form.append("files", file);
   return apiRequest<ImagePredictionResponse>(
     `/predict/image/${encodeURIComponent(modelVersionId)}/batch`,
-    { method: "POST", token, body: form, signal, timeoutMs: 300_000 },
+    { method: "POST", token, body: form, signal, timeoutMs: 300_000, validateResponse: (value) => assertFields(value, { model_version_id: "string", class_names: "array", predictions: "array" }) },
   );
 }
 
@@ -266,25 +271,25 @@ export interface ImageRunComparison {
 
 export function importImageFromUrl(token: string, values: { name: string; url: string; notes?: string }) {
   return apiRequest<SessionDetails, typeof values>("/sessions/image-url", {
-    method: "POST", token, body: values, timeoutMs: 600_000,
+    method: "POST", token, body: values, timeoutMs: 600_000, validateResponse: validateSessionDetails,
   });
 }
 
 export function importImageFromKaggle(token: string, values: { name: string; kaggle_ref: string; notes?: string }) {
   return apiRequest<SessionDetails, typeof values>("/sessions/image-kaggle", {
-    method: "POST", token, body: values, timeoutMs: 600_000,
+    method: "POST", token, body: values, timeoutMs: 600_000, validateResponse: validateSessionDetails,
   });
 }
 
 export function importImageFromUci(token: string, values: { name: string; reference: string; notes?: string }) {
   return apiRequest<SessionDetails, typeof values>("/sessions/image-uci", {
-    method: "POST", token, body: values, timeoutMs: 600_000,
+    method: "POST", token, body: values, timeoutMs: 600_000, validateResponse: validateSessionDetails,
   });
 }
 
 export function createImageSample(token: string, values: { name: string; notes?: string }) {
   return apiRequest<SessionDetails, typeof values>("/sessions/image-sample", {
-    method: "POST", token, body: values, timeoutMs: 120_000,
+    method: "POST", token, body: values, timeoutMs: 120_000, validateResponse: validateSessionDetails,
   });
 }
 
@@ -292,21 +297,21 @@ export function previewImageArchive(token: string, file: File) {
   const form = new FormData();
   form.append("file", file);
   return apiRequest<ImageArchivePreview>("/sessions/image-preview", {
-    method: "POST", token, body: form, timeoutMs: 300_000,
+    method: "POST", token, body: form, timeoutMs: 300_000, validateResponse: (value) => assertFields(value, { total_images: "number", classes: "array", importable: "boolean" }),
   });
 }
 
 export function getImageProfile(token: string, sessionId: string, signal?: AbortSignal) {
   return apiRequest<ImageProfile>(
     `/sessions/${encodeURIComponent(sessionId)}/image-profile`,
-    { token, signal, timeoutMs: 120_000 },
+    { token, signal, timeoutMs: 120_000, validateResponse: (value) => assertFields(value, { quality_score: "number", issues: "array", per_class: "object" }) },
   );
 }
 
 export function cloneImageDataset(token: string, sessionId: string) {
   return apiRequest<SessionDetails>(
     `/sessions/${encodeURIComponent(sessionId)}/clone`,
-    { method: "POST", token, timeoutMs: 300_000 },
+    { method: "POST", token, timeoutMs: 300_000, validateResponse: validateSessionDetails },
   );
 }
 
@@ -322,13 +327,13 @@ export function getSessionQuota(token: string, signal?: AbortSignal) {
     datasets_used: number; datasets_limit: number;
     storage_bytes_used: number; storage_bytes_limit: number;
     image_datasets: number; tabular_datasets: number;
-  }>("/sessions/quota", { token, signal });
+  }>("/sessions/quota", { token, signal, validateResponse: (value) => assertFields(value, { datasets_used: "number", datasets_limit: "number" }) });
 }
 
 export function getImageAutomlRecommendation(token: string, sessionId: string) {
   return apiRequest<ImageAutomlRecommendation>(
     `/sessions/${encodeURIComponent(sessionId)}/image-automl/recommendation`,
-    { token, timeoutMs: 60_000 },
+    { token, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { candidates: "array", budget: "object" }) },
   );
 }
 
@@ -337,21 +342,21 @@ export function createImageBenchmark(
   values: { session_id: string; max_candidates: number; epochs: number; image_size: number; confirm: boolean },
 ) {
   return apiRequest<ImageBenchmarkCreated, typeof values>("/image-automl/benchmark", {
-    method: "POST", token, body: values, timeoutMs: 120_000,
+    method: "POST", token, body: values, timeoutMs: 120_000, validateResponse: (value) => assertFields(value, { benchmark_id: "string", runs: "array" }),
   });
 }
 
 export function compareImageRuns(token: string, sessionId: string) {
   return apiRequest<ImageRunComparison>(
     `/image-automl/compare?session_id=${encodeURIComponent(sessionId)}`,
-    { token, timeoutMs: 60_000 },
+    { token, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { runs: "array", completed: "number", total: "number" }) },
   );
 }
 
 export function adoptImageBenchmarkRun(token: string, benchmarkId: string, runId: string) {
   return apiRequest<ImageRunComparison, { run_id: string }>(
     `/image-automl/benchmark/${encodeURIComponent(benchmarkId)}/adopt`,
-    { method: "POST", token, body: { run_id: runId }, timeoutMs: 60_000 },
+    { method: "POST", token, body: { run_id: runId }, timeoutMs: 60_000, validateResponse: (value) => assertFields(value, { runs: "array", completed: "number", total: "number" }) },
   );
 }
 
@@ -369,28 +374,28 @@ export interface ImageGradCamResult {
 export function createAdaptiveImageSearch(token: string, sessionId: string) {
   const values = { session_id: sessionId, max_trials: 4, epochs: 6, image_size: 128, confirm: true };
   return apiRequest<{ search_id: string; runs: Array<{ run_id: string }> }, typeof values>(
-    "/image-automl/adaptive-search", { method: "POST", token, body: values, timeoutMs: 120_000 });
+    "/image-automl/adaptive-search", { method: "POST", token, body: values, timeoutMs: 120_000, validateResponse: (value) => assertFields(value, { search_id: "string", runs: "array" }) });
 }
 export function cancelAdaptiveImageSearch(token: string, searchId: string) {
   return apiRequest(`/image-automl/adaptive-search/${encodeURIComponent(searchId)}/cancel`, { method: "POST", token });
 }
 export function getImageRunErrors(token: string, runId: string) {
-  return apiRequest<ImageErrorAnalysis>(`/image-automl/runs/${encodeURIComponent(runId)}/errors?limit=50`, { token });
+  return apiRequest<ImageErrorAnalysis>(`/image-automl/runs/${encodeURIComponent(runId)}/errors?limit=50`, { token, validateResponse: (value) => assertFields(value, { run_id: "string", examples: "array", per_class: "object" }) });
 }
 export function getImageGradCam(token: string, modelVersionId: string, sessionId: string, relativePath: string) {
   const values = { session_id: sessionId, relative_path: relativePath };
   return apiRequest<ImageGradCamResult, typeof values>(
     `/image-automl/models/${encodeURIComponent(modelVersionId)}/gradcam`,
-    { method: "POST", token, body: values, timeoutMs: 120_000 });
+    { method: "POST", token, body: values, timeoutMs: 120_000, validateResponse: (value) => assertFields(value, { model_version_id: "string", overlay_png_base64: "string" }) });
 }
 export function resumeImageRun(token: string, runId: string) {
   return apiRequest<{ run_id: string; status: string }>(
-    `/image-automl/runs/${encodeURIComponent(runId)}/resume`, { method: "POST", token });
+    `/image-automl/runs/${encodeURIComponent(runId)}/resume`, { method: "POST", token, validateResponse: (value) => assertFields(value, { run_id: "string", status: "string" }) });
 }
 export function exportImageModelOnnx(token: string, modelVersionId: string) {
   return apiRequest<{ status: string; sha256: string; max_abs_diff: number }>(
     `/image-automl/models/${encodeURIComponent(modelVersionId)}/onnx`,
-    { method: "POST", token, timeoutMs: 300_000 });
+    { method: "POST", token, timeoutMs: 300_000, validateResponse: (value) => assertFields(value, { status: "string", sha256: "string" }) });
 }
 export function downloadImageModelOnnx(token: string, modelVersionId: string) {
   return apiDownloadFile(`/image-automl/models/${encodeURIComponent(modelVersionId)}/onnx/download`,

@@ -18,6 +18,12 @@ x-app-env: &app-env
   CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
   CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/1
   REDIS_STATE_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/2
+  # INF-4: the backups volume is mounted at /backups on the
+  # worker/beat services; pin BACKUP_DIR to it here so an empty
+  # BACKUP_DIR in .env cannot silently disable scheduled
+  # backups in compose. BACKUP_PASSPHRASE must still be set in
+  # .env (backups refuse to run unencrypted).
+  BACKUP_DIR: /backups
 
 x-hardening: &hardening
   cap_drop: [ALL]

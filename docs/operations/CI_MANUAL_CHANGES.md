@@ -29,7 +29,8 @@ Notes from bringing E2E green:
   Docker does not publish ports for containers whose only network is
   internal, so CI generates a CI-only override
   (`docker/docker-compose.e2e.ci.yml`, created in the workflow, not
-  committed) that makes the default network non-internal. The API was
+  committed) that makes the default network non-internal (superseded
+  by the H4 split-network change in the pending section below). The API was
   healthy inside its container while `127.0.0.1:18100` refused
   connections from the runner.
 - The one-shot `e2e-migrate` container exiting with code 0 is success;
@@ -44,6 +45,16 @@ above; confirm CI on that head before treating it as the green
 baseline. Remaining `automl` strings are the generic AutoML term, the
 repository name `automl-agent`, or legacy internal identifiers kept
 for session/data/API compatibility.
+
+## Pending: full-review batch H4 workflow changes (not yet pushed)
+
+The local H4 commit edits `.github/workflows/ci.yml` (requirements
+lock-sync gate, worker PDF-render and frontend public-asset docker
+smokes, seeded product-journey e2e, removal of the generated e2e CI
+override now that `docker/docker-compose.e2e.yml` splits its networks
+itself). Pushing workflow files needs the repository owner's manual
+paste/approval, so none of this is verified on GitHub yet; the first
+CI run after the push is the live verification for INF-1/INF-3/INF-9.
 
 ## Still optional / not yet adopted
 

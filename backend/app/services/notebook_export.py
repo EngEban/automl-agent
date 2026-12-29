@@ -328,21 +328,67 @@ def _image_recorded(session, run) -> dict[str, Any] | None:
             f"are not a known identifier for {config.architecture}; no "
             "fallback weights are substituted."
         )
-    content_fingerprint = None
+    # The backend dataset fingerprint also covers source_split and
+    # original_path, which a portable notebook cannot reconstruct from a
+    # supplied folder/ZIP.  Embed the content fingerprint (class + content
+    # SHA-256, the exact formula the notebook recomputes) derived from the
+    # session manifest instead.  load_manifest returns the manifest dict;
+    # any failure to read/parse it, or a manifest that no longer matches
+    # the recorded run, fails the export loudly rather than emitting a
+    # notebook whose fingerprint check can never pass (ML-1).
+    import hashlib as _hashlib
+    import re as _re
+
+    from app.services.image_dataset_service import (
+        ImageDatasetError,
+        load_manifest,
+    )
+
     try:
-        from app.services.image_dataset_service import load_manifest
-
         manifest = load_manifest(session)
-        if manifest.fingerprint == config.dataset_fingerprint:
-            import hashlib as _hashlib
-
-            content_fingerprint = _hashlib.sha256("".join(
-                f"{image.class_name}\0{image.sha256}\n"
-                for image in sorted(
-                    manifest.images, key=lambda i: (i.class_name, i.sha256))
-            ).encode("utf-8")).hexdigest()
-    except Exception:
-        content_fingerprint = None
+    except ImageDatasetError as exc:
+        raise PortableNotebookError(
+            "The image dataset manifest for this run is unavailable, so "
+            "the notebook cannot verify the exact recorded dataset; no "
+            "unverifiable notebook is generated.",
+            code="missing_reproducibility_metadata",
+        ) from exc
+    if manifest.get("dataset_fingerprint") != config.dataset_fingerprint:
+        raise PortableNotebookError(
+            "The current image dataset no longer matches the fingerprint "
+            "recorded with this run, so a faithful notebook cannot be "
+            "generated from it.",
+            code="missing_reproducibility_metadata",
+        )
+    entries = manifest.get("images")
+    if not isinstance(entries, list) or not entries:
+        raise PortableNotebookError(
+            "The image dataset manifest lists no images, so the recorded "
+            "dataset cannot be verified in a portable notebook.",
+            code="missing_reproducibility_metadata",
+        )
+    pairs: list[tuple[str, str]] = []
+    for entry in entries:
+        class_name = entry.get("class_name") if isinstance(entry, dict) else None
+        sha256 = entry.get("sha256") if isinstance(entry, dict) else None
+        if (
+            not isinstance(class_name, str)
+            or class_name not in config.class_names
+            or not isinstance(sha256, str)
+            or not _re.fullmatch(r"[a-f0-9]{64}", sha256)
+        ):
+            raise PortableNotebookError(
+                "The image dataset manifest contains an entry without a "
+                "valid class name/content hash, so the recorded dataset "
+                "cannot be verified in a portable notebook.",
+                code="missing_reproducibility_metadata",
+            )
+        pairs.append((class_name, sha256))
+    # Ingestion stores each (class, content) once; dedupe defensively so
+    # the embedded fingerprint matches notebook discovery exactly.
+    content_fingerprint = _hashlib.sha256("".join(
+        f"{class_name}\0{sha256}\n" for class_name, sha256 in sorted(set(pairs))
+    ).encode("utf-8")).hexdigest()
     return {
         "task_type": "image_classification",
         "config": config.model_dump(mode="json"),

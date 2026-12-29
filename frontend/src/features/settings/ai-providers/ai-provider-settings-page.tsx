@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { currentLocale, formatDate } from "../../i18n/locale.ts";
 import type { FormEvent } from "react";
 import Link from "next/link";
 import {
@@ -100,7 +101,7 @@ function displayDate(value: string | null): string {
   if (!value) return "Not tested yet";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "Not available";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+  return formatDate(currentLocale(), date, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function SessionNotice({ notice }: { notice: SettingsNotice }) {

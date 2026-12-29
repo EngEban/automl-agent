@@ -1,4 +1,5 @@
 import type { VisualizationColumn, VisualizationQuery, VisualizationResponse } from "./visualization-types";
+import { currentLocale, formatNumber as formatNumberForLocale } from "../../i18n/locale.ts";
 
 export interface VisualizationReadout {
   label: string;
@@ -50,7 +51,7 @@ function finiteNumber(value: unknown): number | null {
 }
 
 function formatNumber(value: number): string {
-  return new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4 }).format(value);
+  return formatNumberForLocale(currentLocale(), value, { maximumSignificantDigits: 4 });
 }
 
 function addNumber(readouts: VisualizationReadout[], label: string, value: unknown): void {

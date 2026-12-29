@@ -30,7 +30,8 @@ test("PUX-01: login page wires reset_token and email_changed into the form", () 
     new URL("../src/features/auth/login-form.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(form, /Forgot password\?/);
-  assert.match(form, /Resend verification email/);
+  // FE-2: copy lives in the i18n dictionary.
+  assert.match(form, /auth\.login\.forgotPassword/);
+  assert.match(form, /auth\.login\.resendVerification/);
   assert.match(form, /PASSWORD_RESET_COMPLETE_PATH/);
 });

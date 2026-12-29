@@ -4,8 +4,10 @@ Supports local files (CSV, JSON, Excel) and direct URLs.
 """
 from __future__ import annotations
 
+import codecs
 import io
 import hashlib
+import json
 import hmac
 import ipaddress
 import logging
@@ -218,6 +220,240 @@ def _read_csv_chunked(
         raise DataLoadError(f"Failed to read CSV data: {exc}") from exc
 
 
+def _ensure_seekable(source):
+    """Return a seekable binary stream, spooling to disk if needed.
+
+    Parse preflight (BE-3) inspects the payload before pandas reads
+    it, so the stream must support rewinding. All current callers
+    already pass seekable streams; spooling is the safe fallback and
+    is itself size-capped.
+    """
+    seekable = getattr(source, "seekable", None)
+    if callable(seekable) and seekable():
+        return source
+    if hasattr(source, "seek") and hasattr(source, "tell"):
+        try:
+            source.tell()
+            return source
+        except (OSError, ValueError):
+            pass
+    limit = settings.MAX_FILE_SIZE_MB * 1024 * 1024
+    spooled = tempfile.TemporaryFile(mode="w+b")
+    total = 0
+    while chunk := source.read(DOWNLOAD_CHUNK_SIZE):
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        total += len(chunk)
+        if total > limit:
+            spooled.close()
+            raise DataLoadError("File too large.")
+        spooled.write(chunk)
+    spooled.seek(0)
+    return spooled
+
+
+def _source_size(source) -> int:
+    position = source.tell()
+    source.seek(0, io.SEEK_END)
+    size = source.tell()
+    source.seek(position)
+    return size
+
+
+def _check_parse_size_cap(source) -> int:
+    size = _source_size(source)
+    if size > settings.MAX_FILE_SIZE_MB * 1024 * 1024:
+        raise DataLoadError("File too large.")
+    return size
+
+
+def _preflight_xlsx(source) -> None:
+    """Bound XLSX zip expansion before openpyxl materializes it (BE-3).
+
+    A small .xlsx can declare gigabytes of uncompressed XML; the zip
+    central directory states entry count and uncompressed sizes up
+    front, so reject from metadata without inflating anything.
+    """
+    try:
+        with zipfile.ZipFile(source) as archive:
+            entries = archive.infolist()
+            if len(entries) > settings.MAX_XLSX_ZIP_ENTRIES:
+                raise DataLoadError(
+                    "Excel workbook has too many entries "
+                    f"(limit {settings.MAX_XLSX_ZIP_ENTRIES})."
+                )
+            total_uncompressed = 0
+            for entry in entries:
+                if entry.flag_bits & 0x1:
+                    raise DataLoadError(
+                        "Encrypted Excel workbooks are not supported."
+                    )
+                total_uncompressed += entry.file_size
+                if total_uncompressed > settings.MAX_XLSX_UNCOMPRESSED_BYTES:
+                    raise DataLoadError(
+                        "Excel workbook uncompressed size exceeds the "
+                        f"{settings.MAX_XLSX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB limit."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise DataLoadError(
+            "Failed to read data (.xlsx): invalid Excel workbook."
+        ) from exc
+    finally:
+        source.seek(0)
+
+
+def _scan_json_array(source) -> bool:
+    """Stream-count a top-level JSON array without retaining records.
+
+    Returns False when the payload is not a JSON array (column/split
+    orientations are handled by the caller under a byte ceiling).
+    Row/column/cell caps are enforced during the scan (BE-3), so the
+    subsequent ``pd.read_json`` materialization is already bounded.
+    Each decoded element is discarded immediately; peak memory is
+    one element plus a bounded lookahead buffer.
+    """
+    decoder = json.JSONDecoder()
+    text_decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    buffer = ""
+    pos = 0
+    eof = False
+
+    def fill() -> None:
+        nonlocal buffer, pos, eof
+        if pos > 65_536:
+            buffer = buffer[pos:]
+            pos = 0
+        chunk = source.read(DOWNLOAD_CHUNK_SIZE)
+        try:
+            if not chunk:
+                eof = True
+                buffer += text_decoder.decode(b"", final=True)
+            else:
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                buffer += text_decoder.decode(chunk)
+        except UnicodeDecodeError as exc:
+            raise DataLoadError(
+                f"Failed to read data (.json): {exc}"
+            ) from exc
+
+    def peek_non_ws() -> str:
+        nonlocal pos
+        while True:
+            while pos < len(buffer) and buffer[pos] in " \t\r\n":
+                pos += 1
+            if pos < len(buffer):
+                return buffer[pos]
+            if eof:
+                return ""
+            fill()
+
+    try:
+        if peek_non_ws() != "[":
+            return False
+        pos += 1
+        rows = 0
+        max_columns = 0
+        if peek_non_ws() == "]":
+            pos += 1
+        else:
+            while True:
+                # Decode one element, refilling while it is incomplete.
+                while True:
+                    peek_non_ws()
+                    try:
+                        value, end = decoder.raw_decode(buffer, pos)
+                    except json.JSONDecodeError as exc:
+                        if eof:
+                            raise DataLoadError(
+                                f"Failed to read data (.json): {exc}"
+                            ) from exc
+                        if len(buffer) - pos > settings.MAX_JSON_NONARRAY_BYTES:
+                            raise DataLoadError(
+                                "JSON record is too large to load safely."
+                            ) from exc
+                        fill()
+                        continue
+                    except RecursionError as exc:
+                        raise DataLoadError(
+                            "Failed to read data (.json): "
+                            "nesting is too deep."
+                        ) from exc
+                    if end == len(buffer) and not eof:
+                        # A scalar (e.g. a number) may continue in the
+                        # next chunk; refill and decode it whole.
+                        fill()
+                        continue
+                    break
+                pos = end
+                rows += 1
+                if rows > settings.MAX_JSON_ROWS:
+                    raise DataLoadError(
+                        f"Dataset has too many rows "
+                        f"(limit {settings.MAX_JSON_ROWS})."
+                    )
+                if isinstance(value, dict):
+                    max_columns = max(max_columns, len(value))
+                    if max_columns > settings.MAX_DATASET_COLUMNS:
+                        raise DataLoadError(
+                            "Dataset has too many columns "
+                            f"(limit {settings.MAX_DATASET_COLUMNS})."
+                        )
+                del value
+                if rows * max(1, max_columns) > settings.MAX_DATASET_CELLS:
+                    raise DataLoadError(
+                        "Dataset has too many cells "
+                        f"(limit {settings.MAX_DATASET_CELLS})."
+                    )
+                delimiter = peek_non_ws()
+                if delimiter == ",":
+                    pos += 1
+                    continue
+                if delimiter == "]":
+                    pos += 1
+                    break
+                raise DataLoadError(
+                    "Failed to read data (.json): invalid JSON array."
+                )
+        if peek_non_ws() != "":
+            raise DataLoadError(
+                "Failed to read data (.json): trailing content after array."
+            )
+        return True
+    finally:
+        source.seek(0)
+
+
+def _read_jsonl_capped(source) -> pd.DataFrame:
+    """Read JSONL in chunks, enforcing row/column/cell caps (BE-3)."""
+    chunks: list[pd.DataFrame] = []
+    rows = 0
+    with pd.read_json(source, lines=True, chunksize=10_000) as reader:
+        for chunk in reader:
+            rows += len(chunk)
+            if rows > settings.MAX_JSON_ROWS:
+                raise DataLoadError(
+                    f"Dataset has too many rows "
+                    f"(limit {settings.MAX_JSON_ROWS})."
+                )
+            if chunk.shape[1] > settings.MAX_DATASET_COLUMNS:
+                raise DataLoadError(
+                    "Dataset has too many columns "
+                    f"(limit {settings.MAX_DATASET_COLUMNS})."
+                )
+            if rows * max(1, chunk.shape[1]) > settings.MAX_DATASET_CELLS:
+                raise DataLoadError(
+                    "Dataset has too many cells "
+                    f"(limit {settings.MAX_DATASET_CELLS})."
+                )
+            chunks.append(chunk)
+    if not chunks:
+        return pd.DataFrame()
+    if len(chunks) == 1:
+        return chunks[0]
+    return pd.concat(chunks, ignore_index=True)
+
+
 def _read_source(
     source,
     fmt: str,
@@ -225,7 +461,7 @@ def _read_source(
     delimiter: str = "auto",
     has_header: bool = True,
 ) -> pd.DataFrame:
-    """Read one supported source, chunking CSV/TSV and preserving other readers."""
+    """Read one supported source, chunking CSV/TSV and preflighting others."""
     if fmt in {".csv", ".tsv"}:
         sep = delimiter
         if sep == "auto":
@@ -233,11 +469,36 @@ def _read_source(
         return _read_csv_chunked(source, sep=sep, header=0 if has_header else None)
     try:
         if fmt in (".xlsx", ".xls"):
+            source = _ensure_seekable(source)
+            _check_parse_size_cap(source)
+            if fmt == ".xlsx":
+                _preflight_xlsx(source)
+            # Legacy .xls (OLE) has no zip directory to preflight; it
+            # remains bounded by the file-size cap above.
+            source.seek(0)
             return pd.read_excel(source)
         if fmt == ".json":
+            source = _ensure_seekable(source)
+            size = _check_parse_size_cap(source)
+            if not _scan_json_array(source):
+                # Column/split orientations cannot be streamed with
+                # the stdlib decoder; bound them by bytes instead.
+                if size > settings.MAX_JSON_NONARRAY_BYTES:
+                    raise DataLoadError(
+                        "JSON dataset is too large to load safely "
+                        f"(limit {settings.MAX_JSON_NONARRAY_BYTES // (1024 * 1024)} MB "
+                        "for non-array JSON; use a JSON array of records "
+                        "or JSONL for larger datasets)."
+                    )
+            source.seek(0)
             return pd.read_json(source)
         if fmt == ".jsonl":
-            return pd.read_json(source, lines=True)
+            source = _ensure_seekable(source)
+            _check_parse_size_cap(source)
+            source.seek(0)
+            return _read_jsonl_capped(source)
+    except DataLoadError:
+        raise
     except Exception as exc:
         raise DataLoadError(f"Failed to read data ({fmt}): {exc}") from exc
     raise DataLoadError(f"Unsupported format: {fmt}")

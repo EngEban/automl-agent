@@ -4,12 +4,13 @@ import { memo } from "react";
 import { Bot, UserRound } from "lucide-react";
 import type { AgentMessageRead } from "@/types/api";
 import { visibleAgentMessages } from "./agent-message-state";
+import { currentLocale, formatDate } from "../i18n/locale.ts";
 
 function timestampLabel(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? ""
-    : new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(date);
+    : formatDate(currentLocale(), date, { hour: "numeric", minute: "2-digit" });
 }
 
 const AgentMessageItem = memo(function AgentMessageItem({ message }: { message: AgentMessageRead }) {

@@ -126,8 +126,8 @@ _SAFE_PROVIDER_DETAILS: dict[str, tuple[int, frozenset[str]]] = {
     })),
     "local_endpoint_disabled": (422, frozenset({
         "Local provider endpoints are disabled in hosted deployments. "
-        "Set ALLOW_LOCAL_PROVIDER_ENDPOINTS=true only for an isolated "
-        "single-tenant deployment.",
+        "They are available only in an isolated single-tenant "
+        "deployment running with DEPLOYMENT_MODE=local.",
         "Local provider endpoints are disabled in hosted deployments.",
     })),
     "local_endpoint_host_not_allowed": (422, frozenset({

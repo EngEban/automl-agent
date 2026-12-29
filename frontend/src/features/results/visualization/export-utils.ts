@@ -1,10 +1,4 @@
-function csvCell(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  const raw = typeof value === "object" ? JSON.stringify(value) : String(value);
-  // Spreadsheet apps may execute a CSV cell as a formula even when CSV quoting is correct.
-  const text = typeof value === "string" && /^[\t\r\n ]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-}
+import { csvCell } from "../../../lib/csv.ts";
 
 export function visualizationCsv(data: Array<Record<string, unknown>>): string {
   if (data.length === 0) return "";
