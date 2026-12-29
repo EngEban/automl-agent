@@ -35,6 +35,9 @@ def test_worker_healthcheck_pings_own_worker():
     for name in ("autodata-worker", "autodata-worker-light"):
         test = " ".join(services[name]["healthcheck"]["test"])
         assert "inspect ping" in test and "$$HOSTNAME" in test
+        # grep -q closes the pipe on first match; under pipefail
+        # that kills the writer. Healthcheck must read to EOF.
+        assert "grep -q" not in test
 
 
 def test_dockerfile_healthcheck_only_on_api_stage():

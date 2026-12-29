@@ -169,7 +169,7 @@ services:
     # INF-H5: workers have no image healthcheck; probe this
     # worker only (-d), not any worker via broadcast.
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -208,7 +208,7 @@ services:
     # INF-H5: workers have no image healthcheck; probe this
     # worker only (-d), not any worker via broadcast.
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep -q pong"]
+      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
       interval: 30s
       timeout: 10s
       retries: 3

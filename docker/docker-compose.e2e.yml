@@ -228,7 +228,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "celery -A app.worker.worker:celery_app inspect ping --timeout=3 | grep -q pong",
+          "celery -A app.worker.worker:celery_app inspect ping --timeout=3 | grep pong > /dev/null",
         ]
       interval: 10s
       timeout: 6s
