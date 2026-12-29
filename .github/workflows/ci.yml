@@ -228,7 +228,15 @@ jobs:
             $compose logs --tail=200 frontend backend
             exit 1
           fi
-          $compose exec -T autodata-worker celery -A app.worker.worker:celery_app inspect ping --timeout=10 | grep -q pong
+          # Destination-pinned ping (mirrors the compose healthcheck):
+          # a broadcast ping collects replies from both workers, and
+          # piping it into grep -q under pipefail lets grep close the
+          # pipe on the first pong, killing the writer (exit 255, no
+          # output) even though both workers are healthy. Capture the
+          # output first, then test it.
+          ping_out="$($compose exec -T autodata-worker sh -c 'celery -A app.worker.worker:celery_app inspect ping --timeout=10 -d celery@$HOSTNAME')"
+          echo "$ping_out"
+          grep -q pong <<<"$ping_out"
           $compose ps -a
       - if: failure()
         run: docker compose --env-file .env -f docker/docker-compose.yml logs --tail=200 || true
@@ -329,12 +337,12 @@ jobs:
             exit 1
           fi
           for i in $(seq 1 30); do
-            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong; then
+            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep pong > /dev/null; then
               break
             fi
             sleep 5
           done
-          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep -q pong
+          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep pong > /dev/null
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
