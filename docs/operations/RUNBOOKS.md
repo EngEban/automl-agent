@@ -76,10 +76,23 @@ Restore drill (measure RTO, record it) — official path (INF-H1):
 `verify_backup` only decrypts and hash-checks; it writes nothing.
 Use the restore CLI, passphrase via environment only:
 
+In the compose deployment `/backups` exists only inside the workers,
+so run the CLI in the light-worker container (passphrase via env):
+
 ```bash
-BACKUP_PASSPHRASE=... python backend/scripts/backup_restore.py verify /backups/melyron-backup-<stamp>.tar.enc
-BACKUP_PASSPHRASE=... python backend/scripts/backup_restore.py restore /backups/melyron-backup-<stamp>.tar.enc /isolated/restore-dir
+docker compose --env-file .env -f docker/docker-compose.yml exec \
+  -e BACKUP_PASSPHRASE autodata-worker-light \
+  python /app/scripts/backup_restore.py verify /backups/melyron-backup-<stamp>.tar.enc
+docker compose --env-file .env -f docker/docker-compose.yml exec \
+  -e BACKUP_PASSPHRASE autodata-worker-light \
+  python /app/scripts/backup_restore.py restore /backups/melyron-backup-<stamp>.tar.enc /backups/restore-<stamp>
 ```
+
+On a host checkout with the archive copied locally, the same CLI is
+`python backend/scripts/backup_restore.py verify <archive-path>`.
+Restore with `pg_restore --no-owner --no-privileges` when the target
+role differs from the source, and check the manifest Alembic head
+against the deployed code before loading.
 
 The target must be an empty isolated directory; extraction verifies
 every manifest hash before anything is moved into place, and the
@@ -142,3 +155,32 @@ Never drop a *valid* index by hand to "retry" a migration; downgrade
 instead. The `ux_users_email_lower` upgrade refuses to run while
 case-insensitive duplicate emails exist and reports only the number
 of duplicate groups — resolve those accounts first, then rerun.
+
+## Compose hardening notes (INF-M7)
+
+- Networks: postgres/redis are on the internal `data` network
+  only; the frontend is on `edge` only and cannot reach them.
+  Backend/workers/beat join both (egress for providers/OAuth/email).
+- Production port removal: the loopback postgres/redis debug ports
+  must not exist in production. Use an override file, e.g.
+  `docker-compose.prod.yml` with
+  `services: {postgres: {ports: !override []}, redis: {ports: !override []}}`
+  and pass both `-f` files. Public exposure stays behind your TLS
+  reverse proxy; also set `DEPLOYMENT_MODE=remote` explicitly
+  (INF-M9 — `auto` behind a proxy with localhost URLs infers local).
+- Redis password: passed via a 0600 config file, not argv
+  (INF-M7). Residual: it is still in the container environment
+  (visible via `docker inspect` to anyone with Docker access) —
+  Docker socket access is root-equivalent anyway; protect it.
+  Passwords containing whitespace, `#` or `"` are rejected at
+  startup by the entrypoint; generate hex/urlsafe passwords.
+- Resource limits default to ~10.75GB/11 CPU in aggregate; size
+  them to the host with the `*_MEM_LIMIT`/`*_CPUS` variables in
+  `.env.example`.
+- `backend/storage` bind mount must be writable by uid 10001
+  (the container user): `sudo chown -R 10001 backend/storage`
+  once before first `up`. There is deliberately no root init
+  container chowning your tree on every start.
+- Beat schedule/heartbeat live on the `beat_state` volume
+  (`/beat-state`), not tmpfs; deleting that volume resets beat's
+  interval state and re-fires periodic tasks once.

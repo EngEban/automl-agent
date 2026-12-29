@@ -240,42 +240,79 @@ return {1, 0}
 
 _local_lock = threading.Lock()
 _local_buckets: dict[str, list[float]] = {}
+# BE-M2: each bucket remembers its own window. Pruning with the
+# caller's window let any 60s check wipe the 900s login-failure
+# bucket (its newest entry is routinely >60s old), silently
+# resetting the per-account limit whenever Redis was unavailable.
+_local_bucket_windows: dict[str, float] = {}
+# BE-M1: reservation token -> (bucket key, timestamp) for the local
+# fallback, so a reserved login attempt can be released exactly.
+_local_reservations: dict[str, tuple[str, float]] = {}
+
+
+def _drop_local_bucket(key: str) -> None:
+    _local_buckets.pop(key, None)
+    _local_bucket_windows.pop(key, None)
+    for token, (bucket_key, _ts) in list(_local_reservations.items()):
+        if bucket_key == key:
+            del _local_reservations[token]
 
 
 def _prune_local_buckets(now: float, window: float) -> None:
-    """Drop expired buckets and cap the map (BE-28). Caller holds lock."""
+    """Drop expired buckets and cap the map (BE-28). Caller holds lock.
+
+    Expiry uses each bucket's own recorded window (BE-M2); ``window``
+    is only the default for buckets inserted without one.
+    """
     expired = [
         key
         for key, bucket in _local_buckets.items()
-        if not bucket or bucket[-1] <= now - window
+        if not bucket
+        or bucket[-1] <= now - _local_bucket_windows.get(key, window)
     ]
     for key in expired:
-        del _local_buckets[key]
+        _drop_local_bucket(key)
     cap = int(getattr(settings, "RATE_LIMIT_LOCAL_MAX_BUCKETS", 10_000) or 10_000)
     while len(_local_buckets) > cap:
         # Evict the bucket whose newest entry is oldest.
         oldest_key = min(_local_buckets, key=lambda k: _local_buckets[k][-1])
-        del _local_buckets[oldest_key]
+        _drop_local_bucket(oldest_key)
 
 
 def _local_sliding(
     key: str, limit: int, now: float, window: float = 60, *, record: bool = True
 ) -> tuple[bool, int]:
+    allowed, retry, _token = _local_sliding_reserve(
+        key, limit, now, window, record=record
+    )
+    return allowed, retry
+
+
+def _local_sliding_reserve(
+    key: str, limit: int, now: float, window: float = 60, *, record: bool = True
+) -> tuple[bool, int, str | None]:
+    """Local sliding window; when recording, also return a token that
+    releases exactly this entry (BE-M1 atomic reservation)."""
     with _local_lock:
+        _local_bucket_windows[key] = window
         bucket = [t for t in _local_buckets.get(key, []) if t > now - window]
         if len(bucket) >= limit:
             retry = max(1, int(bucket[0] + window - now) + 1)
             _local_buckets[key] = bucket
             _prune_local_buckets(now, window)
-            return False, retry
+            return False, retry, None
+        token = None
         if record:
             bucket.append(now)
+            token = uuid.uuid4().hex
+            _local_reservations[token] = (key, now)
         if bucket:
             _local_buckets[key] = bucket
         else:
             _local_buckets.pop(key, None)
+            _local_bucket_windows.pop(key, None)
         _prune_local_buckets(now, window)
-        return True, 0
+        return True, 0, token
 
 
 class RateLimitClient(Protocol):
@@ -291,6 +328,8 @@ class RateLimitClient(Protocol):
     def eval(self, *args: Any) -> Any: ...
 
     def delete(self, *names: str) -> Any: ...
+
+    def zrem(self, name: str, *values: str) -> Any: ...
 
 
 _state_client_cache: dict[str, RateLimitClient] = {}
@@ -325,9 +364,31 @@ def _check_bucket(
     client: RateLimitClient | None = None,
     record: bool = True,
 ) -> tuple[bool, int]:
+    allowed, retry, _token = _reserve_bucket(
+        key_material, limit, window, client=client, record=record
+    )
+    return allowed, retry
+
+
+def _reserve_bucket(
+    key_material: str,
+    limit: int,
+    window: float,
+    *,
+    client: RateLimitClient | None = None,
+    record: bool = True,
+) -> tuple[bool, int, str | None]:
+    """Atomically check-and-record; return a release token (BE-M1).
+
+    The Lua script already checks and adds in one step, so recording
+    *before* the expensive verification (bcrypt) makes the limit hold
+    against a parallel batch: at most ``limit`` reservations exist at
+    once, instead of every parallel request peeking an empty bucket.
+    """
     digest = hashlib.sha256(key_material.encode()).hexdigest()
     key = f"melyron:rate:{digest}"
     now = time.time()
+    token = uuid.uuid4().hex if record else None
     try:
         if client is None:
             client = _state_client()
@@ -340,16 +401,18 @@ def _check_bucket(
                 now,
                 window,
                 limit,
-                uuid.uuid4().hex if record else "",
+                token or "",
             ),
         )
         allowed = bool(int(result[0]))
-        return allowed, (0 if allowed else max(1, int(result[1])))
+        if not allowed:
+            return False, max(1, int(result[1])), None
+        return True, 0, token
     except Exception:
         logger.warning("Rate-limit store unavailable")
         if is_remote_deployment(settings):
-            return False, int(window)
-        return _local_sliding(key, limit, now, window, record=record)
+            return False, int(window), None
+        return _local_sliding_reserve(key, limit, now, window, record=record)
 
 
 def _parse_client_id(client_id: str) -> tuple[str, str | None]:
@@ -440,12 +503,66 @@ def record_login_failure(email: str, *, client: RateLimitClient | None = None) -
     )
 
 
+def reserve_login_attempt(
+    email: str, *, client: RateLimitClient | None = None
+) -> tuple[bool, int, str | None]:
+    """Atomically reserve one login attempt against the failure limit.
+
+    BE-M1: the old peek -> bcrypt -> record sequence let a parallel
+    batch all peek below the limit and only record afterwards, so far
+    more than the limit of password guesses ran concurrently. The
+    reservation counts immediately; a failed login simply keeps it, a
+    correct-password outcome that is not a failure (deactivated /
+    unverified) releases it via ``release_login_attempt``, and a
+    successful login clears the bucket as before.
+    """
+    return _reserve_bucket(
+        _login_failure_key_material(email),
+        settings.RATE_LIMIT_LOGIN_FAILURE_LIMIT,
+        settings.RATE_LIMIT_LOGIN_FAILURE_WINDOW_SECONDS,
+        client=client,
+        record=True,
+    )
+
+
+def release_login_attempt(
+    email: str, token: str | None, *, client: RateLimitClient | None = None
+) -> None:
+    """Release one reservation (correct password, not a failure)."""
+    if not token:
+        return
+    key_material = _login_failure_key_material(email)
+    digest = hashlib.sha256(key_material.encode()).hexdigest()
+    key = f"melyron:rate:{digest}"
+    with _local_lock:
+        reservation = _local_reservations.pop(token, None)
+        if reservation is not None:
+            bucket_key, ts = reservation
+            bucket = _local_buckets.get(bucket_key, [])
+            if ts in bucket:
+                bucket.remove(ts)
+            if bucket:
+                _local_buckets[bucket_key] = bucket
+            else:
+                _drop_local_bucket(bucket_key)
+    try:
+        if client is None:
+            client = _state_client()
+        zrem = getattr(client, "zrem", None)
+        if callable(zrem):
+            zrem(key, token)
+    except Exception:
+        # Best-effort: an unreleased reservation only counts one
+        # correct-password attempt until the window slides past it.
+        logger.warning("Could not release login-attempt reservation")
+
+
 def clear_login_failures(email: str, *, client: RateLimitClient | None = None) -> None:
     key_material = _login_failure_key_material(email)
     digest = hashlib.sha256(key_material.encode()).hexdigest()
     key = f"melyron:rate:{digest}"
     with _local_lock:
-        _local_buckets.pop(key, None)
+        _drop_local_bucket(key)
     try:
         if client is None:
             client = _state_client()
@@ -454,3 +571,46 @@ def clear_login_failures(email: str, *, client: RateLimitClient | None = None) -
         # Local bucket already cleared; remote failure is logged by the
         # next check failing closed. Never block a successful login.
         logger.warning("Could not clear login-failure bucket")
+
+
+# --- Per-recipient email-send bucket (fresh-review L3) ---
+#
+# The auth IP bucket does not stop mail-bombing one victim from
+# rotating IPs: resend-verification / password-reset / register each
+# queue a real email to an attacker-chosen address. This bucket caps
+# *actual sends* per recipient per kind, keyed by the hashed
+# normalized address (never the raw email). Callers reserve only
+# when they are about to send, and answer with the same neutral
+# response when the bucket is exhausted, so neither account
+# existence nor bucket state is observable. Registration and resend
+# share the "verification" kind, so together they cannot exceed the
+# cap; password reset has its own.
+EMAIL_RECIPIENT_LIMIT = 5
+EMAIL_RECIPIENT_WINDOW_SECONDS = 3600
+
+
+def _email_recipient_key_material(kind: str, email: str) -> str:
+    from app.utils.emails import normalize_email
+
+    digest = hashlib.sha256(normalize_email(email or "").encode()).hexdigest()
+    return f"email-send\n{kind}\nemail:{digest}"
+
+
+def reserve_email_send(
+    kind: str, email: str, *, client: RateLimitClient | None = None
+) -> bool:
+    """Atomically reserve one email send to this recipient.
+
+    Returns False when the per-recipient cap for this kind is
+    exhausted (or, on a remote deployment, when the rate-limit store
+    is unavailable and checks fail closed); the caller must then
+    suppress the send while keeping its neutral response.
+    """
+    allowed, _retry = _check_bucket(
+        _email_recipient_key_material(kind, email),
+        EMAIL_RECIPIENT_LIMIT,
+        EMAIL_RECIPIENT_WINDOW_SECONDS,
+        client=client,
+        record=True,
+    )
+    return allowed

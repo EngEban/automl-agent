@@ -4,24 +4,30 @@
 #   runtime         slim API image, NO Playwright/Chromium; PDF
 #                   rendering is dispatched to the light queue
 #                   (REPORT_RENDER_MODE=worker in compose).
-#   runtime-worker  worker image with Chromium for PDF rendering.
-# A plain `docker build` builds the last target (runtime-worker),
-# preserving the previous single-image behaviour.
+#   runtime-worker  training-queue worker, NO Chromium (INF-M8:
+#                   training never renders PDFs).
+#   runtime-worker-light  light-queue worker with Chromium for PDF
+#                   rendering (imports/agent/light queues).
+#   runtime-e2e     light worker + e2e guard/mock/seed scripts.
+#                   A plain `docker build` builds this last target,
+#                   which is what docker/docker-compose.e2e.yml
+#                   relies on; production compose always names its
+#                   target explicitly and never ships e2e scripts.
 # The Debian release is pinned explicitly (-bookworm): the floating
 # python:3.12-slim tag moved to trixie, whose renamed t64 packages
 # (libasound2t64 etc.) the pinned Playwright 1.47 install-deps does
 # not know, which broke the runtime-worker build in CI. Move the
 # release pin and the Playwright pin together, deliberately.
-# Base images are tag-pinned; pin by digest in your deployment
-# overlay (Dependabot proposes digest updates, see
-# .github/dependabot.yml and docs/operations/SCALING.md).
+# INF-M4: base images are digest-pinned below (resolved
+# 2026-12-29); Dependabot's docker ecosystem proposes digest
+# updates for FROM lines (see .github/dependabot.yml).
 # INF-17: apt packages are deliberately NOT version-pinned. Debian
 # point releases remove superseded package versions from the pool,
 # so an exact apt pin breaks rebuilds of an unchanged Dockerfile;
 # the controls are the pinned base image, HTTPS-only sources and
 # --no-install-recommends. Reproducible apt would need a
 # snapshot.debian.org source pin (see docs/operations/DEPENDENCIES.md).
-FROM python:3.12-slim-bookworm AS builder
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS builder
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -45,20 +51,32 @@ RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad2
     && rm /tmp/pip-requirement.txt \
     && pip install --require-hashes -r requirements.lock.txt
 
-# INF-17: Chromium downloads only in this stage, which only the
-# runtime-worker target copies from; building the slim API target
-# (runtime) no longer downloads a browser it never ships.
+# INF-17/INF-M8: Chromium downloads only in this stage, which only
+# the runtime-worker-light target copies from; building the API or
+# training-worker targets no longer downloads a browser they never
+# ship.
 FROM builder AS browser
 RUN playwright install chromium
 
-FROM python:3.12-slim-bookworm AS runtime-base
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runtime-base
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 # Runtime libraries only — no compiler, no headers.
+# postgresql-client-16 from PGDG: bookworm's stock client is PG15 and
+# pg_dump refuses to dump the PG16 compose server, so scheduled
+# backups could never succeed in the compose deployment.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libpango-1.0-0 libpangoft2-1.0-0 libcairo2 \
         libgdk-pixbuf-2.0-0 shared-mime-info \
-        fonts-dejavu curl postgresql-client \
+        fonts-dejavu curl gnupg \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        postgresql-client-16 \
+    && apt-get purge -y gnupg && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -91,15 +109,15 @@ RUN python /tmp/verify_pillow_imagemath_absent.py && rm /tmp/verify_pillow_image
 # (CMD below), celery -A app.worker.worker:celery_app (compose
 # worker/beat), alembic -c /app/alembic.ini (e2e migrate uses this
 # image), and the scripts compose/operations actually invoke in a
-# container: e2e guard/mock/seed (docker-compose.e2e.yml),
-# backup_restore_drill (RUNBOOKS) and scrub_legacy_source_paths
-# (one-time stored-secret scrub against the production DB).
-# Dev-only scripts (check_*, load_simulation, smoke_*) stay out.
+# container: backup_restore_drill (RUNBOOKS) and
+# scrub_legacy_source_paths (one-time stored-secret scrub against
+# the production DB). INF-M8: e2e guard/mock/seed scripts live only
+# in the runtime-e2e target; dev-only scripts (check_*,
+# load_simulation, smoke_*) stay out entirely.
 COPY backend/app/ ./app/
 COPY backend/alembic/ ./alembic/
 COPY backend/alembic.ini ./alembic.ini
-COPY backend/scripts/e2e_guard.py backend/scripts/e2e_mock_provider.py \
-     backend/scripts/e2e_seed_user.py backend/scripts/backup_restore_drill.py backend/scripts/backup_restore.py \
+COPY backend/scripts/backup_restore_drill.py backend/scripts/backup_restore.py \
      backend/scripts/beat_with_heartbeat.py \
      backend/scripts/scrub_legacy_source_paths.py ./scripts/
 
@@ -108,9 +126,9 @@ COPY backend/scripts/e2e_guard.py backend/scripts/e2e_mock_provider.py \
 # root:root (the services run read-only as melyron and cannot chown
 # it at runtime). Pre-existing root-owned volumes need the one-time
 # chown in docs/operations/RUNBOOKS.md.
-RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models /backups \
+RUN mkdir -p /app/storage/uploads /app/storage/reports /app/storage/figures /app/storage/models /backups /beat-state \
     && useradd --create-home --uid 10001 melyron \
-    && chown -R melyron:melyron /app /backups
+    && chown -R melyron:melyron /app /backups /beat-state
 USER melyron
 # INF-H5: no HEALTHCHECK on runtime-base. Only the API stage below
 # declares one; worker/beat stages must never inherit an HTTP check
@@ -136,6 +154,10 @@ FROM runtime-base AS runtime-beat
 # heartbeat file written by scripts/beat_with_heartbeat.py.
 
 FROM runtime-base AS runtime-worker
+# INF-M8: training queue only — no Chromium, no e2e scripts. PDF
+# rendering is routed to the light queue (reports.render_pdf).
+
+FROM runtime-base AS runtime-worker-light
 USER root
 COPY --from=browser /ms-playwright /ms-playwright
 # INF-3: Chromium's system libraries (libnss3, libatk, libdrm, libgbm,
@@ -148,3 +170,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && chown -R melyron:melyron /ms-playwright
 USER melyron
+
+FROM runtime-worker-light AS runtime-e2e
+# INF-M8: e2e-only scripts (guard/mock/seed) exist solely in this
+# target, built by docker/docker-compose.e2e.yml via the default
+# (last) target. Production targets above must never copy them.
+COPY backend/scripts/e2e_guard.py backend/scripts/e2e_mock_provider.py \
+     backend/scripts/e2e_seed_user.py ./scripts/

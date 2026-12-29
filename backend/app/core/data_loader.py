@@ -28,6 +28,7 @@ import dns.exception
 import dns.resolver
 
 from app.config.settings import is_remote_deployment, settings
+from app.core.ip_safety import is_public_ip
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +150,24 @@ def _sampling_seed() -> int:
 def _read_csv_chunked(
     source, sep: str = ",", header: int | None = 0
 ) -> pd.DataFrame:
-    """Parse CSV chunks and retain a deterministic uniform reservoir sample."""
+    """Parse CSV chunks and retain a deterministic uniform reservoir sample.
+
+    Fresh-review M2: the column cap is enforced on the first chunk
+    (before any row is retained) and the reservoir is bounded by a
+    cumulative retained-cells budget, not just a row count -- a
+    100k-row sample of a 2,000-column file previously retained
+    200M cells and only failed the cell cap in post-processing,
+    after the memory was already spent. Wide files now sample down
+    to ``MAX_DATASET_CELLS // n_columns`` rows instead.
+    """
     sample_limit = _positive_integer_setting(
         "MAX_ROWS_SAMPLE", settings.MAX_ROWS_SAMPLE
+    )
+    column_limit = _positive_integer_setting(
+        "MAX_DATASET_COLUMNS", settings.MAX_DATASET_COLUMNS
+    )
+    cell_budget = _positive_integer_setting(
+        "MAX_DATASET_CELLS", settings.MAX_DATASET_CELLS
     )
     chunk_size = _positive_integer_setting("CSV_CHUNK_SIZE", settings.CSV_CHUNK_SIZE)
     if chunk_size > 1_000_000:
@@ -166,11 +182,26 @@ def _read_csv_chunked(
     dtype_kinds: list[set[str]] = []
     source_non_null: np.ndarray | None = None
     source_rows = 0
+    # Effective reservoir size; narrowed on the first chunk once the
+    # column count (and thus cells per retained row) is known.
+    effective_limit = sample_limit
     try:
         with pd.read_csv(source, sep=sep, chunksize=chunk_size, header=header) as reader:
             for chunk in reader:
                 if columns is None:
                     columns = list(chunk.columns)
+                    if len(columns) > column_limit:
+                        raise DataLoadError(
+                            f"Dataset has too many columns (limit {column_limit})."
+                        )
+                    if len(columns) > cell_budget:
+                        raise DataLoadError(
+                            f"Dataset has too many cells (limit {cell_budget})."
+                        )
+                    if columns:
+                        effective_limit = min(
+                            sample_limit, cell_budget // len(columns)
+                        )
                     dtype_kinds = [set() for _ in columns]
                     source_non_null = np.zeros(len(columns), dtype=bool)
                 elif list(chunk.columns) != columns:
@@ -186,11 +217,11 @@ def _read_csv_chunked(
 
                 for row_values in chunk.itertuples(index=False, name=None):
                     source_position = source_rows
-                    if source_rows < sample_limit:
+                    if source_rows < effective_limit:
                         reservoir.append((source_position, row_values))
                     else:
                         replacement = random_source.randrange(source_rows + 1)
-                        if replacement < sample_limit:
+                        if replacement < effective_limit:
                             reservoir[replacement] = (source_position, row_values)
                     source_rows += 1
                 # Do not keep a completed parser chunk alive while reading the next.
@@ -245,17 +276,17 @@ def _read_csv_chunked(
         sampled.attrs["loading_metadata"] = {
             "original_row_count": int(source_rows),
             "loaded_row_count": int(len(sampled)),
-            "sampling_applied": source_rows > sample_limit,
-            "sampling_limit": sample_limit,
-            "sampling_method": "reservoir" if source_rows > sample_limit else "none",
+            "sampling_applied": source_rows > effective_limit,
+            "sampling_limit": effective_limit,
+            "sampling_method": "reservoir" if source_rows > effective_limit else "none",
             "sampling_seed": int(seed),
-            "sampling_warning": SAMPLING_WARNING if source_rows > sample_limit else None,
+            "sampling_warning": SAMPLING_WARNING if source_rows > effective_limit else None,
             "chunk_size": chunk_size,
         }
         sampled.attrs["_source_row_ids"] = source_row_ids
         sampled.attrs["_source_row_id_kind"] = "source_row_position"
         sampled.attrs["_source_row_scope"] = (
-            "loaded_sample" if source_rows > sample_limit else "full_source"
+            "loaded_sample" if source_rows > effective_limit else "full_source"
         )
         return sampled
     except DataLoadError:
@@ -1160,19 +1191,14 @@ def _validate_remote_file_type(url: str) -> None:
 
 
 def _is_blocked_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return whether an address is local, private, link-local, or special-use."""
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-        address = address.ipv4_mapped
-    metadata_ip = ipaddress.ip_address("169.254.169.254")
-    return (
-        address == metadata_ip
-        or address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_unspecified
-        or address.is_multicast
-    )
+    """Return whether an address is not a public unicast destination.
+
+    Shared predicate (fresh-review M1): requires ``is_global`` plus
+    explicit denies for CGNAT, site-local, NAT64 and metadata
+    addresses, with IPv4-mapped forms unwrapped -- the previous
+    flag list missed 100.64.0.0/10 and fec0::/10 entirely.
+    """
+    return not is_public_ip(address)
 
 
 def load_from_path(path: str | Path, format_hint: str | None = None) -> pd.DataFrame:

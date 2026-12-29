@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -68,6 +69,10 @@ class ModelArtifactCompatibilityError(RuntimeError):
             self.detail["diagnostics"] = diagnostics
 
 
+class InferenceBusyError(RuntimeError):
+    """Inference concurrency budget exhausted; caller should retry."""
+
+
 class UnsupportedModelOperation(ModelArtifactCompatibilityError):
     """Raised when an artifact cannot perform ordinary prediction on new rows."""
 
@@ -89,17 +94,29 @@ def is_numeric_feature_dtype(dtype: str) -> bool:
     return bool(_NUMERIC_DTYPE.fullmatch(dtype))
 
 
-def _validate_single_record(model_version, records: list[dict]) -> None:
+MAX_PREDICTION_FEATURES = 200
+
+
+def _validate_records(model_version, records: list[dict]) -> None:
+    """M8: same schema/cap validation for single, batch JSON, and CSV.
+
+    Previously only the single-record and CSV paths enforced the
+    200-feature cap and per-value schema checks; batch JSON skipped
+    both, so wrong types/extra columns reached the pipeline.
+    """
     schema, feature_metadata = unpack_stored_feature_schema(model_version.schema_json)
     if not isinstance(schema, dict) or not schema or not all(
         isinstance(name, str) and isinstance(dtype, str)
         for name, dtype in schema.items()
-    ) or len(schema) > 200:
+    ) or len(schema) > MAX_PREDICTION_FEATURES:
         raise InvalidPredictionInput("The model input schema is unavailable or unsupported.")
-    if len(records) != 1 or not isinstance(records[0], dict):
-        raise InvalidPredictionInput("Exactly one prediction record is required.")
+    if not records or not all(isinstance(r, dict) for r in records):
+        raise InvalidPredictionInput("Prediction records must be objects.")
+    for record in records:
+        _validate_record_values(schema, feature_metadata, record)
 
-    record = records[0]
+
+def _validate_record_values(schema, feature_metadata, record: dict) -> None:
     expected = set(schema)
     provided = set(record)
     if expected - provided:
@@ -158,7 +175,13 @@ def _validate_single_record(model_version, records: list[dict]) -> None:
 
 def validate_prediction_record(model_version, record: dict) -> None:
     """Validate one already-parsed input record against a registered model schema."""
-    _validate_single_record(model_version, [record])
+    _validate_records(model_version, [record])
+
+
+def _validate_single_record(model_version, records: list[dict]) -> None:
+    if len(records) != 1:
+        raise InvalidPredictionInput("Exactly one prediction record is required.")
+    _validate_records(model_version, records)
 
 
 def _prediction_confidences(predictions, probabilities, model) -> list[float] | None:
@@ -505,6 +528,73 @@ _load_semaphore = threading.BoundedSemaphore(
     max(1, int(settings.INFERENCE_MAX_CONCURRENT_LOADS))
 )
 
+# Fresh-review L4: artifact *loads* were bounded above, but the
+# prediction compute itself was not -- N concurrent batch requests
+# on a cached model each ran a full pipeline predict (up to 10k
+# records) in parallel, so one user could saturate every API
+# thread/CPU. Inference now takes a global slot plus a per-user
+# slot, with a bounded wait: excess callers get InferenceBusyError
+# (HTTP 429) instead of queueing unboundedly in the threadpool.
+INFERENCE_GLOBAL_LIMIT = min(
+    8, max(2, 2 * int(settings.INFERENCE_MAX_CONCURRENT_LOADS))
+)
+INFERENCE_PER_USER_LIMIT = 2
+INFERENCE_SLOT_WAIT_SECONDS = 10.0
+_global_inference_semaphore = threading.BoundedSemaphore(INFERENCE_GLOBAL_LIMIT)
+_per_user_inference_lock = threading.Lock()
+# user_id -> [semaphore, refcount]; refcounted so the map cannot
+# grow with every user who ever predicted.
+_per_user_inference_semaphores: dict[str, list] = {}
+
+
+@contextlib.contextmanager
+def _inference_slot(user_id: str | None, *, timeout: float | None = None):
+    wait = INFERENCE_SLOT_WAIT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + max(0.0, wait)
+    user_key = str(user_id) if user_id else None
+    user_semaphore = None
+    if user_key is not None:
+        with _per_user_inference_lock:
+            entry = _per_user_inference_semaphores.get(user_key)
+            if entry is None:
+                entry = [
+                    threading.BoundedSemaphore(INFERENCE_PER_USER_LIMIT), 0,
+                ]
+                _per_user_inference_semaphores[user_key] = entry
+            entry[1] += 1
+            user_semaphore = entry[0]
+    acquired_user = False
+    acquired_global = False
+    try:
+        if user_semaphore is not None:
+            acquired_user = user_semaphore.acquire(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+            if not acquired_user:
+                raise InferenceBusyError(
+                    "Too many concurrent predictions for this account."
+                )
+        acquired_global = _global_inference_semaphore.acquire(
+            timeout=max(0.0, deadline - time.monotonic())
+        )
+        if not acquired_global:
+            raise InferenceBusyError(
+                "Prediction capacity is busy; retry shortly."
+            )
+        yield
+    finally:
+        if acquired_global:
+            _global_inference_semaphore.release()
+        if acquired_user and user_semaphore is not None:
+            user_semaphore.release()
+        if user_key is not None:
+            with _per_user_inference_lock:
+                entry = _per_user_inference_semaphores.get(user_key)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        _per_user_inference_semaphores.pop(user_key, None)
+
 
 def _load_artifact_cached(artifact_path: Path):
     """Verify signature/size, then reuse the deserialized artifact.
@@ -569,8 +659,22 @@ def run_inference(
     records: list[dict],
     *,
     strict_schema: bool = False,
+    user_id: str | None = None,
 ) -> PredictResponse:
-    """Load the fitted pipeline and predict on new records."""
+    """Load the fitted pipeline and predict on new records (L4-bounded)."""
+    with _inference_slot(user_id):
+        return _run_inference_impl(
+            db, model_version_id, records, strict_schema=strict_schema
+        )
+
+
+def _run_inference_impl(
+    db: DBSession,
+    model_version_id: str,
+    records: list[dict],
+    *,
+    strict_schema: bool = False,
+) -> PredictResponse:
     model_version = get_model_version(db, model_version_id)
     if not model_version:
         raise LookupError("Model version not found.")
@@ -579,8 +683,11 @@ def run_inference(
     # Verify its exact environment policy before any joblib deserialization.
     preflight_manifest = _preflight_artifact_compatibility(model_version)
 
+    # M8: batch JSON gets the same validation as single/CSV.
     if strict_schema:
         _validate_single_record(model_version, records)
+    else:
+        _validate_records(model_version, records)
 
     # Resolve and validate the path (including symlinks) before loading.
     try:
@@ -618,6 +725,9 @@ def run_inference(
         ):
             raise ModelArtifactCompatibilityError("The model artifact input schema is invalid.")
         expected_cols = list(input_columns)
+        if len(expected_cols) > MAX_PREDICTION_FEATURES:
+            raise InvalidPredictionInput(
+                "The model input schema is unavailable or unsupported.")
     else:
         # Legacy registry artifacts contain the fitted pipeline directly.
         pipeline = artifact
@@ -772,6 +882,12 @@ def run_inference(
             probabilities=probabilities,
             class_labels=class_labels,
             confidences=confidences if confidences and len(confidences) == len(predictions) else None,
+            confidence_note=(
+                "Uncalibrated model probability for the predicted "
+                "class; not a calibrated confidence."
+                if confidences and len(confidences) == len(predictions)
+                else None
+            ),
             model_version_id=model_version.id,
             model_name=model_version.model_name,
         )
@@ -942,8 +1058,22 @@ def explain_prediction(
     model_version_id: str,
     record: dict,
     expected_prediction: str | float | int | bool,
+    *,
+    user_id: str | None = None,
 ) -> LocalPredictionExplanationResponse:
     """Explain one prediction by bounded fitted-baseline feature ablation."""
+    with _inference_slot(user_id):
+        return _explain_prediction_impl(
+            db, model_version_id, record, expected_prediction
+        )
+
+
+def _explain_prediction_impl(
+    db: DBSession,
+    model_version_id: str,
+    record: dict,
+    expected_prediction: str | float | int | bool,
+) -> LocalPredictionExplanationResponse:
     model_version = get_model_version(db, model_version_id)
     if model_version is None:
         raise LookupError("Model version not found.")

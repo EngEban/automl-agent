@@ -10,7 +10,11 @@ import { useAuth } from "@/features/auth/auth-provider";
 import { LanguageSwitcher, useLocale } from "@/features/i18n/locale-provider";
 
 export function LandingPage() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, status } = useAuth();
+  // FRESH-F13: while the session check is in flight, show a neutral
+  // placeholder instead of flashing sign-in/register CTAs at a user
+  // who is about to be recognized as authenticated.
+  const authPending = status === "loading";
   const { t } = useLocale();
   const cards = [
     { title: t("landing.freeTitle"), body: t("landing.freeBody") },
@@ -22,9 +26,11 @@ export function LandingPage() {
     <div className="landing">
       <header className="landing-header">
         <BrandMark />
-        <nav aria-label="Landing">
+        <nav aria-label={t("landing.navLabel")}>
           <LanguageSwitcher compact />
-          {isAuthenticated ? (
+          {authPending ? (
+            <span className="button button-primary" aria-busy="true" aria-live="polite">{t("landing.checkingSession")}</span>
+          ) : isAuthenticated ? (
             <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>
           ) : (
             <>
@@ -41,7 +47,9 @@ export function LandingPage() {
             <h1>{t("landing.title")}</h1>
             <p className="landing-lede">{t("landing.description")}</p>
             <div className="landing-actions">
-              {isAuthenticated ? (
+              {authPending ? (
+                <span className="button button-primary" aria-busy="true" aria-live="polite">{t("landing.checkingSession")}</span>
+              ) : isAuthenticated ? (
                 <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>
               ) : (
                 <>
@@ -59,7 +67,7 @@ export function LandingPage() {
             <MelyronRobot variant="hero" />
           </div>
         </section>
-        <section className="landing-cards" aria-label="What Melyron does">
+        <section className="landing-cards" aria-label={t("landing.featuresLabel")}>
           {cards.map((card) => (
             <article key={card.title} className="card landing-card">
               <h2>{card.title}</h2>

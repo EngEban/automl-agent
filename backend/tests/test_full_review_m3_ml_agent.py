@@ -303,10 +303,18 @@ def test_ml9_summary_comes_from_production_refit(monkeypatch):
 
 # --------------------------------------------------------------- ML-10
 def test_ml10_augmentation_label_safety_flag_and_crop_disable():
+    # M5: defaults are label-safe (risky transforms off).
     config = ImageAugmentationConfig()
-    assert config.random_resized_crop_enabled is True
+    assert config.random_resized_crop_enabled is False
+    assert config.horizontal_flip_p == 0.0
+    assert config.rotation_degrees == 0.0
     assert config.label_safety_confirmed is False
     safety = augmentation_label_safety(config)
+    assert safety["requires_confirmation"] is False
+    risky = ImageAugmentationConfig(
+        horizontal_flip_p=0.5, rotation_degrees=15.0,
+        random_resized_crop_enabled=True)
+    safety = augmentation_label_safety(risky)
     assert safety["requires_confirmation"] is True
     assert safety["confirmed"] is False
     assert set(safety["transforms_at_risk"]) == {
@@ -336,8 +344,8 @@ def test_ml10_augmentation_label_safety_flag_and_crop_disable():
         ImagePreprocessingConfig(image_size=32),
         split_images(_image_items(), ImageSplitConfig()))
     assert provenance["augmentation_label_safety"][
-        "requires_confirmation"] is True
-    assert "random_resized_crop" in provenance["train_transform"]
+        "requires_confirmation"] is False
+    assert "random_resized_crop" not in provenance["train_transform"]
 
 
 def test_ml10_agent_recommendation_warns_about_label_safety():
@@ -352,13 +360,15 @@ def test_ml10_agent_recommendation_warns_about_label_safety():
         dataset_meta={"image": meta.model_dump(mode="json")})
     recommendation = recommend_image_config(session)
     safety = recommendation["augmentation_label_safety"]
-    assert safety["requires_confirmation"] is True
+    # M5: recommendation defaults label-risky transforms off.
+    assert safety["requires_confirmation"] is False
     assert safety["confirmed"] is False
     assert any("label" in line.lower()
                for line in recommendation["rationale"])
     augmentation = recommendation["recommended_config"]["augmentation"]
     assert augmentation["label_safety_confirmed"] is False
-    assert augmentation["random_resized_crop_enabled"] is True
+    assert augmentation["random_resized_crop_enabled"] is False
+    assert augmentation["horizontal_flip_p"] == 0.0
 
 
 # --------------------------------------------------------------- ML-11/15
@@ -464,7 +474,7 @@ def test_ml13_token_budget_setting_and_usage_extraction():
 
 
 def test_ml13_agent_stops_when_turn_token_budget_exceeded(monkeypatch):
-    monkeypatch.setattr(settings, "AGENT_TURN_TOKEN_BUDGET", 1000)
+    monkeypatch.setattr(settings, "AGENT_TURN_TOKEN_BUDGET", 20000)
     calls = {"chat": 0, "tool": 0}
 
     def response(call_id):
@@ -476,12 +486,12 @@ def test_ml13_agent_stops_when_turn_token_budget_exceeded(monkeypatch):
                     function=SimpleNamespace(
                         name="inspect_dataset", arguments="{}"))],
             ))],
-            usage=SimpleNamespace(prompt_tokens=500,
-                                  completion_tokens=100,
-                                  total_tokens=600),
+            usage=SimpleNamespace(prompt_tokens=10000,
+                                  completion_tokens=2000,
+                                  total_tokens=12000),
         )
 
-    async def fake_chat(*, messages, tools, provider=None):
+    async def fake_chat(*, messages, tools, provider=None, max_tokens=None):
         calls["chat"] += 1
         return response(f"call_{calls['chat']}")
 
@@ -508,12 +518,12 @@ def test_ml13_agent_stops_when_turn_token_budget_exceeded(monkeypatch):
             user_message="Inspect the dataset.",
             db=object(),
         ))
-    # 600 + 600 tokens crosses the 1000 budget on iteration 2: no third
-    # LLM call and the second tool batch is not executed.
+    # 12000 + 12000 tokens crosses the 20000 budget on iteration 2:
+    # no third LLM call and the second tool batch is not executed.
     assert calls == {"chat": 2, "tool": 1}
     assert result["status"] in {"incomplete", "partial_success"}
-    assert result["token_usage"]["budget"] == 1000
-    assert result["token_usage"]["used"] == 1200
+    assert result["token_usage"]["budget"] == 20000
+    assert result["token_usage"]["used"] == 24000
     assert "budget" in result["content"].lower()
 
 

@@ -12,10 +12,12 @@ import {
   verificationAction,
 } from "@/features/auth/protected-route-state";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
+import { useLocale } from "@/features/i18n/locale-provider";
 
 type VerificationState = "checking" | "verified" | "failed";
 
 export function ProtectedRoute({ children }: { children: ReactNode }) {
+  const { t } = useLocale();
   const { status, user, isAuthenticated, verifySession } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
@@ -111,20 +113,20 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
     try {
       const result = await runVerification();
       if (result === "unavailable") {
-        setRetryError("Still couldn't reach the server. Check your connection and try again.");
+        setRetryError(t("protected.stillUnreachable"));
       }
     } finally {
       setRetrying(false);
     }
-  }, [retrying, runVerification]);
+  }, [retrying, runVerification, t]);
 
   if (status === "unavailable") {
     return (
-      <main className="protected-loading" aria-live="polite">
-        <p>We couldn’t reach the server to check your session. Check your connection and try again.</p>
+      <main id="workspace-content" className="protected-loading" aria-live="polite" tabIndex={-1}>
+        <p>{t("protected.unreachable")}</p>
         {retryError && <p role="alert">{retryError}</p>}
         <Button variant="outline" onClick={() => void retry()} disabled={retrying}>
-          {retrying ? "Checking…" : "Try again"}
+          {retrying ? t("protected.checking") : t("protected.tryAgain")}
         </Button>
       </main>
     );
@@ -137,11 +139,11 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
 
   if (status === "authenticated" && isAuthenticated && failedForUser) {
     return (
-      <main className="protected-loading" aria-live="polite">
-        <p>We couldn’t verify your session. Check your connection and try again.</p>
+      <main id="workspace-content" className="protected-loading" aria-live="polite" tabIndex={-1}>
+        <p>{t("protected.unverified")}</p>
         {retryError && <p role="alert">{retryError}</p>}
         <Button variant="outline" onClick={() => void retry()} disabled={retrying}>
-          {retrying ? "Checking…" : "Try again"}
+          {retrying ? t("protected.checking") : t("protected.tryAgain")}
         </Button>
       </main>
     );
@@ -149,9 +151,9 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
 
   if (status !== "authenticated" || !isAuthenticated || !verifiedForUser) {
     return (
-      <main className="protected-loading" aria-live="polite" aria-busy="true">
+      <main id="workspace-content" className="protected-loading" aria-live="polite" aria-busy="true" tabIndex={-1}>
         <Spinner size="lg" />
-        <p>{status === "unauthenticated" ? "Taking you to sign in…" : "Checking your session…"}</p>
+        <p>{status === "unauthenticated" ? t("protected.toSignIn") : t("protected.checkingSession")}</p>
       </main>
     );
   }

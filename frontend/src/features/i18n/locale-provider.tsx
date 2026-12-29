@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
 import { usePathname } from "next/navigation";
 import {
@@ -86,7 +86,19 @@ export function SkipLink() {
   const href = pathname?.startsWith("/workspace")
     ? "#workspace-content"
     : "#main-content";
-  return <a className="skip-link" href={href}>{t("shell.skip")}</a>;
+  // FRESH-F8: on workspace routes the AppShell <main> may not be
+  // mounted yet (protected-route loading, error boundary). Fall
+  // back to the always-present root wrapper and move focus
+  // explicitly instead of leaving a dead anchor.
+  const onClick = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    const target = document.querySelector<HTMLElement>(href)
+      ?? document.getElementById("main-content");
+    if (!target) return;
+    event.preventDefault();
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "start" });
+  };
+  return <a className="skip-link" href={href} onClick={onClick}>{t("shell.skip")}</a>;
 }
 
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {

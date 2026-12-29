@@ -148,17 +148,23 @@ export function setAuthCurrentTokenGetter(
 
 function jwtSubjectAndExpiry(
   token: string,
-): { subject: string; expiresAt: number } | null {
+): { subject: string; sessionId: string | null; expiresAt: number } | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
     const payload = JSON.parse(
       atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")),
-    ) as { sub?: unknown; exp?: unknown };
+    ) as { sub?: unknown; sid?: unknown; exp?: unknown };
     if (typeof payload.sub !== "string" || typeof payload.exp !== "number") {
       return null;
     }
-    return { subject: payload.sub, expiresAt: payload.exp };
+    return {
+      subject: payload.sub,
+      sessionId: typeof payload.sid === "string" && payload.sid.length > 0
+        ? payload.sid
+        : null,
+      expiresAt: payload.exp,
+    };
   } catch {
     return null;
   }
@@ -174,6 +180,8 @@ export function resolveCurrentAccessToken(token: string): string {
     explicit
     && candidate
     && candidate.subject === explicit.subject
+    && (!candidate.sessionId || !explicit.sessionId
+      || candidate.sessionId === explicit.sessionId)
     && candidate.expiresAt > explicit.expiresAt
   ) {
     return current;
@@ -194,7 +202,11 @@ function refreshedTokenMatchesCaller(original: string, refreshed: string): boole
   const caller = jwtSubjectAndExpiry(original);
   const candidate = jwtSubjectAndExpiry(refreshed);
   if (!caller || !candidate) return true;
-  return caller.subject === candidate.subject;
+  if (caller.subject !== candidate.subject) return false;
+  // FRESH-F1: same account but a different session (re-login in
+  // another tab) is also a different identity for retry purposes.
+  return !caller.sessionId || !candidate.sessionId
+    || caller.sessionId === candidate.sessionId;
 }
 
 /** Milliseconds until the token expires, or null when unknown. */
@@ -234,7 +246,10 @@ async function performRefresh(idempotencyKey: string): Promise<RefreshApiResult>
       _allowRefresh: false,
       headers: { "X-Refresh-Idempotency-Key": idempotencyKey },
     });
-    if (typeof result.access_token !== "string") return { status: "unavailable" };
+    // FE-M3: an empty/blank token is not a session.
+    if (typeof result.access_token !== "string" || result.access_token.trim().length === 0) {
+      return { status: "unavailable" };
+    }
     clearStoredPendingRefreshKey(getPendingRefreshStorage());
     authAccessTokenCallback?.(result.access_token);
     return { status: "authenticated", access_token: result.access_token };

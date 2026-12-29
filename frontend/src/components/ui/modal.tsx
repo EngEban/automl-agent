@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
 import { X } from "lucide-react";
+import { useLocale } from "@/features/i18n/locale-provider";
 
 export function Modal({
   open,
@@ -19,6 +20,7 @@ export function Modal({
   children: ReactNode;
   preventClose?: boolean;
 }) {
+  const { t } = useLocale();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const descriptionId = useId();
@@ -55,7 +57,7 @@ export function Modal({
     <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} onCancel={(event) => { event.preventDefault(); if (!preventClose) dialogRef.current?.close(); }} onClose={handleDialogClose} onClick={(event) => { if (!preventClose && event.target === dialogRef.current) dialogRef.current?.close(); }}>
       <div className="modal-header">
         <h2 id={titleId}>{title}</h2>
-        <button className="icon-button" type="button" disabled={preventClose} onClick={() => { if (!preventClose) dialogRef.current?.close(); }} aria-label="Close dialog"><X size={18} /></button>
+        <button className="icon-button" type="button" disabled={preventClose} onClick={() => { if (!preventClose) dialogRef.current?.close(); }} aria-label={t("common.closeDialog")}><X size={18} /></button>
       </div>
       <div className="modal-content">
         {description && <p className="modal-description" id={descriptionId}>{description}</p>}

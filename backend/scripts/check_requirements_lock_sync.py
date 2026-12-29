@@ -8,9 +8,17 @@ reviewed lock would silently keep shipping the old version.
 
 Every ``name==version`` pin in a requirements file (following ``-r``
 includes) must appear in the matching lock at exactly that version.
-Transitive lock entries with no direct pin are fine. Direct
-requirements that are not pinned with ``==`` are reported too: an
-unpinned direct dependency cannot be verified against the lock.
+Direct requirements that are not pinned with ``==`` are reported too:
+an unpinned direct dependency cannot be verified against the lock.
+
+INF-M5: the check is bidirectional. pip-compile annotates each lock
+entry with ``# via ...``: an entry annotated ``via -r <file>.txt`` is
+a direct requirement, so it must still be pinned in the requirements
+file (a removed direct dependency must not keep shipping from a stale
+lock), and an entry annotated ``via <package>`` must have that parent
+present in the lock (a leftover transitive of a removed parent is
+stale too). Entries without annotations (hand-maintained subsets)
+skip the reverse check.
 
 Usage (from ``backend/``)::
 
@@ -88,7 +96,45 @@ def parse_lock(path: Path) -> dict[str, str]:
     return versions
 
 
-def check_pair(requirements: Path, lock: Path) -> list[str]:
+def parse_lock_via(lock: Path) -> dict[str, list[str]]:
+    """Return {normalized name: [via sources]} from pip-compile notes.
+
+    Sources are ``-r <file>`` for direct requirements or the parent
+    package name for transitives. Multi-line ``# via`` blocks list one
+    source per following comment line.
+    """
+    via: dict[str, list[str]] = {}
+    current: str | None = None
+    collecting = False
+    for raw in lock.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        match = _PIN_RE.match(line)
+        if match and not line.startswith("#"):
+            current = normalize_name(match.group("name"))
+            collecting = False
+            continue
+        if current is None:
+            continue
+        if line.startswith("# via "):
+            source = line[len("# via ") :].strip()
+            if source:
+                via.setdefault(current, []).append(source)
+            collecting = True
+        elif collecting and line.startswith("#"):
+            source = line.lstrip("#").strip()
+            # Continuation lines are bare package names or "-r file";
+            # anything else (e.g. pip-compile's "unsafe packages"
+            # header after a blank line) ends the block.
+            if source.startswith("-r ") or _NAME_RE.fullmatch(source):
+                via.setdefault(current, []).append(source)
+            else:
+                collecting = False
+        elif not line.startswith("--hash"):
+            collecting = False
+    return via
+
+
+def check_pair(requirements: Path, lock: Path, *, reverse: bool = True) -> list[str]:
     pins, problems = parse_requirements(requirements)
     locked = parse_lock(lock)
     for name, version in sorted(pins.items()):
@@ -103,6 +149,26 @@ def check_pair(requirements: Path, lock: Path) -> list[str]:
                 f"{name}: {requirements.name} pins {version} but "
                 f"{lock.name} installs {locked_version}."
             )
+    # INF-M5 reverse direction (see module docstring). Skipped for
+    # the migrate-subset pair, where "requirements" is itself a lock
+    # subset and the runtime lock legitimately has more direct pins.
+    if not reverse:
+        return problems
+    for name, sources in sorted(parse_lock_via(lock).items()):
+        for source in sources:
+            if source.startswith("-r "):
+                if name not in pins:
+                    problems.append(
+                        f"{name}=={locked.get(name, '?')} is in {lock.name} "
+                        f"as a direct requirement ({source}) but is not "
+                        f"pinned in {requirements.name}; regenerate the lock."
+                    )
+            elif normalize_name(source) not in locked:
+                problems.append(
+                    f"{name}=={locked.get(name, '?')} is in {lock.name} "
+                    f"via {source}, but {source} is not in the lock; "
+                    f"regenerate the lock."
+                )
     return problems
 
 
@@ -120,13 +186,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     pairs = (
-        [(Path(req), Path(lock)) for req, lock in args.check]
+        [(Path(req), Path(lock), True) for req, lock in args.check]
         if args.check
         else [
-            (backend_dir / "requirements.txt", backend_dir / "requirements.lock.txt"),
+            (backend_dir / "requirements.txt", backend_dir / "requirements.lock.txt", True),
             (
                 backend_dir / "requirements-dev.txt",
                 backend_dir / "requirements-dev.lock.txt",
+                True,
             ),
             # INF-11: the migrate image installs a hashed subset of
             # the runtime lock; every subset pin must match the
@@ -134,13 +201,14 @@ def main(argv: list[str] | None = None) -> int:
             (
                 backend_dir.parent / "docker" / "migrate-requirements.lock.txt",
                 backend_dir / "requirements.lock.txt",
+                False,
             ),
         ]
     )
 
     problems: list[str] = []
-    for requirements, lock in pairs:
-        pair_problems = check_pair(requirements, lock)
+    for requirements, lock, reverse in pairs:
+        pair_problems = check_pair(requirements, lock, reverse=reverse)
         if pair_problems:
             problems.extend(pair_problems)
         else:

@@ -26,6 +26,8 @@ class PredictResponse(BaseModel):
     probabilities: list[list[float]] | None = None
     class_labels: list[Union[str, float, int, bool]] | None = None
     confidences: list[float] | None = None
+    # Low: probabilities are uncalibrated; say so beside the values.
+    confidence_note: str | None = None
     model_version_id: str
     model_name: str
 
@@ -93,6 +95,7 @@ class ImagePredictionItem(BaseModel):
     status: Literal["success", "error"]
     predicted_class: str | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence_note: str | None = None  # uncalibrated probability
     probabilities: list[ImageClassProbability] = Field(default_factory=list)
     error: str | None = None
 

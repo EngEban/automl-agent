@@ -1,5 +1,12 @@
 import { apiRequest } from "@/lib/api/client";
 import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
+import { assertFields } from "@/lib/api/response-validation";
+
+// FE-M3
+const validateRecommendation = (value: unknown) => assertFields(value, {
+  recommendation_id: "nonempty-string", decision_reason: "string",
+  decision_inputs: "object", planned_fallback_chain: "array",
+});
 import type {
   FeatureSelectionRecommendation,
   FeatureSelectionRecommendationRequest,
@@ -20,6 +27,7 @@ export function createFeatureSelectionRecommendation(
         headers: { "Idempotency-Key": key },
         // Recommendation creation computes fingerprints/proposals synchronously.
         timeoutMs: 300_000,
+        validateResponse: validateRecommendation,
       },
     ));
 }
@@ -30,7 +38,7 @@ export function getFeatureSelectionRecommendation(
 ): Promise<FeatureSelectionRecommendation> {
   return apiRequest<FeatureSelectionRecommendation>(
     `/feature-selection/recommendations/${encodeURIComponent(recommendationId)}`,
-    { token },
+    { token, validateResponse: validateRecommendation },
   );
 }
 
@@ -40,7 +48,7 @@ export function approveFeatureSelectionRecommendation(
 ): Promise<FeatureSelectionRecommendation> {
   return apiRequest<FeatureSelectionRecommendation>(
     `/feature-selection/recommendations/${encodeURIComponent(recommendationId)}/approve`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: validateRecommendation },
   );
 }
 
@@ -50,6 +58,6 @@ export function rejectFeatureSelectionRecommendation(
 ): Promise<FeatureSelectionRecommendation> {
   return apiRequest<FeatureSelectionRecommendation>(
     `/feature-selection/recommendations/${encodeURIComponent(recommendationId)}/reject`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: validateRecommendation },
   );
 }

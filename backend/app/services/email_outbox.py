@@ -213,10 +213,20 @@ def dispatch_pending(
     limit: int = 50,
     lease_seconds: int = CLAIM_LEASE_SECONDS,
 ) -> dict[str, int]:
-    """Claim due rows, deliver outside locks, finalize per row."""
-    claims = _claim_due(db, limit=limit, lease_seconds=lease_seconds)
+    """Claim, deliver and finalize one row at a time.
+
+    BE-M5: claiming the whole batch up front started every row's
+    300s lease at once, so a slow provider made later rows' leases
+    expire mid-batch and a second dispatcher redelivered them.
+    Claiming each row immediately before its send starts that row's
+    lease at send time; the batch size no longer eats the lease.
+    """
     counts = {"sent": 0, "retried": 0, "failed": 0}
-    for claim in claims:
+    for _ in range(max(0, limit)):
+        claims = _claim_due(db, limit=1, lease_seconds=lease_seconds)
+        if not claims:
+            break
+        claim = claims[0]
         delivered = _deliver_snapshot(
             claim["kind"], claim["recipient"], claim["payload_ciphertext"]
         )

@@ -66,10 +66,22 @@ function DashboardPageContent() {
     request.promise
       .then((result) => {
         if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;
-        setSessions(result.sessions);
+        // FRESH-F12: render whichever half loaded; a partial
+        // failure is surfaced without blanking the rest.
+        if (result.sessions) setSessions(result.sessions);
         setSummary(result.summary);
         setLoadState("ready");
-        setLoadError("");
+        if (result.partialError) {
+          if (result.partialError instanceof ApiError && result.partialError.status === 401) {
+            logout();
+            return;
+          }
+          setLoadError("Some dashboard data could not be loaded. Showing what is available — try again to refresh the rest.");
+          setLoadErrorRaw(result.partialError);
+        } else {
+          setLoadError("");
+          setLoadErrorRaw(null);
+        }
       })
       .catch((error: unknown) => {
         if (!isCurrentDashboardRequest(active, requestRevision, dashboardRevision.current)) return;

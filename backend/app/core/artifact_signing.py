@@ -9,12 +9,16 @@ signed metadata — the storage-relative path the artifact was signed
 for — plus whatever owner/session/run metadata the sign site supplies.
 Verification rejects a file+sidecar transplanted to a different bound
 path, and rejects expected owner/session metadata that does not match.
-Legacy sidecars signed before binding existed have no ``_bound_path``;
-they still verify (migration path: they are re-signed with binding the
-next time the producing flow rewrites them, e.g. dataset-cache rebuild
-or retraining). Callers that know the expected owner/session should
-pass ``expected_metadata`` so legacy sidecars are checked too where
-they recorded it.
+Legacy sidecars signed before binding existed have no ``_bound_path``.
+BE-M8: on remotely accessible deployments they no longer verify at
+all (an unbound pair is transplantable between users, which is
+exactly the multi-tenant case binding exists for; retrain/re-export
+to re-sign with binding). Locally they still verify as a migration
+path and are re-signed with binding the next time the producing flow
+rewrites them. Likewise, expected metadata that a legacy sidecar
+simply does not record is a rejection on remote deployments, not a
+pass. Callers that know the expected owner/session should pass
+``expected_metadata``.
 
 Unsigned legacy artifacts (BE-17) are rejected by default everywhere.
 They load only when the operator explicitly set
@@ -142,7 +146,10 @@ def sign_artifact(
     temporary = sidecar.with_name(
         f".{sidecar.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     )
-    temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, sidecar)
     return sidecar
 
@@ -191,15 +198,29 @@ def _check_record(
     if not isinstance(metadata, dict):
         raise ArtifactTrustError("Artifact signature metadata is malformed.")
     bound = metadata.get(_BOUND_PATH_KEY)
+    if bound is None and is_remote_deployment(settings):
+        # BE-M8: unbound legacy sidecar on a remote (multi-user)
+        # deployment — transplantable, so it must not verify.
+        raise ArtifactTrustError(
+            "Legacy artifact signature without location binding is "
+            "not accepted on this deployment. Retrain or re-export it."
+        )
     if bound is not None and bound != _bound_path_value(path):
         raise ArtifactTrustError(
             "Artifact signature is bound to a different location."
         )
     for key, value in _canonical_metadata(expected_metadata).items():
         # Pre-binding legacy sidecars may not record the key at all;
-        # absence is the documented migration case, a present but
-        # different value is a transplant/mismatch and rejects.
-        if key in metadata and metadata.get(key) != value:
+        # locally absence is the documented migration case, but on
+        # remote deployments absence must not pass an ownership check
+        # the caller explicitly asked for (BE-M8).
+        if key not in metadata:
+            if is_remote_deployment(settings):
+                raise ArtifactTrustError(
+                    "Artifact signature metadata does not match."
+                )
+            continue
+        if metadata.get(key) != value:
             raise ArtifactTrustError("Artifact signature metadata does not match.")
     if record.get("sha256") != sha256:
         raise ArtifactTrustError("Artifact content does not match its signature.")
@@ -311,6 +332,14 @@ def publish_signed_artifact(
     then sidecar and data are renamed under a per-destination lock so
     concurrent publishers cannot interleave a mismatched pair; the
     final pair is always one publisher's valid signed artifact.
+
+    BE-M8: sidecar-first means a failed data rename would otherwise
+    leave the *previous* artifact with the new sidecar — destroying a
+    valid published pair. The previous sidecar is therefore backed up
+    first and restored if the data rename fails. (Either rename order
+    has a mismatched-pair window for lock-free readers; verification
+    fails closed in that window, and sidecar-first never leaves
+    unsigned data at the final path.)
     """
     temporary_path = Path(temporary_path)
     final_path = Path(final_path)
@@ -319,6 +348,30 @@ def publish_signed_artifact(
             temporary_path, kind=kind, metadata=metadata,
             bound_path=final_path,
         )
-        os.replace(sidecar, signature_path(final_path))
-        os.replace(temporary_path, final_path)
+        final_sidecar = signature_path(final_path)
+        previous_sidecar = None
+        if final_sidecar.is_file() and not final_sidecar.is_symlink():
+            previous_sidecar = final_sidecar.read_bytes()
+        os.replace(sidecar, final_sidecar)
+        try:
+            os.replace(temporary_path, final_path)
+        except BaseException:
+            # Restore the previous pair's sidecar (or remove the new
+            # one) so the still-present previous data verifies again.
+            try:
+                if previous_sidecar is None:
+                    final_sidecar.unlink(missing_ok=True)
+                else:
+                    restore = final_sidecar.with_name(
+                        f".{final_sidecar.name}.{os.getpid()}."
+                        f"{secrets.token_hex(8)}.tmp"
+                    )
+                    restore.write_bytes(previous_sidecar)
+                    os.replace(restore, final_sidecar)
+            except OSError:
+                logger.warning(
+                    "Could not restore previous artifact sidecar for %s",
+                    final_path.name,
+                )
+            raise
     return final_path

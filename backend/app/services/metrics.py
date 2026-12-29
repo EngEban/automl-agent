@@ -9,6 +9,7 @@ Prometheus (or any compatible collector) for durable history/alerts.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -19,6 +20,11 @@ _REQUESTS: dict[tuple[str, str, int], int] = {}
 # route_template -> [count, total_seconds, {bucket_le: cumulative_count}]
 _LATENCY: dict[str, list] = {}
 _BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+# INF-M10: the real Celery queue names (app/worker/worker.py
+# task_routes). The old gauge measured llen('celery') — Celery's
+# default queue name, which this app never uses (default is
+# "light") — so it always read 0 and its alert could never fire.
+QUEUE_NAMES = ("training", "imports", "agent", "light")
 
 
 def record_request(method: str, route_template: str, status: int, seconds: float) -> None:
@@ -57,6 +63,12 @@ def render_prometheus() -> str:
         "# HELP melyron_uptime_seconds Seconds since this process started.",
         "# TYPE melyron_uptime_seconds gauge",
         f"melyron_uptime_seconds {time.monotonic() - _STARTED:.3f}",
+        "# HELP melyron_process_info Process identity (INF-M10): counters are",
+        "# per-process, so scrape/aggregate by this pid+role; one series per",
+        "# API worker process, replaced on restart.",
+        "# TYPE melyron_process_info gauge",
+        f'melyron_process_info{{pid="{os.getpid()}",'
+        f'role="{_escape(os.environ.get("CELERY_WORKER_PROFILE", "api"))}"}} 1',
         "# HELP http_requests_total HTTP requests by method, route template, status.",
         "# TYPE http_requests_total counter",
     ]
@@ -126,17 +138,76 @@ def _operational_gauges() -> list[str]:
             _settings.CELERY_BROKER_URL, socket_timeout=1.0,
             socket_connect_timeout=1.0,
         )
-        lines.append(f"melyron_celery_queue_depth {int(client.llen('celery'))}")
-    except Exception:
-        lines.append("melyron_celery_queue_depth -1")
-    try:
-        from app.services.notification_service import email_delivery_status
-
-        status = email_delivery_status()
-        for key in ("sent", "failed", "not_configured"):
+        for queue in QUEUE_NAMES:
             lines.append(
-                f'melyron_email_delivery_total{{outcome="{key}"}} {status[key]}'
+                f'melyron_celery_queue_depth{{queue="{queue}"}} '
+                f"{int(client.llen(queue))}"
             )
     except Exception:
-        pass
+        for queue in QUEUE_NAMES:
+            lines.append(f'melyron_celery_queue_depth{{queue="{queue}"}} -1')
+    # INF-M10: age of the newest backup artifact and of the beat
+    # heartbeat, so "backups stopped" / "beat died" are alertable
+    # instead of silent. -1 = not configured / not visible to this
+    # process (compose mounts /backups read-only on the API and
+    # shares the beat-state volume; see docker/docker-compose.yml).
+    lines.append(f"melyron_backup_age_seconds {_backup_age_seconds():.0f}")
+    lines.append(f"melyron_beat_heartbeat_age_seconds {_beat_heartbeat_age_seconds():.0f}")
+    # Email counts come from the outbox table, not in-process
+    # counters: dispatch runs in the light worker, so API-process
+    # counters would stay ~0 and the failure alert could never fire.
+    try:
+        from sqlalchemy import func, select
+
+        from app.db.models import EmailOutbox
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as session:
+            rows = dict(
+                session.execute(
+                    select(EmailOutbox.status, func.count()).group_by(
+                        EmailOutbox.status
+                    )
+                ).all()
+            )
+        for key in ("pending", "sending", "sent", "failed"):
+            lines.append(
+                f'melyron_email_outbox_rows{{status="{key}"}} {rows.get(key, 0)}'
+            )
+    except Exception:
+        lines.append('melyron_email_outbox_rows{status="probe_failed"} -1')
     return lines
+
+
+def _backup_age_seconds() -> float:
+    """Seconds since the newest finished backup archive, or -1.
+
+    Only ``melyron-backup-*.tar.enc`` counts: staging trees and
+    partial files must not reset the age and mask a stale archive.
+    """
+    try:
+        from pathlib import Path
+
+        from app.config.settings import settings
+
+        backup_dir = (settings.BACKUP_DIR or "").strip()
+        if not backup_dir:
+            return -1.0
+        newest = max(
+            (entry.stat().st_mtime for entry in Path(backup_dir).glob("melyron-backup-*.tar.enc") if entry.is_file()),
+            default=None,
+        )
+        if newest is None:
+            return -1.0
+        return max(0.0, time.time() - newest)
+    except Exception:
+        return -1.0
+
+
+def _beat_heartbeat_age_seconds() -> float:
+    """Seconds since beat last ticked (heartbeat file), or -1."""
+    try:
+        path = os.environ.get("BEAT_HEARTBEAT_FILE", "/tmp/celerybeat-heartbeat")
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return -1.0

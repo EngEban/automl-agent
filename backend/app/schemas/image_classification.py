@@ -102,8 +102,8 @@ class ImageAugmentationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    horizontal_flip_p: float = Field(default=0.5, ge=0.0, le=1.0)
-    rotation_degrees: float = Field(default=15.0, ge=0.0, le=180.0)
+    horizontal_flip_p: float = Field(default=0.0, ge=0.0, le=1.0)  # M5: label-risky, off until confirmed
+    rotation_degrees: float = Field(default=0.0, ge=0.0, le=180.0)  # M5
     color_jitter_brightness: float = Field(default=0.2, ge=0.0, le=1.0)
     color_jitter_contrast: float = Field(default=0.2, ge=0.0, le=1.0)
     color_jitter_saturation: float = Field(default=0.2, ge=0.0, le=1.0)
@@ -114,7 +114,7 @@ class ImageAugmentationConfig(BaseModel):
     # transforms preserve the label for this dataset; unconfirmed
     # configurations carry an explicit warning in provenance/agent
     # recommendations instead of silently assuming safety.
-    random_resized_crop_enabled: bool = True
+    random_resized_crop_enabled: bool = False  # M5: label-risky, off until confirmed
     label_safety_confirmed: bool = False
 
 

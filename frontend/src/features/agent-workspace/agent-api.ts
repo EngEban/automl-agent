@@ -1,6 +1,11 @@
 import { apiRequest } from "@/lib/api/client";
 import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
-import { assertArray, assertRecord } from "@/lib/api/response-validation";
+import { assertArray, assertFields } from "@/lib/api/response-validation";
+
+// FE-M3: a chat/run acceptance without a run id is contract drift.
+const validateAccepted = (value: unknown) => assertFields(value, {
+  run_id: "nonempty-string", status: "nonempty-string",
+});
 import { EXECUTION_PLAN_ENDPOINT } from "@/features/agent-workspace/execution-planning-workflow";
 import { STANDARD_RUN_ENDPOINT } from "@/features/agent-workspace/standard-run-workflow";
 import type {
@@ -35,7 +40,12 @@ export function listAgentSessions(
 }
 
 export function getAgentSession(token: string, sessionId: string, signal?: AbortSignal): Promise<SessionDetails> {
-  return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}`, { token, signal });
+  return apiRequest<SessionDetails>(`/sessions/${encodeURIComponent(sessionId)}`, {
+    token, signal,
+    validateResponse: (value) => assertFields(value, {
+      id: "nonempty-string", dataset_meta: "object", updated_at: "string",
+    }),
+  });
 }
 
 export function listAgentMessages(
@@ -61,7 +71,7 @@ export function replyToRunInput(
   // CR2-03: answer a run waiting in awaiting_input and resume it.
   return apiRequest<ChatAcceptedResponse, { message: string }>(
     `/runs/${encodeURIComponent(runId)}/input`,
-    { method: "POST", token, body: { message } },
+    { method: "POST", token, body: { message }, validateResponse: validateAccepted },
   );
 }
 
@@ -77,7 +87,7 @@ export function sendAgentMessage(
       body: request,
       timeoutMs: 60_000,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateAccepted,
     }));
 }
 
@@ -92,7 +102,7 @@ export function startStandardRun(
       body: request,
       timeoutMs: 60_000,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateAccepted,
     }));
 }
 
@@ -107,7 +117,7 @@ export function startTargetlessRun(
       body: request,
       timeoutMs: 60_000,
       headers: { "Idempotency-Key": key },
-      validateResponse: (value) => assertRecord(value),
+      validateResponse: validateAccepted,
     }));
 }
 
@@ -123,11 +133,22 @@ export function requestStandardExecutionPlan(
     // default 15s client timeout would abandon every slow plan while
     // the server keeps working and billing.
     timeoutMs: 330_000,
+    validateResponse: (value) => assertFields(value, {
+      summary: "string", plan_id: "nonempty-string",
+      approval_token: "nonempty-string", suggested_options: "object",
+      setting_explanations: "array",
+    }),
   });
 }
 
 export function getAgentRun(token: string, runId: string, signal?: AbortSignal): Promise<AnalysisRunStatus> {
-  return apiRequest<AnalysisRunStatus>(`/runs/${encodeURIComponent(runId)}`, { token, signal });
+  return apiRequest<AnalysisRunStatus>(`/runs/${encodeURIComponent(runId)}`, {
+    token, signal,
+    validateResponse: (value) => assertFields(value, {
+      id: "nonempty-string", session_id: "nonempty-string",
+      status: "nonempty-string", progress_percent: "number",
+    }),
+  });
 }
 
 export function getAgentRunEventPage(
@@ -140,7 +161,12 @@ export function getAgentRunEventPage(
   if (cursor) query.set("cursor", cursor);
   return apiRequest<RunEventHistoryPage>(
     `/runs/${encodeURIComponent(runId)}/events/history?${query.toString()}`,
-    { token, signal },
+    {
+      token, signal,
+      validateResponse: (value) => assertFields(value, {
+        items: "array", has_more: "boolean",
+      }),
+    },
   );
 }
 
@@ -148,5 +174,9 @@ export function cancelAgentRun(token: string, runId: string): Promise<RunCancell
   return apiRequest<RunCancellationResponse>(`/runs/${encodeURIComponent(runId)}/cancel`, {
     method: "POST",
     token,
+    validateResponse: (value) => assertFields(value, {
+      run_id: "nonempty-string", status: "nonempty-string",
+      event_sequence: "number", cancellation_requested: "boolean",
+    }),
   });
 }

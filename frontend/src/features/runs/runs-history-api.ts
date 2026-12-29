@@ -1,7 +1,7 @@
 import { apiRequest } from "@/lib/api/client";
 import type { ChatAcceptedResponse, RunHistoryPage } from "@/types/api";
 import { buildRunsHistoryQuery, type RunsHistoryQuery } from "@/features/runs/runs-history-state";
-import { assertPage, assertRecord } from "@/lib/api/response-validation";
+import { assertFields, assertPageItems } from "@/lib/api/response-validation";
 
 export function listRunHistory(
   token: string,
@@ -9,7 +9,13 @@ export function listRunHistory(
   signal?: AbortSignal,
 ): Promise<RunHistoryPage> {
   return apiRequest<RunHistoryPage>(`/runs?${buildRunsHistoryQuery(query)}`, {
-    token, signal, validateResponse: (value) => assertPage(value),
+    token,
+    signal,
+    validateResponse: (value) => assertPageItems(value, {
+      id: "nonempty-string", session_id: "string", dataset_name: "string",
+      status: "string", progress_percent: "number",
+      created_at: "string", updated_at: "string", can_rerun: "boolean",
+    }),
   });
 }
 
@@ -22,7 +28,9 @@ export function retryQueuedRun(
     method: "POST",
     token,
     timeoutMs: 60_000,
-    validateResponse: (value) => assertRecord(value),
+    validateResponse: (value) => assertFields(value, {
+      run_id: "nonempty-string", status: "string", dispatch_retry: "number",
+    }),
   });
 }
 
@@ -35,5 +43,9 @@ export function rerunRun(
     method: "POST",
     token,
     headers: { "Idempotency-Key": idempotencyKey },
+    // FRESH-F3: rerun accepted-response shape.
+    validateResponse: (value) => assertFields(value, {
+      run_id: "nonempty-string", status: "string", status_url: "string",
+    }),
   });
 }

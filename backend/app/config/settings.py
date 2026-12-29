@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     # Leases/rate-limit live on their own Redis DB so a broker flush or
     # result-backend eviction cannot erase abuse controls (H-07).
     REDIS_STATE_URL: str = "redis://localhost:6479/2"
+    # Hostnames of Redis instances on a trusted internal-only network
+    # (the compose `data` network: no published route, password still
+    # required). Plain redis:// is accepted for these hosts in remote
+    # posture; every other non-loopback host still requires TLS.
+    REDIS_INTERNAL_HOSTS: str = "redis"
     # Only peers in this comma-separated CIDR/IP list may assert the
     # client IP via X-Forwarded-For (H-03). Empty = never trust it.
     TRUSTED_PROXY_IPS: str = ""
@@ -824,7 +829,16 @@ def validate_security_settings(config: Settings) -> None:
                     "accessible deployment."
                 )
             host = (parsed.hostname or "").lower()
-            if host not in _LOCAL_HOSTS and parsed.scheme != "rediss":
+            internal_hosts = {
+                h.strip().lower()
+                for h in (config.REDIS_INTERNAL_HOSTS or "").split(",")
+                if h.strip()
+            }
+            if (
+                host not in _LOCAL_HOSTS
+                and host not in internal_hosts
+                and parsed.scheme != "rediss"
+            ):
                 raise RuntimeError(
                     f"{name} must use rediss:// (TLS) when Redis is not on "
                     "loopback."

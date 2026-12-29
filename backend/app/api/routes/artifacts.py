@@ -193,16 +193,16 @@ def _owned_artifact_location(
     preview/staging areas, storage-root files — is rejected.
     """
     storage = Path(settings.STORAGE_DIR).resolve(strict=False)
-    try:
-        relative = resolved.relative_to(storage)
-    except ValueError:
-        return False
-    parts = relative.parts
-    if not parts:
-        return False
     sid = str(session_id) if session_id else None
     run_id = meta.get("run_id") if isinstance(meta.get("run_id"), str) else None
-    if parts[0] == "sessions":
+    try:
+        parts = resolved.relative_to(storage).parts
+    except ValueError:
+        # BE-M9: configured roots may live outside STORAGE_DIR
+        # (BE-25 external roots); fall through to the configured-root
+        # ownership checks below instead of rejecting outright.
+        parts = ()
+    if parts and parts[0] == "sessions":
         return sid is not None and len(parts) >= 3 and parts[1] == sid
     # Configured roots may be renamed via settings; compare resolved.
     for root_setting in (

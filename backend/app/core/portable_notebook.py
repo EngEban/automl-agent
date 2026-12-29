@@ -128,6 +128,24 @@ def _validate_recorded(recorded: dict[str, Any]) -> dict[str, Any]:
                 "The recorded holdout split was not saved with this run.",
                 code="missing_reproducibility_metadata",
             )
+    # H1 defense-in-depth: never embed production-refit (all-rows)
+    # selection names or a truncated selected-feature list.
+    _fs = recorded.get("feature_selection")
+    if isinstance(_fs, dict):
+        if _fs.get("summary_scope") == "production_refit":
+            raise PortableNotebookError(
+                "Recorded feature selection is the production refit "
+                "on all rows; exporting it would leak holdout "
+                "information into the notebook.",
+                code="missing_reproducibility_metadata",
+            )
+        _truncated = _fs.get("selected_feature_names_truncated")
+        if isinstance(_truncated, int) and _truncated > 0:
+            raise PortableNotebookError(
+                "Recorded selected-feature list was truncated; a "
+                "partial list cannot reproduce the recorded selection.",
+                code="missing_reproducibility_metadata",
+            )
     if task_type == "dr_clustering_composite":
         stages = recorded.get("stages")
         if not isinstance(stages, list) or len(stages) != 2:
@@ -609,10 +627,40 @@ import math as _math
 
 _test_rows = split.get("test_rows")
 _test_count = int(_test_rows) if _test_rows else max(2, _math.ceil(len(X) * float(split["test_size"])))
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=_test_count,
-    random_state=int(split["random_state"]), stratify=stratify,
-)
+# Parity: identical-feature rows stay on one side of the holdout,
+# as in the backend grouped holdout (duplicate groups never straddle).
+_group_ids = pd.util.hash_pandas_object(X, index=False).to_numpy()
+if len(set(_group_ids.tolist())) != len(_group_ids):
+    from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
+    _candidates = []
+    if stratify is not None:
+        _folds = int(min(len(set(_group_ids.tolist())),
+                         int(y.value_counts().min()),
+                         max(2, round(len(X) / max(1, _test_count)))))
+        if _folds >= 2:
+            _candidates.extend(
+                _test for _tr, _test in StratifiedGroupKFold(
+                    n_splits=_folds, shuffle=True,
+                    random_state=int(split["random_state"]),
+                ).split(X, y, _group_ids))
+    _candidates.extend(
+        _test for _tr, _test in GroupShuffleSplit(
+            n_splits=50, test_size=_test_count / len(X),
+            random_state=int(split["random_state"]),
+        ).split(X, y, _group_ids))
+    _usable = [c for c in _candidates if 0 < len(c) < len(X)]
+    if not _usable:
+        raise ValueError("Duplicate-feature groups prevent a leakage-safe holdout.")
+    _test_idx = sorted(min(_usable, key=lambda c: abs(len(c) - _test_count)).tolist())
+    _train_idx = [i for i in range(len(X)) if i not in set(_test_idx)]
+    X_train, X_test = X.iloc[_train_idx], X.iloc[_test_idx]
+    y_train, y_test = y.iloc[_train_idx], y.iloc[_test_idx]
+    print("Duplicate-feature groups kept together in the holdout split.")
+else:
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=_test_count,
+        random_state=int(split["random_state"]), stratify=stratify,
+    )
 if RECORDED["task_type"] == "classification" and not pd.api.types.is_numeric_dtype(y):
     # Label universe from training rows only, as in the backend (ML-5);
     # a holdout-only class is an explicit error, not silently encoded
@@ -661,6 +709,25 @@ print("Selected features:", selected_names)
 if RECORDED["task_type"] == "classification":
     print(f"Accuracy: {accuracy_score(y_test, predictions):.4f}")
     print(f"F1 (weighted): {f1_score(y_test, predictions, average='weighted', zero_division=0):.4f}")
+    _labels = sorted(pd.Series(y_train).unique().tolist(), key=str)
+    print(f"F1 (macro, full label universe): {f1_score(y_test, predictions, average='macro', labels=_labels, zero_division=0):.4f}")
+    if hasattr(model, "predict_proba"):
+        try:
+            from sklearn.metrics import average_precision_score as _aps
+            _probs = model.predict_proba(X_test_s)
+            _classes = list(model.classes_)
+            _aps_values = []
+            for _label in _labels:
+                if _label not in _classes:
+                    _aps_values.append(0.0)
+                    continue
+                _binary = (pd.Series(y_test).to_numpy() == _label).astype(int)
+                _aps_values.append(
+                    float(_aps(_binary, _probs[:, _classes.index(_label)]))
+                    if 0 < _binary.sum() < len(_binary) else 0.0)
+            print(f"PR-AUC (macro, absent class = 0): {sum(_aps_values) / len(_aps_values):.4f}")
+        except Exception as _exc:
+            print(f"PR-AUC unavailable: {_exc}")
 else:
     print(f"R2: {r2_score(y_test, predictions):.4f}")
     print(f"RMSE: {np.sqrt(mean_squared_error(y_test, predictions)):.4f}")

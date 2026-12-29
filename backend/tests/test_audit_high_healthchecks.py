@@ -17,7 +17,10 @@ def test_backend_healthcheck_is_ready_not_health():
     test = " ".join(backend["healthcheck"]["test"])
     assert "/ready" in test
     frontend = _compose()["services"]["frontend"]
-    assert frontend["depends_on"]["backend"]["condition"] == "service_healthy"
+    # INF-M7 supersedes the H5 choice: service_started so the UI
+    # serves (with its own error state) while the backend is
+    # unhealthy instead of the whole stack looking down.
+    assert frontend["depends_on"]["backend"]["condition"] == "service_started"
 
 
 def test_beat_healthcheck_is_heartbeat_not_grep():

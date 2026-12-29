@@ -123,3 +123,28 @@ lock-sync check.
 
 Python 3.12 / Node 24 single-version matrix is deliberate; the
 lockfiles and Docker images pin them.
+
+
+## Audit Mediums INF batch (2026-12-29, local, not yet pushed)
+
+- INF-M1: all actions SHA-pinned (resolved from upstream tags
+  2026-12-29, version in trailing comment; Dependabot
+  github-actions proposes bumps).
+- INF-M2: frontend coverage floor (`--test-coverage-lines=85`,
+  measured 90.45% over loaded files); backend floor stays 75
+  (measured 79.21% — raising it needs a CI-measured number first);
+  perf budgets + flaky harness run in the weekly scheduled
+  `perf-flaky` job, not per-PR.
+- INF-M3: root-compose smoke now also pings the light worker and
+  asserts a fresh beat heartbeat.
+- INF-M4: base images digest-pinned (python/node, resolved
+  2026-12-29); Dependabot ignores scoped to major/minor where
+  patch/digest updates are safe, docker-compose ecosystem added
+  for postgres/redis digests (ci.yml service digests still manual,
+  keep in sync); Trivy OS-package CVE scan of built images in the
+  docker job (digest-pinned scanner, fixable HIGH/CRITICAL fail).
+- INF-M6: Pillow CVE ignore expires 2027-01-31; the security job
+  fails after that date until consciously extended/upgraded.
+- INF-M8: training image (`runtime-worker`) no longer ships
+  Chromium or e2e scripts; `runtime-worker-light` has Chromium,
+  `runtime-e2e` (default target) adds the e2e scripts.

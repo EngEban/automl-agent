@@ -2429,7 +2429,13 @@ def _render_pdf_in_worker(
         return
     if len(html.encode("utf-8")) > settings.PDF_MAX_HTML_MB * 1024 * 1024:
         raise PdfRenderError("Report HTML exceeds the PDF size limit.")
-    html_path = output_path.with_suffix(".render.html")
+    # INF-M12: unique staging name per attempt (concurrent renders of
+    # the same report must not clobber each other) and the staged HTML
+    # survives failure/timeout so a redelivered task can still render;
+    # it is removed only on success (here or by the task itself).
+    html_path = output_path.with_name(
+        f".{output_path.stem}.{uuid.uuid4().hex}.render.html"
+    )
     html_path.write_text(html, encoding="utf-8")
     try:
         from app.tasks.report_tasks import render_pdf_task
@@ -2443,11 +2449,16 @@ def _render_pdf_in_worker(
                 propagate=True,
             )
         except Exception as exc:
+            logger.warning(
+                "PDF worker render failed; staged HTML kept for redelivery: %s",
+                html_path.name,
+            )
             raise PdfRenderError(
                 "PDF rendering on the worker queue failed or timed out."
             ) from exc
-    finally:
-        html_path.unlink(missing_ok=True)
+    except BaseException:
+        raise
+    html_path.unlink(missing_ok=True)
 
 
 def _make_environment() -> Environment:

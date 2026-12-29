@@ -209,7 +209,7 @@ def test_optuna_trials_only_receive_training_partition(monkeypatch):
     train_ids_seen = []
     cv_models = []
 
-    def fake_cv(_prep, model, X_cv, _y_cv, _task, _splitter, projected_rows=None, return_details=False):
+    def fake_cv(_prep, model, X_cv, _y_cv, _task, _splitter, projected_rows=None, return_details=False, **_kwargs):
         rows = tuple(X_cv["row_id"].astype(int))
         train_ids_seen.append(rows)
         cv_models.append(model)

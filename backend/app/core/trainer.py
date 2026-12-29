@@ -31,7 +31,8 @@ from sklearn.metrics import (
     mean_squared_error, precision_recall_fscore_support, r2_score, roc_auc_score,
 )
 from sklearn.model_selection import (
-    KFold, StratifiedKFold, train_test_split,
+    GroupKFold, GroupShuffleSplit, KFold, StratifiedGroupKFold,
+    StratifiedKFold, train_test_split,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
@@ -168,7 +169,10 @@ def _dummy_baseline_row(X, y, task_type, splitter, groups=None, cancel_check=Non
         dummy.fit(np.zeros((len(y_fold_train), 1)), y_fold_train)
         predictions = dummy.predict(np.zeros((len(y_fold_validation), 1)))
         fold_metrics.append(
-            _calculate_metrics(y_fold_validation, predictions, task_type)
+            _calculate_metrics(
+                y_fold_validation, predictions, task_type,
+                labels=_label_universe(y) if task_type == "classification" else None,
+            )
         )
         fold_sizes.append(len(y_fold_validation))
     metrics, details = _cv_fold_summary(fold_metrics, fold_sizes)
@@ -202,6 +206,11 @@ def _report_progress(progress_callback, event_type: str, details: dict[str, Any]
         logger.warning("Training progress event failed (error_type=%s)", type(exc).__name__)
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 MAX_PERMUTATION_IMPORTANCE_ROWS = 2_000
+# M7: permutation importance cost is rows x columns x repeats scored
+# predictions; cap the product, shrinking rows/repeats first and
+# skipping (recorded) when even the floor exceeds the budget.
+MAX_PERMUTATION_IMPORTANCE_CELLS = 2_000_000
+MAX_TRANSFORMED_FEATURES = 20_000
 MAX_FEATURE_SELECTION_METADATA_FEATURES = 300
 
 def _to_b64(fig: plt.Figure) -> str:
@@ -305,6 +314,7 @@ def _pipeline(
     sfs_cache: dict[str, Any] | None = None,
     cancel_check=None,
     auto_policy_feature_selection: bool = False,
+    random_state: int | None = None,
 ) -> Pipeline:
     fitted_preprocessor = _clone_or_copy(preprocessor)
     if hasattr(fitted_preprocessor, "scale_numeric"):
@@ -344,6 +354,7 @@ def _pipeline(
             selector_type(
                 **feature_selection_config,
                 task_type=task_type,
+                random_state=random_state,
                 memory_limit_mb=float(settings.MAX_DENSE_CONVERSION_MB),
                 **({
                     "sfs_preprocessor": fitted_preprocessor,
@@ -375,6 +386,7 @@ def build_training_pipeline(
     cv_folds: int | None = None,
     cv_scoring: str | None = None,
     projected_rows: int | None = None,
+    random_state: int | None = None,
 ) -> Pipeline:
     """Public pipeline builder shared by training and notebook reproduction.
 
@@ -391,6 +403,7 @@ def build_training_pipeline(
         task_type=task_type,
         cv_folds=cv_folds,
         cv_scoring=cv_scoring,
+        random_state=random_state,
     )
 
 
@@ -429,6 +442,136 @@ def split_training_data_after_inference(
         target_name=target_name,
         random_state=random_state,
     )
+
+
+def _feature_group_ids(X, *, always: bool = False) -> np.ndarray | None:
+    """Group id per row keyed by the full feature tuple (ML-M1).
+
+    Returns None when every row's features are unique (the common
+    case, where ordinary row splits cannot leak identical features)
+    or when rows cannot be hashed.  Hash collisions only merge
+    groups, which is the safe direction.
+    """
+    try:
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        ids = pd.util.hash_pandas_object(frame, index=False).to_numpy()
+    except (TypeError, ValueError):
+        return None
+    if not always and len(np.unique(ids)) == len(ids):
+        return None
+    return ids
+
+
+def _grouped_holdout_indices(
+    X, y, *, test_count: int, random_state: int, stratify: bool,
+    forced_train_groups: set | None = None, min_train_per_class: int = 2,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Holdout indices keeping identical-feature rows on one side.
+
+    Returns None when no feature tuple repeats.  Otherwise picks,
+    deterministically, the candidate group split closest to
+    ``test_count`` rows (and, for classification, to the overall
+    class proportions) among StratifiedGroupKFold folds and seeded
+    GroupShuffleSplit draws.  Raises when no grouped split can keep
+    every class represented in training (and, for classification,
+    in the holdout) — silently crossing identical features across
+    the split would inflate the reported metrics instead.
+    """
+    groups = _feature_group_ids(X, always=bool(forced_train_groups))
+    if groups is None:
+        return None
+    if forced_train_groups and not np.isin(
+        groups, list(forced_train_groups)
+    ).any() and len(np.unique(groups)) == len(groups):
+        return None
+    n = len(X)
+    labels = pd.Series(y).reset_index(drop=True)
+    forced = (
+        np.isin(groups, list(forced_train_groups))
+        if forced_train_groups else np.zeros(n, dtype=bool)
+    )
+    eligible = np.flatnonzero(~forced)
+    if len(eligible) < 2 or len(np.unique(groups[eligible])) < 2:
+        raise ValueError(
+            "Identical-feature rows cannot be separated into training "
+            "and holdout partitions without placing the same features "
+            "on both sides. Deduplicate the dataset or add rows with "
+            "distinct feature values."
+        )
+    classes = labels.unique().tolist() if stratify else []
+    overall = (
+        labels.value_counts(normalize=True) if stratify else None
+    )
+
+    def valid(test_idx: np.ndarray) -> bool:
+        if len(test_idx) < 1 or len(test_idx) >= n:
+            return False
+        train_idx = np.setdiff1d(np.arange(n), test_idx)
+        if stratify:
+            train_counts = labels.iloc[train_idx].value_counts()
+            test_counts = labels.iloc[test_idx].value_counts()
+            if min_train_per_class and set(train_counts.index) != set(classes):
+                return False
+            if min_train_per_class and int(train_counts.min()) < min_train_per_class:
+                return False
+            if set(test_counts.index) != set(classes):
+                return False
+        return len(train_idx) >= 4
+
+    def score(test_idx: np.ndarray) -> float:
+        value = abs(len(test_idx) - test_count) / max(1, test_count)
+        if stratify and overall is not None:
+            proportions = labels.iloc[test_idx].value_counts(normalize=True)
+            value += float(sum(
+                abs(float(proportions.get(cls, 0.0)) - float(share))
+                for cls, share in overall.items()
+            ))
+        return value
+
+    candidates: list[np.ndarray] = []
+    eligible_groups = groups[eligible]
+    n_groups = len(np.unique(eligible_groups))
+    if stratify:
+        min_class = int(labels.iloc[eligible].value_counts().min())
+        folds = int(min(
+            n_groups, min_class,
+            max(2, round(len(eligible) / max(1, test_count))),
+        ))
+        if folds >= 2:
+            splitter = StratifiedGroupKFold(
+                n_splits=folds, shuffle=True, random_state=random_state
+            )
+            try:
+                candidates.extend(
+                    eligible[test]
+                    for _train, test in splitter.split(
+                        eligible, labels.iloc[eligible], eligible_groups
+                    )
+                )
+            except ValueError:
+                pass
+    fraction = min(0.9, max(0.01, test_count / max(1, len(eligible))))
+    shuffle = GroupShuffleSplit(
+        n_splits=50, test_size=fraction, random_state=random_state
+    )
+    candidates.extend(
+        eligible[test]
+        for _train, test in shuffle.split(
+            eligible, labels.iloc[eligible], eligible_groups
+        )
+    )
+    usable = [c for c in candidates if valid(c)]
+    if not usable:
+        raise ValueError(
+            "Identical-feature groups prevent a leakage-safe holdout: "
+            "no grouping of repeated feature rows keeps every class "
+            "represented in both training and holdout. Deduplicate "
+            "conflicting identical-feature rows or add more examples "
+            "of the rare class with distinct features."
+        )
+    test_idx = np.sort(min(usable, key=score))
+    train_idx = np.setdiff1d(np.arange(n), test_idx)
+    return train_idx, test_idx
 
 
 def _split_data(X, y, task_type, *, test_size=None, random_state=None):
@@ -476,10 +619,22 @@ def _split_data(X, y, task_type, *, test_size=None, random_state=None):
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_count, random_state=effective_random_state,
-        stratify=stratify,
+    grouped = _grouped_holdout_indices(
+        X, y, test_count=test_count,
+        random_state=effective_random_state,
+        stratify=task_type == "classification",
     )
+    if grouped is not None:
+        train_idx, test_idx = grouped
+        X_train = X.iloc[train_idx] if hasattr(X, "iloc") else np.asarray(X)[train_idx]
+        X_test = X.iloc[test_idx] if hasattr(X, "iloc") else np.asarray(X)[test_idx]
+        y_train = y.iloc[train_idx] if hasattr(y, "iloc") else np.asarray(y)[train_idx]
+        y_test = y.iloc[test_idx] if hasattr(y, "iloc") else np.asarray(y)[test_idx]
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_count, random_state=effective_random_state,
+            stratify=stratify,
+        )
     if task_type == "classification" and int(y_train.value_counts().min()) < 2:
         raise ValueError(
             "The holdout split leaves too few examples of a rare class for "
@@ -514,14 +669,21 @@ def _task_inference_training_partition(X, y, random_state=None):
     probe_count = len(X) - (2 * final_test_count)
     if probe_count < 4:
         raise ValueError("Too few rows to infer task type from a training partition.")
-    X_probe, X_remainder, y_probe, y_remainder = train_test_split(
-        X,
-        y,
-        train_size=probe_count,
-        random_state=(
-            settings.RANDOM_STATE if random_state is None else random_state
-        ),
+    seed = settings.RANDOM_STATE if random_state is None else random_state
+    # ML-M1: probe rows are retained in training, so identical
+    # features must not straddle probe/remainder either.
+    grouped = _grouped_holdout_indices(
+        X, y, test_count=2 * final_test_count,
+        random_state=seed, stratify=False,
     )
+    if grouped is not None:
+        probe_idx, remainder_idx = grouped
+        X_probe, X_remainder = X.iloc[probe_idx], X.iloc[remainder_idx]
+        y_probe, y_remainder = y.iloc[probe_idx], y.iloc[remainder_idx]
+    else:
+        X_probe, X_remainder, y_probe, y_remainder = train_test_split(
+            X, y, train_size=probe_count, random_state=seed,
+        )
     return X_probe, X_remainder, y_probe, y_remainder, final_test_count
 
 
@@ -557,15 +719,28 @@ def _split_data_after_training_inference(
             )
         stratify = y_remainder
 
-    X_train_rest, X_test, y_train_rest, y_test = train_test_split(
-        X_remainder,
-        y_remainder,
-        test_size=test_count,
-        random_state=(
-            settings.RANDOM_STATE if random_state is None else random_state
+    seed = settings.RANDOM_STATE if random_state is None else random_state
+    probe_groups = _feature_group_ids(X_probe, always=True)
+    grouped = _grouped_holdout_indices(
+        X_remainder, y_remainder, test_count=test_count,
+        random_state=seed,
+        stratify=task_type == "classification",
+        # Probe rows join training; any remainder row sharing their
+        # features must train too, never enter the holdout.
+        forced_train_groups=(
+            set(probe_groups.tolist()) if probe_groups is not None else None
         ),
-        stratify=stratify,
+        min_train_per_class=0,
     )
+    if grouped is not None:
+        train_idx, test_idx = grouped
+        X_train_rest, X_test = X_remainder.iloc[train_idx], X_remainder.iloc[test_idx]
+        y_train_rest, y_test = y_remainder.iloc[train_idx], y_remainder.iloc[test_idx]
+    else:
+        X_train_rest, X_test, y_train_rest, y_test = train_test_split(
+            X_remainder, y_remainder, test_size=test_count,
+            random_state=seed, stratify=stratify,
+        )
     X_train = pd.concat([X_probe, X_train_rest], axis=0)
     y_train = pd.concat([y_probe, y_train_rest], axis=0)
     if task_type == "classification" and int(y_train.value_counts().min()) < 2:
@@ -627,18 +802,40 @@ def _calibration_metrics(y_true, probs, labels):
             per_class_ap.append(
                 float(average_precision_score(binary, probs[:, index]))
             )
+        elif binary.sum() == 0:
+            # M4: absent class stays in the macro average as 0.
+            per_class_ap.append(0.0)
     if per_class_ap:
         metrics["PR_AUC_Macro"] = float(np.mean(per_class_ap))
     return metrics
 
 
-def _calculate_metrics(y_true, predictions, task_type, probabilities=None, classes=None):
+def _label_universe(y) -> list:
+    """Sorted unique labels of a training partition (macro universe)."""
+    return sorted(pd.Series(y).unique().tolist(), key=lambda v: str(v))
+
+
+def _calculate_metrics(y_true, predictions, task_type, probabilities=None, classes=None, labels=None):
     if task_type == "classification":
+        # M4: macro metrics average over the full training label
+        # universe, not only classes present in this fold/holdout;
+        # an absent class scores 0 instead of being silently omitted
+        # (which inflated macro F1 / balanced accuracy on group folds).
+        universe = list(labels) if labels is not None else None
+        if universe:
+            from sklearn.metrics import recall_score as _recall_score
+
+            balanced = float(_recall_score(
+                y_true, predictions, average="macro",
+                labels=universe, zero_division=0,
+            ))
+        else:
+            balanced = float(balanced_accuracy_score(y_true, predictions))
         metrics = {
             "Accuracy": float(accuracy_score(y_true, predictions)),
-            "F1_Weighted": float(f1_score(y_true, predictions, average="weighted", zero_division=0)),
-            "F1_Macro": float(f1_score(y_true, predictions, average="macro", zero_division=0)),
-            "Balanced_Accuracy": float(balanced_accuracy_score(y_true, predictions)),
+            "F1_Weighted": float(f1_score(y_true, predictions, average="weighted", labels=universe, zero_division=0)),
+            "F1_Macro": float(f1_score(y_true, predictions, average="macro", labels=universe, zero_division=0)),
+            "Balanced_Accuracy": balanced,
         }
         # Probability metrics are reported only when the fitted pipeline
         # exposes aligned class probabilities; they never affect selection.
@@ -704,7 +901,7 @@ def _probability_metric_notes(y_true, probabilities, classes, target_encoder=Non
                 "10-bin confidence calibration error of the argmax "
                 "prediction. Lower is better."
             ),
-            "PR_AUC_Macro": "Macro one-vs-rest average precision over classes present in the holdout.",
+            "PR_AUC_Macro": "Macro one-vs-rest average precision over the full training label universe; a class absent from the holdout scores 0.",
         },
     }
     if probabilities is None or classes is None:
@@ -743,7 +940,7 @@ def _probability_metric_notes(y_true, probabilities, classes, target_encoder=Non
 MAX_PER_CLASS_LABELS = 100
 
 
-def _per_class_evaluation(y_true, predictions) -> dict[str, Any] | None:
+def _per_class_evaluation(y_true, predictions, labels=None) -> dict[str, Any] | None:
     """Per-class precision/recall/F1/support + confusion matrix (holdout).
 
     Reporting only: never feeds model selection. Labels are the sorted
@@ -754,7 +951,9 @@ def _per_class_evaluation(y_true, predictions) -> dict[str, Any] | None:
     true_series = pd.Series(y_true)
     pred_series = pd.Series(predictions)
     labels = sorted(
-        set(true_series.unique().tolist()) | set(pred_series.unique().tolist()),
+        set(true_series.unique().tolist())
+        | set(pred_series.unique().tolist())
+        | set(labels or []),
         key=lambda value: str(value),
     )
     if not labels or len(labels) > MAX_PER_CLASS_LABELS:
@@ -1419,6 +1618,7 @@ def _cross_validation_metrics(
     auto_policy_feature_selection=False,
     groups=None,
     return_details=False,
+    random_state=None,
 ):
     if splitter is None:
         raise ValueError("No defensible training-only cross-validation split is available.")
@@ -1441,6 +1641,7 @@ def _cross_validation_metrics(
             sfs_cache=sfs_cache,
             cancel_check=cancel_check,
             auto_policy_feature_selection=auto_policy_feature_selection,
+            random_state=random_state,
         )
         X_fold_train = X.iloc[train_indices]
         y_fold_train = y.iloc[train_indices]
@@ -1459,7 +1660,10 @@ def _cross_validation_metrics(
             ))
         validation_predictions = fold_pipeline.predict(X_fold_validation)
         fold_metrics.append(
-            _calculate_metrics(y_fold_validation, validation_predictions, task_type)
+            _calculate_metrics(
+                y_fold_validation, validation_predictions, task_type,
+                labels=_label_universe(y) if task_type == "classification" else None,
+            )
         )
         fold_sizes.append(len(y_fold_validation))
 
@@ -1480,7 +1684,7 @@ def _fit_full_pipeline(
     preprocessor, model, X, y, projected_rows=None,
     feature_selection_config=None, task_type=None,
     cv_folds=None, cv_scoring=None, sfs_cache=None, cancel_check=None,
-    auto_policy_feature_selection=False,
+    auto_policy_feature_selection=False, random_state=None,
 ):
     pipe = _pipeline(
         preprocessor,
@@ -1493,6 +1697,7 @@ def _fit_full_pipeline(
         sfs_cache=sfs_cache,
         cancel_check=cancel_check,
         auto_policy_feature_selection=auto_policy_feature_selection,
+        random_state=random_state,
     )
     pipe.fit(X, y)
     return pipe
@@ -1544,6 +1749,7 @@ def _tune_with_optuna(
             cv_options["auto_policy_feature_selection"] = True
         if groups is not None:
             cv_options["groups"] = groups
+        cv_options["random_state"] = random_state
         metrics = _cross_validation_metrics(
             preprocessor,
             candidate,
@@ -1920,7 +2126,30 @@ def train_and_evaluate(
             requested_folds=cv_folds,
         )
     else:
-        splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds, random_state=effective_seed)
+        # ML-M1: identical-feature rows retained in training must not
+        # straddle CV folds either; group CV by feature tuple when
+        # duplicates exist, ordinary CV otherwise.
+        duplicate_groups = _feature_group_ids(X_train)
+        if duplicate_groups is not None:
+            cv_groups = pd.Series(duplicate_groups)
+            n_groups = int(cv_groups.nunique())
+            if task_type == "classification":
+                smallest_class = int(y_train.value_counts(dropna=False).min())
+                folds = int(min(
+                    cv_folds or 5, n_groups, smallest_class,
+                ))
+                splitter = (
+                    StratifiedGroupKFold(
+                        n_splits=folds, shuffle=True,
+                        random_state=effective_seed,
+                    )
+                    if folds >= 2 else None
+                )
+            else:
+                folds = int(min(cv_folds or 5, n_groups, len(y_train) // 2))
+                splitter = GroupKFold(n_splits=folds) if folds >= 2 else None
+        else:
+            splitter = _cv_configuration(y_train, task_type, requested_folds=cv_folds, random_state=effective_seed)
     if splitter is None:
         raise ValueError(
             "The independent holdout was created, but the remaining training "
@@ -2014,7 +2243,7 @@ def train_and_evaluate(
     for name, model in candidates:
         _raise_if_cancelled(cancel_check)
         try:
-            cv_options = {"projected_rows": len(X), "return_details": True}
+            cv_options = {"projected_rows": len(X), "return_details": True, "random_state": effective_seed}
             if cancel_check is not None:
                 cv_options["cancel_check"] = cancel_check
             if feature_selection_config is not None:
@@ -2140,13 +2369,13 @@ def train_and_evaluate(
             n_trials=effective_trials,
             sfs_cache=sfs_cache if feature_selection_config is not None and feature_selection_config.get("method") == "sfs" else None,
             auto_policy_feature_selection=auto_policy_feature_selection,
-            splitter=splitter if strategy != "random" else None,
+            splitter=splitter,  # M2: duplicate-group splitter must reach Optuna too
             groups=cv_groups,
             random_state=effective_seed,
         )
         if tuning_params:
             try:
-                cv_options = {"projected_rows": len(X), "return_details": True}
+                cv_options = {"projected_rows": len(X), "return_details": True, "random_state": effective_seed}
                 if cancel_check is not None:
                     cv_options["cancel_check"] = cancel_check
                 if feature_selection_config is not None:
@@ -2218,6 +2447,7 @@ def train_and_evaluate(
         sfs_cache=sfs_cache if sfs_run_cost is not None else None,
         cancel_check=cancel_check,
         auto_policy_feature_selection=auto_policy_feature_selection,
+        random_state=effective_seed,
     )
     evaluation_pipeline.fit(X_train, y_train)
     try:
@@ -2239,6 +2469,7 @@ def train_and_evaluate(
     final_test_metrics = _calculate_metrics(
         y_test, holdout_predictions, task_type,
         probabilities=holdout_probabilities, classes=holdout_classes,
+        labels=_label_universe(y_train) if task_type == "classification" else None,
     )
     # ML-9: this summary describes the evaluation pipeline (training
     # partition only).  The delivered production pipeline is refit on
@@ -2313,12 +2544,32 @@ def train_and_evaluate(
 
     # The evaluation pipeline is still fitted on training rows here.
     feature_importances, feature_importance_std, importance_chart = {}, {}, ""
+    importance_budget_note = None
     try:
         importance_X = X_test
         importance_y = y_test
-        if len(importance_X) > MAX_PERMUTATION_IMPORTANCE_ROWS:
+        # M7: bound rows x columns x repeats scored predictions.
+        _importance_columns = max(1, int(importance_X.shape[1]))
+        _importance_repeats = 5
+        _max_importance_rows = min(
+            MAX_PERMUTATION_IMPORTANCE_ROWS,
+            MAX_PERMUTATION_IMPORTANCE_CELLS
+            // (_importance_columns * _importance_repeats),
+        )
+        if _max_importance_rows < 20:
+            _importance_repeats = 1
+            _max_importance_rows = (
+                MAX_PERMUTATION_IMPORTANCE_CELLS // _importance_columns
+            )
+        if _max_importance_rows < 20:
+            importance_budget_note = (
+                f"skipped: {_importance_columns} columns exceed the "
+                "permutation-importance cell budget"
+            )
+            raise ValueError(importance_budget_note)
+        if len(importance_X) > _max_importance_rows:
             sampled_index = importance_X.sample(
-                n=MAX_PERMUTATION_IMPORTANCE_ROWS,
+                n=int(_max_importance_rows),
                 random_state=effective_seed,
             ).index
             importance_X = importance_X.loc[sampled_index]
@@ -2327,7 +2578,7 @@ def train_and_evaluate(
             evaluation_pipeline,
             importance_X,
             importance_y,
-            n_repeats=5,
+            n_repeats=_importance_repeats,
             random_state=effective_seed,
             n_jobs=1,
         )
@@ -2394,6 +2645,7 @@ def train_and_evaluate(
             sfs_cache=sfs_cache if sfs_run_cost is not None else None,
             cancel_check=cancel_check,
             auto_policy_feature_selection=auto_policy_feature_selection,
+            random_state=effective_seed,
         )
     except TrainingCancelled:
         raise
@@ -2463,6 +2715,8 @@ def train_and_evaluate(
         selected_model
     )
     memory_summary["permutation_importance_rows"] = int(len(importance_X))
+    if importance_budget_note:
+        memory_summary["permutation_importance"] = importance_budget_note
     if feature_selection_config is not None:
         fitted_preprocessing.append({
             "type": "feature_selection",
@@ -2507,7 +2761,7 @@ def train_and_evaluate(
             target_encoder=target_encoder,
         )
     if task_type == "classification":
-        per_class = _per_class_evaluation(y_test, holdout_predictions)
+        per_class = _per_class_evaluation(y_test, holdout_predictions, labels=_label_universe(y_train))
         if per_class is not None:
             evaluation.update(per_class)
 

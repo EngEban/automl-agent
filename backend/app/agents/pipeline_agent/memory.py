@@ -157,16 +157,31 @@ _STRIP_KEYS = {
     "filename", "filenames", "directory", "folder", "root_dir",
 }
 
-# Absolute filesystem paths embedded in free text (ML-2): Unix, Windows
-# drive/UNC, home-relative, and file:// URLs.  The lookbehind keeps
-# ordinary URLs (http://host/a/b) and fractions/dates intact.
+# Filesystem paths embedded in free text (ML-2, ML-M5): Unix,
+# Windows drive (either slash) / UNC / backslash-relative,
+# home- and environment-variable-relative, file:// URLs, and
+# embedded relative paths (known server roots, or file-like with an
+# extension).  The lookbehind keeps ordinary URLs
+# (http://host/a/b) and fractions/dates intact.
+_REL_ROOT_PATTERN = (
+    r"(?:storage|sessions|uploads|reports|models|data|tmp|home|var|"
+    r"etc|opt|srv|private|workspace)"
+)
 _ABS_PATH_RE = re.compile(
     r"(?<![\w:/.\-])(?:"
     r"file://[^\s\"'<>]+"
-    r"|[A-Za-z]:\\[^\s\"'<>]*"
+    r"|[A-Za-z]:[\\/][^\s\"'<>]*"
     r"|\\\\[^\s\"'<>]+"
-    r"|~/[^\s\"'<>]*"
+    r"|(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%)(?:[\\/][^\s\"'<>]*)?"
+    r"|~[\w.\-]*/[^\s\"'<>]*"
     r"|/(?:[\w.\-]+/)+[\w.\-]*"
+    r"|\\(?:[\w.\-]+\\)+[\w.\-]*"
+    r"|(?:[\w.\-]+\\){2,}[\w.\-]*"
+    r"|[\w.\-]+\\[\w.\-]+\.[A-Za-z0-9]{1,10}"
+    r"|(?i:" + _REL_ROOT_PATTERN + r")(?:/[\w.\-]+)+/?"
+    r"|(?:\.{1,2}/)(?:[\w.\-]+/)+[\w.\-]*"
+    r"|(?:[\w.\-]+/){2,}[\w.\-]+\.[A-Za-z0-9]{1,10}"
     r")"
 )
 # A whole string that is itself a relative file path, e.g.
@@ -174,6 +189,8 @@ _ABS_PATH_RE = re.compile(
 _REL_PATH_RE = re.compile(
     r"^(?:\.{1,2}/)?(?:[\w.\-]+/){2,}[\w.\-]*$"
     r"|^(?:\.{1,2}/)?[\w.\-]+/[\w.\-]+\.[A-Za-z0-9]{1,10}$"
+    r"|^(?:\.{1,2}\\)?(?:[\w.\-]+\\){2,}[\w.\-]*$"
+    r"|^(?:\.{1,2}\\)?[\w.\-]+\\[\w.\-]+\.[A-Za-z0-9]{1,10}$"
 )
 _PATH_KEY_PAIR_RE = re.compile(
     r'"[^"]*(?:_path|_paths|_dir|_directory)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,?'
@@ -197,10 +214,11 @@ def _scrub_paths(text: str) -> str:
     """Remove absolute/path-like values from text bound for the provider."""
     stripped = text.strip()
     if _REL_PATH_RE.match(stripped):
-        first, _, rest = stripped.partition("/")
+        parts = re.split(r"[\\/]", stripped)
+        first, rest = parts[0], parts[1:]
         # Keep dates ("2026/12/29") and plain category strings; scrub
         # only file-like relative paths (extension or known root).
-        if "." in rest.rsplit("/", 1)[-1] or first.casefold() in _REL_PATH_ROOTS:
+        if (rest and "." in rest[-1]) or first.casefold() in _REL_PATH_ROOTS:
             return "[path removed]"
     return _ABS_PATH_RE.sub("[path removed]", text)
 

@@ -58,7 +58,7 @@ def test_agent_executes_tool_then_finishes_without_argument_crash():
     persisted = []
     llm_call_messages = []
 
-    async def fake_chat(*, messages, tools, provider=None):
+    async def fake_chat(*, messages, tools, provider=None, max_tokens=None):
         llm_call_messages.append(messages)
         return responses.pop(0)
 
@@ -119,7 +119,7 @@ def test_agent_stops_after_tool_error_without_retrying():
     persisted = []
     llm_calls = 0
 
-    async def fake_chat(*, messages, tools, provider=None):
+    async def fake_chat(*, messages, tools, provider=None, max_tokens=None):
         nonlocal llm_calls
         llm_calls += 1
         if llm_calls == 1:

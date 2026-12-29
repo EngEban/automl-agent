@@ -221,13 +221,21 @@ def recommend_image_config(
         "transfer/feature-extraction only make sense with pretrained "
         "weights, which need your explicit choice."
     )
+    # M5: label-risky flip/rotation/crop stay off until the user
+    # confirms they preserve the label; color jitter only by default.
     augmentation = ImageAugmentationConfig(
-        horizontal_flip_p=0.5,
-        rotation_degrees=20.0 if total < 500 else 15.0,
+        horizontal_flip_p=0.0,
+        rotation_degrees=0.0,
         color_jitter_brightness=0.3 if total < 500 else 0.2,
         color_jitter_contrast=0.3 if total < 500 else 0.2,
         color_jitter_saturation=0.3 if total < 500 else 0.2,
         random_resized_crop_scale_min=0.7 if total < 500 else 0.8,
+        random_resized_crop_enabled=False,
+    )
+    rationale.append(
+        "Horizontal flip, rotation, and random resized crop are off "
+        "because they can change the label for some datasets; enable "
+        "them only after confirming they preserve your labels."
     )
     if total < 500:
         rationale.append(

@@ -890,12 +890,16 @@ def _open_colab(
     existing = _handoff_record(db, user_id, str(run.id), "colab")
     reused = False
     copied_due_to_edits = False
+    edit_check_unverifiable = False
     file_id: str | None = None
     if existing is not None:
         # Never PATCH over user edits (CR3-24): if the Drive file was
         # modified after our last upload, create a fresh copy and
         # leave the edited notebook untouched.
-        edited = False
+        # M11: fail closed.  Unless edit detection positively
+        # verifies the file is unmodified, treat it as edited and
+        # create a copy rather than PATCHing over possible edits.
+        edited = True
         try:
             meta_response = _request(
                 client, "GET",
@@ -917,8 +921,14 @@ def _open_colab(
                     edited = modified_at > record_updated + timedelta(seconds=5)
                 except ValueError:
                     edited = True
+                    edit_check_unverifiable = True
+            else:
+                edit_check_unverifiable = True
         elif meta_response is not None and meta_response.status_code == 404:
             existing = None
+            edited = False
+        else:
+            edit_check_unverifiable = True
         if existing is not None and edited:
             copied_due_to_edits = True
             existing = None
@@ -944,8 +954,15 @@ def _open_colab(
         file_id = created_id
     url = f"https://colab.research.google.com/drive/{quote(file_id, safe='')}"
     _save_handoff_record(db, user_id, str(run.id), "colab", file_id, url)
-    return {"url": url, "provider": "colab", "reused": reused,
-            "copied_due_to_user_edits": copied_due_to_edits}
+    result = {"url": url, "provider": "colab", "reused": reused,
+              "copied_due_to_user_edits": copied_due_to_edits}
+    if edit_check_unverifiable and copied_due_to_edits:
+        result["warning"] = (
+            "Could not verify whether the previous Colab notebook "
+            "was edited, so a fresh copy was created instead of "
+            "overwriting it."
+        )
+    return result
 
 
 def _open_kaggle(
@@ -968,7 +985,15 @@ def _open_kaggle(
         raise _auth_expired("kaggle")
     notebook, _filename = _generate_notebook(session, run, "kaggle")
     run_short = hashlib.sha256(str(run.id).encode()).hexdigest()[:16]
-    slug = f"{username}/melyron-{run_short}"
+    # M11: pushing to the same slug overwrites any user edits in
+    # Kaggle with no edit detection.  A re-open therefore pushes a
+    # fresh copy slug and warns, leaving the previous kernel intact.
+    previous = _handoff_record(db, user_id, str(run.id), "kaggle")
+    copied = previous is not None
+    slug = (
+        f"{username}/melyron-{run_short}-{secrets.token_hex(4)}"
+        if copied else f"{username}/melyron-{run_short}"
+    )
     payload = {
         "slug": slug,
         "newTitle": f"Melyron notebook {run_short}",
@@ -1016,9 +1041,14 @@ def _open_kaggle(
 
     url = _kaggle_url(body.get("url")) or _kaggle_url(body.get("ref")) \
         or f"https://www.kaggle.com/code/{slug}"
-    reused = _handoff_record(db, user_id, str(run.id), "kaggle") is not None
     _save_handoff_record(db, user_id, str(run.id), "kaggle", slug, url)
-    return {"url": url, "provider": "kaggle", "reused": reused,
+    return {"url": url, "provider": "kaggle", "reused": False,
+            "copied_due_to_user_edits": copied,
+            **({"warning": (
+                "A fresh Kaggle copy was created instead of "
+                "overwriting the previous kernel, which may contain "
+                "your edits."
+            )} if copied else {}),
             "internet_enabled": True,
             "internet_note": "Internet is enabled so notebook setup/"
                              "pretrained downloads can run; no dataset "

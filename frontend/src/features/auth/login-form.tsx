@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/feedback";
@@ -12,16 +12,65 @@ import { AuthError } from "@/features/auth/auth-form-parts";
 import { authErrorMessage } from "@/features/auth/auth-utils";
 import { API_BASE_URL, apiRequest } from "@/lib/api/client";
 import {
+  extractResetTokenFromUrl,
   PASSWORD_RESET_COMPLETE_PATH,
   PASSWORD_RESET_REQUEST_PATH,
   RESEND_VERIFICATION_PATH,
   validateNewPassword,
 } from "@/features/auth/auth-recovery";
+import { assertFields } from "@/lib/api/response-validation";
 import { buildGoogleLoginStartUrl, googleAuthErrorMessage } from "@/features/auth/google-auth";
 import { isValidEmail } from "@/lib/validation";
 import { useLocale } from "@/features/i18n/locale-provider";
 
 
+
+// FE-M2: one-shot client capture. The first snapshot read extracts
+// the token and strips it from the URL/history (preserving other
+// parameters such as `next`); the cached value keeps the snapshot
+// stable across renders. Cleared after a successful reset so a
+// later visit to /login does not resurrect the consumed token.
+let capturedResetTokenCache: string | null | undefined;
+
+function readAndStripResetToken(): string | null {
+  if (capturedResetTokenCache !== undefined) return capturedResetTokenCache;
+  const { token, search, hash } = extractResetTokenFromUrl(
+    window.location.search,
+    window.location.hash,
+  );
+  if (search !== window.location.search || hash !== window.location.hash) {
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${window.location.pathname}${search}${hash}`,
+    );
+  }
+  capturedResetTokenCache = token;
+  return token;
+}
+
+function forgetCapturedResetToken(): void {
+  capturedResetTokenCache = null;
+}
+
+// FRESH-F11: the captured one-time token must not outlive the login
+// form. A refcounted subscription clears the module cache when the
+// last form unmounts (deferred a microtask so a StrictMode
+// mount/unmount/remount cycle keeps the token it just stripped
+// from the URL); a later visit re-reads the URL, which no longer
+// carries the token, instead of resurrecting the secret.
+let resetTokenSubscribers = 0;
+
+function subscribeResetToken(): () => void {
+  resetTokenSubscribers += 1;
+  return () => {
+    resetTokenSubscribers -= 1;
+    if (resetTokenSubscribers > 0) return;
+    queueMicrotask(() => {
+      if (resetTokenSubscribers === 0) capturedResetTokenCache = undefined;
+    });
+  };
+}
 
 export function LoginForm({
   destination,
@@ -29,7 +78,6 @@ export function LoginForm({
   verified,
   emailChanged = false,
   deactivated = false,
-  resetToken = null,
   googleResult,
   googleErrorCode,
 }: {
@@ -38,7 +86,6 @@ export function LoginForm({
   verified: boolean;
   emailChanged?: boolean;
   deactivated?: boolean;
-  resetToken?: string | null;
   googleResult?: string | null;
   googleErrorCode?: string | null;
 }) {
@@ -58,16 +105,17 @@ export function LoginForm({
     ?? (googleErrorCode ? googleAuthErrorMessage(googleErrorCode, locale) : "");
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [recoveryBusy, setRecoveryBusy] = useState<"reset" | "resend" | null>(null);
-  // FE-7: capture the one-time reset token in memory and strip it
-  // from the URL/history immediately on mount, not only after a
-  // successful reset, so it cannot leak via history, screenshots,
-  // or a copied link while the form is open.
-  const [capturedResetToken] = useState(resetToken);
-  useEffect(() => {
-    // Runs once with the token present; after the replace the
-    // server prop is null and this is a no-op.
-    if (resetToken) router.replace("/login");
-  }, [resetToken, router]);
+  // FE-M2 (supersedes FE-7): capture the one-time reset token
+  // client-side only — from the URL fragment when present, else the
+  // legacy query parameter — and strip it from the URL/history
+  // immediately on mount, preserving other parameters such as
+  // `next`. The token is never a Server Component prop, so it does
+  // not appear in the RSC payload.
+  const capturedResetToken = useSyncExternalStore(
+    subscribeResetToken,
+    readAndStripResetToken,
+    () => null,
+  );
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [resetError, setResetError] = useState("");
@@ -150,7 +198,11 @@ export function LoginForm({
     try {
       const result = await apiRequest<{ message: string }, { email: string }>(
         kind === "reset" ? PASSWORD_RESET_REQUEST_PATH : RESEND_VERIFICATION_PATH,
-        { method: "POST", body: { email: normalizedEmail } },
+        {
+          method: "POST",
+          body: { email: normalizedEmail },
+          validateResponse: (value) => assertFields(value, { message: "string" }),
+        },
       );
       setRecoveryMessage(result.message);
     } catch {
@@ -170,10 +222,15 @@ export function LoginForm({
     try {
       await apiRequest<{ message: string }, { token: string; password: string }>(
         PASSWORD_RESET_COMPLETE_PATH,
-        { method: "POST", body: { token: capturedResetToken, password: newPassword } },
+        {
+          method: "POST",
+          body: { token: capturedResetToken, password: newPassword },
+          validateResponse: (value) => assertFields(value, { message: "string" }),
+        },
       );
+      forgetCapturedResetToken();
       setResetDone(true);
-      // The token was already stripped from the URL on mount (FE-7).
+      // The token was already stripped from the URL on mount (FE-M2).
     } catch {
       setResetError(t("auth.reset.invalidLink"));
     } finally {

@@ -12,6 +12,7 @@ import { authErrorMessage, registrationModeFromError } from "@/features/auth/aut
 import { isValidEmail, validatePassword } from "@/lib/validation";
 import { ApiError } from "@/lib/api/errors";
 import { apiRequest } from "@/lib/api/client";
+import { assertFields } from "@/lib/api/response-validation";
 import { useLocale } from "@/features/i18n/locale-provider";
 
 
@@ -33,7 +34,9 @@ export function RegisterForm({ destination }: { destination: string }) {
 
   useEffect(() => {
     let active = true;
-    apiRequest<{ mode: string }>("/auth/registration")
+    apiRequest<{ mode: string }>("/auth/registration", {
+      validateResponse: (value) => assertFields(value, { mode: "nonempty-string" }),
+    })
       .then((result) => {
         if (!active) return;
         // FE-25: map the backend mode strictly.  Anything unrecognized

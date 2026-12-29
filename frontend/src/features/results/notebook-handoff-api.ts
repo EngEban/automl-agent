@@ -4,6 +4,7 @@ import {
   type NotebookHandoffProvider,
   type NotebookHandoffStatus,
 } from "@/features/results/notebook-handoff-state";
+import { assertFields } from "@/lib/api/response-validation";
 
 export interface NotebookHandoffOpenResult {
   url: string;
@@ -15,7 +16,13 @@ export async function getNotebookHandoffStatus(
   token: string,
   signal?: AbortSignal,
 ): Promise<NotebookHandoffStatus> {
-  const payload = await apiRequest<unknown>("/notebook-handoff/status", { token, signal });
+  const payload = await apiRequest<unknown>("/notebook-handoff/status", {
+    token,
+    signal,
+    validateResponse: (value) => assertFields(value, {
+      google_drive: "object", kaggle: "object",
+    }),
+  });
   const status = normalizeNotebookHandoffStatus(payload);
   if (!status) {
     throw new Error("Notebook handoff status response was not recognized.");
@@ -36,6 +43,7 @@ export function connectGoogleDrive(
       signal,
       timeoutMs: 30_000,
       body: { return_to: returnTo ?? null },
+      validateResponse: (value) => assertFields(value, { authorization_url: "nonempty-string" }),
     },
   );
 }
@@ -56,6 +64,9 @@ export function disconnectGoogleDrive(
     token,
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, {
+      disconnected: "boolean", revoked: "boolean", revocation_unconfirmed: "boolean",
+    }),
   });
 }
 
@@ -76,6 +87,9 @@ export function connectKaggle(
       signal,
       timeoutMs: 30_000,
       body: { username, token: kaggleToken },
+      validateResponse: (value) => assertFields(value, {
+        configured: "boolean", connected: "boolean", username: "string",
+      }),
     },
   );
 }
@@ -89,6 +103,9 @@ export function disconnectKaggle(
     token,
     signal,
     timeoutMs: 30_000,
+    validateResponse: (value) => assertFields(value, {
+      disconnected: "boolean", revoked: "boolean", revocation_unconfirmed: "boolean",
+    }),
   });
 }
 
@@ -107,6 +124,9 @@ export function openNotebookInProvider(
       signal,
       // Preparing/uploading the notebook can take longer than a normal call.
       timeoutMs: 120_000,
+      validateResponse: (value) => assertFields(value, {
+        url: "nonempty-string", provider: "string", reused: "boolean",
+      }),
     },
   );
 }

@@ -250,6 +250,7 @@ def _generation_parameters(
     *,
     role: str,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     allowed = supported_configuration_for(provider.provider_id)
     invalid = set(provider.configuration) - set(allowed)
@@ -269,6 +270,12 @@ def _generation_parameters(
         for key in allowed
         if provider.configuration.get(key, defaults.get(key)) is not None
     }
+    if max_tokens is not None and "max_tokens" in allowed:
+        # ML-M4: per-call completion cap from the caller's remaining
+        # token budget; it can only lower the configured limit.
+        cap = max(1, int(max_tokens))
+        current = parameters.get("max_tokens")
+        parameters["max_tokens"] = cap if current is None else min(int(current), cap)
     if is_gemini_3_or_later(provider.provider_id, provider.model_identifier):
         parameters.pop("temperature", None)
     parameters["timeout"] = float(timeout)
@@ -795,6 +802,7 @@ async def complete_async(
     tool_choice: Any = "auto",
     response_format: dict | None = None,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> Any:
     if provider is None:
         raise ProviderRuntimeError(
@@ -807,7 +815,7 @@ async def complete_async(
             code="provider_role_mismatch",
         )
     _check_operation_capabilities(provider, tools=tools, response_format=response_format)
-    parameters = _generation_parameters(provider, role=role, timeout=timeout)
+    parameters = _generation_parameters(provider, role=role, timeout=timeout, max_tokens=max_tokens)
     definition = get_provider(provider.provider_id)
     if definition is None:
         raise ProviderRuntimeError("The selected provider is not supported.", code="unsupported_provider")
@@ -897,6 +905,7 @@ def complete_sync(
     tool_choice: Any = "auto",
     response_format: dict | None = None,
     timeout: float,
+    max_tokens: int | None = None,
 ) -> Any:
     if provider.agent_role != role:
         raise ProviderRuntimeError(
@@ -904,7 +913,7 @@ def complete_sync(
             code="provider_role_mismatch",
         )
     _check_operation_capabilities(provider, tools=tools, response_format=response_format)
-    parameters = _generation_parameters(provider, role=role, timeout=timeout)
+    parameters = _generation_parameters(provider, role=role, timeout=timeout, max_tokens=max_tokens)
     definition = get_provider(provider.provider_id)
     if definition is None:
         raise ProviderRuntimeError("The selected provider is not supported.", code="unsupported_provider")

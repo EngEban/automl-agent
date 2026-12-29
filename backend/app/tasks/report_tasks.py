@@ -8,6 +8,8 @@ task message cannot make the worker read/write arbitrary files.
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from pathlib import Path
 
 from app.worker.worker import celery_app
@@ -37,5 +39,16 @@ def render_pdf_task(
     source = _storage_path(html_path)
     destination = _storage_path(output_path)
     html = source.read_text(encoding="utf-8")
-    render_pdf_local(html, destination, report_label, reference)
+    # INF-M12: render beside the destination and publish atomically, so
+    # a failed/timed-out render never leaves a partial PDF at the final
+    # path; the staged HTML is removed only after success, keeping
+    # acks_late redelivery possible after worker loss.
+    staging = destination.with_name(f".{destination.stem}.{uuid.uuid4().hex}.tmp.pdf")
+    try:
+        render_pdf_local(html, staging, report_label, reference)
+        os.replace(staging, destination)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    source.unlink(missing_ok=True)
     return {"status": "ok", "bytes": destination.stat().st_size}

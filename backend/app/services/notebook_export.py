@@ -56,6 +56,34 @@ def _fs_provenance(
 ) -> dict[str, Any]:
     summary = summary if isinstance(summary, dict) else {}
     execution = execution if isinstance(execution, dict) else {}
+    # H1: the headline summary describes the production refit on ALL
+    # rows (holdout included); embedding its selected names in a
+    # notebook that refits on training rows only leaks holdout
+    # information into the expected selection.  Export the
+    # evaluation-pipeline summary (training partition only) instead,
+    # and refuse when only the production-refit names were recorded
+    # or when the recorded names were truncated at the metadata cap
+    # (a partial list would silently select a different feature set).
+    evaluation_summary = summary.get("evaluation_summary")
+    if isinstance(evaluation_summary, dict) and evaluation_summary:
+        summary = evaluation_summary
+    elif summary.get("summary_scope") == "production_refit":
+        raise PortableNotebookError(
+            "Only the production-refit feature selection (fit on all "
+            "rows, holdout included) was recorded for this run; "
+            "exporting it would leak holdout information into the "
+            "notebook, so no notebook is generated.",
+            code="missing_reproducibility_metadata",
+        )
+    truncated = summary.get("selected_feature_names_truncated")
+    if isinstance(truncated, int) and truncated > 0:
+        raise PortableNotebookError(
+            "The recorded selected-feature list was truncated at the "
+            f"metadata cap ({truncated} name(s) omitted), so the "
+            "notebook cannot reproduce the recorded selection "
+            "faithfully; no partial feature list is exported.",
+            code="missing_reproducibility_metadata",
+        )
     policy = execution.get("policy") if isinstance(execution.get("policy"), dict) else {}
     benchmark = (
         execution.get("benchmark_provenance")
@@ -66,6 +94,10 @@ def _fs_provenance(
         "enabled": bool(summary.get("enabled")),
         "method": summary.get("method"),
         "selected_feature_names": summary.get("selected_feature_names"),
+        "selected_feature_names_truncated": truncated,
+        "summary_scope": summary.get("summary_scope"),
+        "fit_partition": summary.get("fit_partition"),
+        "retained_features": summary.get("retained_features"),
         "excluded_feature_names": summary.get("excluded_feature_names"),
         "selection_order": summary.get("selection_order"),
         "ranking": summary.get("ranking") or summary.get("feature_ranking"),

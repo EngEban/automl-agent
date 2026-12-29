@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import asyncio
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -265,15 +266,45 @@ async def health() -> dict:
     return {"status": "healthy", "version": __version__}
 
 
-@app.get("/ready")
-async def readiness() -> dict:
-    """Readiness: database, Redis lease store, and storage writability."""
-    import asyncio
+# BE-M3: readiness probes run on a small dedicated executor, never
+# the shared default pool that serves sync route handlers — a hung
+# dependency used to orphan threads there on every /ready poll. One
+# probe at a time (concurrent polls coalesce onto it), each check is
+# time-boxed, results cache briefly, and while a previous probe's
+# threads are still stuck no new work is queued behind them.
+_READINESS_EXECUTOR = _ThreadPoolExecutor(
+    max_workers=3, thread_name_prefix="readiness"
+)
+_READINESS_CHECK_TIMEOUT_SECONDS = 2.5
+_READINESS_CACHE_SECONDS = 2.0
+_readiness_state: dict = {"task": None, "cached_at": 0.0, "cached": None,
+                          "pending": []}
+_readiness_redis_client = None
 
-    from fastapi.responses import JSONResponse
+
+def _readiness_redis_ping() -> bool:
+    """Ping the result-backend Redis with explicit socket timeouts."""
+    global _readiness_redis_client
+    url = settings.CELERY_RESULT_BACKEND or ""
+    if url.startswith(("redis://", "rediss://")):
+        if _readiness_redis_client is None:
+            import redis as redis_lib
+
+            _readiness_redis_client = redis_lib.Redis.from_url(
+                url,
+                socket_timeout=2.0,
+                socket_connect_timeout=2.0,
+                decode_responses=True,
+                max_connections=2,
+            )
+        return bool(_readiness_redis_client.ping())
+    from app.worker.worker import celery_app
+
+    return bool(celery_app.backend.client.ping())
+
+
+async def _run_readiness_probe() -> dict[str, bool]:
     from sqlalchemy import text
-
-    checks: dict[str, bool] = {}
 
     def check_db() -> bool:
         try:
@@ -285,18 +316,10 @@ async def readiness() -> dict:
 
     def check_redis() -> bool:
         try:
-            from app.worker.worker import celery_app
-
-            return bool(celery_app.backend.client.ping())
+            return _readiness_redis_ping()
         except Exception:
             return False
 
-    checks["database"] = await asyncio.to_thread(check_db)
-    checks["redis"] = await asyncio.to_thread(check_redis)
-    if is_remote_deployment(settings):
-        # Open registration depends on email verification/reset; a
-        # remote deployment without mail is not ready (CR2-20).
-        checks["email"] = bool((settings.RESEND_API_KEY or "").strip())
     def check_storage() -> bool:
         try:
             from app.services.storage_backend import get_storage_backend
@@ -305,7 +328,64 @@ async def readiness() -> dict:
         except Exception:
             return False
 
-    checks["storage"] = await asyncio.to_thread(check_storage)
+    loop = asyncio.get_running_loop()
+    probes = {
+        "database": check_db,
+        "redis": check_redis,
+        "storage": check_storage,
+    }
+    futures = {
+        name: loop.run_in_executor(_READINESS_EXECUTOR, fn)
+        for name, fn in probes.items()
+    }
+    _readiness_state["pending"] = list(futures.values())
+    checks: dict[str, bool] = {}
+    for name, future in futures.items():
+        try:
+            checks[name] = bool(
+                await asyncio.wait_for(
+                    asyncio.shield(future),
+                    timeout=_READINESS_CHECK_TIMEOUT_SECONDS,
+                )
+            )
+        except Exception:
+            checks[name] = False
+    if is_remote_deployment(settings):
+        # Open registration depends on email verification/reset; a
+        # remote deployment without mail is not ready (CR2-20).
+        checks["email"] = bool((settings.RESEND_API_KEY or "").strip())
+    return checks
+
+
+@app.get("/ready")
+async def readiness() -> dict:
+    """Readiness: database, Redis lease store, and storage writability."""
+    import time
+
+    from fastapi.responses import JSONResponse
+
+    now = time.monotonic()
+    cached = _readiness_state["cached"]
+    if cached is not None and now - _readiness_state["cached_at"] < (
+        _READINESS_CACHE_SECONDS
+    ):
+        checks = cached
+    elif any(not f.done() for f in _readiness_state["pending"]) and (
+        _readiness_state["task"] is None or _readiness_state["task"].done()
+    ):
+        # A previous probe's threads are still stuck in a dependency;
+        # do not queue more work behind them (BE-M3).
+        checks = cached or {
+            "database": False, "redis": False, "storage": False,
+        }
+    else:
+        task = _readiness_state["task"]
+        if task is None or task.done():
+            task = asyncio.create_task(_run_readiness_probe())
+            _readiness_state["task"] = task
+        checks = await asyncio.shield(task)
+        _readiness_state["cached"] = checks
+        _readiness_state["cached_at"] = time.monotonic()
     ready = all(checks.values())
     return JSONResponse(
         status_code=200 if ready else 503,

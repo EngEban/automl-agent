@@ -117,9 +117,48 @@ def _sse_release(user_id: str) -> None:
             _sse_streams[user_id] = count
 
 
+def _sse_revalidation_session_id(request, user_id: str) -> str | None:
+    """Server-session id of the credential that authorized this stream.
+
+    Fresh-review L1: token precedence must match ``get_current_user``
+    (deps.py) -- an explicit Bearer credential wins over the ambient
+    access cookie. The stream previously read the cookie first, so
+    with both present it revalidated a *different* session than the
+    one that authorized the request: revoking the authorizing
+    session did not close the stream, and revoking the cookie
+    session closed a stream it never authorized. The payload must
+    also belong to the authorized user and be an access token.
+    """
+    from app.api.csrf import ACCESS_COOKIE
+    from app.services.auth_service import decode_token
+
+    headers = getattr(request, "headers", {}) or {}
+    cookies = getattr(request, "cookies", {}) or {}
+    authorization = headers.get("authorization") or ""
+    token = None
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip() or None
+    if not token:
+        token = cookies.get(ACCESS_COOKIE)
+    if not token:
+        return None
+    payload = decode_token(token)
+    if (
+        not payload
+        or payload.get("type") != "access"
+        or str(payload.get("sub")) != str(user_id)
+    ):
+        return None
+    sid = payload.get("sid")
+    return sid if isinstance(sid, str) and sid else None
+
+
 def _session_still_valid(user_id: str, session_id: str | None) -> bool:
+    # No captured session id means revalidation cannot prove the
+    # authorizing session is alive (deps rejects sid-less access
+    # tokens), so fail closed instead of streaming forever.
     if not session_id:
-        return True
+        return False
     from app.db.models import RefreshSession, User
 
     db = SessionLocal()
@@ -128,7 +167,11 @@ def _session_still_valid(user_id: str, session_id: str | None) -> bool:
         if user is None or not user.is_active or user.deactivated_at is not None:
             return False
         row = db.get(RefreshSession, session_id)
-        if row is None or row.revoked_at is not None:
+        if (
+            row is None
+            or str(row.user_id) != str(user_id)
+            or row.revoked_at is not None
+        ):
             return False
         expires = row.expires_at
         if expires.tzinfo is None:
@@ -270,6 +313,130 @@ def _require_tabular_session(session, operation: str) -> None:
         )
 
 
+# --- Run creation lock discipline (fresh-review M4) ---
+#
+# Standard/targetless creation used to take the user + session row
+# locks first and hold them across dataset loading and configuration
+# validation (pickle read / source re-download, frame-wide checks),
+# blocking account/session mutations for the whole load. Creation
+# now: (1) preflights ownership/archive/modality with plain reads
+# and snapshots the fields validation depends on, (2) reconciles
+# orphaned queued runs in one short locked phase, (3) loads and
+# validates unlocked, and (4) rechecks everything -- active user,
+# archived/modality, snapshot unchanged, idempotency, active-run
+# and quota -- under a short final lock before inserting the run.
+# A dataset that changed during the unlocked load is a 409 retry,
+# never a run validated against a stale frame.
+
+
+def _run_session_snapshot(session):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=str(session.id),
+        target_column=session.target_column,
+        modality=getattr(session, "modality", "tabular"),
+        current_dataset_version_id=(
+            str(session.current_dataset_version_id)
+            if getattr(session, "current_dataset_version_id", None)
+            else None
+        ),
+        source_path=getattr(session, "source_path", None),
+    )
+
+
+def _preflight_run_session(db, session_id: str, user_id: str, operation: str):
+    """Unlocked ownership/archive/modality check + field snapshot."""
+    from app.db.models import User
+
+    user = db.get(User, str(user_id))
+    if user is None or not user.is_active or user.deactivated_at is not None:
+        raise HTTPException(status_code=403, detail="This account is not active.")
+    session = crud.get_session(db, session_id)
+    if session is None or str(session.user_id) != str(user_id):
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Restore this archived dataset before starting a new analysis.",
+        )
+    _require_tabular_session(session, operation)
+    snapshot = _run_session_snapshot(session)
+    # End the read transaction so no connection/lock is held across
+    # the dataset load that follows.
+    db.rollback()
+    return snapshot
+
+
+def _lock_run_creation(db, snapshot, user_id: str, operation: str):
+    """Short final lock: active user + session, snapshot rechecked."""
+    try:
+        lock_active_user(db, str(user_id))
+    except AccountServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    from app.api.routes.chat import lock_active_session_for_new_analysis
+
+    session = lock_active_session_for_new_analysis(db, snapshot.id, str(user_id))
+    _require_tabular_session(session, operation)
+    current = _run_session_snapshot(session)
+    if (
+        current.target_column != snapshot.target_column
+        or current.modality != snapshot.modality
+        or current.current_dataset_version_id
+        != snapshot.current_dataset_version_id
+        or current.source_path != snapshot.source_path
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "dataset_changed",
+                "message": (
+                    "The dataset changed while the run was being "
+                    "prepared. Retry to validate against the current "
+                    "dataset."
+                ),
+            },
+        )
+    return session
+
+
+def _reconcile_orphaned_runs_locked(db, snapshot, user_id: str, operation: str) -> None:
+    """Fail never-dispatched queued runs in one short locked phase."""
+    _lock_run_creation(db, snapshot, user_id, operation)
+    orphaned_runs = crud.reconcile_orphaned_queued_runs(
+        db, snapshot.id, str(user_id)
+    )
+    for orphaned in orphaned_runs:
+        emit_event(
+            db,
+            orphaned.id,
+            "run.failed",
+            step="dispatch",
+            progress=int(orphaned.progress_percent or 0),
+            message="The run was never dispatched to Celery.",
+            payload={"error_code": "task_dispatch_failed"},
+        )
+        crud.update_session(db, snapshot.id, status="failed")
+    # Reconcile/emit/update commit (releasing the locks); when there
+    # were no orphans the lock transaction is still open -- end it
+    # either way so the load that follows is unlocked.
+    db.rollback()
+
+
+def _raise_if_active_run(db, session_id: str, user_id: str) -> None:
+    active_run = crud.get_active_run_for_session(db, session_id, str(user_id))
+    if active_run is not None:
+        detail = {
+            "message": "An analysis is already active for this dataset.",
+            "run_id": active_run.id,
+            "status_url": f"/api/runs/{active_run.id}",
+        }
+        # Release any final-phase locks before raising (M4).
+        db.rollback()
+        raise HTTPException(status_code=409, detail=detail)
+
+
 def _owned_run(run_id: str, db, current_user):
     run = crud.get_run(db, run_id)
     if run is None or str(run.requested_by) != str(current_user.id):
@@ -384,34 +551,18 @@ def start_standard_run(
         default=None, alias="Idempotency-Key", max_length=255
     ),
 ) -> StandardRunAcceptedResponse:
-    """Queue provider-free Standard AutoML for an active owned Dataset Session."""
-    try:
-        lock_active_user(db, str(current_user.id))
-    except AccountServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    """Queue provider-free Standard AutoML for an active owned Dataset Session.
 
-    # Reuse the same row lock and archive guard that serialize Agent run creation.
-    from app.api.routes.chat import lock_active_session_for_new_analysis
-
-    session = lock_active_session_for_new_analysis(
-        db, payload.session_id, str(current_user.id)
+    M4: load/validation run unlocked against a preflight snapshot;
+    only orphan reconciliation and the final insert take the
+    user/session row locks, with full rechecks in the final phase.
+    """
+    session = _preflight_run_session(
+        db, payload.session_id, str(current_user.id), "Standard AutoML"
     )
-    _require_tabular_session(session, "Standard AutoML")
-
-    orphaned_runs = crud.reconcile_orphaned_queued_runs(
-        db, session.id, str(current_user.id)
+    _reconcile_orphaned_runs_locked(
+        db, session, str(current_user.id), "Standard AutoML"
     )
-    for orphaned in orphaned_runs:
-        emit_event(
-            db,
-            orphaned.id,
-            "run.failed",
-            step="dispatch",
-            progress=int(orphaned.progress_percent or 0),
-            message="The run was never dispatched to Celery.",
-            payload={"error_code": "task_dispatch_failed"},
-        )
-        crud.update_session(db, session.id, status="failed")
 
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
@@ -436,21 +587,13 @@ def start_standard_run(
                 status_url=f"/api/runs/{existing.id}",
             )
 
-    active_run = crud.get_active_run_for_session(
-        db, session.id, str(current_user.id)
-    )
-    if active_run is not None:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": "An analysis is already active for this dataset.",
-                "run_id": active_run.id,
-                "status_url": f"/api/runs/{active_run.id}",
-            },
-        )
+    _raise_if_active_run(db, session.id, str(current_user.id))
+    # End the read transaction before the unlocked load (M4).
+    db.rollback()
 
     try:
         frame = load_dataset(db, session.id)
+        db.rollback()
     except Exception as exc:
         logger.warning(
             "Standard AutoML dataset could not be loaded (error_type=%s)",
@@ -524,6 +667,34 @@ def start_standard_run(
             planning=planning_attribution,
         ),
     }
+    # Short final lock (M4): recheck user/session/snapshot,
+    # idempotency and active-run state that may have changed
+    # during the unlocked load, then insert under the same lock.
+    session = _lock_run_creation(
+        db, session, str(current_user.id), "Standard AutoML"
+    )
+    if idempotency_key is not None:
+        existing = crud.get_run_by_idempotency_key(
+            db, str(current_user.id), idempotency_key
+        )
+        if existing is not None:
+            existing_config = existing.config_json if isinstance(existing.config_json, dict) else {}
+            if (
+                existing_config.get("execution_kind") != "standard_automl"
+                or str(existing.session_id) != str(session.id)
+            ):
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail="This idempotency key was already used for a different run request.",
+                )
+            db.rollback()
+            return StandardRunAcceptedResponse(
+                run_id=existing.id,
+                status=existing.status,
+                status_url=f"/api/runs/{existing.id}",
+            )
+    _raise_if_active_run(db, session.id, str(current_user.id))
     _enforce_active_run_quota(db, str(current_user.id))
     try:
         run = crud.create_run(
@@ -654,35 +825,23 @@ def start_targetless_run(
         default=None, alias="Idempotency-Key", max_length=255
     ),
 ) -> TargetlessRunAcceptedResponse:
-    """Queue one explicitly configured targetless execution."""
-    try:
-        lock_active_user(db, str(current_user.id))
-    except AccountServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    """Queue one explicitly configured targetless execution.
 
-    from app.api.routes.chat import lock_active_session_for_new_analysis
-
-    session = lock_active_session_for_new_analysis(
-        db, payload.session_id, str(current_user.id)
+    M4: load/validation run unlocked against a preflight snapshot;
+    only orphan reconciliation and the final insert take the
+    user/session row locks, with full rechecks in the final phase.
+    """
+    session = _preflight_run_session(
+        db, payload.session_id, str(current_user.id),
+        "Targetless tabular execution",
     )
-    _require_tabular_session(session, "Targetless tabular execution")
-    orphaned_runs = crud.reconcile_orphaned_queued_runs(
-        db, session.id, str(current_user.id)
+    _reconcile_orphaned_runs_locked(
+        db, session, str(current_user.id), "Targetless tabular execution"
     )
-    for orphaned in orphaned_runs:
-        emit_event(
-            db,
-            orphaned.id,
-            "run.failed",
-            step="dispatch",
-            progress=int(orphaned.progress_percent or 0),
-            message="The run was never dispatched to Celery.",
-            payload={"error_code": "task_dispatch_failed"},
-        )
-        crud.update_session(db, session.id, status="failed")
 
     try:
         frame = load_dataset(db, session.id)
+        db.rollback()
     except Exception as exc:
         logger.warning(
             "Targetless dataset could not be loaded (error_type=%s)",
@@ -749,18 +908,8 @@ def start_targetless_run(
                 status_url=f"/api/runs/{existing.id}",
             )
 
-    active_run = crud.get_active_run_for_session(
-        db, session.id, str(current_user.id)
-    )
-    if active_run is not None:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": "An analysis is already active for this dataset.",
-                "run_id": active_run.id,
-                "status_url": f"/api/runs/{active_run.id}",
-            },
-        )
+    _raise_if_active_run(db, session.id, str(current_user.id))
+    db.rollback()
 
     run_id = str(uuid.uuid4())
     if isinstance(configuration, TargetlessCompositionConfiguration):
@@ -786,6 +935,37 @@ def start_targetless_run(
                 "created_at": snapshot["validated_at"]},
             "execution_provenance": provenance,
         }
+    # Short final lock (M4): recheck user/session/snapshot,
+    # idempotency and active-run state that may have changed
+    # during the unlocked load, then insert under the same lock.
+    session = _lock_run_creation(
+        db, session, str(current_user.id), "Targetless tabular execution"
+    )
+    if idempotency_key is not None:
+        existing = crud.get_run_by_idempotency_key(
+            db, str(current_user.id), idempotency_key
+        )
+        if existing is not None:
+            existing_config = existing.config_json if isinstance(existing.config_json, dict) else {}
+            identity = existing_config.get("targetless_execution_identity")
+            if (
+                existing_config.get("execution_kind") != "targetless"
+                or str(existing.session_id) != str(session.id)
+                or not isinstance(identity, dict)
+                or identity.get("configuration_digest") != configuration_digest
+            ):
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail="This idempotency key was already used for a different run request.",
+                )
+            db.rollback()
+            return TargetlessRunAcceptedResponse(
+                run_id=existing.id,
+                status=existing.status,
+                status_url=f"/api/runs/{existing.id}",
+            )
+    _raise_if_active_run(db, session.id, str(current_user.id))
     _enforce_active_run_quota(db, str(current_user.id))
     try:
         run = crud.create_run(
@@ -1687,18 +1867,9 @@ async def stream_run_events(
 
     cursor = await asyncio.to_thread(_validate_stream)
     user_id = str(current_user.id)
-    # Capture the server-session id for periodic revalidation (M-05).
-    from app.api.csrf import ACCESS_COOKIE
-    from app.services.auth_service import decode_token as _decode
-
-    _cookies = getattr(request, "cookies", {}) or {}
-    _headers = getattr(request, "headers", {}) or {}
-    _token = _cookies.get(ACCESS_COOKIE)
-    _auth = _headers.get("authorization") or ""
-    if not _token and _auth.lower().startswith("bearer "):
-        _token = _auth[7:].strip()
-    _payload = _decode(_token) if _token else None
-    session_id = _payload.get("sid") if _payload else None
+    # Capture the authorizing credential's server-session id for
+    # periodic revalidation (M-05, L1 precedence/owner checks).
+    session_id = _sse_revalidation_session_id(request, user_id)
     if not _sse_acquire(user_id):
         raise HTTPException(
             status_code=429,

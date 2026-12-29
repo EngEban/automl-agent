@@ -92,9 +92,13 @@ def test_concurrent_uploads_and_oversized_and_disconnect():
                 statuses.append(m["status"])
         # Authenticated: unauthenticated uploads get the lower BE-1
         # ceiling, so the upload-ceiling assertion needs credentials.
+        # BE-M6: they must be a *valid* access token, not any Bearer.
+        from app.services.auth_service import create_access_token
+
+        token = create_access_token({"sub": "user-1", "type": "access"})
         scope = {"type": "http", "method": "POST", "path": "/api/sessions/upload",
                  "headers": [(b"content-type", b"multipart/form-data"),
-                             (b"authorization", b"Bearer test-token")]}
+                             (b"authorization", f"Bearer {token}".encode())]}
         await BodyLimitMiddleware(app)(scope, receive, send)
         return statuses[0], sum(len(c) for c in got)
 

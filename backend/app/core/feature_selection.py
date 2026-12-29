@@ -15,7 +15,7 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import chi2, f_classif, f_regression, mutual_info_classif, mutual_info_regression
 from sklearn.linear_model import Lasso, LogisticRegression, Ridge
 from sklearn.metrics import get_scorer
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import MaxAbsScaler
 
@@ -231,6 +231,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         sfs_scoring: str | None = None,
         sfs_cache: dict[str, Any] | None = None,
         cancel_check: Any = None,
+        random_state: int | None = None,
     ) -> None:
         self.method = method
         self.task_type = task_type
@@ -249,6 +250,16 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         self.sfs_scoring = sfs_scoring
         self.sfs_cache = sfs_cache
         self.cancel_check = cancel_check
+        # Low: per-run seed threaded from the trainer; None keeps the
+        # deployment default for standalone/exploratory use.
+        self.random_state = random_state
+
+    def _seed(self) -> int:
+        if self.random_state is not None:
+            return int(self.random_state)
+        from app.config.settings import settings
+
+        return int(settings.RANDOM_STATE)
 
     def fit(self, X, y=None):
         if self.method not in METHODS:
@@ -493,9 +504,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
                 [f"x{index}" for index in range(self.n_features_in_)], dtype=object
             )
 
-        from app.config.settings import settings
-
-        random_state = int(settings.RANDOM_STATE)
+        random_state = self._seed()
         scoring = self.sfs_scoring or (
             "F1_Weighted" if self.task_type == "classification" else "R2"
         )
@@ -527,13 +536,63 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
                 f"SFS scoring metric '{scoring}' is unavailable in scikit-learn {sklearn.__version__}."
             ) from exc
 
-        splitter = (
-            StratifiedKFold(n_splits=inner_folds, shuffle=True, random_state=random_state)
-            if self.task_type == "classification"
-            else KFold(n_splits=inner_folds, shuffle=True, random_state=random_state)
+        # Budget gate first (upper-bound folds) so an over-budget
+        # request is rejected before any split construction.
+        _pre_cost = sfs_cost_estimate(
+            n_features=self.n_features_in_, top_k=top_k,
+            direction=direction, inner_folds=inner_folds,
         )
+        if int(_pre_cost["max_estimator_fits_with_retries"]) > SFS_MAX_ESTIMATOR_FITS:
+            raise FeatureSelectionError(
+                "SFS request exceeds the internal estimator-fit budget before selection starts: "
+                f"estimated {_pre_cost['estimated_estimator_fits']} fits and at most "
+                f"{_pre_cost['max_estimator_fits_with_retries']} including one retry per fit; "
+                f"the limit is {SFS_MAX_ESTIMATOR_FITS}. Reduce top_k or source features, "
+                "or choose backward direction with a top_k closer to the available count."
+            )
+
+        # M2: identical-feature rows must not straddle inner folds.
+        # Groups are derived from the exact rows passed to fit, so
+        # every caller (outer CV fold, evaluation, production refit,
+        # benchmark) is grouped without extra plumbing.
+        duplicate_groups = None
         try:
-            splits = list(splitter.split(X, y))
+            _frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+            _ids = pd.util.hash_pandas_object(_frame, index=False).to_numpy()
+            if len(np.unique(_ids)) != len(_ids):
+                duplicate_groups = _ids
+        except (TypeError, ValueError):
+            duplicate_groups = None
+        if duplicate_groups is not None:
+            n_groups = int(len(np.unique(duplicate_groups)))
+            if self.task_type == "classification":
+                smallest = int(pd.Series(y).value_counts(dropna=False).min())
+                folds = int(min(inner_folds, n_groups, smallest))
+                if folds < 2:
+                    raise FeatureSelectionError(
+                        "SFS duplicate-feature groups prevent a "
+                        "leakage-safe inner split; deduplicate the "
+                        "dataset or add distinct rows per class."
+                    )
+                splitter = StratifiedGroupKFold(
+                    n_splits=folds, shuffle=True, random_state=random_state)
+            else:
+                folds = int(min(inner_folds, n_groups, len(y) // 2))
+                if folds < 2:
+                    raise FeatureSelectionError(
+                        "SFS duplicate-feature groups prevent a "
+                        "leakage-safe inner split; deduplicate the dataset."
+                    )
+                splitter = GroupKFold(n_splits=folds)
+            inner_folds = folds
+        else:
+            splitter = (
+                StratifiedKFold(n_splits=inner_folds, shuffle=True, random_state=random_state)
+                if self.task_type == "classification"
+                else KFold(n_splits=inner_folds, shuffle=True, random_state=random_state)
+            )
+        try:
+            splits = list(splitter.split(X, y, groups=duplicate_groups))
         except (TypeError, ValueError) as exc:
             raise FeatureSelectionError(f"SFS could not build its inner CV splits: {exc}") from exc
         if not splits:
@@ -833,7 +892,6 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         return False
 
     def _sfs_estimator(self, max_iter: int):
-        from app.config.settings import settings
 
         if self.task_type == "classification":
             return LogisticRegression(
@@ -841,7 +899,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
                 solver="lbfgs",
                 C=SFS_CLASSIFICATION_C,
                 max_iter=int(max_iter),
-                random_state=int(settings.RANDOM_STATE),
+                random_state=self._seed(),
             )
         return Ridge(
             alpha=SFS_REGRESSION_ALPHA,
@@ -1159,9 +1217,9 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         from app.config.settings import settings
 
         if self.task_type == "classification":
-            scores = mutual_info_classif(values, y, discrete_features=discrete, random_state=settings.RANDOM_STATE)
+            scores = mutual_info_classif(values, y, discrete_features=discrete, random_state=self._seed())
         else:
-            scores = mutual_info_regression(values, y.astype(float), discrete_features=discrete, random_state=settings.RANDOM_STATE)
+            scores = mutual_info_regression(values, y.astype(float), discrete_features=discrete, random_state=self._seed())
         return _as_score_array(scores)
 
     @staticmethod
@@ -1210,18 +1268,17 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
             )
 
     def _extra_trees_scores(self, X, y: np.ndarray) -> np.ndarray:
-        from app.config.settings import settings
 
         if self.task_type == "classification":
             estimator = ExtraTreesClassifier(
                 n_estimators=int(self.n_estimators), max_depth=12,
-                random_state=settings.RANDOM_STATE, n_jobs=1,
+                random_state=self._seed(), n_jobs=1,
                 class_weight="balanced",
             )
         else:
             estimator = ExtraTreesRegressor(
                 n_estimators=int(self.n_estimators), max_depth=12,
-                random_state=settings.RANDOM_STATE, n_jobs=1,
+                random_state=self._seed(), n_jobs=1,
             )
         estimator.fit(X, y)
         return _as_score_array(estimator.feature_importances_)
@@ -1264,7 +1321,6 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
 
     def _l1_coefficient_scores(self, X, y: np.ndarray) -> np.ndarray:
         """Fit an internal L1 model on fold-scaled data; return |coef| per candidate column."""
-        from app.config.settings import settings
 
         self._resolve_l1_parameters()
         if y.ndim != 1:
@@ -1274,7 +1330,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
             )
         scaled = MaxAbsScaler().fit_transform(X)
         if self.task_type == "classification":
-            return self._l1_classification_coefficients(scaled, y, settings.RANDOM_STATE)
+            return self._l1_classification_coefficients(scaled, y, self._seed())
         return self._l1_regression_coefficients(scaled, y)
 
     def _l1_classification_coefficients(self, scaled, y: np.ndarray, random_state) -> np.ndarray:
@@ -1395,7 +1451,6 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         (importance, index) tie-breaking, and |coef| importances aggregated with
         max(abs) across classes for multiclass targets.
         """
-        from app.config.settings import settings
 
         if self.top_k is None:
             raise FeatureSelectionError(
@@ -1425,7 +1480,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
             def build(max_iter: int) -> LogisticRegression:
                 return LogisticRegression(
                     penalty="l2", solver="liblinear", C=RFE_CLASSIFICATION_C,
-                    max_iter=int(max_iter), random_state=settings.RANDOM_STATE,
+                    max_iter=int(max_iter), random_state=self._seed(),
                 )
 
             initial_max_iter = DEFAULT_RFE_CLASSIFICATION_MAX_ITER

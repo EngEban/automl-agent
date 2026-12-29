@@ -17,11 +17,15 @@ upload ceiling. Three extra bounds apply per API process:
   finishes with the replayed body;
 - a concurrency cap on simultaneous spools
   (``MAX_CONCURRENT_BODY_SPOOLS``);
-- a much lower ceiling for requests carrying no credentials at
-  all (``MAX_UNAUTHENTICATED_BODY_MB``), even on upload routes.
-  Credential *presence* only selects the ceiling; validity is
-  still decided by the auth dependency downstream, and the
-  global budget bounds abuse with forged credentials.
+- a much lower ceiling for requests without a *valid* access
+  token (``MAX_UNAUTHENTICATED_BODY_MB``), even on upload routes
+  (BE-M6: a forged ``Bearer x`` header used to raise the ceiling
+  to the full upload limit). Token validity here is signature +
+  expiry + type only; authorization is still decided downstream.
+- an idle timeout between body chunks, so a slowloris cannot
+  hold spool slots indefinitely (BE-M6). The concurrency slot is
+  released once spooling finishes; only the byte budget stays
+  held until the downstream app has consumed the replay.
 
 Excess is rejected immediately (429 for budget/concurrency, 413
 for a per-request ceiling) rather than queued, so a flood cannot
@@ -29,6 +33,7 @@ hold connections open waiting for spool space.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -54,15 +59,35 @@ _UPLOAD_PATTERNS = (
 _ACCESS_COOKIE = "automl_access"
 
 
+# BE-M6: max idle gap between body chunks while spooling. Generous
+# for slow uplinks (a chunk is whatever the client flushes), fatal
+# to a slowloris holding one of the bounded spool slots.
+_RECEIVE_IDLE_TIMEOUT_SECONDS = 30.0
+
+
 def _has_credentials(headers: dict[str, str]) -> bool:
+    """True only for a verifiably valid access token (BE-M6)."""
+    token = ""
     authorization = headers.get("authorization", "").strip()
-    if authorization.lower().startswith("bearer ") and authorization[7:].strip():
-        return True
-    for part in headers.get("cookie", "").split(";"):
-        name, _, value = part.strip().partition("=")
-        if name == _ACCESS_COOKIE and value.strip():
-            return True
-    return False
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token:
+        for part in headers.get("cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == _ACCESS_COOKIE and value.strip():
+                token = value.strip()
+                break
+    if not token:
+        return False
+    try:
+        from app.services.auth_service import decode_token
+
+        payload = decode_token(token)
+    except Exception:
+        return False
+    return bool(
+        payload and payload.get("type") == "access" and payload.get("sub")
+    )
 
 
 def body_limit_bytes(
@@ -117,10 +142,23 @@ class _SpoolBudget:
             self._bytes += amount
             return True
 
-    def release(self, amount: int) -> None:
+    def release_slot(self) -> None:
+        """Free the receive-concurrency slot (BE-M6).
+
+        The slot bounds simultaneous *spooling* (slowloris surface);
+        holding it through downstream processing let long requests
+        starve new uploads long after their bodies had arrived.
+        """
         with self._lock:
             self._active = max(0, self._active - 1)
+
+    def release_bytes(self, amount: int) -> None:
+        with self._lock:
             self._bytes = max(0, self._bytes - amount)
+
+    def release(self, amount: int) -> None:
+        self.release_slot()
+        self.release_bytes(amount)
 
 
 _SPOOL_BUDGET = _SpoolBudget()
@@ -169,9 +207,27 @@ class BodyLimitMiddleware:
         spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
         received = 0
         reserved = 0
+        slot_held = True
+        bytes_released = False
+
+        def release_bytes_once() -> None:
+            nonlocal bytes_released
+            if not bytes_released:
+                bytes_released = True
+                _SPOOL_BUDGET.release_bytes(reserved)
+
         try:
             while True:
-                message = await receive()
+                try:
+                    # BE-M6: idle timeout — a client that stops
+                    # sending mid-body cannot hold a spool slot (and
+                    # its reserved bytes) indefinitely.
+                    message = await asyncio.wait_for(
+                        receive(), timeout=_RECEIVE_IDLE_TIMEOUT_SECONDS
+                    )
+                except TimeoutError:
+                    await self._reject_timeout(send)
+                    return
                 if message.get("type") == "http.disconnect":
                     return
                 if message.get("type") != "http.request":
@@ -188,6 +244,12 @@ class BodyLimitMiddleware:
                 spool.write(chunk)
                 if not message.get("more_body"):
                     break
+            # BE-M6: body fully received — the receive slot frees now,
+            # not after downstream processing. The byte budget stays
+            # held until the replay is consumed (or the app returns),
+            # bounding spool disk/memory actually in use.
+            _SPOOL_BUDGET.release_slot()
+            slot_held = False
             spool.seek(0)
             remaining = received
 
@@ -196,9 +258,12 @@ class BodyLimitMiddleware:
                 # (potentially 560 MB) body as one bytes object.
                 nonlocal remaining
                 if remaining <= 0:
+                    release_bytes_once()
                     return {"type": "http.request", "body": b"", "more_body": False}
                 chunk = spool.read(min(1024 * 1024, remaining))
                 remaining -= len(chunk)
+                if remaining <= 0:
+                    release_bytes_once()
                 return {
                     "type": "http.request",
                     "body": chunk,
@@ -208,7 +273,20 @@ class BodyLimitMiddleware:
             await self.app(scope, replay_receive, send)
         finally:
             spool.close()
-            _SPOOL_BUDGET.release(reserved)
+            if slot_held:
+                _SPOOL_BUDGET.release_slot()
+            release_bytes_once()
+
+    async def _reject_timeout(self, send) -> None:
+        message = "The request body was not received in time."
+        await self._send_json(
+            send,
+            408,
+            {
+                "detail": message,
+                "error": {"code": "request_timeout", "message": message},
+            },
+        )
 
     async def _reject(self, send, limit: int, status: int = 413) -> None:
         # BE-44: same {detail, error:{code,message}} shape as the

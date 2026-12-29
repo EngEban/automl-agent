@@ -269,10 +269,22 @@ def evaluate_predictions(
         int(label) in sorted(range(num_classes), key=lambda i: -probs[i])[:top_k]
         for label, probs in zip(y_true, y_prob, strict=False)
     ) / total
-    brier = sum(
-        sum((float(prob) - (1.0 if index == int(label) else 0.0)) ** 2 for index, prob in enumerate(probs))
-        for label, probs in zip(y_true, y_prob, strict=False)
-    ) / total
+    # ML-M3: one Brier definition across modalities, matching the
+    # tabular trainer: binary is the positive-class Brier score
+    # (sklearn brier_score_loss), multiclass is the mean squared
+    # error against the one-hot target summed over classes.  The
+    # previous image formula summed both classes for binary too,
+    # reporting exactly 2x the tabular value for identical probs.
+    if num_classes == 2:
+        brier = sum(
+            (float(probs[1]) - (1.0 if int(label) == 1 else 0.0)) ** 2
+            for label, probs in zip(y_true, y_prob, strict=False)
+        ) / total
+    else:
+        brier = sum(
+            sum((float(prob) - (1.0 if index == int(label) else 0.0)) ** 2 for index, prob in enumerate(probs))
+            for label, probs in zip(y_true, y_prob, strict=False)
+        ) / total
     bins: dict[int, list[tuple[float, int]]] = {}
     for label, pred, probs in zip(y_true, y_pred, y_prob, strict=False):
         confidence = float(probs[pred])

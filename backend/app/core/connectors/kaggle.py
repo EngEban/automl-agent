@@ -200,10 +200,20 @@ class _DestinationQuotaWatchdog:
     regardless of which SDK code path wrote the bytes.
     """
 
-    def __init__(self, destination: Path, cap: int, baseline: int):
+    def __init__(
+        self,
+        destination: Path,
+        cap: int,
+        baseline: int,
+        preexisting: frozenset[Path] | set[Path] = frozenset(),
+    ):
         self.destination = destination
         self.cap = cap
         self.baseline = baseline
+        # BE-M4: files that were in the destination before the
+        # download are never truncated — the old watchdog picked the
+        # largest file overall and could destroy a prior file.
+        self.preexisting = frozenset(preexisting)
         self.exceeded = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -226,22 +236,30 @@ class _DestinationQuotaWatchdog:
                 self._truncate_largest()
 
     def _truncate_largest(self) -> None:
-        largest: Path | None = None
-        largest_size = 0
+        # Only files created by this download, truncated back to the
+        # remaining allowance so total new bytes stay within cap even
+        # while the SDK keeps writing (repeated each poll, BE-M4).
+        new_files: list[tuple[Path, int]] = []
         for path in self.destination.rglob("*"):
+            if path in self.preexisting:
+                continue
             try:
                 if path.is_file() and not path.is_symlink():
-                    size = path.stat().st_size
-                    if size > largest_size:
-                        largest, largest_size = path, size
+                    new_files.append((path, path.stat().st_size))
             except OSError:
                 continue
-        if largest is not None and largest_size > self.cap:
-            try:
-                with largest.open("r+b") as handle:
-                    handle.truncate(self.cap)
-            except OSError:
-                pass
+        if not new_files:
+            return
+        total_new = sum(size for _path, size in new_files)
+        if total_new <= self.cap:
+            return
+        largest, largest_size = max(new_files, key=lambda item: item[1])
+        allowance = max(0, largest_size - (total_new - self.cap))
+        try:
+            with largest.open("r+b") as handle:
+                handle.truncate(allowance)
+        except OSError:
+            pass
 
 
 class KaggleConnector(DataSourceConnector):
@@ -353,6 +371,20 @@ class KaggleConnector(DataSourceConnector):
 
                     def counting_iter(chunk_size=8192, **kw):
                         for chunk in original_iter(chunk_size, **kw):
+                            # BE-M4: if the watchdog saw the cap
+                            # exceeded on disk (any SDK write path),
+                            # stop the stream instead of letting the
+                            # SDK run to completion.
+                            watchdog = getattr(
+                                self, "_active_watchdog", None
+                            )
+                            if watchdog is not None and (
+                                watchdog.exceeded.is_set()
+                            ):
+                                raise KaggleDownloadError(
+                                    "The Kaggle dataset exceeds the "
+                                    "maximum download size of "
+                                    f"{cap // (1024 * 1024)} MB.")
                             if _time.monotonic() > deadline:
                                 raise KaggleSourceTimeout(
                                     "The Kaggle download exceeded its time limit.")
@@ -455,22 +487,43 @@ class KaggleConnector(DataSourceConnector):
         preexisting = {
             path for path in destination.rglob("*") if path.is_file()
         }
-        watchdog = _DestinationQuotaWatchdog(destination, cap, baseline)
+        preexisting_state = {}
+        for path in preexisting:
+            try:
+                stat_result = path.stat()
+                preexisting_state[path] = (
+                    stat_result.st_size, stat_result.st_mtime_ns,
+                )
+            except OSError:
+                pass
+
+        def remove_new_files() -> None:
+            # BE-M4: every failure path cleans up this download's
+            # files, not only KaggleDownloadError — timeouts and
+            # unexpected SDK errors used to leave partial archives.
+            for path in destination.rglob("*"):
+                if path.is_file() and path not in preexisting:
+                    path.unlink(missing_ok=True)
+
+        watchdog = _DestinationQuotaWatchdog(
+            destination, cap, baseline, preexisting
+        )
+        self._active_watchdog = watchdog
         try:
             with watchdog:
                 self.api.dataset_download_files(
                     reference, path=str(destination), unzip=False,
                 )
         except KaggleDownloadError:
-            for path in destination.rglob("*"):
-                if path.is_file() and path not in preexisting:
-                    path.unlink(missing_ok=True)
+            remove_new_files()
             raise
         except requests.Timeout as exc:
+            remove_new_files()
             raise KaggleSourceTimeout(
                 "The Kaggle dataset request timed out."
             ) from exc
         except requests.HTTPError as exc:
+            remove_new_files()
             status = exc.response.status_code if exc.response is not None else None
             if status in {401, 403}:
                 raise KaggleAuthenticationError(
@@ -484,30 +537,49 @@ class KaggleConnector(DataSourceConnector):
                 "The Kaggle dataset source could not complete the request."
             ) from exc
         except requests.RequestException as exc:
+            remove_new_files()
             raise KaggleSourceUnavailable(
                 "The Kaggle dataset source could not be reached."
             ) from exc
+        except BaseException:
+            remove_new_files()
+            raise
         finally:
             self._download_cap_bytes = None
+            self._active_watchdog = None
         # BE-13 post-check: whatever path the SDK wrote through, the
         # destination may not hold more than cap new bytes. Delete
         # the new files and error rather than leaving them on disk.
         if watchdog.exceeded.is_set() or (
             _tree_bytes(destination) - baseline > cap
         ):
-            for path in destination.rglob("*"):
-                if path.is_file() and path not in preexisting:
-                    path.unlink(missing_ok=True)
+            remove_new_files()
             raise KaggleDownloadError(
                 "The Kaggle dataset exceeds the maximum download size "
                 f"of {cap // (1024 * 1024)} MB."
             )
-        zip_candidates = sorted(destination.glob("*.zip"))
+        # Only archives this download created or rewrote count: a
+        # stale zip from an earlier import must not be returned as
+        # this dataset (BE-M4).
+        zip_candidates = []
+        for path in sorted(destination.glob("*.zip")):
+            if path not in preexisting:
+                zip_candidates.append(path)
+                continue
+            try:
+                stat_result = path.stat()
+                state = (stat_result.st_size, stat_result.st_mtime_ns)
+            except OSError:
+                continue
+            if preexisting_state.get(path) != state:
+                zip_candidates.append(path)
         if len(zip_candidates) > 1:
+            remove_new_files()
             raise KaggleDownloadError(
                 "Kaggle returned multiple archives; refusing to guess.")
         zip_path = zip_candidates[0] if zip_candidates else None
         if zip_path is None:
+            remove_new_files()
             raise KaggleDownloadError("Kaggle did not return a zip archive.")
         if zip_path.stat().st_size > cap:
             zip_path.unlink(missing_ok=True)

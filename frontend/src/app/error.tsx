@@ -1,5 +1,7 @@
 "use client";
 
+import { useLocale } from "@/features/i18n/locale-provider";
+
 export default function GlobalError({
   error,
   reset,
@@ -7,13 +9,14 @@ export default function GlobalError({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const { t } = useLocale();
   return (
     <main className="app-page-content" role="alert" style={{ padding: "48px 24px", maxWidth: 640, margin: "0 auto" }}>
-      <h1>Something went wrong</h1>
-      <p>Your data is safe. This view failed to load; retrying usually fixes it.</p>
-      {error.digest && <p>Support reference: <code>{error.digest}</code></p>}
+      <h1>{t("error.title")}</h1>
+      <p>{t("error.body")}</p>
+      {error.digest && <p>{t("error.supportReference")} <code dir="ltr">{error.digest}</code></p>}
       <button type="button" className="button" onClick={() => reset()}>
-        Try again
+        {t("error.tryAgain")}
       </button>
     </main>
   );

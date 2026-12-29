@@ -48,14 +48,8 @@ def _safe_token_counter(*args, **kwargs):
     # must never be allowed to fail the actual completion request.
     if has_tool_calls:
         # Estimate instead of zero so cost accounting stays meaningful
-        # (CR3-28): ~4 chars/token over serialized messages.
-        try:
-            import json as _json
-
-            text = _json.dumps(messages, ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
-            text = str(messages)
-        return max(1, len(text) // 4)
+        # (CR3-28, ML-M4): script-aware estimate over the messages.
+        return max(1, estimate_token_count(messages))
 
     # LiteLLM 1.55.x's token_counter concatenates function arguments directly
     # and has provider-specific signature issues. A zero fallback is safe for
@@ -203,12 +197,36 @@ def _normalise_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return normalized_messages
 
 
+def estimate_token_count(*parts: Any) -> int:
+    """Conservative token estimate for budget enforcement (ML-M4).
+
+    ASCII text runs ~4 chars/token; non-ASCII (e.g. Arabic) is
+    tokenised far more densely by common tokenizers, so it is
+    counted at ~1.5 chars/token instead of being undercounted by
+    the plain chars/4 rule.  Callers pass messages AND tool schemas
+    AND the response so nothing billable is excluded.
+    """
+    total = 0.0
+    for part in parts:
+        if part is None:
+            continue
+        text = (
+            part if isinstance(part, str)
+            else json.dumps(part, ensure_ascii=False, default=str)
+        )
+        ascii_chars = sum(1 for char in text if ord(char) < 128)
+        total += ascii_chars / 4.0 + (len(text) - ascii_chars) / 1.5
+    return max(1, int(total + 0.999)) if total else 0
+
+
 async def chat(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str = "auto",
     max_retries: int = 2,
     provider: RuntimeProvider | None = None,
+    max_tokens: int | None = None,
+    attempt_sink: list[dict[str, Any]] | None = None,
 ) -> Any:
     if provider is None:
         raise AgentConfigurationError(
@@ -219,6 +237,15 @@ async def chat(
     attempts = max(1, min(int(max_retries), 2))
 
     for attempt in range(1, attempts + 1):
+        record = {
+            "attempt": attempt,
+            "estimated_prompt_tokens": estimate_token_count(
+                request_messages, tools),
+            "max_tokens": max_tokens,
+            "failed": False,
+        }
+        if attempt_sink is not None:
+            attempt_sink.append(record)
         try:
             return await complete_async(
                 provider,
@@ -227,8 +254,10 @@ async def chat(
                 tools=tools,
                 tool_choice=tool_choice,
                 timeout=settings.AGENT_LLM_TIMEOUT_SECONDS,
+                max_tokens=max_tokens,
             )
         except ProviderRuntimeError as exc:
+            record["failed"] = True
             # A timeout may already have billed/completed server-side;
             # retrying can double provider cost (CR3-28).
             if (
@@ -339,8 +368,9 @@ def extract_usage(response: Any) -> dict[str, Any]:
         }
     prompt = prompt or 0
     completion = completion or 0
-    if total is None:
-        total = prompt + completion
+    # ML-M4: never trust a provider total below prompt+completion;
+    # an understated total would defeat the per-turn budget cap.
+    total = max(total or 0, prompt + completion)
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,

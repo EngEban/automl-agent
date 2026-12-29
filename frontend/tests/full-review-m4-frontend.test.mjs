@@ -154,11 +154,14 @@ test("FE-13: nextRadioIndex wraps, jumps, and inverts horizontal arrows in RTL",
 
 // --- Source gates ---
 
-test("FE-7: reset token is captured and stripped from the URL on mount", () => {
+test("FE-7/FE-M2: reset token captured client-side and stripped on mount", () => {
   const form = read("src/features/auth/login-form.tsx");
-  assert.match(form, /const \[capturedResetToken\] = useState\(resetToken\)/);
-  assert.match(form, /if \(resetToken\) router\.replace\("\/login"\)/);
+  // FE-M2 supersedes FE-7: no server prop (RSC payload), fragment/query
+  // read in the browser, stripped via replaceState preserving `next`.
+  assert.match(form, /extractResetTokenFromUrl\(\s*window\.location\.search/);
+  assert.match(form, /history\.replaceState/);
   assert.doesNotMatch(form, /token: resetToken/);
+  assert.doesNotMatch(form, /router\.replace\("\/login"\)/);
 });
 
 test("FE-8: global search aborts superseded requests and surfaces partial failure", () => {
@@ -220,7 +223,7 @@ test("FE-11: workspace and public routes export per-route titles", () => {
     "src/app/workspace/settings/ai-providers/page.tsx",
   ];
   for (const path of routes) {
-    assert.match(read(path), /export const metadata: Metadata = \{ title: "/, path);
+    assert.match(read(path), /export const metadata: Metadata = \{\s*title: "/, path);
     assert.doesNotMatch(read(path), /"use client"/, path);
   }
   assert.ok(existsSync(join(srcDir, "app/manifest.ts")));

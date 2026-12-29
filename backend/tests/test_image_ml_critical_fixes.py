@@ -91,7 +91,9 @@ def test_benchmark_best_ranks_validation_not_test(db):
     assert comparison["selection_split"] == "val"
     assert comparison["selection_metric"] == "macro_f1"
     rows = {r["run_id"]: r for r in comparison["runs"]}
-    assert rows[str(test_winner.id)]["metrics"]["macro_f1"] == 0.99
+    # M3: test headline hidden until adoption.
+    assert rows[str(test_winner.id)]["metrics"]["macro_f1"] is None
+    assert rows[str(test_winner.id)]["metrics"]["test_metrics_hidden_until_adoption"] is True
     assert rows[str(test_winner.id)]["metrics"]["selection_macro_f1"] == 0.50
     assert rows[str(val_winner.id)]["metrics"]["selection_split"] == "val"
 

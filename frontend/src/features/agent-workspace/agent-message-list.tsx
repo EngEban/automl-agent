@@ -25,6 +25,10 @@ const AgentMessageItem = memo(function AgentMessageItem({ message }: { message: 
           <strong>{isUser ? "You" : "Agent"}</strong>
           {timestampLabel(message.created_at) && <time dateTime={message.created_at}>{timestampLabel(message.created_at)}</time>}
         </div>
+        {/* FRESH-F9 (skipped, wide): agent content renders as plain
+            text; a markdown renderer needs a sanitizer decision,
+            link/code/table styling, and XSS tests before it can
+            replace this. Tracked as follow-up, not half-done here. */}
         {message.content && <p className="agent-message-content">{message.content}</p>}
         {!message.content && !isUser && <p className="agent-message-content">The Agent returned an empty message.</p>}
       </div>

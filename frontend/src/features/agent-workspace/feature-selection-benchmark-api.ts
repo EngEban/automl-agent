@@ -1,5 +1,12 @@
 import { apiRequest } from "@/lib/api/client";
 import { payloadFingerprint, withIntentKey } from "@/lib/idempotency";
+import { assertFields } from "@/lib/api/response-validation";
+
+// FE-M3
+const validateBenchmark = (value: unknown) => assertFields(value, {
+  benchmark_id: "nonempty-string", session_id: "nonempty-string",
+  status: "nonempty-string", cv_folds: "number",
+});
 import type {
   FeatureSelectionBenchmark,
   FeatureSelectionBenchmarkAdoptionResponse,
@@ -21,6 +28,7 @@ export function createFeatureSelectionBenchmark(
         body: request,
         timeoutMs: 60_000,
         headers: { "Idempotency-Key": key },
+        validateResponse: validateBenchmark,
       },
     ));
 }
@@ -37,7 +45,10 @@ export function listFeatureSelectionBenchmarks(
   });
   return apiRequest<FeatureSelectionBenchmarkListResponse>(
     `/feature-selection/benchmarks?${params.toString()}`,
-    { token, signal },
+    {
+      token, signal,
+      validateResponse: (value) => assertFields(value, { benchmarks: "array" }),
+    },
   );
 }
 
@@ -48,7 +59,7 @@ export function getFeatureSelectionBenchmark(
 ): Promise<FeatureSelectionBenchmark> {
   return apiRequest<FeatureSelectionBenchmark>(
     `/feature-selection/benchmarks/${encodeURIComponent(benchmarkId)}`,
-    { token, signal },
+    { token, signal, validateResponse: validateBenchmark },
   );
 }
 
@@ -58,7 +69,7 @@ export function cancelFeatureSelectionBenchmark(
 ): Promise<FeatureSelectionBenchmark> {
   return apiRequest<FeatureSelectionBenchmark>(
     `/feature-selection/benchmarks/${encodeURIComponent(benchmarkId)}/cancel`,
-    { method: "POST", token },
+    { method: "POST", token, validateResponse: validateBenchmark },
   );
 }
 
@@ -74,6 +85,12 @@ export function adoptFeatureSelectionBenchmarkCandidate(
 ): Promise<FeatureSelectionBenchmarkAdoptionResponse> {
   return apiRequest<FeatureSelectionBenchmarkAdoptionResponse>(
     `/feature-selection/benchmarks/${encodeURIComponent(benchmarkId)}/candidates/${encodeURIComponent(candidateId)}/adopt`,
-    { method: "POST", token },
+    {
+      method: "POST", token,
+      validateResponse: (value) => assertFields(value, {
+        benchmark_id: "nonempty-string", candidate_id: "nonempty-string",
+        recommendation: "object",
+      }),
+    },
   );
 }

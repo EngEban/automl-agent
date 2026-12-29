@@ -32,6 +32,9 @@ from app.schemas.preprocessing import PreprocessingConfig
 logger = logging.getLogger(__name__)
 
 MAX_CARDINALITY = 50
+# M7: total transformed width cap (per-column caps alone allow
+# unbounded width across many columns).
+MAX_TRANSFORMED_FEATURES = 20_000
 RARE_THRESHOLD = 0.05
 _DATE_PARTS = ("year", "month", "day", "day_of_week")
 
@@ -137,6 +140,79 @@ def prepare_xy_with_target_encoder(
     return X, y, operations, target_encoder
 
 
+def _target_leakage_columns(
+    frame: pd.DataFrame, target: str
+) -> list[dict[str, Any]]:
+    """Feature columns that are the target in disguise (ML-M2).
+
+    Detects, conservatively and exactly: a verbatim copy of ``y``
+    (including stringified values, at any size), a bijective
+    relabelling of ``y`` (same cardinality, each feature value maps
+    to exactly one target value and back), and a numeric affine
+    copy (``a*y + b``, |correlation| indistinguishable from 1).
+    The relabelling/affine checks require enough rows to be
+    evidence rather than coincidence: a 3-row frame or a regression
+    target with all-distinct values is trivially "bijective" with
+    any distinct feature, so they need >=20 rows, a low-cardinality
+    target, and >=5 rows per class.  A merely predictive or
+    post-outcome column that is not a deterministic copy of the
+    target cannot be recognised from values alone and is not flagged.
+    Exact copies are dropped; affine copies and bijective
+    relabellings are only warned about, because a legitimate
+    predictor can be perfectly (even deterministically) related to
+    the target in-sample — a synthetic ``y = 2*x + 1`` regression is
+    indistinguishable from a scaled copy of ``y`` — and the user
+    must judge whether it is available at prediction time.
+    """
+    y = frame[target]
+    findings: list[dict[str, Any]] = []
+    y_numeric = pd.to_numeric(y, errors="coerce")
+    y_is_numeric = bool(y_numeric.notna().all()) and y_numeric.nunique() > 1
+    enough_evidence = (
+        len(frame) >= 20
+        and y.nunique(dropna=True) <= 20
+        and int(y.value_counts(dropna=False).min()) >= 5
+    )
+    for column in frame.columns:
+        if column == target:
+            continue
+        series = frame[column]
+        if series.isna().any():
+            continue
+        reason: str | None = None
+        try:
+            if bool((series.to_numpy() == y.to_numpy()).all()):
+                reason = "exact copy of the target"
+        except (TypeError, ValueError):
+            pass
+        if reason is None and bool(
+            (series.astype(str).to_numpy() == y.astype(str).to_numpy()).all()
+        ):
+            reason = "exact copy of the target (stringified values)"
+        if reason is None and len(frame) >= 20 and y_is_numeric:
+            x_numeric = pd.to_numeric(series, errors="coerce")
+            if x_numeric.notna().all() and x_numeric.nunique() > 1:
+                corr = float(np.corrcoef(x_numeric, y_numeric)[0, 1])
+                if np.isfinite(corr) and abs(corr) >= 1.0 - 1e-9:
+                    reason = "numeric affine copy of the target"
+        if reason is None and enough_evidence and series.nunique(dropna=True) == y.nunique(dropna=True):
+            pairs = pd.DataFrame({"f": series.to_numpy(), "y": y.to_numpy()})
+            if (
+                pairs.groupby("f", dropna=False)["y"].nunique().max() == 1
+                and pairs.groupby("y", dropna=False)["f"].nunique().max() == 1
+            ):
+                reason = "bijective relabelling of the target"
+        if reason is not None:
+            findings.append({
+                "column": str(column),
+                "reason": reason,
+                "action": (
+                    "drop" if reason.startswith("exact copy") else "warn"
+                ),
+            })
+    return findings
+
+
 def prepare_xy_for_training(
     df: pd.DataFrame, target: str, *, drop_duplicate_rows: bool = True
 ) -> tuple[pd.DataFrame, pd.Series, list[dict[str, Any]]]:
@@ -147,6 +223,15 @@ def prepare_xy_for_training(
     the decision sees all rows; the operation record states this plainly
     and callers with legitimate repeated measurements can opt out with
     ``drop_duplicate_rows=False``.
+
+    Identical-feature rows with different labels are NOT dropped
+    (ML-M1): with low-cardinality features they are legitimate
+    population rows, and keeping only the first label would distort
+    the label distribution.  Instead the trainer's holdout/CV splits
+    group by the full feature tuple so such rows never straddle a
+    split; the conflicting groups are recorded here.  Feature columns
+    that are a deterministic copy of the target are dropped with a
+    recorded warning (ML-M2) instead of training silently to ~1.00.
     """
     validate_target_column(df, target)
     operations: list[dict[str, Any]] = []
@@ -180,6 +265,89 @@ def prepare_xy_for_training(
                 "identical rows may appear in both training and holdout."
             ),
         })
+    # ML-M2: drop deterministic copies of the target before they can
+    # train silently to a near-perfect, meaningless score.
+    leakage = _target_leakage_columns(cleaned, target)
+    dropped_leakage = [i for i in leakage if i["action"] == "drop"]
+    warned_leakage = [i for i in leakage if i["action"] == "warn"]
+    if dropped_leakage:
+        leaked = [item["column"] for item in dropped_leakage]
+        if len(leaked) >= len(cleaned.columns) - 1:
+            raise ValueError(
+                "Every feature column is a deterministic copy of the "
+                f"target ({', '.join(leaked)}); there is nothing "
+                "legitimate to train on. Remove the copied target "
+                "column(s) and add real predictors."
+            )
+        cleaned = cleaned.drop(columns=leaked).reset_index(drop=True)
+        operations.append({
+            "type": "drop_target_leakage_columns",
+            "columns": dropped_leakage,
+            "warning": (
+                "Feature column(s) that are a deterministic copy of "
+                "the target were removed before training: "
+                + ", ".join(
+                    f"{item['column']} ({item['reason']})"
+                    for item in dropped_leakage
+                )
+                + ". Keeping them would leak the answer and report a "
+                "near-perfect but meaningless score. Post-outcome "
+                "columns that are not exact copies cannot be detected "
+                "automatically; review feature timing manually."
+            ),
+        })
+    if warned_leakage:
+        operations.append({
+            "type": "target_leakage_warning",
+            "columns": warned_leakage,
+            "warning": (
+                "Feature column(s) perfectly determine the target in "
+                "this dataset (possible target leakage): "
+                + ", ".join(
+                    f"{item['column']} ({item['reason']})"
+                    for item in warned_leakage
+                )
+                + ". They were retained because a legitimate "
+                "predictor can separate classes perfectly in-sample; "
+                "verify each is known at prediction time and is not "
+                "derived from the outcome, or remove it and retrain."
+            ),
+        })
+    # ML-M1: record identical-feature groups whose labels conflict.
+    # Rows are retained; the trainer groups them into one split side.
+    feature_columns = [c for c in cleaned.columns if c != target]
+    if feature_columns and len(cleaned) > 1 and cleaned.columns.is_unique:
+        try:
+            grouped = cleaned.groupby(
+                feature_columns, dropna=False, sort=False
+            )[target]
+            sizes = grouped.size()
+        except (TypeError, ValueError):
+            grouped = None
+            sizes = pd.Series(dtype=int)
+        if grouped is not None:
+            repeated = sizes[sizes > 1]
+            if len(repeated):
+                label_counts = grouped.nunique(dropna=False)
+                conflicting = int((label_counts.loc[repeated.index] > 1).sum())
+                operations.append({
+                    "type": "duplicate_feature_groups",
+                    "groups": int(len(repeated)),
+                    "rows": int(repeated.sum()),
+                    "conflicting_label_groups": conflicting,
+                    "warning": (
+                        "Rows with identical features were retained (they "
+                        "may be legitimate repeated measurements); "
+                        "holdout and cross-validation splits group by the "
+                        "full feature tuple so identical features never "
+                        "appear on both sides of a split."
+                        + (
+                            f" {conflicting} group(s) carry conflicting "
+                            "labels, which bounds achievable accuracy."
+                            if conflicting else ""
+                        )
+                    ),
+                })
     return cleaned.drop(columns=[target]), cleaned[target], operations
 
 
@@ -479,7 +647,31 @@ class IntelligentPreprocessor(BaseEstimator, TransformerMixin):
                     "Reduce rows/features or raise MAX_DENSE_CONVERSION_MB "
                     "after checking available memory."
                 )
+        # M7: bound total transformed width before allocating it.
+        _estimated_width = len(self.numeric_features_) * (
+            2 if self.numeric_missing_indicator else 1
+        )
+        for _column in self.categorical_features_:
+            _estimated_width += min(
+                int(expanded[_column].nunique(dropna=True)),
+                int(self.max_categories),
+            ) + (1 if self.categorical_missing_indicator else 0)
+            if _estimated_width > MAX_TRANSFORMED_FEATURES:
+                raise ValueError(
+                    "Preprocessing would produce more than "
+                    f"{MAX_TRANSFORMED_FEATURES:,} transformed features; "
+                    "reduce categorical columns/cardinality or select "
+                    "features before training."
+                )
         transformed = self.column_transformer_.fit_transform(expanded, y, **fit_params)
+        if transformed.shape[1] > MAX_TRANSFORMED_FEATURES:
+            raise ValueError(
+                "Preprocessing produced "
+                f"{transformed.shape[1]:,} transformed features, above "
+                f"the {MAX_TRANSFORMED_FEATURES:,} cap; reduce "
+                "categorical columns/cardinality or select features "
+                "before training."
+            )
         self.operations_ = self._fitted_operations(frame)
         self.operations_.append({
             "type": "encoded_matrix_format",

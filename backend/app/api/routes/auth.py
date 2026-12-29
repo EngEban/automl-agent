@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import threading
 import uuid
 import hashlib
 import base64
@@ -272,6 +273,13 @@ def _queue_dummy_email(db, kind: str) -> None:
         logger.warning("Email outbox dispatch deferred (kind=%s)", kind)
 
 
+def _email_send_allowed(kind: str, recipient: str) -> bool:
+    """Per-recipient send cap (L3); suppression stays neutral."""
+    from app.services.rate_limit import reserve_email_send
+
+    return reserve_email_send(kind, recipient)
+
+
 # BE-36: invite-use audit identity. Only a hash of the code is stored.
 def _invite_code_id(code: str) -> str:
     return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()[:32]
@@ -294,8 +302,23 @@ def registration_status():
     return {"mode": mode, "terms_required": True}
 
 
+# BE-M10: invite quota check-and-consume must serialize. PostgreSQL
+# uses an advisory transaction lock (below); SQLite has no such lock,
+# so invite registrations serialize on this process lock for the whole
+# check -> insert -> commit sequence. Registration is low-volume, and
+# SQLite deployments are single-process by construction here.
+_INVITE_REGISTRATION_LOCK = threading.Lock()
+
+
 @router.post("/register", response_model=dict)
 def register(payload: UserCreate, db: DB):
+    if settings.REGISTRATION_MODE.strip().lower() == "invite":
+        with _INVITE_REGISTRATION_LOCK:
+            return _register(payload, db)
+    return _register(payload, db)
+
+
+def _register(payload: UserCreate, db: DB):
     mode = settings.REGISTRATION_MODE.strip().lower()
     if mode == "closed" or mode not in {"open", "invite", "closed"}:
         raise HTTPException(403, "Registration is currently closed. Melyron is in private Beta.")
@@ -370,6 +393,14 @@ def register(payload: UserCreate, db: DB):
         ))
         db.flush()
     record_audit(db, "auth.register", actor_user_id=str(user.id))
+    if not _email_send_allowed("verification", user.email):
+        # Recipient cap exhausted (L3): the account is still created
+        # and the response stays neutral, but no mail is queued --
+        # the owner can resend once the window slides.
+        db.commit()
+        _queue_dummy_email(db, "verification")
+        db.rollback()
+        return neutral
     # Commits user + audit rows + outbox row in one transaction.
     _queue_email(db, "verification", user.email, token)
     return neutral
@@ -429,7 +460,12 @@ def _password_fingerprint(user: User) -> str:
 @router.post("/resend-verification", response_model=dict)
 def resend_verification(payload: EmailRequest, db: DB):
     user = get_user_by_email(db, payload.email)
-    if user is not None and not user.is_active and user.deactivated_at is None:
+    if (
+        user is not None
+        and not user.is_active
+        and user.deactivated_at is None
+        and _email_send_allowed("verification", user.email)
+    ):
         token = auth_service.create_access_token(
             {"sub": str(user.id), "type": "verify"},
             expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
@@ -446,7 +482,13 @@ def resend_verification(payload: EmailRequest, db: DB):
 @router.post("/password-reset/request", response_model=dict)
 def request_password_reset(payload: EmailRequest, db: DB):
     user = get_user_by_email(db, payload.email)
-    if user is not None and user.is_active and user.deactivated_at is None and user.hashed_password:
+    if (
+        user is not None
+        and user.is_active
+        and user.deactivated_at is None
+        and user.hashed_password
+        and _email_send_allowed("password_reset", user.email)
+    ):
         token = auth_service.create_access_token(
             {
                 "sub": str(user.id),
@@ -501,13 +543,17 @@ def complete_password_reset(payload: PasswordResetRequest, db: DB):
 @router.post("/login", response_model=Token)
 def login(payload: UserLogin, response: Response, db: DB):
     # Per-account failure bucket (BE-7): IP rotation cannot reset it.
+    # BE-M1: reserve the attempt atomically *before* bcrypt instead of
+    # peek -> verify -> record, which a parallel batch could exceed.
+    # A failed login keeps its reservation (it is the failure record);
+    # correct-password non-failures release theirs below.
     from app.services.rate_limit import (
         clear_login_failures,
-        login_failure_status,
-        record_login_failure,
+        release_login_attempt,
+        reserve_login_attempt,
     )
 
-    allowed, retry_after = login_failure_status(payload.email)
+    allowed, retry_after, reservation = reserve_login_attempt(payload.email)
     if not allowed:
         raise HTTPException(
             429,
@@ -521,14 +567,14 @@ def login(payload: UserLogin, response: Response, db: DB):
         auth_service.verify_password(
             payload.password, auth_service.DUMMY_PASSWORD_HASH
         )
-        record_login_failure(payload.email)
         raise HTTPException(401, "Invalid credentials")
     if not auth_service.verify_password(payload.password, user.hashed_password):
-        record_login_failure(payload.email)
         raise HTTPException(401, "Invalid credentials")
     if user.deactivated_at is not None:
+        release_login_attempt(payload.email, reservation)
         raise HTTPException(403, "This account has been deactivated")
     if not user.is_active:
+        release_login_attempt(payload.email, reservation)
         raise HTTPException(403, "Please verify your email first")
     clear_login_failures(payload.email)
         

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from app.config.settings import is_remote_deployment, settings
+from app.core.ip_safety import is_metadata_ip, is_public_ip, unwrap_mapped
 from app.services.provider_errors import ProviderManagementError
 from app.services.provider_registry import get_provider
 
@@ -18,11 +19,6 @@ _BLOCKED_METADATA_NAMES = frozenset({
     "metadata.google.internal",
     "metadata.goog",
     "instance-data",
-})
-_BLOCKED_METADATA_IPS = frozenset({
-    "168.63.129.16",       # Azure platform virtual IP
-    "169.254.169.254",     # Common cloud metadata endpoint
-    "fd00:ec2::254",       # AWS IPv6 metadata endpoint
 })
 
 
@@ -150,9 +146,8 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
         address = None
 
     if address is not None:
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        if str(address) in _BLOCKED_METADATA_IPS:
+        address = unwrap_mapped(address)
+        if is_metadata_ip(address):
             raise ProviderManagementError(
                 "unsafe_endpoint", "Cloud metadata destinations are not allowed.", 422,
             )
@@ -163,7 +158,7 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
                 422,
             )
         if is_ollama:
-            if not address.is_loopback and not address.is_global:
+            if not address.is_loopback and not is_public_ip(address):
                 raise ProviderManagementError(
                     "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
                 )
@@ -175,7 +170,7 @@ def _parsed_endpoint(provider_id: str, endpoint_url: str):
             raise ProviderManagementError(
                 "private_destination", "Local provider endpoints must use a loopback address.", 422,
             )
-        if not local_mode and not is_ollama and not address.is_global:
+        if not local_mode and not is_ollama and not is_public_ip(address):
             raise ProviderManagementError(
                 "private_destination", "Private, reserved, and metadata destinations are not allowed.", 422,
             )
@@ -227,16 +222,17 @@ def _destination_is_allowed(
     local_mode: bool,
     provider_id: str,
 ) -> bool:
-    normalized = address
-    if isinstance(address, ipaddress.IPv6Address):
-        normalized = address.ipv4_mapped or address
-    if str(normalized) in _BLOCKED_METADATA_IPS:
+    normalized = unwrap_mapped(address)
+    if is_metadata_ip(normalized):
         return False
+    # Shared predicate (fresh-review M1): is_global alone admitted
+    # NAT64 (64:ff9b::/96, embedded IPv4 attacker-chosen) and
+    # site-local fec0::/10 destinations.
     if provider_id == "ollama":
-        return (normalized.is_loopback and _local_endpoints_allowed()) or normalized.is_global
+        return (normalized.is_loopback and _local_endpoints_allowed()) or is_public_ip(normalized)
     if local_mode:
         return normalized.is_loopback and _local_endpoints_allowed()
-    return normalized.is_global
+    return is_public_ip(normalized)
 
 
 def _getaddrinfo_with_deadline(host: str, port: int):
@@ -303,8 +299,7 @@ def resolve_and_pin_endpoint(provider_id: str, endpoint_url: str) -> PinnedEndpo
         for result in results:
             try:
                 resolved = ipaddress.ip_address(result[4][0].split("%", 1)[0])
-                if isinstance(resolved, ipaddress.IPv6Address) and resolved.ipv4_mapped is not None:
-                    resolved = resolved.ipv4_mapped
+                resolved = unwrap_mapped(resolved)
                 addresses.append(resolved)
             except (ValueError, IndexError, TypeError):
                 continue

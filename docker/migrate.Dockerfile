@@ -9,10 +9,10 @@
 # app/__init__.py installs it — both were missing before, so this
 # image could not import the app at all (root stack was never
 # boot-tested; see the compose smoke in CI, INF-8).
-# Base image is tag-pinned; digest pinning is tracked in
-# docs/operations/CI_MANUAL_CHANGES.md (Dependabot docker ecosystem
-# watches this directory for the FROM line).
-FROM python:3.12-slim-bookworm
+# INF-M4: base image digest-pinned (same digest as
+# docker/backend.Dockerfile, resolved 2026-12-29); Dependabot's
+# docker ecosystem proposes digest updates for FROM lines.
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

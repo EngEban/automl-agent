@@ -125,7 +125,7 @@ def send_completion_email(email: str, session_id: str, best_model: str) -> bool:
 def send_password_reset_email(email: str, token: str) -> bool:
     if not settings.RESEND_API_KEY:
         return _record_failure("password_reset", "not_configured")
-    reset_link = f"{settings.FRONTEND_URL}/login?reset_token={token}"
+    reset_link = f"{settings.FRONTEND_URL}/login#reset_token={token}"
     html_content = f"""
     <h2>Reset your {html.escape(settings.APP_NAME)} password</h2>
     <p>This link expires soon and can be used once.</p>

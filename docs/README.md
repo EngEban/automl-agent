@@ -17,7 +17,7 @@ live OpenAPI schema win; then the "current" set below.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution and review expectations |
 | [operations/SCALING.md](operations/SCALING.md) | Queues, workers, pool sizing, caches, storage limits |
 | [operations/DEPENDENCIES.md](operations/DEPENDENCIES.md) | Lockfiles, audit, upgrade policy, artifact-coupled pins |
-| [operations/CI_MANUAL_CHANGES.md](operations/CI_MANUAL_CHANGES.md) | Applied CI state: five jobs incl. E2E, verified green run, remaining optional gates |
+| [operations/CI_MANUAL_CHANGES.md](operations/CI_MANUAL_CHANGES.md) | Applied CI state: six jobs incl. E2E and weekly perf/flaky, verified green run, remaining optional gates |
 | [operations/RUNBOOKS.md](operations/RUNBOOKS.md) | Backup/restore and operational procedures |
 | [operations/OBSERVABILITY.md](operations/OBSERVABILITY.md) | Metrics, audit log, health/readiness |
 | [../frontend/README.md](../frontend/README.md) | Frontend development, tests (incl. component render tests), e2e |

@@ -43,7 +43,9 @@ SELECTION_SPLIT = "val"
 SELECTION_METRIC = "macro_f1"
 
 
-def _require_selection_split(splits: ImageSplitConfig | None) -> None:
+def _require_selection_split(
+    splits: ImageSplitConfig | None, session: SessionModel | None = None
+) -> None:
     """Benchmark/adaptive selection needs a validation split.
 
     Without one the only held-out metrics would be test metrics, and
@@ -54,6 +56,29 @@ def _require_selection_split(splits: ImageSplitConfig | None) -> None:
     is simply never ranked).
     """
     effective = splits or ImageSplitConfig()
+    if effective.strategy == "source_split" and session is not None:
+        # M6: verify the recorded folders actually contain a val
+        # split before queueing anything; without one, adaptive
+        # search would repeat the same trial with no objective.
+        try:
+            from app.services.image_dataset_service import load_manifest
+
+            manifest = load_manifest(session)
+            entries = manifest.get("images") or []
+            has_val = any(
+                isinstance(e, dict) and e.get("source_split") == "val"
+                for e in entries
+            )
+        except Exception:
+            has_val = False
+        if not has_val:
+            raise ImageRunError(
+                "Benchmark and adaptive search select on validation "
+                "macro-F1, but this dataset's recorded source split "
+                "has no validation (val) folder; add one or use a "
+                "ratio split with val_ratio > 0.",
+                422,
+            )
     if effective.strategy != "source_split" and effective.val_ratio <= 0:
         raise ImageRunError(
             "Benchmark and adaptive search select on validation "
@@ -64,18 +89,35 @@ def _require_selection_split(splits: ImageSplitConfig | None) -> None:
         )
 
 
-def _augmentation(strength: str) -> ImageAugmentationConfig:
+def _augmentation(
+    strength: str, *, label_safety_confirmed: bool = False
+) -> ImageAugmentationConfig:
+    # M5: flip/rotation/crop can change the label; benchmark and
+    # adaptive candidates only use them when the user confirmed
+    # label safety.  Unconfirmed strengths vary color jitter only.
+    risky = (
+        {"horizontal_flip_p": 0.5, "random_resized_crop_enabled": True,
+         "label_safety_confirmed": True}
+        if label_safety_confirmed else {}
+    )
     if strength == "light":
         return ImageAugmentationConfig(
-            horizontal_flip_p=0.5, rotation_degrees=8,
+            rotation_degrees=8 if label_safety_confirmed else 0.0,
             color_jitter_brightness=0.1, color_jitter_contrast=0.1,
             color_jitter_saturation=0.1, random_resized_crop_scale_min=0.9,
+            **risky,
         )
     if strength == "strong":
         return ImageAugmentationConfig(
-            horizontal_flip_p=0.5, rotation_degrees=25,
+            rotation_degrees=25 if label_safety_confirmed else 0.0,
             color_jitter_brightness=0.35, color_jitter_contrast=0.35,
             color_jitter_saturation=0.35, random_resized_crop_scale_min=0.65,
+            **risky,
+        )
+    if label_safety_confirmed:
+        return ImageAugmentationConfig(
+            horizontal_flip_p=0.5, rotation_degrees=15,
+            random_resized_crop_enabled=True, label_safety_confirmed=True,
         )
     return ImageAugmentationConfig()
 
@@ -96,6 +138,7 @@ def recommend_candidates(
     seed: int = 42,
     splits: ImageSplitConfig | None = None,
     pretrained: bool = False,
+    augmentation_label_safety_confirmed: bool = False,
 ) -> dict[str, Any]:
     """Deterministic candidate set sized to the dataset (no training).
 
@@ -159,7 +202,7 @@ def recommend_candidates(
             class_weighting="balanced" if meta.imbalance_ratio >= 2 else "none",
             seed=seed,
             preprocessing=ImagePreprocessingConfig(
-                image_size=image_size, augmentation=_augmentation(aug)
+                image_size=image_size, augmentation=_augmentation(aug, label_safety_confirmed=augmentation_label_safety_confirmed)
             ),
             splits=splits or ImageSplitConfig(seed=seed),
         )
@@ -229,6 +272,7 @@ def create_benchmark(
     splits: ImageSplitConfig | None = None,
     dispatch: Callable[[str], None] | None = None,
     pretrained: bool = False,
+    augmentation_label_safety_confirmed: bool = False,
 ) -> dict[str, Any]:
     """Queue a sequential benchmark; only the first candidate dispatches.
 
@@ -238,11 +282,12 @@ def create_benchmark(
     (queued candidates are cancelled) instead of leaving a partial,
     silently stuck set.
     """
-    _require_selection_split(splits)
+    _require_selection_split(splits, session)
     recommendation = recommend_candidates(
         session, max_candidates=max_candidates, epochs=epochs,
         image_size=image_size, seed=seed, splits=splits,
         pretrained=pretrained,
+        augmentation_label_safety_confirmed=augmentation_label_safety_confirmed,
     )
     benchmark_id = str(uuid.uuid4())
     runs = []
@@ -450,6 +495,13 @@ def compare_runs(
             config_summary = {}
         metrics = metrics_by_run.get(str(run.id))
         selection = _selection_summary(metrics)
+        # M3: headline metrics are usually the test split.  Exposing
+        # them for every candidate before adoption lets the user
+        # select on test; hide them until this run is adopted.
+        _adopted = bool(bench.get("adopted"))
+        _hide_test = bool(
+            metrics and metrics.get("evaluated_on") == "test" and not _adopted
+        )
         rows.append({
             "run_id": str(run.id),
             "session_id": str(run.session_id),
@@ -465,13 +517,15 @@ def compare_runs(
             "metrics": (
                 {
                     **{
-                        key: metrics.get(key)
+                        key: (None if _hide_test and key not in (
+                            "evaluated_on", "model_version_id") else metrics.get(key))
                         for key in (
                             "accuracy", "macro_f1", "weighted_f1", "macro_precision",
                             "macro_recall", "loss", "roc_auc", "pr_auc",
                             "evaluated_on", "sample_count", "model_version_id",
                         )
                     },
+                    "test_metrics_hidden_until_adoption": _hide_test,
                     "selection_split": SELECTION_SPLIT if selection else None,
                     "selection_macro_f1": (
                         selection.get("macro_f1") if selection else None
@@ -514,15 +568,16 @@ def compare_runs(
         "selection_split": SELECTION_SPLIT,
         "selection_metric": SELECTION_METRIC,
         "selection_note": "best_run_id ranks validation macro-F1 only; "
-                          "headline metrics are the final evaluation "
-                          "(evaluated_on) and never drive selection.",
+                          "test headline metrics are hidden until a "
+                          "run is adopted and never drive selection.",
         "completed": sum(1 for r in rows if r["status"] in ("completed", "succeeded")),
         "total": len(rows),
     }
 
 
 def adopt_benchmark_run(
-    db: DBSession, *, user_id: str, benchmark_id: str, run_id: str
+    db: DBSession, *, user_id: str, benchmark_id: str, run_id: str,
+    override_non_best: bool = False,
 ) -> dict[str, Any]:
     """Adopt one candidate: promote its model, really cancel the rest.
 
@@ -536,6 +591,27 @@ def adopt_benchmark_run(
         raise ImageRunError("Benchmark run not found.", 404)
     if target["status"] not in ("completed", "succeeded"):
         raise ImageRunError("Only a completed benchmark run can be adopted.", 409)
+    # M3: adoption is a validation-only decision.  A candidate with
+    # no recorded validation selection score cannot be adopted, and
+    # adopting a non-best candidate needs an explicit override that
+    # is recorded (test metrics were hidden, so this cannot be a
+    # silent test-driven pick).
+    if (target.get("metrics") or {}).get("selection_macro_f1") is None:
+        raise ImageRunError(
+            "This candidate has no recorded validation selection "
+            "score, so it cannot be adopted on validation evidence.",
+            409,
+        )
+    non_best_override = bool(
+        comparison.get("best_run_id") not in (None, run_id)
+    )
+    if non_best_override and not override_non_best:
+        raise ImageRunError(
+            "This candidate is not the validation-best run; pass "
+            "override_non_best=true to adopt it anyway. The override "
+            "is recorded with the benchmark.",
+            409,
+        )
     for row in comparison["runs"]:
         run = db.get(AnalysisRun, row["run_id"])
         if run is None:
@@ -543,6 +619,13 @@ def adopt_benchmark_run(
         config = dict(run.config_json or {})
         bench = dict(config.get("image_benchmark") or {})
         bench["adopted"] = row["run_id"] == run_id
+        if row["run_id"] == run_id and non_best_override:
+            bench["adopted_non_best_override"] = True
+            bench["selection_contamination_note"] = (
+                "Adopted over the validation-best candidate by "
+                "explicit override; test metrics were hidden until "
+                "adoption."
+            )
         config["image_benchmark"] = bench
         run.config_json = config
     db.commit()
@@ -637,7 +720,8 @@ def suggest_adaptive_params(history: list[tuple[dict, float]], *, seed: int) -> 
 
 
 def _config_from_adaptive_params(params: dict, *, epochs: int, image_size: int,
-                                 seed: int, splits: ImageSplitConfig | None) -> ImageTrainingConfig:
+                                 seed: int, splits: ImageSplitConfig | None,
+                                 label_safety_confirmed: bool = False) -> ImageTrainingConfig:
     return ImageTrainingConfig(
         architecture=params["architecture"], epochs=epochs,
         batch_size=int(params["batch_size"]), learning_rate=float(params["learning_rate"]),
@@ -647,7 +731,7 @@ def _config_from_adaptive_params(params: dict, *, epochs: int, image_size: int,
         freeze_backbone_epochs=min(int(params["freeze_backbone_epochs"]), epochs),
         early_stopping_patience=3, seed=seed,
         preprocessing=ImagePreprocessingConfig(
-            image_size=image_size, augmentation=_augmentation(params["augmentation"])),
+            image_size=image_size, augmentation=_augmentation(params["augmentation"], label_safety_confirmed=label_safety_confirmed)),
         splits=splits or ImageSplitConfig(seed=seed),
     )
 
@@ -658,6 +742,7 @@ def _queue_adaptive_trial(db, *, session, user_id, search: dict, trial_index: in
         params, epochs=search["epochs"], image_size=search["image_size"],
         seed=search["seed"],
         splits=ImageSplitConfig.model_validate(search["splits"]) if search.get("splits") else None,
+        label_safety_confirmed=bool(search.get("augmentation_label_safety_confirmed")),
     )
     return queue_image_training_run(
         db, session=session, user_id=user_id, config=config, dispatch=dispatch,
@@ -674,9 +759,10 @@ def _queue_adaptive_trial(db, *, session, user_id, search: dict, trial_index: in
 
 def create_adaptive_search(db, *, session, user_id, max_trials=4, epochs=6,
                            image_size=128, seed=42, time_budget_minutes=60,
-                           splits=None, dispatch=None) -> dict[str, Any]:
+                           splits=None, dispatch=None,
+                           augmentation_label_safety_confirmed: bool = False) -> dict[str, Any]:
     """Queue trial 1; later trials are suggested from completed metrics."""
-    _require_selection_split(splits)
+    _require_selection_split(splits, session)
     if session.archived_at is not None:
         raise ImageRunError(
             "Restore this archived dataset before starting a search.", 409)
@@ -702,6 +788,7 @@ def create_adaptive_search(db, *, session, user_id, max_trials=4, epochs=6,
             minutes=max(5, min(time_budget_minutes, 24 * 60)))).isoformat(),
         "pruner": "trial_stagnation", "state": "running",
         "selection_split": SELECTION_SPLIT, "selection_metric": SELECTION_METRIC,
+        "augmentation_label_safety_confirmed": bool(augmentation_label_safety_confirmed),
     }
     params = suggest_adaptive_params([], seed=seed)
     run = _queue_adaptive_trial(db, session=session, user_id=user_id, search=search,
@@ -798,6 +885,22 @@ def advance_adaptive_search(db, finished_run, *, dispatch=None) -> dict | None:
         return None
     if datetime.now(timezone.utc) >= datetime.fromisoformat(search["deadline"]):
         return None
+    # M6: a finished trial with no validation selection score (e.g.
+    # source_split without a val folder) gives the sampler no
+    # objective; suggesting again would repeat the same trial.
+    # Stop instead of burning the remaining budget on repeats.
+    if _selection_value(_run_metrics(db, finished_run)) is None and \
+            finished_run.status in ("completed", "succeeded"):
+        reason = (
+            "finished trial recorded no validation selection metrics "
+            "(source_split may have no val folder); stopping instead "
+            "of repeating the same trial"
+        )
+        _stop_adaptive_search(
+            db, runs, state="stopped_no_validation", reason=reason)
+        return {"search_id": search["search_id"],
+                "state": "stopped_no_validation", "reason": reason,
+                "trials": len(runs)}
     history: list[tuple[dict, float]] = []
     for run in runs:
         # Objective = validation macro-F1 only.  Test metrics must

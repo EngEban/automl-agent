@@ -27,6 +27,9 @@ const securityHeaders = [
       // would force dynamic rendering of every route. Kept
       // deliberately (documented in REPAIR_PROGRAM_AR.md CR4-18);
       // connect/img destinations are pinned below.
+      // FRESH-F10 (skipped, wide): nonce-based script-src needs
+      // per-request middleware + dynamic rendering audit; do not
+      // bolt it on without measuring the static-route cost.
       "script-src 'self' 'unsafe-inline'",
       // FE-18: fonts are self-hosted via next/font and no Google
       // avatar/content images are loaded, so the former Google

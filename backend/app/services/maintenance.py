@@ -145,10 +145,15 @@ def _prune_expired_auth_state(db: DBSession, now: datetime) -> dict[str, int]:
         )
     )
     counts["email_outbox"] = int(result.rowcount or 0)
+    # BE-M10: invite-use rows are the invite quota counter, not just
+    # audit history — purging them after the retention window reset
+    # every code's quota. They are exempt from retention deletion
+    # (one small row per invited registration, hash-only target).
     result = db.execute(
         delete(AuditLog).where(
             AuditLog.created_at
-            < now - timedelta(days=settings.AUDIT_LOG_RETENTION_DAYS)
+            < now - timedelta(days=settings.AUDIT_LOG_RETENTION_DAYS),
+            AuditLog.event != "auth.invite_used",
         )
     )
     counts["audit_logs"] = int(result.rowcount or 0)
@@ -390,13 +395,30 @@ def _delete_user_files(db: DBSession, user: User) -> None:
             ).all()
         )
 
+    # BE-M9: candidate dirs/files are built from the configured
+    # UPLOAD/REPORT/FIGURE/MODEL roots, which BE-25 allows outside
+    # STORAGE_DIR; containment only under STORAGE_DIR silently left
+    # those files behind on account deletion.
+    permitted_roots = [storage_root] + [
+        Path(configured).resolve(strict=False)
+        for configured in (
+            settings.UPLOAD_DIR, settings.REPORT_DIR,
+            settings.FIGURE_DIR, settings.MODEL_DIR,
+        )
+    ]
+
     def contained(path: Path) -> Path | None:
         try:
             resolved = path.resolve(strict=False)
-            resolved.relative_to(storage_root)
         except (OSError, RuntimeError, ValueError):
             return None
-        return resolved
+        for root in permitted_roots:
+            try:
+                resolved.relative_to(root)
+                return resolved
+            except ValueError:
+                continue
+        return None
 
     for directory in candidate_dirs:
         if directory.is_symlink():

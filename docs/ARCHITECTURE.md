@@ -205,7 +205,7 @@ internal identifiers (cookie/storage keys, `image-automl` API routes,
 `standard_automl` execution kind, database name) kept for
 session/data/API compatibility.
 
-GitHub Actions CI runs five jobs — backend (with PostgreSQL/Redis
+GitHub Actions CI runs six jobs — backend (with PostgreSQL/Redis
 services and coverage), frontend, Docker image builds, security
 (gitleaks, pip-audit, npm audit), and Playwright E2E against the
 isolated e2e Compose stack. The verified green baseline and the
