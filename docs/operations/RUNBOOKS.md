@@ -41,7 +41,10 @@ read-only, non-root workers cannot write to it; fix it once with:
 
 ```bash
 # --cap-add CHOWN: the service drops ALL capabilities by default.
-docker compose -f docker/docker-compose.yml run --rm --user root \
+# --env-file is required like every other compose command here:
+# without it interpolation looks in docker/.env and the ${...:?}
+# guards abort before the chown ever runs (INF-LOW).
+docker compose --env-file .env -f docker/docker-compose.yml run --rm --user root \
   --cap-add CHOWN --entrypoint chown \
   autodata-worker-light -R melyron:melyron /backups
 ```

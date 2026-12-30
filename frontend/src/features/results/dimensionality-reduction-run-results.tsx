@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -23,7 +24,7 @@ function numberValue(value: unknown): number | null {
 
 function displayNumber(value: unknown, digits = 6): string {
   const number = numberValue(value);
-  return number === null ? "Unavailable" : number.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return number === null ? "Unavailable" : number.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: digits });
 }
 
 export function DimensionalityReductionRunResults({
@@ -122,17 +123,17 @@ export function DimensionalityReductionRunResults({
         <div><dt>Dataset</dt><dd>{datasetName}</dd></div>
         <div><dt>Estimator</dt><dd>{result.estimator_name}</dd></div>
         <div><dt>Estimator ID</dt><dd><code>{result.estimator_id}</code></dd></div>
-        <div><dt>Fitted rows</dt><dd>{result.dimensionality_reduction_summary?.fitted_row_count.toLocaleString() ?? result.processed_row_count.toLocaleString()}</dd></div>
-        <div><dt>Selected input features</dt><dd>{result.dimensionality_reduction_summary?.raw_selected_feature_count.toLocaleString() ?? "Unavailable"}</dd></div>
-        <div><dt>Prepared features</dt><dd>{result.dimensionality_reduction_summary?.prepared_feature_count.toLocaleString() ?? "Unavailable"}</dd></div>
-        <div><dt>Output components</dt><dd>{totalComponents ? totalComponents.toLocaleString() : "Unavailable"}</dd></div>
-        <div><dt>Output shape</dt><dd>{summary ? `${summary.output_shape[0].toLocaleString()} × ${summary.output_shape[1].toLocaleString()}` : "Unavailable"}</dd></div>
+        <div><dt>Fitted rows</dt><dd>{result.dimensionality_reduction_summary?.fitted_row_count.toLocaleString(intlLocale(currentLocale())) ?? result.processed_row_count.toLocaleString(intlLocale(currentLocale()))}</dd></div>
+        <div><dt>Selected input features</dt><dd>{result.dimensionality_reduction_summary?.raw_selected_feature_count.toLocaleString(intlLocale(currentLocale())) ?? "Unavailable"}</dd></div>
+        <div><dt>Prepared features</dt><dd>{result.dimensionality_reduction_summary?.prepared_feature_count.toLocaleString(intlLocale(currentLocale())) ?? "Unavailable"}</dd></div>
+        <div><dt>Output components</dt><dd>{totalComponents ? totalComponents.toLocaleString(intlLocale(currentLocale())) : "Unavailable"}</dd></div>
+        <div><dt>Output shape</dt><dd>{summary ? `${summary.output_shape[0].toLocaleString(intlLocale(currentLocale()))} × ${summary.output_shape[1].toLocaleString(intlLocale(currentLocale()))}` : "Unavailable"}</dd></div>
         <div><dt>Source-row scope</dt><dd>{(summary?.source_row_scope ?? result.dimensionality_reduction_summary?.source_row_scope ?? "unknown").replaceAll("_", " ")}</dd></div>
         <div><dt>Execution duration</dt><dd>{duration === null ? "Unavailable" : `${duration.toFixed(2)} s`}</dd></div>
       </dl>
       {varianceTotal !== null && <p className="results-ranking-note">Sum of explained variance ratios reported by this estimator: {displayNumber(varianceTotal * 100, 3)}%. This appears only when the estimator exposes explained variance.</p>}
       {reconstructionError !== null && <p className="results-ranking-note">Fitted reconstruction error: {displayNumber(reconstructionError)}.</p>}
-      {iterations !== null && <p className="results-ranking-note">FastICA iterations: {iterations.toLocaleString()} · convergence: {stats.converged === true ? "converged" : stats.converged === false ? "not converged" : "not reported"}.</p>}
+      {iterations !== null && <p className="results-ranking-note">FastICA iterations: {iterations.toLocaleString(intlLocale(currentLocale()))} · convergence: {stats.converged === true ? "converged" : stats.converged === false ? "not converged" : "not reported"}.</p>}
       {result.warnings.length > 0 && <Alert tone="warning" title="Run notes"><ul>{result.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></Alert>}
       {playgroundHref && <Link className="button button-outline" href={playgroundHref}>Open fitted model in Playground <ExternalLink size={14} aria-hidden="true" /></Link>}
       <a className="button button-outline" href="#dimensionality-reduction-visualization">Open in Visualization Lab <ExternalLink size={14} aria-hidden="true" /></a>
@@ -146,10 +147,10 @@ export function DimensionalityReductionRunResults({
       {pageError && <Alert tone="error" title="Projection rows unavailable">{pageError}</Alert>}
       {loadingPage && <p role="status">Loading projected rows…</p>}
       {page && <>
-        <p className="results-section-caption">{page.total.toLocaleString()} fitted rows · {componentStart.toLocaleString()}–{componentEnd.toLocaleString()} of {totalComponents.toLocaleString()} components · {page.source_row_scope.replaceAll("_", " ")} scope</p>
-        {page.items.length ? <div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Fitted row</th><th scope="col">Source row ID</th>{page.component_names.map((name) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td>{(item.row_index + 1).toLocaleString()}</td><td>{String(item.source_row_id ?? "Unavailable")}</td>{page.component_names.map((name) => <td key={name}>{displayNumber(item.values[name])}</td>)}</tr>)}</tbody></table></div> : <p className="results-unavailable-copy">No fitted projection rows are available for this page.</p>}
-        <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString() : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString()} of {page.total.toLocaleString()}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loadingPage} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous rows</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loadingPage} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next rows</Button></div></div>
-        {totalComponents > COMPONENT_PAGE_SIZE && <div className="playground-model-pagination"><span>Components {componentStart}–{componentEnd} of {totalComponents.toLocaleString()}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={componentOffset === 0 || loadingPage} onClick={() => setComponentOffset((value) => Math.max(0, value - COMPONENT_PAGE_SIZE))}>Previous components</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={componentOffset + COMPONENT_PAGE_SIZE >= totalComponents || loadingPage} onClick={() => setComponentOffset((value) => value + COMPONENT_PAGE_SIZE)}>Next components</Button></div></div>}
+        <p className="results-section-caption">{page.total.toLocaleString(intlLocale(currentLocale()))} fitted rows · {componentStart.toLocaleString(intlLocale(currentLocale()))}–{componentEnd.toLocaleString(intlLocale(currentLocale()))} of {totalComponents.toLocaleString(intlLocale(currentLocale()))} components · {page.source_row_scope.replaceAll("_", " ")} scope</p>
+        {page.items.length ? <div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Fitted row</th><th scope="col">Source row ID</th>{page.component_names.map((name) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td data-label="Fitted row">{(item.row_index + 1).toLocaleString(intlLocale(currentLocale()))}</td><td data-label="Source row ID">{String(item.source_row_id ?? "Unavailable")}</td>{page.component_names.map((name) => <td key={name} data-label={name}>{displayNumber(item.values[name])}</td>)}</tr>)}</tbody></table></div> : <p className="results-unavailable-copy">No fitted projection rows are available for this page.</p>}
+        <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString(intlLocale(currentLocale())) : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString(intlLocale(currentLocale()))} of {page.total.toLocaleString(intlLocale(currentLocale()))}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loadingPage} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous rows</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loadingPage} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next rows</Button></div></div>
+        {totalComponents > COMPONENT_PAGE_SIZE && <div className="playground-model-pagination"><span>Components {componentStart}–{componentEnd} of {totalComponents.toLocaleString(intlLocale(currentLocale()))}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={componentOffset === 0 || loadingPage} onClick={() => setComponentOffset((value) => Math.max(0, value - COMPONENT_PAGE_SIZE))}>Previous components</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={componentOffset + COMPONENT_PAGE_SIZE >= totalComponents || loadingPage} onClick={() => setComponentOffset((value) => value + COMPONENT_PAGE_SIZE)}>Next components</Button></div></div>}
       </>}
     </Card>
   </div>;

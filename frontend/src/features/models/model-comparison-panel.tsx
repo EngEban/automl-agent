@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -560,7 +561,7 @@ export function ModelComparisonPanel({
         {modelPage && modelPage.items.length > 0 && !modelPage.items.some(supportsNewRowPrediction) && <p className="playground-hint">No prediction-compatible model versions are available on this page.</p>}
         {modelPage && modelPage.total_pages > 1 && (
           <div className="playground-model-pagination">
-            <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString()} versions</span>
+            <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString(intlLocale(currentLocale()))} versions</span>
             <div>
               <Button type="button" variant="outline" disabled={modelPage.page <= 1} onClick={() => setModelsPage((page) => Math.max(1, page - 1))}>Previous</Button>
               <Button type="button" variant="outline" disabled={!modelPage.has_more} onClick={() => setModelsPage((page) => Math.min(modelPage.total_pages, page + 1))}>Next</Button>
@@ -720,7 +721,7 @@ export function ModelComparisonPanel({
                   <tr key={row.identity}>
                     <th scope="row">{row.label}</th>
                     {row.values.map((probability, index) => (
-                      <td key={`${row.label}-${selectedIds[index]}`}>{probability === undefined ? "Unavailable" : formatProbability(probability)}</td>
+                      <td key={`${row.label}-${selectedIds[index]}`} data-label={modelNameFromList(modelPage, selectedIds[index])}>{probability === undefined ? "Unavailable" : formatProbability(probability)}</td>
                     ))}
                   </tr>
                 ))}

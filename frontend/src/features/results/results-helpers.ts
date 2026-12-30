@@ -1,6 +1,6 @@
 import { isRecord } from "../../lib/shared.ts";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
-import { currentLocale, formatNumber } from "../i18n/locale.ts";
+import { currentLocale, intlLocale, formatNumber } from "../i18n/locale.ts";
 
 export interface ComparisonRow {
   model: string;
@@ -101,7 +101,7 @@ export function metricLabel(metric: string): string {
 
 export function metricValueLabel(metric: string, value: number): string {
   if (["Accuracy", "F1_Weighted", "F1_Macro", "Balanced_Accuracy"].includes(metric) && value >= 0 && value <= 1) {
-    return `${(value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}%`;
+    return `${(value * 100).toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 1 })}%`;
   }
   return formatNumber(currentLocale(), value, { maximumFractionDigits: 4 });
 }

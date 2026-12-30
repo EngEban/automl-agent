@@ -27,6 +27,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 REFRESH_COOKIE = "automl_refresh"
+# The refresh token is read only by /auth/refresh and /auth/logout,
+# mounted at both /api/auth and the /api/v1/auth alias. One cookie
+# per prefix (same name/value) keeps it off every other /api/*
+# request; the old single Path=/api cookie rode on all of them
+# (audit Low, supersedes the BE-33 tradeoff). Browsers send only the
+# cookie whose Path matches, so rotation state is not doubled.
+REFRESH_COOKIE_PATHS = ("/api/auth", "/api/v1/auth")
 GOOGLE_STATE_COOKIE = "automl_google_oauth"
 GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 GOOGLE_ERROR_CODES = {
@@ -71,21 +78,27 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         **_cookie_options(),
     )
-    refresh_options = _cookie_options()
-    # BE-33: path=/api (not /api/auth) so the cookie is also sent to
-    # the versioned /api/v1/auth/* alias. Tradeoff: it now rides on
-    # every /api/* request instead of only auth endpoints; it stays
-    # HttpOnly + SameSite-bound and is never sent outside /api, and
-    # the alternative (a second cookie per prefix) doubles rotation
-    # state. SameSite=None still requires Secure (enforced in M1
-    # settings validation).
-    refresh_options["path"] = "/api"
-    response.set_cookie(
+    for refresh_path in REFRESH_COOKIE_PATHS:
+        refresh_options = _cookie_options()
+        refresh_options["path"] = refresh_path
+        response.set_cookie(
+            REFRESH_COOKIE,
+            refresh_token,
+            max_age=settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60,
+            **refresh_options,
+        )
+    # Expire the legacy broad Path=/api cookie so existing clients
+    # stop sending the refresh token to non-auth endpoints at their
+    # next login/rotation instead of at its natural expiry.
+    legacy = Response()
+    legacy.delete_cookie(
         REFRESH_COOKIE,
-        refresh_token,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60,
-        **refresh_options,
+        path="/api",
+        domain=_cookie_options().get("domain"),
+        secure=_cookie_options()["secure"],
+        samesite=_cookie_options()["samesite"],
     )
+    response.headers.append("set-cookie", legacy.headers["set-cookie"])
     csrf_options = _cookie_options()
     csrf_options["httponly"] = False
     response.set_cookie(CSRF_COOKIE, csrf_token, max_age=settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, **csrf_options)
@@ -100,8 +113,8 @@ def _clear_auth_cookies(response: Response) -> None:
     )
     for name, cookie_path in (
         (ACCESS_COOKIE, "/"),
-        (REFRESH_COOKIE, "/api"),
-        (REFRESH_COOKIE, "/api/auth"),  # legacy pre-BE-33 cookie
+        *((REFRESH_COOKIE, path) for path in REFRESH_COOKIE_PATHS),
+        (REFRESH_COOKIE, "/api"),  # legacy broad-path cookie
         (REFRESH_COOKIE, "/"),  # legacy pre-M-02 cookie
         (CSRF_COOKIE, "/"),
     ):
@@ -257,20 +270,20 @@ def _queue_email(db, kind: str, recipient: str, token: str) -> None:
 def _queue_dummy_email(db, kind: str) -> None:
     """Equalize neutral-response work without sending (BE-32).
 
-    Same token minting, outbox-shaped insert (rolled back) and broker
-    nudge as the real path; nothing persists and no mail is sent.
+    Same token minting and outbox-shaped insert (rolled back) as the
+    real path; nothing persists and no mail is sent. Deliberately no
+    broker dispatch (audit Low): nudging the outbox task was a real
+    side effect of a dummy path — it woke the worker and delivered
+    other accounts' pending mail early, and made neutral responses
+    observable through broker/worker activity. The dispatch is a
+    fire-and-forget enqueue whose cost is negligible next to the
+    token mint + insert kept here.
     """
     auth_service.create_access_token(
         {"sub": str(uuid.uuid4()), "type": "verify"},
         expires_minutes=settings.EMAIL_VERIFICATION_TOKEN_EXPIRE_MINUTES,
     )
     email_outbox.dummy_enqueue(db, kind)
-    try:
-        from app.tasks.maintenance_tasks import dispatch_email_outbox_task
-
-        dispatch_email_outbox_task.apply_async()
-    except Exception:
-        logger.warning("Email outbox dispatch deferred (kind=%s)", kind)
 
 
 def _email_send_allowed(kind: str, recipient: str) -> bool:

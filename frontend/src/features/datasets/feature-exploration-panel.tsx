@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
@@ -136,7 +137,7 @@ function FeatureOverview({ columns }: { columns: FeatureColumn[] }) {
     <section className="feature-explorer-section" aria-labelledby="feature-overview-title">
       <div className="feature-explorer-section-heading">
         <div><span className="section-overline">01 · FEATURE OVERVIEW</span><h4 id="feature-overview-title">Feature quality and distributions</h4></div>
-        <span>{columns.length.toLocaleString()} returned</span>
+        <span>{columns.length.toLocaleString(intlLocale(currentLocale()))} returned</span>
       </div>
       <div className="feature-explorer-table-scroll">
         <table className="dashboard-table feature-explorer-table">
@@ -148,16 +149,16 @@ function FeatureOverview({ columns }: { columns: FeatureColumn[] }) {
                   <span>{column.name}</span>
                   {column.potential_issues.length > 0 && <small>{column.potential_issues.slice(0, 2).join(" ")}</small>}
                 </th>
-                <td>{column.detected_type}</td>
-                <td>{column.missing_count.toLocaleString()} <small>({column.missing_percentage.toFixed(1)}%)</small></td>
-                <td>{column.unique_count.toLocaleString()}{column.is_constant && <small> · constant</small>}{column.is_near_constant && <small> · near constant</small>}</td>
-                <td>
+                <td data-label="Type">{column.detected_type}</td>
+                <td data-label="Missing">{column.missing_count.toLocaleString(intlLocale(currentLocale()))} <small>({column.missing_percentage.toFixed(1)}%)</small></td>
+                <td data-label="Unique">{column.unique_count.toLocaleString(intlLocale(currentLocale()))}{column.is_constant && <small> · constant</small>}{column.is_near_constant && <small> · near constant</small>}</td>
+                <td data-label="Summary">
                   {column.numeric_statistics ? (
                     <span>Median {column.numeric_statistics.median ?? "—"} · mean {column.numeric_statistics.mean ?? "—"} · range {column.numeric_statistics.minimum ?? "—"} to {column.numeric_statistics.maximum ?? "—"}</span>
                   ) : column.top_categories.length > 0 ? (
                     <details className="feature-category-details">
                       <summary>Top {column.top_categories.length} categories</summary>
-                      <ul>{column.top_categories.slice(0, 5).map((item) => <li key={item.category}>{item.category}: {item.count.toLocaleString()} ({item.percentage.toFixed(1)}%)</li>)}</ul>
+                      <ul>{column.top_categories.slice(0, 5).map((item) => <li key={item.category}>{item.category}: {item.count.toLocaleString(intlLocale(currentLocale()))} ({item.percentage.toFixed(1)}%)</li>)}</ul>
                     </details>
                   ) : <span className="feature-explorer-muted">No summary available</span>}
                 </td>
@@ -203,7 +204,7 @@ function RelationshipSection({ matrix }: { matrix: FeatureMatrix }) {
               <tbody>{features.map((feature, row) => (
                 <tr key={feature}><th scope="row" title={feature}>{feature}</th>{features.map((other, column) => {
                   const value = matrix.pearson[row]?.[column] ?? null;
-                  return <td key={other} style={{ backgroundColor: correlationColor(value) }} title={`${feature} and ${other}: ${value === null ? "insufficient data" : value.toFixed(3)}`}>{value === null ? "—" : value.toFixed(2)}</td>;
+                  return <td key={other} data-label={other} style={{ backgroundColor: correlationColor(value) }} title={`${feature} and ${other}: ${value === null ? "insufficient data" : value.toFixed(3)}`}>{value === null ? "—" : value.toFixed(2)}</td>;
                 })}</tr>
               ))}</tbody>
             </table>
@@ -231,7 +232,7 @@ function SelectionSection({ comparison }: { comparison: SelectionComparison }) {
     <section className="feature-explorer-section" aria-labelledby="feature-selection-title">
       <div className="feature-explorer-section-heading">
         <div><span className="section-overline">03 · FEATURE SELECTION</span><h4 id="feature-selection-title">Training-only method preview</h4></div>
-        {comparison.training_rows_used !== undefined && <span>{comparison.training_rows_used.toLocaleString()} training rows</span>}
+        {comparison.training_rows_used !== undefined && <span>{comparison.training_rows_used.toLocaleString(intlLocale(currentLocale()))} training rows</span>}
       </div>
       {comparison.status !== "success" ? (
         <p className="feature-explorer-muted">{comparison.message ?? "Choose a valid target and task type to compare selectors."}</p>
@@ -250,7 +251,7 @@ function SelectionSection({ comparison }: { comparison: SelectionComparison }) {
                 {method.status === "success" && (
                   <>
                     <div className="feature-selection-chips">{method.selected_features.length > 0 ? method.selected_features.map((feature) => <span key={feature}>{feature}</span>) : <span>No features selected</span>}</div>
-                    {method.ranking.length > 0 && <details><summary>View rankings and scores</summary><ol>{method.ranking.slice(0, 10).map((item) => <li key={item.feature}><span>{item.feature}</span><code>{item.score.toLocaleString(undefined, { maximumFractionDigits: 5 })}</code></li>)}</ol></details>}
+                    {method.ranking.length > 0 && <details><summary>View rankings and scores</summary><ol>{method.ranking.slice(0, 10).map((item) => <li key={item.feature}><span>{item.feature}</span><code>{item.score.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 5 })}</code></li>)}</ol></details>}
                     {method.excluded_features.length > 0 && <details><summary>Excluded features ({method.excluded_features.length})</summary><ul>{method.excluded_features.slice(0, 12).map((item) => <li key={`${item.feature}:${item.reason}`}><strong>{item.feature}</strong>: {item.reason}</li>)}</ul></details>}
                     {method.limitations.map((limitation) => <small className="feature-explorer-note" key={limitation}>{limitation}</small>)}
                   </>
@@ -274,7 +275,7 @@ function MethodComparison({ comparison }: { comparison: SelectionComparison }) {
       <div className="feature-explorer-table-scroll">
         <table className="dashboard-table feature-method-comparison-table">
           <thead><tr><th scope="col">Method</th><th scope="col">Status</th><th scope="col">Selected</th><th scope="col">Features</th><th scope="col">Time</th></tr></thead>
-          <tbody>{comparison.methods.map((method) => <tr key={method.name}><th scope="row">{method.name}</th><td>{method.status}</td><td>{method.selected_count}</td><td>{method.selected_features.join(", ") || "—"}</td><td>{method.duration_ms === null ? "—" : `${method.duration_ms.toFixed(1)} ms`}</td></tr>)}</tbody>
+          <tbody>{comparison.methods.map((method) => <tr key={method.name}><th scope="row">{method.name}</th><td data-label="Status">{method.status}</td><td data-label="Selected">{method.selected_count}</td><td data-label="Features">{method.selected_features.join(", ") || "—"}</td><td data-label="Time">{method.duration_ms === null ? "—" : `${method.duration_ms.toFixed(1)} ms`}</td></tr>)}</tbody>
         </table>
       </div>
       <div className="feature-agreement-list">
@@ -366,13 +367,13 @@ export function FeatureExplorationPanel({
       {result && (
         <div className="feature-exploration-results" aria-live="polite">
           <div className="feature-exploration-summary">
-            <div><span>Rows</span><strong>{result.n_rows.toLocaleString()}</strong></div>
-            <div><span>Features</span><strong>{result.n_columns.toLocaleString()}</strong></div>
-            <div><span>Missing values</span><strong>{result.profile.missing_count.toLocaleString()}</strong></div>
-            <div><span>Duplicate rows</span><strong>{result.profile.duplicate_row_count.toLocaleString()}</strong></div>
+            <div><span>Rows</span><strong>{result.n_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+            <div><span>Features</span><strong>{result.n_columns.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+            <div><span>Missing values</span><strong>{result.profile.missing_count.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+            <div><span>Duplicate rows</span><strong>{result.profile.duplicate_row_count.toLocaleString(intlLocale(currentLocale()))}</strong></div>
             <div><span>Quality score</span><strong>{result.profile.quality_score.toFixed(1)}%</strong></div>
           </div>
-          {result.sampled && <p className="feature-explorer-note">Profile and relationship statistics use {result.profiled_rows.toLocaleString()} deterministically sampled rows.</p>}
+          {result.sampled && <p className="feature-explorer-note">Profile and relationship statistics use {result.profiled_rows.toLocaleString(intlLocale(currentLocale()))} deterministically sampled rows.</p>}
           {result.profile.warnings.slice(0, 5).map((warning) => <p className="feature-explorer-warning" key={warning}>{warning}</p>)}
           <FeatureOverview columns={result.profile.columns} />
           <RelationshipSection matrix={result.relationships} />

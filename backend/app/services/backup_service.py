@@ -68,6 +68,15 @@ _MAGIC = b"MELYRON-BACKUP-v1\n"
 _MAGIC_V2 = b"MELYRON-BACKUP-v2\n"
 _PBKDF2_ITERATIONS = 600_000
 _CHUNK_BYTES = 8 * 1024 * 1024
+# Largest legitimate v2 chunk token: Fernet overhead (version +
+# timestamp + IV + HMAC = 57 bytes) plus PKCS7-padded ciphertext for
+# one chunk + its 8-byte sequence prefix, base64url-encoded. The
+# decryptor rejects a declared token_length above this before
+# allocating/reading, instead of trusting the header (audit Low:
+# the previous 64 MiB ceiling allowed ~6x the real maximum).
+_MAX_TOKEN_BYTES = 4 * (
+    (57 + ((_CHUNK_BYTES + 8) // 16 + 1) * 16 + 2) // 3
+)
 _FREE_SPACE_MARGIN = 16 * 1024 * 1024
 
 
@@ -127,7 +136,7 @@ def _decrypt_stream(source, destination, passphrase: str) -> None:
         if len(header) != 8:
             raise ValueError("Truncated Melyron backup archive.")
         token_length = int.from_bytes(header, "big")
-        if token_length > 64 * 1024 * 1024:
+        if token_length == 0 or token_length > _MAX_TOKEN_BYTES:
             raise ValueError("Corrupt Melyron backup archive (chunk size).")
         token = source.read(token_length)
         if len(token) != token_length:
@@ -210,17 +219,68 @@ def _dump_database(target: Path) -> str:
     env = dict(os.environ)
     if parsed.password:
         env["PGPASSWORD"] = unquote(parsed.password)
-    sslmode = parse_qs(parsed.query).get("sslmode", [None])[0]
-    if sslmode:
-        env["PGSSLMODE"] = sslmode
+    # Forward every libpq-recognized URL parameter (audit Low: only
+    # sslmode used to survive, so e.g. sslrootcert/connect_timeout/
+    # options silently changed the connection pg_dump made versus
+    # the application). Values travel via PG* environment variables,
+    # never argv. Unrecognized parameters are named in a warning
+    # (names only) instead of being dropped silently; driver-specific
+    # options (psycopg prepare_threshold etc.) have no pg_dump
+    # meaning and must not fail the backup.
+    query = parse_qs(parsed.query)
+    _libpq_env = {
+        "sslmode": "PGSSLMODE",
+        "sslcert": "PGSSLCERT",
+        "sslkey": "PGSSLKEY",
+        "sslrootcert": "PGSSLROOTCERT",
+        "sslcrl": "PGSSLCRL",
+        "sslcrldir": "PGSSLCRLDIR",
+        "sslsni": "PGSSLSNI",
+        "connect_timeout": "PGCONNECT_TIMEOUT",
+        "application_name": "PGAPPNAME",
+        "options": "PGOPTIONS",
+        "channel_binding": "PGCHANNELBINDING",
+        "gssencmode": "PGGSSENCMODE",
+        "krbsrvname": "PGKRBSRVNAME",
+        "target_session_attrs": "PGTARGETSESSIONATTRS",
+        "load_balance_mode": "PGLOADBALANCEMODE",
+        "service": "PGSERVICE",
+        "passfile": "PGPASSFILE",
+    }
+    unforwarded = []
+    for name, values in query.items():
+        if name in {"host", "port", "user", "password", "dbname"}:
+            continue  # handled as argv/PGPASSWORD below
+        env_name = _libpq_env.get(name)
+        if env_name is None:
+            unforwarded.append(name)
+        elif values and values[0]:
+            env[env_name] = values[0]
+    if unforwarded:
+        logger.warning(
+            "pg_dump: DATABASE_URL parameter(s) not forwarded "
+            "(no libpq equivalent): %s",
+            ", ".join(sorted(unforwarded)),
+        )
     argv = ["pg_dump", "--format=custom", "--file", str(target)]
-    if parsed.hostname:
-        argv += ["--host", parsed.hostname]
-    if parsed.port:
-        argv += ["--port", str(parsed.port)]
-    if parsed.username:
-        argv += ["--username", unquote(parsed.username)]
-    database = unquote(parsed.path.lstrip("/"))
+    # SQLAlchemy-style ?host=/socket/dir (or a query host override)
+    # names the real endpoint when the URL authority is empty.
+    host = query.get("host", [None])[0] or parsed.hostname
+    if host:
+        argv += ["--host", host]
+    port = query.get("port", [None])[0] or parsed.port
+    if port:
+        argv += ["--port", str(port)]
+    username = query.get("user", [None])[0] or (
+        unquote(parsed.username) if parsed.username else None
+    )
+    if username:
+        argv += ["--username", username]
+    if not parsed.password and query.get("password", [None])[0]:
+        env["PGPASSWORD"] = query["password"][0]
+    database = query.get("dbname", [None])[0] or unquote(
+        parsed.path.lstrip("/")
+    )
     if database:
         argv += ["--dbname", database]
     result = subprocess.run(

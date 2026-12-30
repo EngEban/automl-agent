@@ -395,24 +395,38 @@ def _scan_json_array(source) -> bool:
     pos = 0
     eof = False
 
-    def fill() -> None:
+    def fill(min_new: int = 0) -> None:
         nonlocal buffer, pos, eof
         if pos > 65_536:
             buffer = buffer[pos:]
             pos = 0
-        chunk = source.read(DOWNLOAD_CHUNK_SIZE)
+        # Audit Low (quadratic CPU): a large single element used to
+        # be re-decoded from its start after every fixed-size chunk,
+        # so scanning an N-byte record cost O(N^2 / chunk). Callers
+        # retrying an incomplete element pass min_new >= the pending
+        # element size, doubling the buffer each retry; total decode
+        # and copy work is then O(N). Parts are joined once per fill
+        # for the same reason.
+        parts: list[str] = []
+        gained = 0
         try:
-            if not chunk:
-                eof = True
-                buffer += text_decoder.decode(b"", final=True)
-            else:
-                if isinstance(chunk, str):
-                    chunk = chunk.encode("utf-8")
-                buffer += text_decoder.decode(chunk)
+            while not eof and gained <= min_new:
+                chunk = source.read(DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    eof = True
+                    parts.append(text_decoder.decode(b"", final=True))
+                else:
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    decoded = text_decoder.decode(chunk)
+                    parts.append(decoded)
+                    gained += len(decoded)
         except UnicodeDecodeError as exc:
             raise DataLoadError(
                 f"Failed to read data (.json): {exc}"
             ) from exc
+        if parts:
+            buffer += "".join(parts)
 
     def peek_non_ws() -> str:
         nonlocal pos
@@ -449,7 +463,7 @@ def _scan_json_array(source) -> bool:
                             raise DataLoadError(
                                 "JSON record is too large to load safely."
                             ) from exc
-                        fill()
+                        fill(min_new=len(buffer) - pos)
                         continue
                     except RecursionError as exc:
                         raise DataLoadError(
@@ -459,7 +473,7 @@ def _scan_json_array(source) -> bool:
                     if end == len(buffer) and not eof:
                         # A scalar (e.g. a number) may continue in the
                         # next chunk; refill and decode it whole.
-                        fill()
+                        fill(min_new=end - pos)
                         continue
                     break
                 pos = end

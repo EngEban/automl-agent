@@ -40,6 +40,11 @@ def openai_compatible_headers(
 ) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
+        # Audit Low (gzip): never invite content-encoding. httpx
+        # decompresses before the byte caps in the callers see the
+        # body, and one compressed chunk can expand far past the cap
+        # before it is checked. Callers also reject encoded replies.
+        "Accept-Encoding": "identity",
         "Content-Type": "application/json",
         "Host": endpoint.host_header,
     }
@@ -52,6 +57,22 @@ def openai_compatible_headers(
         headers["ngrok-skip-browser-warning"] = "true"
         
     return headers
+
+
+def content_encoding_is_identity(headers) -> bool:
+    """True when a provider reply carries no content-encoding.
+
+    Encoded (gzip/deflate/br) replies are rejected by provider
+    callers instead of decompressed: the byte caps must bound the
+    bytes actually materialized, and decompression happens inside
+    httpx before those caps run (audit Low).
+    """
+    value = ""
+    try:
+        value = headers.get("content-encoding") or ""
+    except AttributeError:
+        return False
+    return value.strip().casefold() in {"", "identity"}
 
 
 def openai_chat_completions_url(endpoint: PinnedEndpoint) -> str:
@@ -235,6 +256,18 @@ def _destination_is_allowed(
     return is_public_ip(normalized)
 
 
+# Audit Low (DNS limits): at most this many resolver threads may be
+# outstanding process-wide. A timed-out caller abandons its daemon
+# thread, but the thread keeps its slot until getaddrinfo returns,
+# so repeated timeouts cannot accumulate unbounded threads; excess
+# resolutions fail fast instead of queueing.
+_DNS_RESOLUTION_SLOTS = threading.BoundedSemaphore(32)
+# A hostname answer larger than this is truncated for validation:
+# only the first address is ever pinned/connected to, and every
+# processed address must still pass the destination policy.
+_MAX_DNS_RESULTS = 128
+
+
 def _getaddrinfo_with_deadline(host: str, port: int):
     """socket.getaddrinfo with a caller-side deadline (BE-40).
 
@@ -242,20 +275,28 @@ def _getaddrinfo_with_deadline(host: str, port: int):
     resolver far past the provider test budget. It runs on a daemon
     thread joined with a deadline; on timeout the caller fails with
     endpoint_dns_timeout while the abandoned thread finishes whenever
-    the OS resolver returns (it holds no locks or state). Repeated
-    timeouts can accumulate such threads until the resolver answers,
-    bounded in practice by the expensive-route rate limit.
+    the OS resolver returns. Outstanding threads are capped by
+    _DNS_RESOLUTION_SLOTS (audit Low); a slot is held until the
+    resolver actually returns, even after the caller times out.
     """
     timeout = min(5.0, float(settings.PROVIDER_TEST_TIMEOUT_SECONDS))
     outcome: dict = {}
+
+    if not _DNS_RESOLUTION_SLOTS.acquire(blocking=False):
+        raise ProviderManagementError(
+            "endpoint_dns_timeout",
+            "Endpoint DNS resolution is busy; retry shortly.", 422,
+        )
 
     def _resolve() -> None:
         try:
             outcome["results"] = socket.getaddrinfo(
                 host, port, type=socket.SOCK_STREAM,
-            )
+            )[:_MAX_DNS_RESULTS]
         except BaseException as exc:  # re-raised on the caller thread
             outcome["error"] = exc
+        finally:
+            _DNS_RESOLUTION_SLOTS.release()
 
     thread = threading.Thread(
         target=_resolve, name="provider-dns-resolve", daemon=True,

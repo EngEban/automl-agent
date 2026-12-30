@@ -40,3 +40,27 @@
 
 .advancedDetails { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius-control); padding: 6px 14px 14px; }
 .advancedDetails summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 650; }
+
+/* FE-L6: per-class metrics become labeled cards on mobile; the
+   confusion matrix (.confusion) stays a scrolling matrix. */
+@media (max-width: 640px) {
+  .table:not(.confusion) { display: block; }
+  .table:not(.confusion) thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap;
+  }
+  .table:not(.confusion) tbody { display: grid; gap: 10px; }
+  .table:not(.confusion) tr {
+    display: grid; gap: 6px; padding: 12px; border: 1px solid var(--border);
+    border-radius: var(--radius-control); background: var(--surface);
+  }
+  .table:not(.confusion) th, .table:not(.confusion) td {
+    display: block; padding: 2px 0; border: 0; text-align: start;
+  }
+  .table:not(.confusion) td[data-label]::before {
+    display: block; margin-bottom: 2px; color: var(--text-muted);
+    font-size: var(--font-size-label); font-weight: 650;
+    letter-spacing: .06em; text-transform: uppercase;
+    content: attr(data-label);
+  }
+}

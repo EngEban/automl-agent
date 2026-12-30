@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useMemo, useState } from "react";
 import { CheckboxField, TextInput } from "@/components/ui/form-controls";
@@ -38,7 +39,7 @@ export function ColumnPicker({
           type="search"
           value={query}
           disabled={disabled}
-          placeholder={`Filter ${columns.length.toLocaleString()} columns`}
+          placeholder={`Filter ${columns.length.toLocaleString(intlLocale(currentLocale()))} columns`}
           onChange={(event) => setQuery(event.currentTarget.value)}
         />
       )}
@@ -53,8 +54,8 @@ export function ColumnPicker({
       ))}
       {window_.matching > window_.visible.length && (
         <p className="analysis-studio-note" role="status">
-          Showing {window_.visible.length.toLocaleString()} of {window_.matching.toLocaleString()} matching
-          columns ({window_.total.toLocaleString()} total). Search to reach the rest; selections outside
+          Showing {window_.visible.length.toLocaleString(intlLocale(currentLocale()))} of {window_.matching.toLocaleString(intlLocale(currentLocale()))} matching
+          columns ({window_.total.toLocaleString(intlLocale(currentLocale()))} total). Search to reach the rest; selections outside
           this list are kept.
         </p>
       )}

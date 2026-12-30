@@ -1,3 +1,4 @@
+import { currentLocale, intlLocale } from "../i18n/locale.ts";
 import type {
   AnalysisOptions,
   CvScoring,
@@ -268,7 +269,7 @@ export function shortBenchmarkFingerprint(fingerprint: string | null): string {
 
 export function formatBenchmarkNumber(value: number | null, digits = 4): string {
   if (value == null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString(undefined, {
+  return value.toLocaleString(intlLocale(currentLocale()), {
     minimumFractionDigits: 0,
     maximumFractionDigits: digits,
   });
@@ -295,7 +296,7 @@ export function benchmarkRankDisclaimer(
 export function benchmarkHoldoutLabel(
   benchmark: FeatureSelectionBenchmark,
 ): string {
-  return `Holdout reserved: ${benchmark.holdout_row_count.toLocaleString()} rows held out before benchmarking, ${benchmark.holdout_rows_used_for_selection} used for selection. Candidates are compared on the ${benchmark.training_row_count.toLocaleString()} training rows only.`;
+  return `Holdout reserved: ${benchmark.holdout_row_count.toLocaleString(intlLocale(currentLocale()))} rows held out before benchmarking, ${benchmark.holdout_rows_used_for_selection} used for selection. Candidates are compared on the ${benchmark.training_row_count.toLocaleString(intlLocale(currentLocale()))} training rows only.`;
 }
 
 export function benchmarkWarnings(
@@ -313,7 +314,7 @@ export function benchmarkResourceEstimateLines(
   for (const estimate of benchmark.config.resource_estimates ?? []) {
     if (estimate.sfs_estimated_total_estimator_fits != null) {
       lines.push(
-        `SFS estimate: ${estimate.sfs_estimated_total_estimator_fits.toLocaleString()} estimator fits across all folds (${(estimate.sfs_estimated_fits_per_fold ?? 0).toLocaleString()} per fold).`,
+        `SFS estimate: ${estimate.sfs_estimated_total_estimator_fits.toLocaleString(intlLocale(currentLocale()))} estimator fits across all folds (${(estimate.sfs_estimated_fits_per_fold ?? 0).toLocaleString(intlLocale(currentLocale()))} per fold).`,
       );
     }
     if (estimate.rfe_estimated_total_cycles != null) {
@@ -340,18 +341,18 @@ export function benchmarkLimitsSummary(
     parts.push(`${limits.max_candidates} selector configurations + baseline`);
   }
   if (limits.max_folds != null) parts.push(`${limits.max_folds} folds`);
-  if (limits.max_rows != null) parts.push(`${limits.max_rows.toLocaleString()} rows`);
+  if (limits.max_rows != null) parts.push(`${limits.max_rows.toLocaleString(intlLocale(currentLocale()))} rows`);
   if (limits.max_feature_columns != null) {
     parts.push(`${limits.max_feature_columns} feature columns`);
   }
   if (limits.sfs_max_total_estimator_fits != null) {
-    parts.push(`SFS ${limits.sfs_max_total_estimator_fits.toLocaleString()} fits`);
+    parts.push(`SFS ${limits.sfs_max_total_estimator_fits.toLocaleString(intlLocale(currentLocale()))} fits`);
   }
   if (limits.rfe_max_total_cycles != null) {
     parts.push(`RFE ${limits.rfe_max_total_cycles} cycles`);
   }
   if (limits.max_runtime_seconds != null) {
-    parts.push(`${limits.max_runtime_seconds.toLocaleString()} s runtime per attempt`);
+    parts.push(`${limits.max_runtime_seconds.toLocaleString(intlLocale(currentLocale()))} s runtime per attempt`);
   }
   return parts.length ? `Server budgets: ${parts.join(" · ")}.` : null;
 }

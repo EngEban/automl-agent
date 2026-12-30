@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 /**
  * Shared image-classification panels (Phase 11), mounted inside the
@@ -166,7 +167,7 @@ export function ImageDatasetPanel({
   return (
     <div className={styles.panel}>
       <div className={styles.grid}>
-        <div className={styles.metric}><span>Images</span><strong>{meta.total_images.toLocaleString()}</strong></div>
+        <div className={styles.metric}><span>Images</span><strong>{meta.total_images.toLocaleString(intlLocale(currentLocale()))}</strong></div>
         <div className={styles.metric}><span>Classes</span><strong>{meta.classes.length}</strong></div>
         <div className={styles.metric}><span>Imbalance</span><strong>{meta.imbalance_ratio.toFixed(1)}:1</strong></div>
         <div className={styles.metric}>
@@ -185,7 +186,7 @@ export function ImageDatasetPanel({
               <div className={styles.barTrack} role="img" aria-label={`${row.name}: ${row.count} images`}>
                 <div className={styles.barFill} style={{ width: `${Math.max(2, row.share * 100)}%` }} />
               </div>
-              <span>{row.count.toLocaleString()} ({formatPercent(row.share)})</span>
+              <span>{row.count.toLocaleString(intlLocale(currentLocale()))} ({formatPercent(row.share)})</span>
             </div>
           ))}
         </div>
@@ -246,7 +247,7 @@ export function ImageDatasetPanel({
         {samples && (
           <div>
             <p className={styles.note}>
-              Showing {samples.items.length} of {samples.total.toLocaleString()} samples.
+              Showing {samples.items.length} of {samples.total.toLocaleString(intlLocale(currentLocale()))} samples.
             </p>
             <ul>
               {samples.items.map((sample) => (
@@ -794,7 +795,7 @@ export function ImageTrainingPanel({
       <h3>Train image classifier</h3>
       <p className={styles.note}>
         Simple setup: choose a model and how long to train — the defaults suit{" "}
-        {meta.total_images.toLocaleString()} images across {meta.classes.length} classes.
+        {meta.total_images.toLocaleString(intlLocale(currentLocale()))} images across {meta.classes.length} classes.
         No AI key is needed. Open Advanced only if you want to tune the details.
       </p>
       <div className={styles.formGrid}>
@@ -1026,10 +1027,10 @@ export function ImageEvaluationPanel({
               {Object.entries(evaluation.per_class).map(([name, metrics]) => (
                 <tr key={name}>
                   <th scope="row">{name}</th>
-                  <td>{formatPercent(metrics.precision)}</td>
-                  <td>{formatPercent(metrics.recall)}</td>
-                  <td>{metrics.f1.toFixed(3)}</td>
-                  <td>{metrics.support}</td>
+                  <td data-label="Precision">{formatPercent(metrics.precision)}</td>
+                  <td data-label="Recall">{formatPercent(metrics.recall)}</td>
+                  <td data-label="F1">{metrics.f1.toFixed(3)}</td>
+                  <td data-label="Support">{metrics.support}</td>
                 </tr>
               ))}
             </tbody>
@@ -1051,6 +1052,7 @@ export function ImageEvaluationPanel({
                     {row.map((cell) => (
                       <td
                         key={`${cell.actual}-${cell.predicted}`}
+                        data-label={cell.predicted}
                         title={`${cell.actual} → ${cell.predicted}: ${cell.count}`}
                         style={{
                           background: cell.diagonal

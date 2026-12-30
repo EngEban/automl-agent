@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
@@ -449,7 +450,7 @@ export function RunMonitorPanel({
         {userResponse.limitations.length > 0 && <div className="run-user-response-limitations"><strong>Limitations</strong><ul>{userResponse.limitations.map((item) => <li key={item}>{item}</li>)}</ul></div>}
         {userResponse.next_action && <p className="run-user-response-next"><strong>Next step:</strong> {userResponse.next_action}</p>}
         {reduction && <details><summary>Dimensionality reduction details</summary>
-          <p>{reduction.estimator_name} · {reduction.fitted_row_count.toLocaleString()} fitted rows · {reduction.raw_selected_feature_count} raw features · {reduction.prepared_feature_count} prepared · {reduction.output_component_count} components</p>
+          <p>{reduction.estimator_name} · {reduction.fitted_row_count.toLocaleString(intlLocale(currentLocale()))} fitted rows · {reduction.raw_selected_feature_count} raw features · {reduction.prepared_feature_count} prepared · {reduction.output_component_count} components</p>
           <p>Components · {reduction.output_component_names.join(", ")}</p>
           <p>Report · {reduction.report_available ? "Available" : "Unavailable"} · Notebook · {reduction.notebook_available ? "Available" : "Unavailable"}</p>
           {reduction.warnings.length > 0 && <ul>{reduction.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}

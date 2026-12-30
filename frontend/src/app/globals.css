@@ -2385,26 +2385,46 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
   .dashboard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .datasets-table, .model-registry-table, .runs-history-table, .dashboard-table { display: block; }
-  .datasets-table thead, .model-registry-table thead, .runs-history-table thead, .dashboard-table thead {
+  /* FE-L6: every non-matrix table becomes labeled cards on mobile,
+     not only datasets/models/runs/dashboard. Matrix tables
+     (correlation, confusion, chart-data) keep horizontal scroll
+     with a sticky first column below, since card-ifying a matrix
+     destroys the row/column reading. */
+  .datasets-table, .model-registry-table, .runs-history-table, .dashboard-table,
+  .results-table, .data-table, .playground-batch-table, .playground-comparison-table { display: block; }
+  .datasets-table thead, .model-registry-table thead, .runs-history-table thead, .dashboard-table thead,
+  .results-table thead, .data-table thead, .playground-batch-table thead, .playground-comparison-table thead {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }
-  .datasets-table tbody, .model-registry-table tbody, .runs-history-table tbody, .dashboard-table tbody { display: grid; gap: 10px; }
-  .datasets-table tr, .model-registry-table tr, .runs-history-table tr, .dashboard-table tr {
+  .datasets-table tbody, .model-registry-table tbody, .runs-history-table tbody, .dashboard-table tbody,
+  .results-table tbody, .data-table tbody, .playground-batch-table tbody, .playground-comparison-table tbody { display: grid; gap: 10px; }
+  .datasets-table tr, .model-registry-table tr, .runs-history-table tr, .dashboard-table tr,
+  .results-table tr, .data-table tr, .playground-batch-table tr, .playground-comparison-table tr {
     display: grid; gap: 6px; padding: 12px; border: 1px solid var(--border);
     border-radius: var(--radius-control); background: var(--surface);
   }
   .datasets-table th, .datasets-table td, .model-registry-table th, .model-registry-table td,
-  .runs-history-table th, .runs-history-table td, .dashboard-table th, .dashboard-table td {
+  .runs-history-table th, .runs-history-table td, .dashboard-table th, .dashboard-table td,
+  .results-table th, .results-table td, .data-table th, .data-table td,
+  .playground-batch-table th, .playground-batch-table td,
+  .playground-comparison-table th, .playground-comparison-table td {
     display: block; padding: 2px 0; border: 0; white-space: normal;
   }
-  /* FE-10: cards keep their column labels via data-label. */
+  /* FE-10/FE-L6: cards keep their column labels via data-label. */
   .datasets-table td[data-label]::before, .model-registry-table td[data-label]::before,
-  .runs-history-table td[data-label]::before, .dashboard-table td[data-label]::before {
+  .runs-history-table td[data-label]::before, .dashboard-table td[data-label]::before,
+  .results-table td[data-label]::before, .data-table td[data-label]::before,
+  .playground-batch-table td[data-label]::before,
+  .playground-comparison-table td[data-label]::before {
     display: block; margin-bottom: 2px; color: var(--text-muted);
     font-size: var(--font-size-label); font-weight: 650;
     letter-spacing: .06em; text-transform: uppercase;
     content: attr(data-label);
+  }
+  /* Matrix tables: scroll with the row header pinned. */
+  .results-confusion { overflow-x: auto; overscroll-behavior-inline: contain; }
+  .results-matrix-table th[scope="row"], .chart-data-table th[scope="row"] {
+    position: sticky; inset-inline-start: 0; background: var(--surface);
   }
 }
 .legal-main { flex: 1; width: min(760px, 100%); margin: 0 auto; padding: clamp(16px, 4vw, 48px); line-height: 1.7; }
@@ -2425,5 +2445,50 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
   select,
   textarea {
     font-size: 16px !important;
+  }
+}
+
+/* FE-L4: remaining sub-40px touch targets. Coarse pointers only, so
+   the dense desktop scale (owner's 11px decision) is untouched;
+   targets grow via min-height/padding or an expanded hit area,
+   never by changing font density. Decorative icon boxes and the
+   non-interactive auth preview are intentionally excluded. */
+@media (pointer: coarse) {
+  /* Dense form controls declared at 34-38px. */
+  .agent-session-picker .input,
+  .analysis-studio-fields .input,
+  .agent-advanced-card .input,
+  .datasets-search-wrap .input,
+  .results-session-select .input,
+  .results-control-grid .input,
+  .reports-create-controls .input,
+  .reports-filters .input,
+  .provider-assignment-card .input,
+  .provider-form .input,
+  .feature-exploration-controls select,
+  .feature-pair-detail select {
+    min-height: 40px;
+  }
+  /* Summaries: most had no floor at all. Padding expands the hit
+     area without changing layout or the disclosure marker; the
+     user-menu trigger already has its own 44px-class sizing. */
+  details > summary:not(.user-menu-trigger) {
+    min-height: 40px; padding-block: 10px;
+  }
+  /* Checkbox rows: the label is the target. */
+  .checkbox-field, .provider-checkbox, .playground-comparison-model-option {
+    min-height: 40px; align-items: center;
+  }
+  /* Standalone comparison checkbox: pad the cell hit area. */
+  .model-registry-table td[data-label="Compare"] { padding-block: 12px; }
+  .model-comparison-checkbox { width: 20px; height: 20px; }
+  /* Switch keeps its 24px pill; hit area expands to 40px tall. */
+  .switch { position: relative; }
+  .switch::after {
+    content: ""; position: absolute; inset: -8px 0;
+  }
+  /* Breadcrumb links (hidden <=700px, still coarse tablets). */
+  .breadcrumbs a {
+    display: inline-flex; min-height: 40px; align-items: center;
   }
 }

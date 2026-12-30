@@ -883,3 +883,52 @@ def validate_security_settings(config: Settings) -> None:
                 "REFRESH_RESPONSE_ENCRYPTION_KEY must differ from SECRET_KEY "
                 "and PROVIDER_CREDENTIAL_ENCRYPTION_KEY."
             )
+
+    if remote:
+        # Purpose separation, complete (audit Low): the pairwise checks
+        # above covered only some pairs — ARTIFACT_SIGNING_KEY could
+        # equal a JWT or handoff key, and the handoff/refresh keys were
+        # never compared with the JWT keys. Every configured key must
+        # differ from every key serving a different purpose, including
+        # rotation (previous) keys, so one leaked/rotated value never
+        # silently serves two purposes. Remote deployments only: local
+        # dev/test fallbacks (e.g. JWT keys falling back to SECRET_KEY)
+        # stay usable.
+        def _split_keys(value: str | None) -> list[str]:
+            return [entry.strip() for entry in (value or "").split(",") if entry.strip()]
+
+        purpose_keys: dict[str, list[str]] = {
+            "SECRET_KEY": [config.SECRET_KEY.strip()],
+            "JWT_ACCESS_KEY": _split_keys(config.JWT_ACCESS_KEY),
+            "JWT_REFRESH_KEY": _split_keys(config.JWT_REFRESH_KEY),
+            "JWT_EMAIL_KEY": _split_keys(config.JWT_EMAIL_KEY),
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": [enc_key] if enc_key else [],
+            "PROVIDER_CREDENTIAL_PREVIOUS_KEYS": _split_keys(
+                config.PROVIDER_CREDENTIAL_PREVIOUS_KEYS
+            ),
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY": _split_keys(handoff_key),
+            "NOTEBOOK_HANDOFF_PREVIOUS_KEYS": _split_keys(
+                config.NOTEBOOK_HANDOFF_PREVIOUS_KEYS
+            ),
+            "ARTIFACT_SIGNING_KEY": [artifact_key] if artifact_key else [],
+            "REFRESH_RESPONSE_ENCRYPTION_KEY": [refresh_key] if refresh_key else [],
+        }
+        # Previous keys belong to their purpose's family: a provider
+        # previous key may not equal a handoff key, etc. Families that
+        # share a purpose may repeat a value only within themselves
+        # (rotation lists), never across purposes.
+        families = {
+            "PROVIDER_CREDENTIAL_PREVIOUS_KEYS": "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
+            "NOTEBOOK_HANDOFF_PREVIOUS_KEYS": "NOTEBOOK_HANDOFF_ENCRYPTION_KEY",
+        }
+        seen: dict[str, str] = {}
+        for name, values in purpose_keys.items():
+            family = families.get(name, name)
+            for value in values:
+                owner = seen.setdefault(value, family)
+                if owner != family:
+                    raise RuntimeError(
+                        f"{name} must differ from {owner}: every "
+                        "encryption/signing key must be unique to its "
+                        "purpose for any remotely accessible deployment."
+                    )

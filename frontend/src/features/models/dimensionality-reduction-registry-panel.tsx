@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -75,7 +76,7 @@ export function DimensionalityReductionRegistryPanel({ token, sessionId, runId, 
       const inverseHref = entry.inverse ? dimensionalityReductionNavigation(run.session_id, run.id, model?.id, true).playgroundHref : null;
       return <li key={run.id}><div>
         <strong>{summary?.estimator_name ?? run.estimator_id ?? "Reduction model"}</strong>
-        <small>{run.dataset_name} · {run.estimator_id} · {new Date(run.created_at).toLocaleString()}</small>
+        <small>{run.dataset_name} · {run.estimator_id} · {new Date(run.created_at).toLocaleString(intlLocale(currentLocale()))}</small>
         <small>Run <code>{run.id}</code> · Model <code>{summary?.model_artifact_id ?? "Unavailable"}</code></small>
         <Badge tone={entry.compatible && !run.session_archived ? "green" : "amber"}>{!artifacts ? "Artifact listing unavailable" : !model ? "Artifact unavailable" : run.session_archived ? "Dataset archived" : model.dependency_compatibility === "incompatible" ? "Dependency mismatch" : entry.compatible ? "Compatible" : "Operation unavailable"}</Badge>
         {model && <details><summary>Model metadata</summary>

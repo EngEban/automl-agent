@@ -176,9 +176,14 @@ def trusted_client_ip(peer_ip: str | None, forwarded_for: str | None) -> str:
             # real client sits `hops` entries from the RIGHT. Anything
             # further left was supplied by the client and is spoofable.
             entries = [part.strip() for part in forwarded_for.split(",") if part.strip()]
-            if not entries:
+            if len(entries) < hops:
+                # Shorter chain than the configured trusted hops: the
+                # leftmost entry cannot be distinguished from a value
+                # the client supplied itself, so it is spoofable and
+                # must never become the bucket identity. Fall back to
+                # the (trusted proxy) peer.
                 return peer
-            candidate = entries[-hops] if len(entries) >= hops else entries[0]
+            candidate = entries[-hops]
             try:
                 return str(ipaddress.ip_address(candidate))
             except ValueError:

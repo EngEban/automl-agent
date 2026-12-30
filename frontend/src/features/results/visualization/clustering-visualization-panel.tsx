@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
@@ -131,13 +132,13 @@ export function ClusteringVisualizationPanel({
       <div className="results-section-heading"><div><span className="section-overline">VISUALIZATION LAB</span><h2>Clustering Views</h2></div></div>
       <p className="results-ranking-note">Cluster labels color fitted observations. DBSCAN noise is shown separately. Scatter axes are two selected source features; no projection or new model is fitted for this view.</p>
       <div className="clustering-visualization-metrics">
-        {validMetrics.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value.toLocaleString(undefined, { maximumFractionDigits: 5 })}</strong></div>)}
+        {validMetrics.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 5 })}</strong></div>)}
         {distribution.filter(([cluster]) => cluster !== "-1").map(([cluster, count]) => <div key={cluster}><span>Cluster {cluster} proportion</span><strong>{total ? `${(count / total * 100).toFixed(1)}%` : "Unavailable"}</strong></div>)}
         {noise > 0 && <div><span>Noise proportion</span><strong>{total ? `${(noise / total * 100).toFixed(1)}%` : "Unavailable"}</strong></div>}
       </div>
       <div className="clustering-visualization-distribution" aria-label="Cluster size distribution">
         <h3>Cluster size distribution</h3>
-        {distribution.length ? distribution.map(([cluster, count]) => <div className="clustering-size-row" key={cluster}><span>{cluster === "-1" ? "Noise" : `Cluster ${cluster}`}</span><div className="clustering-size-track" role="img" aria-label={`${count} observations`}><span style={{ width: `${total ? Math.min(100, count / total * 100) : 0}%`, backgroundColor: colors.get(cluster) }} /></div><strong>{count.toLocaleString()}</strong></div>) : <p>No cluster distribution is available.</p>}
+        {distribution.length ? distribution.map(([cluster, count]) => <div className="clustering-size-row" key={cluster}><span>{cluster === "-1" ? "Noise" : `Cluster ${cluster}`}</span><div className="clustering-size-track" role="img" aria-label={`${count} observations`}><span style={{ width: `${total ? Math.min(100, count / total * 100) : 0}%`, backgroundColor: colors.get(cluster) }} /></div><strong>{count.toLocaleString(intlLocale(currentLocale()))}</strong></div>) : <p>No cluster distribution is available.</p>}
       </div>
       {numeric.length < 2 ? <Alert tone="info" title="Scatter plot unavailable">This fitted run has fewer than two numeric input features. The cluster distribution remains available above.</Alert> : <>
         <div className="visualization-toolbar">
@@ -158,9 +159,9 @@ export function ClusteringVisualizationPanel({
           <text x={pad.left + plotWidth / 2} y={height - 10} textAnchor="middle">{x}</text>
           <text x="16" y={pad.top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 16 ${pad.top + plotHeight / 2})`}>{y}</text>
         </svg></div>}
-        {result && <p className="results-ranking-note">Showing {result.sample_count.toLocaleString()} of {result.row_count.toLocaleString()} fitted rows · {result.source_row_scope.replaceAll("_", " ")} · deterministic bounded sample. {result.limitations.join(" ")}</p>}
+        {result && <p className="results-ranking-note">Showing {result.sample_count.toLocaleString(intlLocale(currentLocale()))} of {result.row_count.toLocaleString(intlLocale(currentLocale()))} fitted rows · {result.source_row_scope.replaceAll("_", " ")} · deterministic bounded sample. {result.limitations.join(" ")}</p>}
       </>}
-      {centers.length > 0 && <div className="clustering-centers"><h3>Available cluster centers</h3><p className="results-ranking-note">Coordinates use the fitted, preprocessed feature space. This table is capped to 50 centers and 20 dimensions.</p><div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Cluster</th>{result?.center_dimensions.map((name) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>{centers.map((center) => <tr key={center.cluster_id}><th scope="row">{center.cluster_id}</th>{result?.center_dimensions.map((name) => <td key={name}>{center.coordinates[name]?.toLocaleString(undefined, { maximumFractionDigits: 4 }) ?? "—"}</td>)}</tr>)}</tbody></table></div>{result?.centers_truncated && <p className="results-ranking-note">Additional center rows or dimensions are available only in the fitted model artifact.</p>}</div>}
+      {centers.length > 0 && <div className="clustering-centers"><h3>Available cluster centers</h3><p className="results-ranking-note">Coordinates use the fitted, preprocessed feature space. This table is capped to 50 centers and 20 dimensions.</p><div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Cluster</th>{result?.center_dimensions.map((name) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>{centers.map((center) => <tr key={center.cluster_id}><th scope="row">{center.cluster_id}</th>{result?.center_dimensions.map((name) => <td key={name} data-label={name}>{center.coordinates[name]?.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 4 }) ?? "—"}</td>)}</tr>)}</tbody></table></div>{result?.centers_truncated && <p className="results-ranking-note">Additional center rows or dimensions are available only in the fitted model artifact.</p>}</div>}
       {result && result.sampled && <p className="results-ranking-note">Scatter plot sample size is bounded to protect browser and server memory.</p>}
     </Card>
   );

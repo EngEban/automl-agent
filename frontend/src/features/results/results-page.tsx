@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import dynamic from "next/dynamic";
 import { isRecord, dateTimeLabel } from "../../lib/shared.ts";
@@ -162,8 +163,8 @@ function ModelDetails({ model, session }: { model: RegisteredModelVersion; sessi
         {model.run_id && <div><dt>Associated run</dt><dd><code>{model.run_id}</code></dd></div>}
         {selectionMetric && <div><dt>Selection metric</dt><dd>{metricLabel(selectionMetric)}</dd></div>}
         {score !== null && selectionMetric && <div><dt>Cross-validation score</dt><dd>{metricValueLabel(selectionMetric, score)}</dd></div>}
-        {evaluation.available && evaluation.testRows !== null && <div><dt>Holdout rows</dt><dd>{evaluation.testRows.toLocaleString()}</dd></div>}
-        <div><dt>Compared candidates</dt><dd>{rows.length > 0 ? rows.length.toLocaleString() : "Not returned"}</dd></div>
+        {evaluation.available && evaluation.testRows !== null && <div><dt>Holdout rows</dt><dd>{evaluation.testRows.toLocaleString(intlLocale(currentLocale()))}</dd></div>}
+        <div><dt>Compared candidates</dt><dd>{rows.length > 0 ? rows.length.toLocaleString(intlLocale(currentLocale())) : "Not returned"}</dd></div>
       </dl>
       {evaluation.available && Object.keys(evaluation.metrics).length > 0 && (
         <div className="results-detail-metrics">
@@ -195,7 +196,7 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
       <div className="results-section-heading">
         <div><span className="section-overline">GENERALIZATION</span><h2>Independent holdout evaluation</h2></div>
         <span className="results-section-caption">
-          {evaluation.testRows !== null ? `${evaluation.testRows.toLocaleString()} test rows` : "Holdout metrics"}
+          {evaluation.testRows !== null ? `${evaluation.testRows.toLocaleString(intlLocale(currentLocale()))} test rows` : "Holdout metrics"}
           {evaluation.method ? ` · ${evaluation.method.replaceAll("_", " ")}` : ""}
         </span>
       </div>
@@ -228,16 +229,16 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
       {classification && evaluation.perClass.length > 0 && (
         <div className="results-per-class">
           <h3>Per-class holdout metrics</h3>
-          <table>
+          <table className="results-table">
             <thead><tr><th scope="col">Class</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">F1</th><th scope="col">Support</th></tr></thead>
             <tbody>
               {evaluation.perClass.map((row) => (
                 <tr key={row.label}>
                   <th scope="row">{row.label}</th>
-                  <td>{(row.precision * 100).toFixed(1)}%</td>
-                  <td>{(row.recall * 100).toFixed(1)}%</td>
-                  <td>{(row.f1 * 100).toFixed(1)}%</td>
-                  <td>{row.support.toLocaleString()}</td>
+                  <td data-label="Precision">{(row.precision * 100).toFixed(1)}%</td>
+                  <td data-label="Recall">{(row.recall * 100).toFixed(1)}%</td>
+                  <td data-label="F1">{(row.f1 * 100).toFixed(1)}%</td>
+                  <td data-label="Support">{row.support.toLocaleString(intlLocale(currentLocale()))}</td>
                 </tr>
               ))}
             </tbody>
@@ -247,7 +248,7 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
       {classification && evaluation.confusion && (
         <div className="results-confusion">
           <h3>Confusion matrix (rows: actual, columns: predicted)</h3>
-          <table>
+          <table className="results-matrix-table">
             <thead>
               <tr><th scope="col">Actual \ Predicted</th>{evaluation.confusion.labels.map((label) => <th key={label} scope="col">{label}</th>)}</tr>
             </thead>
@@ -255,7 +256,7 @@ function EvaluationSection({ taskType, evaluation }: { taskType: string | null; 
               {evaluation.confusion.matrix.map((row, index) => (
                 <tr key={evaluation.confusion!.labels[index]}>
                   <th scope="row">{evaluation.confusion!.labels[index]}</th>
-                  {row.map((cell, cellIndex) => <td key={cellIndex}>{cell.toLocaleString()}</td>)}
+                  {row.map((cell, cellIndex) => <td key={cellIndex} data-label={evaluation.confusion!.labels[cellIndex]}>{cell.toLocaleString(intlLocale(currentLocale()))}</td>)}
                 </tr>
               ))}
             </tbody>
@@ -354,7 +355,7 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
             {typeof selection.original_source_features === "number" && ` · ${selection.original_source_features} original source features`}
             {typeof selection.input_features === "number" && ` · ${selection.input_features} transformed inputs`}
             {typeof selection.retained_features === "number" && ` · ${selection.retained_features} retained`}
-            {typeof selection.fit_rows === "number" && ` · fitted on ${selection.fit_rows.toLocaleString()} training rows`}
+            {typeof selection.fit_rows === "number" && ` · fitted on ${selection.fit_rows.toLocaleString(intlLocale(currentLocale()))} training rows`}
           </p>
           <p className="results-selection-note">Selector scores and retained features describe training-only fitting. Holdout metrics are evaluated separately; permutation importance is a separate post-training analysis.</p>
           <p className="results-selection-note">Scores are specific to the selected method and should not be compared across different selector methods.</p>
@@ -369,14 +370,14 @@ function FeatureSelectionSection({ metrics }: { metrics: Record<string, unknown>
               <thead><tr><th scope="col">Transformed feature</th><th scope="col">Source feature</th><th scope="col">Training selector score</th><th scope="col">Rank</th></tr></thead>
               <tbody>{selected.map((item, index) => <tr key={`${String(item.name ?? "feature")}-${index}`}>
                 <th scope="row">{typeof item.name === "string" ? item.name : "Unnamed feature"}</th>
-                <td>{typeof item.source_feature === "string" ? item.source_feature : "Unavailable"}</td>
-                <td>{typeof item.score === "number" && Number.isFinite(item.score) ? item.score.toPrecision(5) : "—"}</td>
-                <td>{typeof item.rank === "number" && Number.isSafeInteger(item.rank) ? item.rank : "—"}</td>
+                <td data-label="Source feature">{typeof item.source_feature === "string" ? item.source_feature : "Unavailable"}</td>
+                <td data-label="Training selector score">{typeof item.score === "number" && Number.isFinite(item.score) ? item.score.toPrecision(5) : "—"}</td>
+                <td data-label="Rank">{typeof item.rank === "number" && Number.isSafeInteger(item.rank) ? item.rank : "—"}</td>
               </tr>)}</tbody>
             </table></div>
           ) : <p className="results-unavailable-copy">The selector ran, but selected feature details were not returned.</p>}
           {typeof selection.selected_feature_names_truncated === "number" && selection.selected_feature_names_truncated > 0 && (
-            <p className="results-selection-note">Showing the first 300 selected transformed features; {selection.selected_feature_names_truncated.toLocaleString()} more names were omitted from the metadata for size.</p>
+            <p className="results-selection-note">Showing the first 300 selected transformed features; {selection.selected_feature_names_truncated.toLocaleString(intlLocale(currentLocale()))} more names were omitted from the metadata for size.</p>
           )}
           {excluded.length > 0 && (
             <details className="results-selection-excluded">
@@ -1185,7 +1186,7 @@ export function ResultsPage({
                     {selectedModel && primaryMetric && typeof modelMetrics.cv_selection_score === "number" && Number.isFinite(modelMetrics.cv_selection_score) && (
                       <div><dt>CV selection score</dt><dd>{metricValueLabel(primaryMetric, modelMetrics.cv_selection_score)}</dd></div>
                     )}
-                    {selectedModel && comparisonRows.length > 0 && <div><dt>Evaluated candidates</dt><dd>{comparisonRows.length.toLocaleString()}</dd></div>}
+                    {selectedModel && comparisonRows.length > 0 && <div><dt>Evaluated candidates</dt><dd>{comparisonRows.length.toLocaleString(intlLocale(currentLocale()))}</dd></div>}
                   </dl>
                   <div className="results-overview-actions">
                     <Link className="button button-ghost" href={agentWorkspaceHref(visibleData.session.id, selectedRunId)}>
@@ -1212,7 +1213,7 @@ export function ResultsPage({
                     <Card className="results-section-card">
                       <div className="results-section-heading">
                         <div><span className="section-overline">MODEL COMPARISON</span><h2>Cross-validation candidates</h2></div>
-                        <span className="results-section-caption">{comparisonRows.length.toLocaleString()} returned for the selected registry version</span>
+                        <span className="results-section-caption">{comparisonRows.length.toLocaleString(intlLocale(currentLocale()))} returned for the selected registry version</span>
                       </div>
                       <div className="results-control-grid">
                         <TextInput
@@ -1261,9 +1262,9 @@ export function ResultsPage({
                             </tr></thead>
                             <tbody>{filteredComparison.map((row, index) => (
                               <tr key={`${row.model}-${row.originalIndex}`}>
-                                {activeSortMetric && <td>{row.isBaseline ? "—" : index + 1}</td>}
+                                {activeSortMetric && <td data-label="Rank">{row.isBaseline ? "—" : index + 1}</td>}
                                 <th scope="row">{row.model}{row.isBaseline ? " (baseline — not selectable)" : ""}</th>
-                                {commonMetrics.map((metric) => <td key={metric}>{metricValueLabel(metric, row.values[metric])}</td>)}
+                                {commonMetrics.map((metric) => <td key={metric} data-label={metricLabel(metric)}>{metricValueLabel(metric, row.values[metric])}</td>)}
                               </tr>
                             ))}</tbody>
                           </table>
@@ -1274,7 +1275,7 @@ export function ResultsPage({
                     <EvaluationSection taskType={visibleData.session.task_type} evaluation={selectedEvaluation} />
 
                     <Card className="results-section-card">
-                      <div className="results-section-heading"><div><span className="section-overline">MODEL REGISTRY</span><h2>{selectedRunId ? "Versions for this run" : "Session model versions"}</h2></div><span className="results-section-caption">{visibleData.models.length.toLocaleString()} {selectedRunId ? "matched to the selected run" : "returned by the session endpoint"} · <Link href={selectedRunId ? `/workspace/models?run_id=${encodeURIComponent(selectedRunId)}` : "/workspace/models"}>Open registry</Link></span></div>
+                      <div className="results-section-heading"><div><span className="section-overline">MODEL REGISTRY</span><h2>{selectedRunId ? "Versions for this run" : "Session model versions"}</h2></div><span className="results-section-caption">{visibleData.models.length.toLocaleString(intlLocale(currentLocale()))} {selectedRunId ? "matched to the selected run" : "returned by the session endpoint"} · <Link href={selectedRunId ? `/workspace/models?run_id=${encodeURIComponent(selectedRunId)}` : "/workspace/models"}>Open registry</Link></span></div>
                       <p className="results-ranking-note">{selectedRunId
                         ? "This list uses the registry's run relationship. Experiment metadata and full model configuration are available from each registry detail page."
                         : "The session endpoint does not return run IDs, so these versions are shown only as session-level records."}</p>
@@ -1300,11 +1301,11 @@ export function ResultsPage({
                               : null;
                             return <tr key={model.id}>
                               <th scope="row"><span className="results-model-name">{model.model_name}</span><code>{model.id}</code></th>
-                              <td>v{model.version}</td>
-                              <td><Badge tone={statusTone(model.status)}>{model.status}</Badge></td>
-                              <td>{sortName ? metricLabel(sortName) : "Not returned"}</td>
-                              <td>{scoreValue !== null && sortName ? metricValueLabel(sortName, scoreValue) : "—"}</td>
-                              <td><Button type="button" variant="outline" onClick={() => { setActiveModelId(model.id); setDetailModelId(model.id); }}>Inspect</Button></td>
+                              <td data-label="Version">v{model.version}</td>
+                              <td data-label="Registry status"><Badge tone={statusTone(model.status)}>{model.status}</Badge></td>
+                              <td data-label="Selection metric">{sortName ? metricLabel(sortName) : "Not returned"}</td>
+                              <td data-label="CV score">{scoreValue !== null && sortName ? metricValueLabel(sortName, scoreValue) : "—"}</td>
+                              <td data-label="Actions"><Button type="button" variant="outline" onClick={() => { setActiveModelId(model.id); setDetailModelId(model.id); }}>Inspect</Button></td>
                             </tr>;
                           })}</tbody>
                         </table></div>

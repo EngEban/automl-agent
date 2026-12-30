@@ -1,11 +1,13 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import Link from "next/link";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, Database, Gauge, Layers3, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/surfaces";
 import { CheckboxField, SelectField, TextInput, Toggle } from "@/components/ui/form-controls";
+import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
 import type { AnalysisOptions, ExecutionPlanResponse, FeatureSelectionRecommendation, ModelCatalogEntry, SessionDetails, TargetlessExecutionOptions, TargetlessCompositionOptions } from "@/types/api";
 import { FeatureSelectionRecommendationPanel } from "./feature-selection-recommendation-panel";
 import { ColumnPicker } from "./column-picker";
@@ -44,6 +46,8 @@ import {
   type TrainingControlsDraft,
 } from "./analysis-studio-state";
 import type { ModelSelection } from "@/types/api";
+
+const STUDIO_MODES = ["simple", "advanced"] as const;
 
 interface AnalysisStudioSettingsProps {
   session: SessionDetails | null;
@@ -472,6 +476,19 @@ export function AnalysisStudioSettings({
     if (reductionRequest) onStartTargetless(reductionRequest);
   }
 
+  // FE-L3: same radio keyboard model as theme/language (FE-13):
+  // roving tabindex, arrows move+select (RTL-aware), Home/End jump.
+  const modeOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  function onModeKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const next = nextRadioIndex(
+      event.key, index, STUDIO_MODES.length, elementDirection(event.currentTarget),
+    );
+    if (next < 0) return;
+    event.preventDefault();
+    setMode(STUDIO_MODES[next]);
+    modeOptionRefs.current[next]?.focus();
+  }
+
   return (
     <Card className="analysis-studio-settings">
       <div className="analysis-studio-heading">
@@ -482,9 +499,12 @@ export function AnalysisStudioSettings({
             ? "Pick what to predict, then train. Standard AutoML is free and needs no AI key; sensible defaults handle the rest."
             : "Choose the workflow and refine data preparation, model selection, and evaluation."}</p>
           <div className="studio-mode-toggle" role="radiogroup" aria-label="Analysis mode">
-            {(["simple", "advanced"] as const).map((value) => (
+            {STUDIO_MODES.map((value, index) => (
               <button key={value} type="button" role="radio" aria-checked={mode === value}
-                onClick={() => setMode(value)}>
+                ref={(node) => { modeOptionRefs.current[index] = node; }}
+                tabIndex={mode === value ? 0 : -1}
+                onClick={() => setMode(value)}
+                onKeyDown={(event) => onModeKeyDown(event, index)}>
                 {value === "simple" ? "Simple" : "Advanced"}
               </button>
             ))}
@@ -573,7 +593,7 @@ export function AnalysisStudioSettings({
       ) : effectiveOperation === "clustering" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Clustering has no prediction target. Choose the columns used to group the fitted rows." icon={<Database size={15} aria-hidden="true" />} open>
-            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. The selected feature order is preserved in the run configuration.</p>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString(intlLocale(currentLocale()))} available columns. The selected feature order is preserved in the run configuration.</p>
             <div className="analysis-studio-fields">
               <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => setClusterFeatureSelection(eligibleColumns.filter((column) => column !== evaluationLabel))}>Select all eligible features</Button>
               <SelectField label="Optional evaluation label" hint="Used only to calculate external clustering metrics; never enters preprocessing or fitting." value={evaluationLabel} disabled={!session || isSubmitting} options={[{ label: "No evaluation label", value: "" }, ...columns.map((column) => ({ label: column, value: column }))]} onChange={(event) => { const label = event.currentTarget.value; setEvaluationLabel(label); setClusterFeatureSelection((current) => current.filter((column) => column !== label)); }} />
@@ -589,7 +609,7 @@ export function AnalysisStudioSettings({
             {!modelCatalogLoading && !modelCatalogError && selectedClusterModel && <>
               <SelectField label="Algorithm" value={selectedClusterModel.id} disabled={isSubmitting} options={clusteringModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setClusterModelId(event.currentTarget.value)} />
               <p className="analysis-studio-note">{selectedClusterModel.description}</p>
-              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · compute cost {selectedClusterModel.resource_units} · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString()} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
+              <p className="analysis-studio-note">{selectedClusterModel.resource_class} resource · compute cost {selectedClusterModel.resource_units} · {selectedClusterModel.max_training_rows == null ? "server row limit" : `up to ${selectedClusterModel.max_training_rows.toLocaleString(intlLocale(currentLocale()))} rows`} · {selectedClusterModel.new_row_operations.includes("predict") ? "new-record cluster assignment supported" : "fitted-dataset results only"}</p>
               <fieldset className="analysis-studio-fields">
                 <legend>Supported parameters</legend>
                 {selectedClusterModel.parameter_schemas.map((parameter) => {
@@ -614,7 +634,7 @@ export function AnalysisStudioSettings({
       ) : effectiveOperation === "anomaly_detection" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Anomaly Detection fits selected feature columns only; no target column is required." icon={<Database size={15} aria-hidden="true" />} open>
-            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString(intlLocale(currentLocale()))} available columns. Feature order is preserved; the optional evaluation label is always excluded from fitting.</p>
             <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateAnomalyFeatures(eligibleColumns.filter((column) => column !== anomalyEvaluationLabel))}>Select all eligible features</Button>
             <ColumnPicker legend={`Feature columns · ${anomalyFeatures.length} selected`} columns={columns} selected={anomalyFeatures}
               disabled={!session || isSubmitting} isColumnDisabled={(column) => column === anomalyEvaluationLabel || column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
@@ -637,7 +657,7 @@ export function AnalysisStudioSettings({
             {!modelCatalogLoading && !modelCatalogError && selectedAnomalyModel && <>
               <SelectField label="Algorithm" value={selectedAnomalyModel.id} disabled={isSubmitting} options={anomalyModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setAnomalyModelId(event.currentTarget.value)} />
               <p className="analysis-studio-note">{selectedAnomalyModel.description}</p>
-              <p className="analysis-studio-note">{selectedAnomalyModel.requires_scaling ? "Scaling required" : "Scaling not required"} · {selectedAnomalyModel.resource_class} resource ({selectedAnomalyModel.resource_units} units) · {selectedAnomalyModel.max_training_rows == null ? "server row limit" : `up to ${selectedAnomalyModel.max_training_rows.toLocaleString()} rows`}</p>
+              <p className="analysis-studio-note">{selectedAnomalyModel.requires_scaling ? "Scaling required" : "Scaling not required"} · {selectedAnomalyModel.resource_class} resource ({selectedAnomalyModel.resource_units} units) · {selectedAnomalyModel.max_training_rows == null ? "server row limit" : `up to ${selectedAnomalyModel.max_training_rows.toLocaleString(intlLocale(currentLocale()))} rows`}</p>
               <p className="analysis-studio-note">Raw score methods: {selectedAnomalyModel.raw_score_methods.join(", ") || "catalog does not list one"}. Fitted-row outputs: {anomalyFittedOperations.join(", ") || "none"}. {anomalyNewRowOperations.length ? `New-row operations: ${anomalyNewRowOperations.join(", ")}.` : "New-row scoring is unavailable for this mode."}</p>
               {selectedAnomalyModel.capability_mode_parameter === "novelty" && <div className="analysis-studio-fields"><SelectField label="LOF novelty mode" value={selectedAnomalyParameters.novelty ?? "false"} disabled={isSubmitting} options={[{ label: "Off · fitted-row detection only", value: "false" }, { label: "On · fit for unseen-row scoring", value: "true" }]} onChange={(event) => updateAnomalyParameter("novelty", event.currentTarget.value)} /><p className="analysis-studio-note">With novelty off, LOF can label fitted rows but cannot score new records. With novelty on, fitted-row labels are not produced; only unseen records can be scored.</p></div>}
               {selectedAnomalyModel.id === "anomaly_detection.one_class_svm" && <p className="analysis-studio-note">One-Class SVM `nu` controls the boundary and bounds the training error fraction; it is not the same parameter as contamination.</p>}
@@ -671,7 +691,7 @@ export function AnalysisStudioSettings({
       ) : effectiveOperation === "dimensionality_reduction" ? (
         <div className="analysis-studio-clustering">
           <Section title="Dataset and features" description="Dimensionality Reduction uses selected features only and never requires or infers a target." icon={<Database size={15} aria-hidden="true" />} open>
-            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString()} available columns. Feature order and source-row order are preserved.</p>
+            <p className="analysis-studio-note">Dataset: {session?.name ?? "Select a dataset first"} · {columns.length.toLocaleString(intlLocale(currentLocale()))} available columns. Feature order and source-row order are preserved.</p>
             <Button type="button" variant="outline" disabled={!columns.length || isSubmitting} onClick={() => updateReductionFeatures(eligibleColumns)}>Select all eligible features</Button>
             <ColumnPicker legend={`Feature columns · ${reductionFeatures.length} selected`} columns={columns} selected={reductionFeatures}
               disabled={!session || isSubmitting} isColumnDisabled={(column) => column === storedTargetColumn} labelFor={(column) => column === storedTargetColumn ? `${column} (stored target — excluded)` : column}
@@ -683,7 +703,7 @@ export function AnalysisStudioSettings({
             {!modelCatalogLoading && !modelCatalogError && selectedReductionModel && <>
               <SelectField label="Algorithm" value={selectedReductionModel.id} disabled={isSubmitting} options={reductionModels.map((entry) => ({ label: entry.display_name, value: entry.id }))} onChange={(event) => setReductionModelId(event.currentTarget.value)} />
               <p className="analysis-studio-note">{selectedReductionModel.description}</p>
-              <p className="analysis-studio-note">{selectedReductionModel.resource_class} resource · {selectedReductionModel.max_training_rows == null ? "server row limit" : `up to ${selectedReductionModel.max_training_rows.toLocaleString()} rows`} · prepared dimensions and component limits are checked before fitting.</p>
+              <p className="analysis-studio-note">{selectedReductionModel.resource_class} resource · {selectedReductionModel.max_training_rows == null ? "server row limit" : `up to ${selectedReductionModel.max_training_rows.toLocaleString(intlLocale(currentLocale()))} rows`} · prepared dimensions and component limits are checked before fitting.</p>
               <p className="analysis-studio-note">Sparse input: {selectedReductionModel.supports_sparse_input ? "supported subject to estimator and parameter restrictions" : "requires a bounded dense conversion"} · explained variance: {selectedReductionModel.dimensionality_reduction?.supports_explained_variance ? "available" : "not applicable"}.</p>
               {selectedReductionModel.id === "dimensionality_reduction.nmf" && <SelectField label="NMF nonnegative preprocessing" hint="MinMax scaling changes numeric feature values and must be explicitly selected for NMF." value={nmfNonnegativeTransform} disabled={isSubmitting} options={[{ label: "Choose explicitly…", value: "" }, { label: "MinMax scaling to nonnegative values", value: "minmax" }]} onChange={(event) => setNmfNonnegativeTransform(event.currentTarget.value as "" | "minmax")} />}
               <fieldset className="analysis-studio-fields"><legend>Catalog parameters</legend>
@@ -904,7 +924,7 @@ export function AnalysisStudioSettings({
                 includeMethodSelect
                 sfsNote={sfsCost ? (
                   <p className={sfsCost.overBudget ? "analysis-studio-inline-error" : "analysis-studio-note"} role={sfsCost.nearBudget ? "alert" : undefined}>
-                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString()} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString()} model trainings with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()} trainings.
+                    Estimated SFS work: {sfsCost.candidateFeatureSets.toLocaleString(intlLocale(currentLocale()))} candidate sets × {sfsCost.innerFolds} inner folds × {sfsCost.selectorRuns} training partitions; up to {sfsCost.maxEstimatorFitsWithRetries.toLocaleString(intlLocale(currentLocale()))} model trainings with one convergence retry. Budget: {SFS_ESTIMATOR_FIT_BUDGET.toLocaleString(intlLocale(currentLocale()))} trainings.
                     {sfsCost.overBudget ? " This exceeds the budget and cannot be submitted." : sfsCost.nearBudget ? " This is close to the fit budget." : ""}
                   </p>
                 ) : (
@@ -996,9 +1016,9 @@ export function AnalysisStudioSettings({
                 const checked = trainingControls.modelSelection.includes(candidate.id)
                   || trainingControls.modelSelection.includes(candidate.legacy_name);
                 const limits: string[] = [];
-                if (candidate.max_training_rows != null) limits.push(`up to ${candidate.max_training_rows.toLocaleString()} training rows`);
-                if (candidate.max_training_iterations != null) limits.push(`up to ${candidate.max_training_iterations.toLocaleString()} iterations`);
-                if (candidate.max_dense_features != null) limits.push(`up to ${candidate.max_dense_features.toLocaleString()} dense features`);
+                if (candidate.max_training_rows != null) limits.push(`up to ${candidate.max_training_rows.toLocaleString(intlLocale(currentLocale()))} training rows`);
+                if (candidate.max_training_iterations != null) limits.push(`up to ${candidate.max_training_iterations.toLocaleString(intlLocale(currentLocale()))} iterations`);
+                if (candidate.max_dense_features != null) limits.push(`up to ${candidate.max_dense_features.toLocaleString(intlLocale(currentLocale()))} dense features`);
                 return (
                   <CheckboxField
                     key={candidate.id}

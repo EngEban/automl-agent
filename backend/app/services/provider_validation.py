@@ -17,6 +17,7 @@ from app.services.provider_credentials import (
 )
 from app.services.provider_endpoint_security import (
     PinnedEndpoint,
+    content_encoding_is_identity,
     openai_compatible_headers,
     openai_chat_completions_url,
     resolve_and_pin_endpoint_async,
@@ -338,6 +339,12 @@ async def _post_compatible(
         if response.status_code >= 400:
             raise _http_status_failure(
                 response.status_code, capability_probe=probe != "chat",
+            )
+        if not content_encoding_is_identity(response.headers):
+            raise _ProbeFailure(
+                "invalid_response",
+                "The endpoint returned an encoded response, which "
+                "is not accepted.",
             )
         body = bytearray()
         async for chunk in response.aiter_bytes():

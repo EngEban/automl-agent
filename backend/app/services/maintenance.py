@@ -208,8 +208,15 @@ def _reconcile_storage_counters(db: DBSession) -> dict[str, int]:
     return {"updated": updated, "over_quota": over}
 
 
-def _delete_user_files(db: DBSession, user: User) -> None:
-    """Remove every file owned by ``user`` across all storage roots.
+def _collect_user_file_plan(db: DBSession, user: User) -> dict:
+    """Enumerate every file owned by ``user`` across all storage roots.
+
+    Collection reads DB rows, so it must run before the account rows
+    are deleted; the actual unlinking is deferred to
+    ``_delete_collected_user_files`` so the caller can commit the DB
+    deletion first (audit Low: files-first meant a failed commit
+    left a live account whose files were already gone).
+
 
     BE-20: the old pass removed only session directories and artifact
     ``file_path`` rows (with a ``.sig`` suffix bug — sidecars are
@@ -227,7 +234,6 @@ def _delete_user_files(db: DBSession, user: User) -> None:
     """
     import hashlib
     import json
-    import shutil
     from pathlib import Path
 
     from app.db.models import (
@@ -420,14 +426,29 @@ def _delete_user_files(db: DBSession, user: User) -> None:
                 continue
         return None
 
-    for directory in candidate_dirs:
+    return {
+        "dirs": candidate_dirs,
+        "files": candidate_files,
+        "shared": shared,
+        "contained": contained,
+    }
+
+
+def _delete_collected_user_files(plan: dict) -> None:
+    """Unlink a plan from ``_collect_user_file_plan`` (post-commit)."""
+    import shutil
+    from pathlib import Path
+
+    contained = plan["contained"]
+    shared = plan["shared"]
+    for directory in plan["dirs"]:
         if directory.is_symlink():
             directory.unlink(missing_ok=True)
             continue
         resolved = contained(directory)
         if resolved is not None and resolved.is_dir():
             shutil.rmtree(resolved, ignore_errors=True)
-    for candidate in candidate_files:
+    for candidate in plan["files"]:
         if str(candidate) in shared:
             continue
         if candidate.is_symlink():
@@ -453,13 +474,28 @@ def _execute_scheduled_deletions(db: DBSession, now: datetime) -> int:
     ).all()
     deleted = 0
     for user in users:
-        _delete_user_files(db, user)
+        # Audit Low (ordering): collect the file plan while the rows
+        # exist, commit the DB deletion, and only then unlink files.
+        # A failed commit now leaves the account and its files
+        # intact for the next pass; a failed unlink after commit
+        # leaves orphan files (logged, reclaimable) instead of a
+        # live account with its data destroyed.
+        plan = _collect_user_file_plan(db, user)
+        user_id = str(user.id)
         from app.services.audit import record_audit
 
-        record_audit(db, "account.deleted", actor_user_id=str(user.id))
+        record_audit(db, "account.deleted", actor_user_id=user_id)
         db.delete(user)
         db.commit()
         deleted += 1
+        try:
+            _delete_collected_user_files(plan)
+        except Exception:
+            logger.exception(
+                "Account %s deleted but file cleanup failed; "
+                "orphaned files may remain under storage roots",
+                user_id,
+            )
     return deleted
 
 

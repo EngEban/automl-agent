@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useRef, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
@@ -153,12 +154,12 @@ export function CompositePlaygroundPanel({ token, userId, sessionId, initialRunI
     </>}
     {error && <Alert tone="error" title="Prediction unavailable">{error}</Alert>}
     {result && <section aria-live="polite"><h3>Composite predictions</h3>
-      <p>{result.dr_estimator_id} → {result.clustering_estimator_id} · {result.duration_seconds.toFixed(3)} s · estimated workspace {result.estimated_workspace_bytes.toLocaleString()} bytes</p>
+      <p>{result.dr_estimator_id} → {result.clustering_estimator_id} · {result.duration_seconds.toFixed(3)} s · estimated workspace {result.estimated_workspace_bytes.toLocaleString(intlLocale(currentLocale()))} bytes</p>
       {result.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
       <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Input row</th>{result.component_names.map((name) => <th key={name}>{name}</th>)}<th>Cluster</th></tr></thead>
-        <tbody>{result.coordinates.map((values, index) => <tr key={index}><td>{result.row_indices[index] + 1}</td>
-          {values.map((value, i) => <td key={i}>{value.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>)}
-          <td>{result.cluster_assignments[index] === -1 ? "Noise" : result.cluster_assignments[index]}</td></tr>)}</tbody></table></div>
+        <tbody>{result.coordinates.map((values, index) => <tr key={index}><td data-label="Input row">{result.row_indices[index] + 1}</td>
+          {values.map((value, i) => <td key={i} data-label={result.component_names[i]}>{value.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 6 })}</td>)}
+          <td data-label="Cluster">{result.cluster_assignments[index] === -1 ? "Noise" : result.cluster_assignments[index]}</td></tr>)}</tbody></table></div>
     </section>}
   </Card>;
 }
