@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "description": "Least privilege: the frontend needs no Tauri API in Phase 1. It only reads the injected window.__MELYRON_DESKTOP__ config; the sidecar is spawned and owned by Rust, so no shell/execute permission is granted to the webview. Add permissions here one at a time, per window, when a feature actually needs them.",
+  "identifier": "default",
+  "permissions": [],
+  "windows": [
+    "main"
+  ]
+}

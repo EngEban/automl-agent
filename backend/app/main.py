@@ -201,7 +201,7 @@ app.add_middleware(
         "Authorization", "Content-Type", "X-CSRF-Token",
         "X-Refresh-Idempotency-Key", "X-Request-ID", "Last-Event-ID",
     ],
-    expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After"],
+    expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After", "X-CSRF-Token"],
 )
 
 app.add_middleware(BodyLimitMiddleware)
@@ -283,7 +283,21 @@ _readiness_redis_client = None
 
 
 def _readiness_redis_ping() -> bool:
-    """Ping the result-backend Redis with explicit socket timeouts."""
+    """Check the queue/state backend for the active profile.
+
+    Redis (web) is pinged with explicit socket timeouts; the desktop
+    SQLite profile has no server to ping, so the result/state files
+    must simply be openable. A database result backend has no
+    ``.client.ping()`` — calling it would report /ready down forever.
+    """
+    from app.services.state_store import backend_kind, sqlite_path_from_url
+
+    if backend_kind(settings.CELERY_RESULT_BACKEND) == "sqlite":
+        for url in (settings.CELERY_RESULT_BACKEND, settings.REDIS_STATE_URL):
+            path = sqlite_path_from_url(url)
+            if path is not None and not path.parent.exists():
+                return False
+        return True
     global _readiness_redis_client
     url = settings.CELERY_RESULT_BACKEND or ""
     if url.startswith(("redis://", "rediss://")):

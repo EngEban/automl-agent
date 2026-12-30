@@ -141,13 +141,19 @@ celery_app.conf.update(
     # is below the ~2h hard limit, so set it above the hard limit
     # plus an hour of ack/redelivery margin. Derived from the same
     # settings as task_time_limit so the two can never drift apart.
-    broker_transport_options={
-        "visibility_timeout": max(
-            settings.CELERY_TASK_TIME_LIMIT_SECONDS,
-            settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
-        )
-        + 3600,
-    },
+    # visibility_timeout is a Redis transport option; the desktop
+    # sqla+sqlite transport must not receive it.
+    broker_transport_options=(
+        {
+            "visibility_timeout": max(
+                settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+                settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
+            )
+            + 3600,
+        }
+        if settings.CELERY_BROKER_URL.startswith(("redis://", "rediss://"))
+        else {}
+    ),
 )
 
 

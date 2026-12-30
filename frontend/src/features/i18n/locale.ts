@@ -143,6 +143,11 @@ const en = {
   "landing.sampleTitle": "Start with a sample",
   "landing.sampleBody":
     "After signing in, one click creates a sample table or sample image set so your first model takes minutes, not setup.",
+  "landing.desktopTitle": "Melyron on your computer",
+  "landing.desktopBody":
+    "The desktop app runs the same tabular and image AutoML locally on your CPU — your datasets stay on your machine, no server needed.",
+  "landing.desktopDownload": "Download for Windows",
+  "landing.desktopUnavailable": "Desktop download coming soon",
   "auth.common.email": "Email address",
   "auth.common.password": "Password",
   "auth.common.confirmPassword": "Confirm password",
@@ -168,6 +173,7 @@ const en = {
   "auth.login.checkInboxTitle": "Check your inbox",
   "auth.login.registeredTitle": "Account created",
   "auth.login.registeredBody": "Email verification is required before sign-in. Check your inbox for the verification link.",
+  "auth.login.registeredDesktopBody": "Your local account is ready. Sign in to start.",
   "auth.login.googleFinishingTitle": "Finishing Google sign-in",
   "auth.login.googleFinishingBody": "Restoring your secure application session…",
   "auth.login.googleErrorTitle": "Google sign-in could not continue",
@@ -344,6 +350,11 @@ const ar: Record<TranslationKey, string> = {
   "landing.sampleTitle": "ابدأ بعيّنة",
   "landing.sampleBody":
     "بعد تسجيل الدخول، نقرة واحدة تنشئ جدولاً أو صوراً تجريبية ليأخذ نموذجك الأول دقائق لا إعداداً.",
+  "landing.desktopTitle": "Melyron على جهازك",
+  "landing.desktopBody":
+    "يشغّل تطبيق سطح المكتب AutoML نفسه للجداول والصور محلياً على معالج جهازك — بياناتك تبقى على جهازك، دون حاجة إلى خادم.",
+  "landing.desktopDownload": "تنزيل لنظام Windows",
+  "landing.desktopUnavailable": "تنزيل سطح المكتب قريباً",
   "auth.common.email": "البريد الإلكتروني",
   "auth.common.password": "كلمة المرور",
   "auth.common.confirmPassword": "تأكيد كلمة المرور",
@@ -369,6 +380,7 @@ const ar: Record<TranslationKey, string> = {
   "auth.login.checkInboxTitle": "تحقق من بريدك الوارد",
   "auth.login.registeredTitle": "تم إنشاء الحساب",
   "auth.login.registeredBody": "التحقق من البريد مطلوب قبل تسجيل الدخول. تحقق من بريدك الوارد لرابط التحقق.",
+  "auth.login.registeredDesktopBody": "حسابك المحلي جاهز. سجّل الدخول للبدء.",
   "auth.login.googleFinishingTitle": "جارٍ إكمال تسجيل الدخول عبر Google",
   "auth.login.googleFinishingBody": "جارٍ استعادة جلسة التطبيق الآمنة…",
   "auth.login.googleErrorTitle": "تعذّر متابعة تسجيل الدخول عبر Google",

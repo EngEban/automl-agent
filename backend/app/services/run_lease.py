@@ -1,4 +1,11 @@
-"""Redis-backed execution leases for Celery run workers."""
+"""Execution leases for Celery run workers (Redis web, SQLite desktop).
+
+The Lua scripts below are the web/cloud implementation. When the
+active profile points REDIS_STATE_URL at SQLite (desktop), the same
+operations run against app.services.state_store.SqliteLeaseStore
+with identical token-fencing semantics. An explicitly passed
+client always selects the Redis path (existing tests rely on it).
+"""
 from __future__ import annotations
 
 import logging
@@ -7,6 +14,7 @@ import uuid
 from dataclasses import dataclass
 
 from app.config.settings import settings
+from app.services.state_store import sqlite_lease_store
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +175,18 @@ def register_execution_lease(
     client=None,
     lease_seconds: float | None = None,
 ) -> bool:
+    store = sqlite_lease_store() if client is None else None
+    if store is not None:
+        try:
+            return store.register(
+                run_id, task_id, attempt_id,
+                lease_ms=_lease_milliseconds(lease_seconds),
+                retention_seconds=_retention_seconds(lease_seconds),
+            )
+        except Exception as exc:
+            raise LeaseStoreUnavailable(
+                "The execution lease store is unavailable"
+            ) from exc
     redis = _redis_client(client)
     return bool(_eval(
         redis,
@@ -187,6 +207,18 @@ def renew_execution_lease(
     client=None,
     lease_seconds: float | None = None,
 ) -> bool:
+    store = sqlite_lease_store() if client is None else None
+    if store is not None:
+        try:
+            return store.renew(
+                run_id, task_id, attempt_id,
+                lease_ms=_lease_milliseconds(lease_seconds),
+                retention_seconds=_retention_seconds(lease_seconds),
+            )
+        except Exception as exc:
+            raise LeaseStoreUnavailable(
+                "The execution lease store is unavailable"
+            ) from exc
     redis = _redis_client(client)
     return bool(_eval(
         redis,
@@ -207,6 +239,17 @@ def finish_execution_lease(
     client=None,
     lease_seconds: float | None = None,
 ) -> bool:
+    store = sqlite_lease_store() if client is None else None
+    if store is not None:
+        try:
+            return store.finish(
+                run_id, task_id, attempt_id,
+                retention_seconds=_retention_seconds(lease_seconds),
+            )
+        except Exception as exc:
+            raise LeaseStoreUnavailable(
+                "The execution lease store is unavailable"
+            ) from exc
     redis = _redis_client(client)
     return bool(_eval(
         redis,
@@ -226,6 +269,19 @@ def inspect_execution_lease(
     client=None,
     lease_seconds: float | None = None,
 ) -> ExecutionLeaseStatus:
+    store = sqlite_lease_store() if client is None else None
+    if store is not None:
+        try:
+            status = store.inspect(
+                run_id, task_id, expected_attempt_id,
+                lease_ms=_lease_milliseconds(lease_seconds),
+                retention_seconds=_retention_seconds(lease_seconds),
+            )
+        except Exception as exc:
+            raise LeaseStoreUnavailable(
+                "The execution lease store is unavailable"
+            ) from exc
+        return ExecutionLeaseStatus(status.state, status.attempt_id)
     redis = _redis_client(client)
     result = _eval(
         redis,

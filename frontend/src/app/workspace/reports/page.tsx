@@ -1,13 +1,10 @@
-import { redirect } from "next/navigation";
-import { resultsReportsHref } from "@/features/results/results-reports-routing";
+import { Suspense } from "react";
+import { ReportsRouteClient } from "./reports-route-client";
 
-type SearchParams = Record<string, string | string[] | undefined>;
-
-export default async function WorkspaceReportsRoute({
-  searchParams,
-}: {
-  searchParams: Promise<SearchParams>;
-}) {
-  const params = await searchParams;
-  redirect(resultsReportsHref({ ...params, tab: "reports" }));
+export default function WorkspaceReportsRoute() {
+  return (
+    <Suspense>
+      <ReportsRouteClient />
+    </Suspense>
+  );
 }

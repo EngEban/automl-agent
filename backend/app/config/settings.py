@@ -592,8 +592,12 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-_LOCAL_ENVIRONMENTS = {"development", "dev", "local", "test", "testing", "e2e"}
-_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# "desktop" is the Tauri sidecar profile: loopback-only, single user,
+# SQLite instead of Postgres/Redis (see desktop_profile_defaults).
+_LOCAL_ENVIRONMENTS = {"development", "dev", "local", "test", "testing", "e2e", "desktop"}
+# tauri.localhost is the Tauri webview origin (not routable); treating
+# it as a public host would misclassify every desktop install as remote.
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "tauri.localhost"}
 _PLACEHOLDER_SECRET = re.compile(
     r"(change[_-]?me|your[_-].*here|placeholder|example|replace[_-]?me|"
     r"strong[_-]?32[_-]?char|secret[_-]?here|todo|xxx+)",
@@ -608,6 +612,64 @@ def _is_local_url(value: str) -> bool:
     except ValueError:
         return False
     return host is None or host.lower() in _LOCAL_HOSTS
+
+
+def is_desktop_environment(config: Settings) -> bool:
+    """True for the Tauri desktop sidecar profile (ENVIRONMENT=desktop)."""
+    return config.ENVIRONMENT.strip().lower() == "desktop"
+
+
+def _sqlite_url(prefix: str, path: Path) -> str:
+    # sqlite:////abs/path on POSIX, sqlite:///C:/path on Windows.
+    posix = path.as_posix()
+    return f"{prefix}:///{posix}" if posix.startswith("/") else f"{prefix}:///{posix}"
+
+
+def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, object]:
+    """Settings values for the desktop profile, derived from the data dir.
+
+    The sidecar entrypoint applies these (explicit environment values
+    still win there); web defaults are untouched. Queue/state URLs use
+    the SQLite profile of the unified state/queue interface
+    (app.services.state_store): sqla broker, db result backend, sqlite
+    lease/rate-limit state — no Redis or Postgres process on desktop.
+    Secrets are deliberately absent: they are generated on first run
+    into the data dir, never baked into an installer or this profile.
+    """
+    data_dir = Path(data_dir)
+    return {
+        "ENVIRONMENT": "desktop",
+        "API_HOST": "127.0.0.1",
+        "API_PORT": port,
+        "DATABASE_URL": _sqlite_url("sqlite", data_dir / "melyron.db"),
+        "STORAGE_DIR": data_dir / "storage",
+        "CELERY_BROKER_URL": _sqlite_url("sqla+sqlite", data_dir / "broker.db"),
+        "CELERY_RESULT_BACKEND": _sqlite_url("db+sqlite", data_dir / "results.db"),
+        "REDIS_STATE_URL": _sqlite_url("sqlite", data_dir / "state.db"),
+        "APP_BASE_URL": f"http://127.0.0.1:{port}",
+        "FRONTEND_URL": "http://tauri.localhost",
+        "CORS_ORIGINS": [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            f"http://127.0.0.1:{port}",
+        ],
+        # Single local user: registration stays closed by default and
+        # PDF rendering stays in-process (Chromium bundling is a
+        # packaging decision, see docs/desktop-architecture.md).
+        # Loopback-only single-user install: registration must be
+        # open or first run can never create the local account
+        # (email verification is skipped for desktop-local users in
+        # auth._register; there is no mail server on desktop).
+        "REGISTRATION_MODE": "open",
+        "REPORT_RENDER_MODE": "local",
+        # The webview origin (tauri.localhost) is cross-site to the
+        # loopback API; Lax cookies would not be sent on refresh/logout
+        # POSTs. None+Secure is the cross-site cookie mode; loopback is
+        # a trustworthy origin for Secure in Chromium/WebView2 (verify
+        # in the packaged Windows pass).
+        "AUTH_COOKIE_SAMESITE": "none",
+        "AUTH_COOKIE_SECURE": True,
+    }
 
 
 def is_remote_deployment(config: Settings) -> bool:

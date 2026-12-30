@@ -4,6 +4,8 @@
 // Beta visitor learns what Melyron is, that the free path needs no AI
 // key, and what V1 does not do — before creating an account.
 import Link from "next/link";
+import { useSyncExternalStore } from "react";
+import { desktopDownloadUrl, isDesktopRuntime } from "@/lib/runtime";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
 import { useAuth } from "@/features/auth/auth-provider";
@@ -16,6 +18,17 @@ export function LandingPage() {
   // who is about to be recognized as authenticated.
   const authPending = status === "loading";
   const { t } = useLocale();
+  // Desktop download section: the link comes from
+  // NEXT_PUBLIC_DESKTOP_DOWNLOAD_URL and is unset until the user
+  // publishes an installer, so the section renders a disabled
+  // "coming soon" state by default. Inside the desktop app itself the
+  // section is hidden (checked after mount to avoid hydration drift).
+  const downloadUrl = desktopDownloadUrl();
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const cards = [
     { title: t("landing.freeTitle"), body: t("landing.freeBody") },
     { title: t("landing.imageTitle"), body: t("landing.imageBody") },
@@ -75,6 +88,23 @@ export function LandingPage() {
             </article>
           ))}
         </section>
+        {!onDesktop && (
+          <section className="landing-desktop" aria-label={t("landing.desktopTitle")}>
+            <div>
+              <h2>{t("landing.desktopTitle")}</h2>
+              <p>{t("landing.desktopBody")}</p>
+            </div>
+            {downloadUrl ? (
+              <a className="button button-primary" href={downloadUrl}>
+                {t("landing.desktopDownload")}
+              </a>
+            ) : (
+              <span className="button button-outline" aria-disabled="true">
+                {t("landing.desktopUnavailable")}
+              </span>
+            )}
+          </section>
+        )}
       </main>
       <footer className="landing-footer">
         <span>Melyron · From Data to Intelligence</span>

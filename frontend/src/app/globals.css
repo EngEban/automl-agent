@@ -2337,6 +2337,11 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
 .landing-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; }
 .landing-card h2 { font-size: 17px; margin: 0 0 8px; }
 .landing-card p { margin: 0; color: var(--text-secondary); line-height: 1.6; }
+.landing-desktop { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--border); border-radius: var(--radius-container); background: radial-gradient(ellipse at 12% 0%, color-mix(in srgb, var(--brand-lemon) 18%, transparent), transparent 50%), var(--surface); }
+.landing-desktop h2 { font-size: 20px; margin: 0 0 8px; }
+.landing-desktop p { margin: 0; color: var(--text-secondary); line-height: 1.6; max-width: 56ch; }
+.landing-desktop .button { min-height: 44px; }
+.landing-desktop .button[aria-disabled="true"] { opacity: .65; cursor: not-allowed; }
 .landing-footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 18px clamp(16px, 4vw, 48px); color: var(--text-muted); font-size: 13px; border-top: 1px solid var(--border); }
 .dashboard-onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 /* PUX-12/18/21/22 shell: search, badge, user menu links */

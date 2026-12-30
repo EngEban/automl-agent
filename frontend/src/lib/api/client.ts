@@ -6,6 +6,7 @@ import {
   parseRetryAfter,
 } from "@/lib/api/errors";
 import { truncateFilename } from "@/lib/download";
+import { desktopApiBaseUrl, getCsrfToken, setCsrfToken } from "@/lib/runtime";
 import { canRetryAfterAuthRefresh } from "@/lib/api/request-policy";
 import { xhrUpload } from "@/lib/api/upload-transport";
 import type { UploadProgress } from "@/lib/api/upload-transport";
@@ -90,9 +91,14 @@ export function resolveApiBaseUrl(
     : `${backendOrigin}/api`;
 }
 
-/** Backend origin plus the prefix mounted by app.main:app. */
+/** Backend origin plus the prefix mounted by app.main:app.
+ * On desktop the Tauri shell injects the sidecar's loopback origin at
+ * launch (lib/runtime.ts) and it wins over the build-time env value;
+ * on the web desktopApiBaseUrl() is null and resolution is unchanged.
+ * A desktop static-export build still needs NEXT_PUBLIC_API_BASE_URL
+ * set (a loopback placeholder) so prerendering does not throw. */
 export const API_BASE_URL = resolveApiBaseUrl(
-  process.env.NEXT_PUBLIC_API_BASE_URL,
+  desktopApiBaseUrl() ?? process.env.NEXT_PUBLIC_API_BASE_URL,
 );
 
 export interface ApiRequestOptions<TBody = never>
@@ -339,17 +345,22 @@ export async function apiRequest<TResponse, TBody = never>(
     typeof document !== "undefined"
     && ["POST", "PUT", "PATCH", "DELETE"].includes((requestInit.method ?? "GET").toUpperCase())
   ) {
-    const csrfCookie = document.cookie
-      .split(";")
-      .map((part) => part.trim())
-      .find((part) => part.startsWith("automl_csrf="));
-    if (csrfCookie) {
-      const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
-      if (csrfToken) {
-        try {
-          headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
-        } catch {
-          headers.set("X-CSRF-Token", csrfToken);
+    const storedCsrf = getCsrfToken();
+    if (storedCsrf) {
+      headers.set("X-CSRF-Token", storedCsrf);
+    } else {
+      const csrfCookie = document.cookie
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("automl_csrf="));
+      if (csrfCookie) {
+        const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
+        if (csrfToken) {
+          try {
+            headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+          } catch {
+            headers.set("X-CSRF-Token", csrfToken);
+          }
         }
       }
     }
@@ -382,6 +393,8 @@ export async function apiRequest<TResponse, TBody = never>(
       ? await xhrUpload(requestUrl, requestOptions, uploadFormData, onUploadProgress)
       : await fetch(requestUrl, requestOptions);
 
+    const rotatedCsrf = response.headers.get("X-CSRF-Token");
+    if (rotatedCsrf) setCsrfToken(rotatedCsrf);
     if (!response.ok) throw await readError(response);
     if (response.status === 204) return undefined as TResponse;
     // CR4-09: an empty or non-JSON 200 is a contract drift, reported

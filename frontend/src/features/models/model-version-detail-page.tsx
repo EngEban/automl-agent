@@ -375,7 +375,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
                 <thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Source run</th><th scope="col">Dataset</th><th scope="col">Evaluation</th><th scope="col">Created</th></tr></thead>
                 <tbody>{model.versions.map((version) => (
                   <tr key={version.id}>
-                    <th scope="row"><Link href={`/workspace/models/${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
+                    <th scope="row"><Link href={`/workspace/models/detail?id=${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
                     <td data-label="Status"><Badge tone={modelLifecycleStatusTone(version.lifecycle_status)}>{modelLifecycleStatusLabel(version.lifecycle_status)}</Badge></td>
                     <td data-label="Source run"><Link href={modelResultsHref(version)}>{version.run_id}</Link></td>
                     <td data-label="Dataset">{version.dataset_name ?? "Dataset name unavailable"}</td>

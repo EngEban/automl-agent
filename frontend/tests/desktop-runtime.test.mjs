@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const root = new URL("../", import.meta.url);
+const read = (rel) => readFileSync(new URL(rel, root), "utf8");
+
+const { isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, getCsrfToken, setCsrfToken } =
+  await import("../src/lib/runtime.ts");
+
+test("web runtime is neutral: no desktop, no override, no download", () => {
+  assert.equal(isDesktopRuntime(undefined), false);
+  assert.equal(isDesktopRuntime({}), false);
+  assert.equal(desktopApiBaseUrl(undefined), null);
+  assert.equal(desktopApiBaseUrl({}), null);
+  assert.equal(desktopDownloadUrl(undefined), null);
+  assert.equal(desktopDownloadUrl(""), null);
+  assert.equal(desktopDownloadUrl("  "), null);
+});
+
+test("desktop detection via injected config and Tauri globals", () => {
+  assert.equal(
+    isDesktopRuntime({ __MELYRON_DESKTOP__: { apiBaseUrl: "http://127.0.0.1:51234" } }),
+    true,
+  );
+  assert.equal(isDesktopRuntime({ __TAURI_INTERNALS__: {} }), true);
+  assert.equal(isDesktopRuntime({ __TAURI__: {} }), true);
+});
+
+test("injected loopback API base is accepted and normalized", () => {
+  const source = (apiBaseUrl) => ({ __MELYRON_DESKTOP__: { apiBaseUrl } });
+  assert.equal(desktopApiBaseUrl(source("http://127.0.0.1:51234")), "http://127.0.0.1:51234");
+  assert.equal(desktopApiBaseUrl(source("http://127.0.0.1:51234/")), "http://127.0.0.1:51234");
+  assert.equal(desktopApiBaseUrl(source("http://localhost:8100")), "http://localhost:8100");
+});
+
+test("non-loopback or malformed injected API base is refused", () => {
+  const source = (apiBaseUrl) => ({ __MELYRON_DESKTOP__: { apiBaseUrl } });
+  for (const bad of [
+    "http://api.example.com",
+    "https://api.example.com",
+    "http://user:pass@127.0.0.1:8100",
+    "http://127.0.0.1:8100/?x=1",
+    "http://127.0.0.1:8100/#frag",
+    "ftp://127.0.0.1:8100",
+    "not a url",
+    "",
+    42,
+    null,
+    undefined,
+  ]) {
+    assert.equal(desktopApiBaseUrl(source(bad)), null, String(bad));
+  }
+});
+
+test("download URL must be https; unset stays a disabled placeholder", () => {
+  assert.equal(
+    desktopDownloadUrl("https://example.com/melyron-setup.exe"),
+    "https://example.com/melyron-setup.exe",
+  );
+  assert.equal(desktopDownloadUrl("http://example.com/setup.exe"), null);
+  assert.equal(desktopDownloadUrl("javascript:alert(1)"), null);
+  assert.equal(desktopDownloadUrl("not a url"), null);
+});
+
+test("client.ts prefers the desktop override without changing web resolution", () => {
+  const client = read("src/lib/api/client.ts");
+  assert.match(client, /desktopApiBaseUrl.*from "@\/lib\/runtime"/);
+  assert.match(
+    client,
+    /desktopApiBaseUrl\(\) \?\? process\.env\.NEXT_PUBLIC_API_BASE_URL/,
+  );
+});
+
+test("landing download section: env link, disabled state, hidden on desktop", () => {
+  const landing = read("src/features/onboarding/landing-page.tsx");
+  assert.match(landing, /desktopDownloadUrl\(\)/);
+  assert.match(landing, /isDesktopRuntime\(\)/);
+  assert.match(landing, /landing\.desktopTitle/);
+  assert.match(landing, /landing\.desktopDownload/);
+  assert.match(landing, /landing\.desktopUnavailable/);
+  assert.match(landing, /aria-disabled="true"/);
+  // No hard-coded installer URL anywhere in the landing page.
+  assert.doesNotMatch(landing, /https?:\/\/[^\s"']+\.exe/);
+});
+
+test("desktop landing strings exist in English and Arabic", () => {
+  const locale = read("src/features/i18n/locale.ts");
+  for (const key of [
+    "landing.desktopTitle",
+    "landing.desktopBody",
+    "landing.desktopDownload",
+    "landing.desktopUnavailable",
+  ]) {
+    const occurrences = locale.split(`"${key}"`).length - 1;
+    assert.equal(occurrences, 2, key);
+  }
+});
+
+test("csrf token store is in-memory and trims blanks", () => {
+  setCsrfToken(null);
+  assert.equal(getCsrfToken(), null);
+  setCsrfToken("token-123");
+  assert.equal(getCsrfToken(), "token-123");
+  setCsrfToken("  ");
+  assert.equal(getCsrfToken(), null);
+});

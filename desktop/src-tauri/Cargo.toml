@@ -1,0 +1,19 @@
+[package]
+name = "melyron-desktop"
+version = "0.1.0"
+description = "Melyron desktop shell (Tauri v2, Phase 1 scaffolding)"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+
+[profile.release]
+# Smaller installer; panic=abort is deliberately NOT set so a shell
+# panic cannot skip the sidecar cleanup on the exit path.
+lto = true
+codegen-units = 1
+strip = true

@@ -35,6 +35,7 @@ import uuid
 from typing import Any, Protocol, cast
 
 from app.config.settings import is_remote_deployment, settings
+from app.services.state_store import backend_kind
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +394,14 @@ def _reserve_bucket(
     digest = hashlib.sha256(key_material.encode()).hexdigest()
     key = f"melyron:rate:{digest}"
     now = time.time()
+    # Desktop/SQLite state profile (or no state store configured): there
+    # is no Redis to ask, and probing for one would add a connect
+    # timeout to every limited request. Single-machine local buckets
+    # are the state store; limits still apply. Remote deployments are
+    # forced to Redis by validate_security_settings, so this branch
+    # can never weaken a hosted deployment.
+    if client is None and backend_kind(settings.REDIS_STATE_URL) != "redis":
+        return _local_sliding_reserve(key, limit, now, window, record=record)
     token = uuid.uuid4().hex if record else None
     try:
         if client is None:

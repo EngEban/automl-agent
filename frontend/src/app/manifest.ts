@@ -1,5 +1,8 @@
 import type { MetadataRoute } from "next";
 
+// Required for the desktop static export; harmless on the web.
+export const dynamic = "force-static";
+
 // FE-11: basic installable-app manifest using the existing brand
 // mark. Colors are the Carbon & Citrus canvas/carbon tokens.
 export default function manifest(): MetadataRoute.Manifest {

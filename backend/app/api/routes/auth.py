@@ -21,7 +21,7 @@ from app.db.models import AuditLog, RefreshSession, User
 from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
-from app.config.settings import is_remote_deployment, settings
+from app.config.settings import is_desktop_environment, is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -102,6 +102,11 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
     csrf_options = _cookie_options()
     csrf_options["httponly"] = False
     response.set_cookie(CSRF_COOKIE, csrf_token, max_age=settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, **csrf_options)
+    # Desktop/cross-origin frontends (Tauri webview origin != API
+    # origin) cannot read the CSRF cookie via document.cookie, so the
+    # same token is also delivered as a header for in-memory storage.
+    # The double-submit check itself is unchanged.
+    response.headers["X-CSRF-Token"] = csrf_token
     return csrf_token
 
 
@@ -377,10 +382,15 @@ def _register(payload: UserCreate, db: DB):
         db.rollback()
         return neutral
     hashed_pw = auth_service.get_password_hash(payload.password)
+    # Desktop-local profile: loopback-only, single user, no mail
+    # server, so email verification can never complete. The local
+    # account is created active; the remote check ensures a desktop
+    # env accidentally exposed with public URLs keeps verification.
+    desktop_local = is_desktop_environment(settings) and not is_remote_deployment(settings)
     user = User(
         email=payload.email,
         hashed_password=hashed_pw,
-        is_active=False,
+        is_active=desktop_local,
     )
     db.add(user)
     try:
@@ -406,6 +416,9 @@ def _register(payload: UserCreate, db: DB):
         ))
         db.flush()
     record_audit(db, "auth.register", actor_user_id=str(user.id))
+    if desktop_local:
+        db.commit()
+        return neutral
     if not _email_send_allowed("verification", user.email):
         # Recipient cap exhausted (L3): the account is still created
         # and the response stays neutral, but no mail is queued --

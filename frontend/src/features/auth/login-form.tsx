@@ -22,6 +22,7 @@ import { assertFields } from "@/lib/api/response-validation";
 import { buildGoogleLoginStartUrl, googleAuthErrorMessage } from "@/features/auth/google-auth";
 import { isValidEmail } from "@/lib/validation";
 import { useLocale } from "@/features/i18n/locale-provider";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 
 
@@ -98,6 +99,13 @@ export function LoginForm({
   const [requestError, setRequestError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [googleRedirecting, setGoogleRedirecting] = useState(() => googleResult === "success");
+  // Desktop has no Google OAuth redirect or mail server; offering
+  // those actions there would only dead-end. Local account only.
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   // null means "show the message derived from the Google error code",
   // so switching language re-translates it.
   const [googleMessage, setGoogleMessage] = useState<string | null>(null);
@@ -291,11 +299,13 @@ export function LoginForm({
       {emailChanged && <Alert tone="success" title={t("auth.login.emailChangedTitle")}>{t("auth.login.emailChangedBody")}</Alert>}
       {resetDone && <Alert tone="success" title={t("auth.login.resetDoneTitle")}>{t("auth.login.resetDoneBody")}</Alert>}
       {recoveryMessage && <Alert tone="info" title={t("auth.login.checkInboxTitle")}>{recoveryMessage}</Alert>}
-      {registered && <Alert tone="success" title={t("auth.login.registeredTitle")}>{t("auth.login.registeredBody")}</Alert>}
+      {registered && <Alert tone="success" title={t("auth.login.registeredTitle")}>{t(onDesktop ? "auth.login.registeredDesktopBody" : "auth.login.registeredBody")}</Alert>}
       {googleResult === "success" && googleRedirecting && <Alert tone="info" title={t("auth.login.googleFinishingTitle")}>{t("auth.login.googleFinishingBody")}</Alert>}
       {googleErrorText && <Alert tone="error" title={t("auth.login.googleErrorTitle")}>{googleErrorText}</Alert>}
       {requestError && <AuthError message={requestError} />}
 
+      {!onDesktop && (
+      <>
       <Button
         className="google-auth-submit"
         type="button"
@@ -308,6 +318,8 @@ export function LoginForm({
         {t("auth.login.googleButton")}
       </Button>
       <div className="auth-method-divider" role="separator"><span>{t("auth.login.emailDivider")}</span></div>
+      </>
+      )}
 
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         <TextInput
@@ -343,6 +355,7 @@ export function LoginForm({
         </Button>
       </form>
 
+      {!onDesktop && (
       <div className="auth-recovery-actions">
         <Button
           type="button"
@@ -363,6 +376,7 @@ export function LoginForm({
           {t("auth.login.resendVerification")}
         </Button>
       </div>
+      )}
 
       <p className="auth-switch-copy">{t("auth.login.newToMelyron")} <Link href={`/register?next=${encodeURIComponent(destination)}`}>{t("auth.common.createAccount")}</Link></p>
     </div>

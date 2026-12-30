@@ -107,7 +107,7 @@ test("pagination and detail/results links retain model-version and run/session i
   const selected = model();
   assert.equal(reconcileModelRegistryPage(9, 3), 3);
   assert.equal(reconcileModelRegistryPage(0, 0), 1);
-  assert.equal(modelVersionDetailHref(selected.id), `/workspace/models/${selected.id}`);
+  assert.equal(modelVersionDetailHref(selected.id), `/workspace/models/detail?id=${selected.id}`);
   assert.equal(modelResultsHref(selected), `/workspace/results?session_id=${selected.session_id}&run_id=${selected.run_id}`);
 });
 
