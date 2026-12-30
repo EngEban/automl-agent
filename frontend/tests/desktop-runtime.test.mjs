@@ -112,3 +112,43 @@ test("csrf token store is in-memory and trims blanks", () => {
   setCsrfToken("  ");
   assert.equal(getCsrfToken(), null);
 });
+
+test("desktop is English-only: stored Arabic never surfaces there", async () => {
+  const { readLocale, LOCALE_BOOTSTRAP_SCRIPT } = await import(
+    "../src/features/i18n/locale.ts"
+  );
+  const arabicStorage = { getItem: () => "ar" };
+  // Web keeps the Arabic choice; desktop forces English.
+  assert.equal(readLocale(arabicStorage, false), "ar");
+  assert.equal(readLocale(arabicStorage, true), "en");
+  assert.match(LOCALE_BOOTSTRAP_SCRIPT, /__MELYRON_DESKTOP__/);
+  assert.match(LOCALE_BOOTSTRAP_SCRIPT, /lang='en'/);
+  const provider = read("src/features/i18n/locale-provider.tsx");
+  assert.match(provider, /isDesktopRuntime\(\) \? "en" : next/);
+  assert.match(provider, /if \(desktop\) return null;/);
+});
+
+test("desktop has no login: auto local session, auth surfaces hidden", () => {
+  const auth = read("src/features/auth/auth-provider.tsx");
+  assert.match(auth, /\/auth\/desktop-session/);
+  assert.match(auth, /X-Melyron-Desktop-Session/);
+  assert.match(auth, /delaysMs = \[0, 1000, 2000, 4000, 8000\]/);
+  // Logout on desktop re-bootstraps instead of signing out.
+  assert.match(auth, /Desktop has no sign-out/);
+  for (const route of [
+    "src/app/login/login-route-client.tsx",
+    "src/app/register/register-route-client.tsx",
+  ]) {
+    const source = read(route);
+    assert.match(source, /isDesktopRuntime\(\)\) router\.replace\("\/workspace"\)/, route);
+  }
+  const landing = read("src/features/onboarding/landing-page.tsx");
+  assert.match(landing, /onDesktop \? \(/);
+  const shell = read("src/components/layout/app-shell.tsx");
+  assert.match(shell, /item\.key !== "account-settings"/);
+  assert.match(shell, /!onDesktop && <button type="button" onClick=\{handleAccountAction\}/);
+  const account = read("src/features/account/account-settings-page.tsx");
+  assert.match(account, /isDesktopRuntime\(\)\) router\.replace\("\/workspace"\)/);
+  const protectedRoute = read("src/features/auth/protected-route.tsx");
+  assert.match(protectedRoute, /Desktop has no login page/);
+});

@@ -28,6 +28,7 @@ import { shortId } from "@/lib/shared";
 import { saveBlobAsDownload } from "@/lib/download";
 import { dateTimeLabel } from "../../lib/shared.ts";
 import { ApiError } from "@/lib/api/errors";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 type Notice = { tone: "success" | "error" | "warning" | "info"; title: string; message: string };
 
@@ -35,6 +36,11 @@ const dateLabel = dateTimeLabel;
 
 export function AccountSettingsPage() {
   const router = useRouter();
+  // Desktop has no account credentials to manage (auto local
+  // session); send direct visits back to the workspace.
+  useEffect(() => {
+    if (isDesktopRuntime()) router.replace("/workspace");
+  }, [router]);
   const { accessToken, user, replaceUser, confirmAccountDeactivated } = useAuth();
   const [profile, setProfile] = useState<AccountProfile | null>(null);
   const [sessions, setSessions] = useState<AccountSession[]>([]);

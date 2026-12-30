@@ -654,14 +654,12 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
             "tauri://localhost",
             f"http://127.0.0.1:{port}",
         ],
-        # Single local user: registration stays closed by default and
+        # Single local user, no login/registration at all: the
+        # desktop-session endpoint provisions/adopts the local user
+        # and credential auth endpoints are disabled in this profile.
         # PDF rendering stays in-process (Chromium bundling is a
         # packaging decision, see docs/desktop-architecture.md).
-        # Loopback-only single-user install: registration must be
-        # open or first run can never create the local account
-        # (email verification is skipped for desktop-local users in
-        # auth._register; there is no mail server on desktop).
-        "REGISTRATION_MODE": "open",
+        "REGISTRATION_MODE": "closed",
         "REPORT_RENDER_MODE": "local",
         # The webview origin (tauri.localhost) is cross-site to the
         # loopback API; Lax cookies would not be sent on refresh/logout

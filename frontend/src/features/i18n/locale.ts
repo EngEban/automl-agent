@@ -4,6 +4,13 @@
 // the locale switcher says so honestly instead of half-translating
 // silently. Direction and lang are applied to <html> before hydration
 // by LOCALE_BOOTSTRAP_SCRIPT and kept in sync by LocaleProvider.
+//
+// The desktop app is English-only (product decision): inside the
+// Tauri shell the locale is forced to English regardless of any
+// stored preference, and the language switcher is not rendered.
+// The web keeps the full English/Arabic choice unchanged.
+
+import { isDesktopRuntime } from "../../lib/runtime.ts";
 
 export const LOCALES = ["en", "ar"] as const;
 export type Locale = (typeof LOCALES)[number];
@@ -18,7 +25,13 @@ export function directionForLocale(locale: Locale): "ltr" | "rtl" {
   return locale === "ar" ? "rtl" : "ltr";
 }
 
-export function readLocale(storage?: Pick<Storage, "getItem"> | null): Locale {
+export function readLocale(
+  storage?: Pick<Storage, "getItem"> | null,
+  desktop: boolean = isDesktopRuntime(),
+): Locale {
+  // Desktop is English-only: a stored Arabic preference (e.g. from
+  // an earlier desktop build) must never surface there.
+  if (desktop) return DEFAULT_LOCALE;
   try {
     const value = storage?.getItem(LOCALE_STORAGE_KEY);
     return isLocale(value) ? value : DEFAULT_LOCALE;
@@ -39,7 +52,9 @@ export function writeLocale(
 }
 
 // Runs in <head> before hydration so RTL users never see an LTR flash.
-export const LOCALE_BOOTSTRAP_SCRIPT = `try{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}catch(e){}`;
+// On desktop (Tauri globals present) it forces English/LTR instead:
+// the desktop app does not support Arabic.
+export const LOCALE_BOOTSTRAP_SCRIPT = `try{if(window.__MELYRON_DESKTOP__||window.__TAURI_INTERNALS__||window.__TAURI__){document.documentElement.lang='en';document.documentElement.dir='ltr'}else{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}}catch(e){}`;
 
 const en = {
   "nav.overview": "Overview",
@@ -491,8 +506,9 @@ export function formatDate(
 /**
  * Selected locale outside React (module-level formatters in deep panels).
  * Reads the same storage the provider syncs from; SSR/tests get the
- * default. Panels that must reformat live on switch should use the
- * bound formatters from useLocale instead.
+ * default, and desktop always gets English. Panels that must
+ * reformat live on switch should use the bound formatters from
+ * useLocale instead.
  */
 export function currentLocale(): Locale {
   try {

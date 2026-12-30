@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
@@ -23,6 +23,7 @@ import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
 import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 interface NavigationItem {
   label: string;
@@ -56,6 +57,11 @@ export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: 
 
 function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef, activeRuns }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null>; activeRuns: number }) {
   const { t } = useLocale();
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const navigationRef = useRef<HTMLElement>(null);
   const markerRef = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -97,7 +103,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
             <p className="sidebar-group-label">{t(group.labelKey as TranslationKey)}</p>
-            {group.items.map((item) => <SidebarNavItem key={item.key} item={{ ...item, label: t(item.labelKey as TranslationKey), icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem), badge: item.key === "runs" ? activeRuns : undefined }} collapsed={collapsed} onNavigate={onNavigate} />)}
+            {group.items.filter((item) => !onDesktop || item.key !== "account-settings").map((item) => <SidebarNavItem key={item.key} item={{ ...item, label: t(item.labelKey as TranslationKey), icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem), badge: item.key === "runs" ? activeRuns : undefined }} collapsed={collapsed} onNavigate={onNavigate} />)}
           </div>
         ))}
       </nav>
@@ -185,7 +191,12 @@ function UserMenu() {
   const [logoutError, setLogoutError] = useState("");
   const menuRef = useRef<HTMLDetailsElement | null>(null);
   useDismissibleDetails(menuRef);
-  const accountLabel = user?.email ?? t("shell.guest");
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
+  const accountLabel = onDesktop ? "Local user" : (user?.email ?? t("shell.guest"));
   const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
 
   async function handleAccountAction() {
@@ -215,14 +226,14 @@ function UserMenu() {
         {logoutError && <p role="alert">{logoutError}</p>}
         {isAuthenticated && (
           <nav className="user-menu-links" aria-label={t("shell.account")}>
-            <Link href="/workspace/settings/account">{t("nav.account")}</Link>
+            {!onDesktop && <Link href="/workspace/settings/account">{t("nav.account")}</Link>}
             <Link href="/workspace/settings/ai-providers">{t("nav.providers")}</Link>
             <Link href="/support">{t("nav.feedback")}</Link>
           </nav>
         )}
         <ThemeSelector />
         <LanguageSwitcher />
-        <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>
+        {!onDesktop && <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>}
       </div>
     </details>
   );

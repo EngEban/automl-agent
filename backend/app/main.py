@@ -211,6 +211,7 @@ app.add_middleware(
     allow_headers=[
         "Authorization", "Content-Type", "X-CSRF-Token",
         "X-Refresh-Idempotency-Key", "X-Request-ID", "Last-Event-ID",
+        "X-Melyron-Desktop-Session",
     ],
     expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After", "X-CSRF-Token"],
 )

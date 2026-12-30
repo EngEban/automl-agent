@@ -1,0 +1,207 @@
+"""Desktop auto local session: no login/registration on desktop.
+
+The endpoint must mint a session only for the Tauri webview talking
+to its loopback sidecar, adopt an existing account when one exists
+(old desktop login installs keep their data), and stay invisible
+(404) on the web and on a desktop profile exposed remotely.
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.config.settings import settings
+from app.db.base import Base
+from app.db.models import User
+from app.db.session import get_db
+from app.main import app
+from app.services import auth_service
+
+DESKTOP_HEADERS = {
+    "Origin": "http://tauri.localhost",
+    "X-Melyron-Desktop-Session": "1",
+}
+
+
+@pytest.fixture
+def desktop_client(monkeypatch, tmp_path):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    testing_session = sessionmaker(bind=engine, future=True)
+    db = testing_session()
+
+    def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    monkeypatch.setattr(settings, "ENVIRONMENT", "desktop")
+    monkeypatch.setattr(settings, "APP_BASE_URL", "http://127.0.0.1:8100")
+    monkeypatch.setattr(settings, "FRONTEND_URL", "http://tauri.localhost")
+    monkeypatch.setattr(
+        settings,
+        "CORS_ORIGINS",
+        [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://127.0.0.1:8100",
+        ],
+    )
+    monkeypatch.setattr(settings, "REGISTRATION_MODE", "closed")
+    monkeypatch.setattr(settings, "DEPLOYMENT_MODE", "auto")
+    # Desktop state profile: rate limiting uses the SQLite store,
+    # not Redis (which would fail closed in the remote-posture test).
+    monkeypatch.setattr(
+        settings, "REDIS_STATE_URL", f"sqlite:///{tmp_path}/state.db"
+    )
+
+    @asynccontextmanager
+    async def isolated_test_lifespan(_app):
+        yield
+
+    monkeypatch.setattr(app.router, "lifespan_context", isolated_test_lifespan)
+
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8100",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        yield client, db
+
+    app.dependency_overrides.pop(get_db, None)
+    db.close()
+
+
+def test_desktop_session_provisions_single_local_user(desktop_client):
+    client, db = desktop_client
+    response = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["token_type"] == "bearer"
+    assert body["access_token"]
+    assert body["user"]["email"] == "local@melyron.desktop"
+    assert body["user"]["is_active"] is True
+    assert response.headers.get("x-csrf-token")
+
+    again = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert again.status_code == 200
+    assert again.json()["user"]["id"] == body["user"]["id"]
+    users = db.scalars(select(User)).all()
+    assert len(users) == 1
+
+
+def test_desktop_session_adopts_existing_account(desktop_client):
+    client, db = desktop_client
+    existing = User(
+        email="owner@example.com",
+        hashed_password=auth_service.get_password_hash("correct horse battery"),
+        is_active=True,
+    )
+    db.add(existing)
+    db.commit()
+    db.refresh(existing)
+
+    response = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["id"] == str(existing.id)
+    assert len(db.scalars(select(User)).all()) == 1
+
+
+def test_desktop_session_guards(desktop_client):
+    client, _db = desktop_client
+    # Missing custom header (simple cross-site request shape).
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={"Origin": "http://tauri.localhost"},
+    ).status_code == 403
+    # Arbitrary website origin, even with the header.
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={"Origin": "https://evil.example", "X-Melyron-Desktop-Session": "1"},
+    ).status_code == 403
+    # No origin at all.
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={"X-Melyron-Desktop-Session": "1"},
+    ).status_code == 403
+    # DNS-rebinding style Host.
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={**DESKTOP_HEADERS, "Host": "evil.example"},
+    ).status_code == 403
+    # Linux webview origin is trusted too.
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={"Origin": "tauri://localhost", "X-Melyron-Desktop-Session": "1"},
+    ).status_code == 200
+
+
+def test_desktop_session_non_loopback_peer_refused(desktop_client):
+    _client, _db = desktop_client
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8100",
+        client=("203.0.113.9", 50000),
+    ) as remote_client:
+        assert remote_client.post(
+            "/api/auth/desktop-session", headers=DESKTOP_HEADERS
+        ).status_code == 403
+
+
+def test_credential_auth_disabled_on_desktop(desktop_client):
+    client, _db = desktop_client
+    assert client.get("/api/auth/registration").json() == {
+        "mode": "closed",
+        "terms_required": False,
+    }
+    assert client.post(
+        "/api/auth/register",
+        json={
+            "email": "new@example.com",
+            "password": "correct horse battery",
+            "terms_accepted": True,
+        },
+    ).status_code == 404
+    assert client.post(
+        "/api/auth/login",
+        json={"email": "owner@example.com", "password": "correct horse battery"},
+    ).status_code == 404
+    assert client.get("/api/auth/google/start").status_code == 404
+    assert client.post(
+        "/api/auth/password-reset/request", json={"email": "owner@example.com"}
+    ).status_code == 404
+
+
+def test_desktop_session_invisible_on_web(desktop_client, monkeypatch):
+    client, _db = desktop_client
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    assert client.post(
+        "/api/auth/desktop-session", headers=DESKTOP_HEADERS
+    ).status_code == 404
+
+
+def test_desktop_session_invisible_when_desktop_exposed_remote(
+    desktop_client, monkeypatch
+):
+    client, _db = desktop_client
+    monkeypatch.setattr(settings, "APP_BASE_URL", "https://api.example.org")
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://app.example.org")
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://app.example.org"])
+    assert client.post(
+        "/api/auth/desktop-session", headers=DESKTOP_HEADERS
+    ).status_code == 404
+    # Web auth is back in that posture (401, not the desktop 404).
+    assert client.post(
+        "/api/auth/login",
+        json={"email": "owner@example.com", "password": "wrong password here"},
+    ).status_code == 401

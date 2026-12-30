@@ -41,7 +41,9 @@ export function LandingPage() {
         <BrandMark />
         <nav aria-label={t("landing.navLabel")}>
           <LanguageSwitcher compact />
-          {authPending ? (
+          {onDesktop ? (
+            <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>
+          ) : authPending ? (
             <span className="button button-primary" aria-busy="true" aria-live="polite">{t("landing.checkingSession")}</span>
           ) : isAuthenticated ? (
             <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>
@@ -60,7 +62,9 @@ export function LandingPage() {
             <h1>{t("landing.title")}</h1>
             <p className="landing-lede">{t("landing.description")}</p>
             <div className="landing-actions">
-              {authPending ? (
+              {onDesktop ? (
+                <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>
+              ) : authPending ? (
                 <span className="button button-primary" aria-busy="true" aria-live="polite">{t("landing.checkingSession")}</span>
               ) : isAuthenticated ? (
                 <Link className="button button-primary" href="/workspace">{t("landing.openWorkspace")}</Link>

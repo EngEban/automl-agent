@@ -13,6 +13,7 @@ import {
   type Locale,
   type TranslationKey,
 } from "./locale";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 interface LocaleContextValue {
   locale: Locale;
@@ -54,7 +55,8 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, [locale]);
 
   const setLocale = useCallback((next: Locale) => {
-    writeLocale(window.localStorage, next);
+    // Desktop is English-only; never persist or apply Arabic there.
+    writeLocale(window.localStorage, isDesktopRuntime() ? "en" : next);
     window.dispatchEvent(new Event(LOCALE_EVENT));
   }, []);
 
@@ -103,8 +105,17 @@ export function SkipLink() {
 
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale, t } = useLocale();
+  // Desktop is English-only: no language button there. The web
+  // switcher is unchanged. Server snapshot is web (false), matching
+  // the prerendered HTML; the client snapshot hides it on desktop.
+  const desktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const options = ["en", "ar"] as const;
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  if (desktop) return null;
   // FE-13: radio-group keyboard model — roving tabindex, arrows
   // move and select (direction-aware), Home/End jump.
   function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {

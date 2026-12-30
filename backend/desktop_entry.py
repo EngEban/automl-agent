@@ -52,7 +52,7 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
             '["http://tauri.localhost","https://tauri.localhost",'
             f'"tauri://localhost","http://127.0.0.1:{port}"]'
         ),
-        "REGISTRATION_MODE": "open",
+        "REGISTRATION_MODE": "closed",
         "REPORT_RENDER_MODE": "local",
         "AUTH_COOKIE_SAMESITE": "none",
         "AUTH_COOKIE_SECURE": "true",

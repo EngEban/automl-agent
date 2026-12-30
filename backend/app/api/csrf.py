@@ -18,7 +18,14 @@ def _normalized_origin(value: str) -> tuple[str, str, int] | None:
         return None
     try:
         parsed = urlsplit(value.strip())
-        if parsed.scheme.lower() not in {"http", "https"}:
+        # tauri://localhost is the Linux desktop webview origin. It
+        # only becomes trusted when explicitly configured (desktop
+        # profile CORS_ORIGINS); web deployments never list it.
+        if parsed.scheme.lower() not in {"http", "https", "tauri"}:
+            return None
+        if parsed.scheme.lower() == "tauri" and (
+            (parsed.hostname or "").lower() != "localhost"
+        ):
             return None
         if parsed.username is not None or parsed.password is not None:
             return None

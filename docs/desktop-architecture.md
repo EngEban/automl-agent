@@ -448,3 +448,33 @@ are not code findings: CI phase, packaged-app proof on Windows/Linux
 acceptance), and user decisions (updater key, download host,
 code-signing, final identifier/name). Desktop code is declared
 **code-complete for the CI phase** on that basis.
+
+### Pass 6 — product decisions: English-only, no login on desktop
+
+User decisions (2026-12-30): the desktop app does not support
+Arabic, and it has no login/registration. Implemented desktop-only;
+the web keeps Arabic and full credential/Google auth unchanged.
+
+- **English-only desktop:** `readLocale`/`currentLocale` force
+  English inside the Tauri shell regardless of stored preference,
+  the bootstrap script forces `lang=en dir=ltr` there, `setLocale`
+  never persists Arabic on desktop, and `LanguageSwitcher` renders
+  nothing on desktop (all surfaces: landing, auth layout, shell).
+- **Auto local session:** `POST /api/auth/desktop-session` replaces
+  login/register on desktop. Guards: desktop-local profile only
+  (a desktop profile exposed with public URLs is remote and gets
+  404 + full web auth), loopback TCP peer, loopback Host
+  (DNS-rebinding), configured Tauri Origin only, and a custom
+  header forcing CORS preflight so arbitrary websites cannot mint
+  sessions. It adopts the earliest active account (installs that
+  registered under the old flow keep their data) or provisions
+  `local@melyron.desktop` with an unknown random password, then
+  issues the normal cookie/CSRF session. Credential endpoints
+  (register/login/Google/reset/verify) return 404 in the
+  desktop-local profile; registration mode is `closed` there.
+- **Frontend:** the auth provider bootstraps the desktop session
+  with retry/backoff instead of restoring a login session;
+  `/login` and `/register` redirect to `/workspace` on desktop;
+  landing CTAs, sign-out, and Account & Security are hidden on
+  desktop; logout on desktop re-bootstraps the local session
+  instead of signing out.
