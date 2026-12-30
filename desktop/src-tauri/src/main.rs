@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -42,7 +42,13 @@ struct SidecarState {
     data_dir: PathBuf,
 }
 
-struct AppState(Mutex<SidecarState>);
+struct AppState(Arc<Mutex<SidecarState>>);
+
+/// Clone the Arc out of Tauri managed state so MutexGuards never
+/// borrow the temporary State wrapper (E0597).
+fn state_mutex(app: &AppHandle) -> Arc<Mutex<SidecarState>> {
+    app.state::<AppState>().0.clone()
+}
 
 /// Ask the OS for a free loopback port. There is an inherent race
 /// between dropping this listener and the sidecar binding the port; if
@@ -128,8 +134,8 @@ fn wait_for_health(port: u16, timeout: Duration) -> bool {
 /// passed on the command line.
 fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
     let (port, data_dir) = {
-        let state = app.state::<AppState>();
-        let guard = state.0.lock().map_err(|_| "state lock poisoned")?;
+        let mutex = state_mutex(app);
+        let guard = mutex.lock().map_err(|_| "state lock poisoned")?;
         (guard.port, guard.data_dir.clone())
     };
 
@@ -162,8 +168,8 @@ fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
     );
 
     {
-        let state = app.state::<AppState>();
-        let mut guard = state.0.lock().map_err(|_| "state lock poisoned")?;
+        let mutex = state_mutex(app);
+        let mut guard = mutex.lock().map_err(|_| "state lock poisoned")?;
         guard.child = Some(child);
     }
 
@@ -173,15 +179,15 @@ fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
             match event {
                 CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
                     let text = String::from_utf8_lossy(&line);
-                    let state = app_handle.state::<AppState>();
-                    if let Ok(guard) = state.0.lock() {
+                    let mutex = state_mutex(&app_handle);
+                    if let Ok(guard) = mutex.lock() {
                         log_line(&guard.data_dir, &format!("sidecar: {}", text.trim_end()));
                     }
                 }
                 CommandEvent::Terminated(payload) => {
                     let (should_restart, data_dir) = {
-                        let state = app_handle.state::<AppState>();
-                        match state.0.lock() {
+                        let mutex = state_mutex(&app_handle);
+                        match mutex.lock() {
                             Ok(mut guard) => {
                                 guard.child = None;
                                 let restart =
@@ -227,8 +233,8 @@ fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
 }
 
 fn kill_sidecar(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let child = match state.0.lock() {
+    let mutex = state_mutex(app);
+    let child = match mutex.lock() {
         Ok(mut guard) => {
             guard.shutting_down = true;
             guard.child.take()
@@ -253,13 +259,13 @@ fn main() {
             fs::create_dir_all(data_dir.join("backups"))?;
 
             let port = free_loopback_port()?;
-            app.manage(AppState(Mutex::new(SidecarState {
+            app.manage(AppState(Arc::new(Mutex::new(SidecarState {
                 child: None,
                 restarts: 0,
                 shutting_down: false,
                 port,
                 data_dir: data_dir.clone(),
-            })));
+            }))));
 
             // Spawn before creating the window so the injected API base
             // URL (with the chosen port) is present via
@@ -299,7 +305,7 @@ fn main() {
             std::thread::spawn(move || {
                 let healthy = spawn_error.is_none() && wait_for_health(port, HEALTH_TIMEOUT);
                 if healthy {
-                    if let Ok(mut guard) = app_handle.state::<AppState>().0.lock() {
+                    if let Ok(mut guard) = state_mutex(&app_handle).lock() {
                         guard.restarts = 0;
                     }
                 } else {
@@ -316,7 +322,7 @@ fn main() {
                     let _ = window_handle.set_focus();
                     let recovered = wait_for_health(port, Duration::from_secs(300));
                     if recovered {
-                        if let Ok(mut guard) = app_handle.state::<AppState>().0.lock() {
+                        if let Ok(mut guard) = state_mutex(&app_handle).lock() {
                             guard.restarts = 0;
                         }
                         let _ = window_handle.eval(
