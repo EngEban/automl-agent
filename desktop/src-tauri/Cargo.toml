@@ -4,6 +4,10 @@ version = "0.1.0"
 description = "Melyron desktop shell (Tauri v2, Phase 1 scaffolding)"
 edition = "2021"
 
+[lib]
+name = "melyron_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
