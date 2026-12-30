@@ -20,6 +20,12 @@ import os
 import sys
 from pathlib import Path
 
+# Run as `python scripts/worker_healthcheck.py` (compose healthcheck,
+# CI exec): sys.path[0] is scripts/, not the backend root, so `app`
+# is unimportable without this bootstrap (same pattern as the other
+# container scripts). In the image parents[1] is /app.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 
 def pool_pids(stats: dict | None, destination: str) -> list[int]:
     """Pool child PIDs from an inspect-stats reply, [] if absent."""
