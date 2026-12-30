@@ -74,7 +74,27 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --require-hashes -r backend/requirements.lock.txt
+          # uvloop has no Windows wheels (uvicorn[standard] extra);
+          # strip its stanza from a copy of the lockfile on Windows.
+          # The web lockfile and its sync checks stay untouched.
+          python - <<'PYEOF'
+          import os, pathlib
+          src = pathlib.Path("backend/requirements.lock.txt").read_text().splitlines(True)
+          if os.environ.get("RUNNER_OS") == "Windows":
+              out, skip = [], False
+              for line in src:
+                  if line.startswith("uvloop=="):
+                      skip = True
+                  if skip:
+                      if not line.rstrip().endswith("\\"):
+                          skip = False
+                      continue
+                  out.append(line)
+              pathlib.Path("backend/requirements-desktop.lock.txt").write_text("".join(out))
+          else:
+              pathlib.Path("backend/requirements-desktop.lock.txt").write_text("".join(src))
+          PYEOF
+          python -m pip install --require-hashes -r backend/requirements-desktop.lock.txt
           python -m pip install "pyinstaller>=6.11,<7"
           python desktop/scripts/build-sidecar.py
       # 3. Tauri bundle
