@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DATASET_NAME_MAX_LENGTH, DATASET_NOTES_MAX_LENGTH } from "@/lib/validation";
@@ -218,7 +219,7 @@ function DatasetDetails({
         <section className="dataset-detail-section" aria-labelledby="dataset-metadata-heading">
           <h4 id="dataset-metadata-heading">Dataset metadata</h4>
           <dl className="dataset-metrics">
-            {metrics.map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value.toLocaleString()}</dd></div>)}
+            {metrics.map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value.toLocaleString(intlLocale(currentLocale()))}</dd></div>)}
           </dl>
         </section>
       )}
@@ -227,7 +228,7 @@ function DatasetDetails({
         <section className="dataset-detail-section" aria-labelledby="dataset-columns-heading">
           <div className="dataset-columns-heading">
             <h4 id="dataset-columns-heading">Available columns</h4>
-            <span>{columns.length.toLocaleString()} returned</span>
+            <span>{columns.length.toLocaleString(intlLocale(currentLocale()))} returned</span>
           </div>
           <ul className="dataset-column-list">
             {columns.slice(0, 24).map((column) => {
@@ -235,7 +236,7 @@ function DatasetDetails({
               return <li key={column}><span title={column}>{column}</span>{typeof dtype === "string" && <code>{dtype}</code>}</li>;
             })}
           </ul>
-          {columns.length > 24 && <p className="dataset-column-note">Showing the first 24 of {columns.length.toLocaleString()} returned columns.</p>}
+          {columns.length > 24 && <p className="dataset-column-note">Showing the first 24 of {columns.length.toLocaleString(intlLocale(currentLocale()))} returned columns.</p>}
         </section>
       )}
 
@@ -840,7 +841,7 @@ function DatasetsPageContent() {
               </div>
               {!initialLoading && (
                 <span>
-                  {filteredSessions.length.toLocaleString()} shown · {sessions.length.toLocaleString()} loaded
+                  {filteredSessions.length.toLocaleString(intlLocale(currentLocale()))} shown · {sessions.length.toLocaleString(intlLocale(currentLocale()))} loaded
                 </span>
               )}
             </div>
@@ -953,8 +954,8 @@ function DatasetsPageContent() {
             <div className="datasets-pagination" aria-live="polite">
               <p>
                 {hasMore
-                  ? `${sessions.length.toLocaleString()} matching sessions loaded; more are available.`
-                  : `The server returned ${sessions.length.toLocaleString()} sessions across the loaded pages.`}
+                  ? `${sessions.length.toLocaleString(intlLocale(currentLocale()))} matching sessions loaded; more are available.`
+                  : `The server returned ${sessions.length.toLocaleString(intlLocale(currentLocale()))} sessions across the loaded pages.`}
               </p>
               {hasMore && sessions.length > 0 && (
                 <Button type="button" variant="outline" loading={loadingMore} disabled={initialLoading} onClick={handleLoadMore}>

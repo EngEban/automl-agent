@@ -81,6 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
     PIP_NO_CACHE_DIR=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     MPLCONFIGDIR=/tmp/matplotlib \
@@ -119,6 +120,7 @@ COPY backend/alembic/ ./alembic/
 COPY backend/alembic.ini ./alembic.ini
 COPY backend/scripts/backup_restore_drill.py backend/scripts/backup_restore.py \
      backend/scripts/beat_with_heartbeat.py \
+     backend/scripts/worker_healthcheck.py \
      backend/scripts/scrub_legacy_source_paths.py ./scripts/
 
 # INF-4: /backups exists in the image owned by uid 10001 so a fresh

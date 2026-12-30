@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useRef, useState } from "react";
 import { UUID_PATTERN } from "../../lib/shared.ts";
@@ -311,7 +312,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
               ) : (
                 <div><dt>Target column</dt><dd>{model.target_column ?? "Not recorded for this version"}</dd></div>
               )}
-              <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString()}</time></dd></div>
+              <div><dt>Created</dt><dd><time dateTime={model.created_at}>{new Date(model.created_at).toLocaleString(intlLocale(currentLocale()))}</time></dd></div>
             </dl>
             <p className="model-detail-download">
               {model.artifact_available && (
@@ -375,11 +376,11 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
                 <tbody>{model.versions.map((version) => (
                   <tr key={version.id}>
                     <th scope="row"><Link href={`/workspace/models/${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
-                    <td><Badge tone={modelLifecycleStatusTone(version.lifecycle_status)}>{modelLifecycleStatusLabel(version.lifecycle_status)}</Badge></td>
-                    <td><Link href={modelResultsHref(version)}>{version.run_id}</Link></td>
-                    <td>{version.dataset_name ?? "Dataset name unavailable"}</td>
-                    <td>{modelMetricSummary(version.metrics)}</td>
-                    <td><time dateTime={version.created_at}>{new Date(version.created_at).toLocaleString()}</time></td>
+                    <td data-label="Status"><Badge tone={modelLifecycleStatusTone(version.lifecycle_status)}>{modelLifecycleStatusLabel(version.lifecycle_status)}</Badge></td>
+                    <td data-label="Source run"><Link href={modelResultsHref(version)}>{version.run_id}</Link></td>
+                    <td data-label="Dataset">{version.dataset_name ?? "Dataset name unavailable"}</td>
+                    <td data-label="Evaluation">{modelMetricSummary(version.metrics)}</td>
+                    <td data-label="Created"><time dateTime={version.created_at}>{new Date(version.created_at).toLocaleString(intlLocale(currentLocale()))}</time></td>
                   </tr>
                 ))}</tbody>
               </table></div>}
@@ -405,7 +406,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
             <h2>Input features</h2>
             {Object.keys(model.feature_schema).length === 0
               ? <p className="model-detail-unavailable">Feature metadata was not recorded for this version.</p>
-              : <div className="model-registry-table-scroll"><table className="model-registry-table"><thead><tr><th scope="col">Feature</th><th scope="col">Recorded type</th><th scope="col">Logical type</th></tr></thead><tbody>{Object.entries(model.feature_schema).map(([name, type]) => <tr key={name}><th scope="row">{name}</th><td>{type}</td><td>{model.feature_metadata?.[name]?.logical_type ?? "Not recorded"}</td></tr>)}</tbody></table></div>}
+              : <div className="model-registry-table-scroll"><table className="model-registry-table"><thead><tr><th scope="col">Feature</th><th scope="col">Recorded type</th><th scope="col">Logical type</th></tr></thead><tbody>{Object.entries(model.feature_schema).map(([name, type]) => <tr key={name}><th scope="row">{name}</th><td data-label="Recorded type">{type}</td><td data-label="Logical type">{model.feature_metadata?.[name]?.logical_type ?? "Not recorded"}</td></tr>)}</tbody></table></div>}
           </Card>
         </div>
       )}

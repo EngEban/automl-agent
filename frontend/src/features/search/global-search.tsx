@@ -24,11 +24,13 @@ interface SearchHit {
 
 export function GlobalSearch() {
   const router = useRouter();
-  const { accessToken } = useAuth();
+  const { accessToken, user } = useAuth();
+  const ownerId = user?.id ?? null;
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
+  const [hitsOwnerId, setHitsOwnerId] = useState<string | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "ready" | "partial" | "error">("idle");
   const [activeIndex, setActiveIndex] = useState(-1);
   const requestRef = useRef(0);
@@ -40,6 +42,7 @@ export function GlobalSearch() {
     setOpen(false);
     setQuery("");
     setHits([]);
+    setHitsOwnerId(null);
     setState("idle");
     setActiveIndex(-1);
   };
@@ -47,6 +50,24 @@ export function GlobalSearch() {
   const [isMac] = useState(
     () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform),
   );
+
+  // FE-L2: the shell (and this component) survives logout/login, so
+  // an account switch must drop the previous user's query and hits
+  // and invalidate any in-flight search, instead of showing them
+  // to the next account until fresh results arrive.
+  const previousOwnerRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const previous = previousOwnerRef.current;
+    previousOwnerRef.current = ownerId;
+    if (previous === undefined || previous === ownerId) return;
+    requestRef.current += 1;
+    setOpen(false);
+    setQuery("");
+    setHits([]);
+    setHitsOwnerId(null);
+    setState("idle");
+    setActiveIndex(-1);
+  }, [ownerId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -131,6 +152,7 @@ export function GlobalSearch() {
           }
         }
         setHits(next);
+        setHitsOwnerId(ownerId);
         setActiveIndex(next.length > 0 ? 0 : -1);
         // FE-8: a partial failure (one source down) is surfaced
         // instead of silently presenting incomplete results.
@@ -142,8 +164,9 @@ export function GlobalSearch() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, query, accessToken]);
+  }, [open, query, accessToken, ownerId]);
 
+  const visibleHits = hitsOwnerId === ownerId ? hits : [];
   const icons = { dataset: Database, model: Boxes, run: Activity };
   return (
     <>
@@ -159,10 +182,10 @@ export function GlobalSearch() {
             id="global-search-input"
             type="search"
             role="combobox"
-            aria-expanded={hits.length > 0}
+            aria-expanded={visibleHits.length > 0}
             aria-controls="global-search-results"
             aria-activedescendant={
-              activeIndex >= 0 && hits[activeIndex]
+              activeIndex >= 0 && visibleHits[activeIndex]
                 ? `global-search-hit-${activeIndex}`
                 : undefined
             }
@@ -179,21 +202,21 @@ export function GlobalSearch() {
               setState(next.trim().length >= 2 ? "loading" : "idle");
             }}
             onKeyDown={(event) => {
-              if (hits.length === 0) return;
+              if (visibleHits.length === 0) return;
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 event.preventDefault();
                 const delta = event.key === "ArrowDown" ? 1 : -1;
                 setActiveIndex((current) =>
-                  (current + delta + hits.length) % hits.length);
+                  (current + delta + visibleHits.length) % visibleHits.length);
               } else if (event.key === "Home") {
                 event.preventDefault();
                 setActiveIndex(0);
               } else if (event.key === "End") {
                 event.preventDefault();
-                setActiveIndex(hits.length - 1);
-              } else if (event.key === "Enter" && activeIndex >= 0 && hits[activeIndex]) {
+                setActiveIndex(visibleHits.length - 1);
+              } else if (event.key === "Enter" && activeIndex >= 0 && visibleHits[activeIndex]) {
                 event.preventDefault();
-                const href = hits[activeIndex].href;
+                const href = visibleHits[activeIndex].href;
                 closeSearch();
                 router.push(href);
               }
@@ -202,10 +225,10 @@ export function GlobalSearch() {
           {state === "loading" && <p role="status">{t("search.searching")}</p>}
           {state === "error" && <p role="alert">{t("search.unavailable")}</p>}
           {state === "partial" && <p role="status">{t("search.partial")}</p>}
-          {(state === "ready" || state === "partial") && query.trim().length >= 2 && hits.length === 0 && <p>{t("search.noMatches")} “{query.trim()}”.</p>}
-          {query.trim().length >= 2 && hits.length > 0 && (
+          {(state === "ready" || state === "partial") && query.trim().length >= 2 && visibleHits.length === 0 && <p>{t("search.noMatches")} “{query.trim()}”.</p>}
+          {query.trim().length >= 2 && visibleHits.length > 0 && (
             <ul className="global-search-results" id="global-search-results" role="listbox" aria-label={t("nav.search")}>
-              {hits.map((hit, index) => {
+              {visibleHits.map((hit, index) => {
                 const Icon = icons[hit.kind];
                 return (
                   <li key={`${hit.kind}-${hit.id}`} role="presentation">

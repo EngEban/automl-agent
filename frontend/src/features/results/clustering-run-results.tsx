@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -114,8 +115,8 @@ export function ClusteringRunResults({
           <div><dt>Dataset</dt><dd>{datasetName}</dd></div>
           <div><dt>Algorithm</dt><dd>{result.estimator_name}</dd></div>
           <div><dt>Estimator ID</dt><dd><code>{result.estimator_id}</code></dd></div>
-          <div><dt>Selected features</dt><dd>{featureCount.toLocaleString()}</dd></div>
-          <div><dt>Processed rows</dt><dd>{processedRows.toLocaleString()}</dd></div>
+          <div><dt>Selected features</dt><dd>{featureCount.toLocaleString(intlLocale(currentLocale()))}</dd></div>
+          <div><dt>Processed rows</dt><dd>{processedRows.toLocaleString(intlLocale(currentLocale()))}</dd></div>
           <div><dt>Data scope</dt><dd>{String(result.execution_metadata.source_row_scope ?? "unknown").replaceAll("_", " ")}</dd></div>
           <div><dt>Execution duration</dt><dd>{duration === null ? "Unavailable" : `${duration.toFixed(2)} s`}</dd></div>
           <div><dt>Run status</dt><dd>{run.status}</dd></div>
@@ -126,34 +127,34 @@ export function ClusteringRunResults({
       <Card className="results-section-card">
         <div className="results-section-heading"><div><span className="section-overline">CLUSTER DISTRIBUTION</span><h2>Clusters and Noise</h2></div></div>
         <dl className="results-overview-grid">
-          <div><dt>Clusters discovered</dt><dd>{numberValue(summary.cluster_count)?.toLocaleString() ?? "Unavailable"}</dd></div>
-          <div><dt>Observations</dt><dd>{processedRows.toLocaleString()}</dd></div>
-          <div><dt>Largest cluster</dt><dd>{largestCluster ? `Cluster ${largestCluster[0]} · ${largestCluster[1].toLocaleString()} rows` : "Unavailable"}</dd></div>
-          <div><dt>Smallest cluster</dt><dd>{smallestCluster ? `Cluster ${smallestCluster[0]} · ${smallestCluster[1].toLocaleString()} rows` : "Unavailable"}</dd></div>
-          <div><dt>Noise observations</dt><dd>{noiseCount.toLocaleString()}</dd></div>
+          <div><dt>Clusters discovered</dt><dd>{numberValue(summary.cluster_count)?.toLocaleString(intlLocale(currentLocale())) ?? "Unavailable"}</dd></div>
+          <div><dt>Observations</dt><dd>{processedRows.toLocaleString(intlLocale(currentLocale()))}</dd></div>
+          <div><dt>Largest cluster</dt><dd>{largestCluster ? `Cluster ${largestCluster[0]} · ${largestCluster[1].toLocaleString(intlLocale(currentLocale()))} rows` : "Unavailable"}</dd></div>
+          <div><dt>Smallest cluster</dt><dd>{smallestCluster ? `Cluster ${smallestCluster[0]} · ${smallestCluster[1].toLocaleString(intlLocale(currentLocale()))} rows` : "Unavailable"}</dd></div>
+          <div><dt>Noise observations</dt><dd>{noiseCount.toLocaleString(intlLocale(currentLocale()))}</dd></div>
           <div><dt>Noise share</dt><dd>{noiseRatio === null ? "Not applicable" : `${(noiseRatio * 100).toFixed(1)}%`}</dd></div>
         </dl>
         {distribution.length ? <div className="clustering-size-list" aria-label="Cluster size distribution">{distribution.map(([cluster, size]) => {
           const proportion = processedRows > 0 ? size / processedRows : 0;
-          return <div className="clustering-size-row" key={cluster}><span>{cluster === "-1" ? "Noise" : `Cluster ${cluster}`}</span><div className="clustering-size-track" role="img" aria-label={`${size} observations, ${(proportion * 100).toFixed(1)} percent`}><span style={{ width: `${Math.min(100, proportion * 100)}%` }} /></div><strong>{size.toLocaleString()} · {(proportion * 100).toFixed(1)}%</strong></div>;
+          return <div className="clustering-size-row" key={cluster}><span>{cluster === "-1" ? "Noise" : `Cluster ${cluster}`}</span><div className="clustering-size-track" role="img" aria-label={`${size} observations, ${(proportion * 100).toFixed(1)} percent`}><span style={{ width: `${Math.min(100, proportion * 100)}%` }} /></div><strong>{size.toLocaleString(intlLocale(currentLocale()))} · {(proportion * 100).toFixed(1)}%</strong></div>;
         })}</div> : <p className="results-unavailable-copy">No cluster-size distribution was stored for this run.</p>}
       </Card>
 
       <Card className="results-section-card">
         <div className="results-section-heading"><div><span className="section-overline">CLUSTER QUALITY</span><h2>Available Evaluation Metrics</h2></div></div>
-        {metrics.length ? <ul className="results-detail-metrics">{metrics.map(([name, value]) => <li key={name}><span>{name}</span><strong>{value.toLocaleString(undefined, { maximumFractionDigits: 5 })}</strong></li>)}</ul> : <p className="results-unavailable-copy">No valid clustering metric was available. Degenerate or undersized clusterings are reported in the warnings above; unavailable metrics are not treated as zero.</p>}
+        {metrics.length ? <ul className="results-detail-metrics">{metrics.map(([name, value]) => <li key={name}><span>{name}</span><strong>{value.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 5 })}</strong></li>)}</ul> : <p className="results-unavailable-copy">No valid clustering metric was available. Degenerate or undersized clusterings are reported in the warnings above; unavailable metrics are not treated as zero.</p>}
         <p className="results-ranking-note">Silhouette and Davies–Bouldin scores use geometry-based quality criteria; Calinski–Harabasz compares between-cluster and within-cluster dispersion. Inertia is a fitted estimator objective when that algorithm provides it.</p>
       </Card>
 
       <Card className="results-section-card">
         <div className="results-section-heading"><div><span className="section-overline">FITTED ROW OUTPUTS</span><h2>Cluster Assignments by Source Row</h2></div></div>
         <p className="results-ranking-note">Rows are paged from the owner-scoped result artifact. Source-row identifiers and cluster labels remain aligned; no full result file is loaded into the browser.</p>
-        <p className="results-section-caption">{page ? `${page.total.toLocaleString()} fitted rows · ${page.source_row_scope.replaceAll("_", " ")} scope` : "Loading fitted-row mapping…"}</p>
+        <p className="results-section-caption">{page ? `${page.total.toLocaleString(intlLocale(currentLocale()))} fitted rows · ${page.source_row_scope.replaceAll("_", " ")} scope` : "Loading fitted-row mapping…"}</p>
         {error && <Alert tone="error" title="Fitted-row output unavailable">{error}</Alert>}
         {loading && <p role="status">Loading rows…</p>}
         {page && <>
-          <div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Fitted row</th><th scope="col">Source row ID</th><th scope="col">Cluster</th></tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td>{(item.row_index + 1).toLocaleString()}</td><td>{String(item.source_row_id)}</td><td>{item.cluster_id === -1 ? "Noise" : item.cluster_id}</td></tr>)}</tbody></table></div>
-          <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString() : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString()} of {page.total.toLocaleString()}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</Button></div></div>
+          <div className="results-table-scroll"><table className="results-table"><thead><tr><th scope="col">Fitted row</th><th scope="col">Source row ID</th><th scope="col">Cluster</th></tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td data-label="Fitted row">{(item.row_index + 1).toLocaleString(intlLocale(currentLocale()))}</td><td data-label="Source row ID">{String(item.source_row_id)}</td><td data-label="Cluster">{item.cluster_id === -1 ? "Noise" : item.cluster_id}</td></tr>)}</tbody></table></div>
+          <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString(intlLocale(currentLocale())) : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString(intlLocale(currentLocale()))} of {page.total.toLocaleString(intlLocale(currentLocale()))}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</Button></div></div>
         </>}
       </Card>
     </div>

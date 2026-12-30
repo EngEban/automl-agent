@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 /**
  * Shared dataset versions + asynchronous import jobs panel, mounted in
@@ -159,7 +160,7 @@ export function DatasetVersionsImportsPanel({
                     {version.parent_version_id
                       ? `Parent version ${version.parent_version_id}`
                       : "Root version"}
-                    {version.created_at ? ` · ${new Date(version.created_at).toLocaleString()}` : ""}
+                    {version.created_at ? ` · ${new Date(version.created_at).toLocaleString(intlLocale(currentLocale()))}` : ""}
                   </span>
                   <span className={styles.actions}>
                     <Button type="button" variant="ghost" loading={busy === `version-${version.id}`}

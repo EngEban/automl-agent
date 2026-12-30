@@ -1,5 +1,5 @@
 import type { VisualizationColumn, VisualizationQuery, VisualizationResponse } from "./visualization-types";
-import { currentLocale, formatNumber as formatNumberForLocale } from "../../i18n/locale.ts";
+import { currentLocale, intlLocale, formatNumber as formatNumberForLocale } from "../../i18n/locale.ts";
 
 export interface VisualizationReadout {
   label: string;
@@ -163,8 +163,8 @@ export function chartTextSummary(response: VisualizationResponse): string {
     ? ` Values range from ${Math.min(...numeric).toPrecision(4)} to ${Math.max(...numeric).toPrecision(4)}.`
     : "";
   const sampled = response.sampled
-    ? ` Based on a sample of ${response.sample_count.toLocaleString()} of ${response.row_count.toLocaleString()} rows.`
-    : ` Based on ${response.row_count.toLocaleString()} rows.`;
+    ? ` Based on a sample of ${response.sample_count.toLocaleString(intlLocale(currentLocale()))} of ${response.row_count.toLocaleString(intlLocale(currentLocale()))} rows.`
+    : ` Based on ${response.row_count.toLocaleString(intlLocale(currentLocale()))} rows.`;
   return `${name}${axes ? ` of ${axes}` : ""}, ${response.data.length} data points.${range}${sampled} Full values are in the data table below the chart.`;
 }
 

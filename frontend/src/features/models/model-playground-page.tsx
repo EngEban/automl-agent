@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { currentLocale, formatNumber, formatDate as formatDateForLocale } from "../i18n/locale.ts";
@@ -686,7 +687,7 @@ export function ModelPlaygroundPage({ initialModelId = "", initialDrModelId = ""
           {currentModelsResult?.state === "ready" && modelPage?.total === 0 && <p className="playground-hint">No registered model versions are available for this account.</p>}
           {modelPage && modelPage.total_pages > 1 && (
             <div className="playground-model-pagination">
-              <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString()} versions</span>
+              <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString(intlLocale(currentLocale()))} versions</span>
               <div>
                 <Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={modelPage.page <= 1} onClick={() => setModelsPage((page) => Math.max(1, page - 1))}>Previous</Button>
                 <Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={!modelPage.has_more} onClick={() => setModelsPage((page) => Math.min(modelPage.total_pages, page + 1))}>Next</Button>

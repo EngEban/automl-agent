@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -310,7 +311,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
       const parsed = await parseBatchCsvFile(nextFile);
       if (requestId !== fileGeneration.current) return;
       if (parsed.rows.length > MAX_BATCH_ROWS) {
-        setFileError(`The CSV contains more than ${MAX_BATCH_ROWS.toLocaleString()} rows.`);
+        setFileError(`The CSV contains more than ${MAX_BATCH_ROWS.toLocaleString(intlLocale(currentLocale()))} rows.`);
         return;
       }
       setParsedCsv(parsed);
@@ -462,7 +463,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
         {modelPage?.total === 0 && <p className="playground-hint">No registered model versions match this search.</p>}
         {modelPage && modelPage.total_pages > 1 && (
           <div className="playground-model-pagination">
-            <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString()} versions</span>
+            <span>Model page {modelPage.page} of {modelPage.total_pages} · {modelPage.total.toLocaleString(intlLocale(currentLocale()))} versions</span>
             <div>
               <Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={modelPage.page <= 1} onClick={() => setModelsPageNumber((page) => Math.max(1, page - 1))}>Previous</Button>
               <Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={!modelPage.has_more} onClick={() => setModelsPageNumber((page) => Math.min(modelPage.total_pages, page + 1))}>Next</Button>
@@ -511,14 +512,14 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
             <Alert tone="warning" title="Extra columns will be ignored for inference">They remain in the preview and exported CSV: {unexpectedColumns.join(", ")}</Alert>
           )}
           {parsedCsv && invalidInputRows > 0 && (
-            <Alert tone="warning" title={`${invalidInputRows.toLocaleString()} row${invalidInputRows === 1 ? "" : "s"} need correction`}>Invalid rows will receive row-level errors; other valid rows will still be predicted.</Alert>
+            <Alert tone="warning" title={`${invalidInputRows.toLocaleString(intlLocale(currentLocale()))} row${invalidInputRows === 1 ? "" : "s"} need correction`}>Invalid rows will receive row-level errors; other valid rows will still be predicted.</Alert>
           )}
 
           {parsedCsv && (
             <section className="playground-batch-preview" aria-label="CSV preview">
               <div className="playground-section-heading">
-                <div><span className="section-overline">INPUT PREVIEW</span><h3>{parsedCsv.rows.length.toLocaleString()} data rows</h3></div>
-                <span>Showing first {Math.min(PREVIEW_ROWS, parsedCsv.rows.length).toLocaleString()} rows</span>
+                <div><span className="section-overline">INPUT PREVIEW</span><h3>{parsedCsv.rows.length.toLocaleString(intlLocale(currentLocale()))} data rows</h3></div>
+                <span>Showing first {Math.min(PREVIEW_ROWS, parsedCsv.rows.length).toLocaleString(intlLocale(currentLocale()))} rows</span>
               </div>
               <div className="playground-batch-table-wrap">
                 <table className="playground-batch-table">
@@ -527,8 +528,8 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
                     {previewRows.map((row, index) => (
                       <tr key={index}>
                         <th scope="row">{index + 1}</th>
-                        {previewColumns.map((column, cellIndex) => <td key={`${column}-${cellIndex}`}>{displayCell(row[cellIndex] ?? "")}</td>)}
-                        <td>{rowInputErrors[index] ? <span className="playground-batch-invalid-cell">{rowInputErrors[index]}</span> : "Ready"}</td>
+                        {previewColumns.map((column, cellIndex) => <td key={`${column}-${cellIndex}`} data-label={column}>{displayCell(row[cellIndex] ?? "")}</td>)}
+                        <td data-label="Input validation">{rowInputErrors[index] ? <span className="playground-batch-invalid-cell">{rowInputErrors[index]}</span> : "Ready"}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -565,9 +566,9 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
             <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={downloadResults}>Download results CSV</Button>
           </div>
           <div className="playground-batch-summary" aria-label="Prediction totals">
-            <div><span>Total rows</span><strong>{batchResult.total_rows.toLocaleString()}</strong></div>
-            <div><span>Successful</span><strong>{batchResult.successful_rows.toLocaleString()}</strong></div>
-            <div><span>Failed</span><strong>{batchResult.failed_rows.toLocaleString()}</strong></div>
+            <div><span>Total rows</span><strong>{batchResult.total_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+            <div><span>Successful</span><strong>{batchResult.successful_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+            <div><span>Failed</span><strong>{batchResult.failed_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
           </div>
           {batchResult.ignored_columns.length > 0 && <Alert tone="info" title="Extra columns were preserved and ignored for inference">{batchResult.ignored_columns.join(", ")}</Alert>}
           <div className="playground-batch-table-wrap">
@@ -579,11 +580,11 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
                   return (
                     <tr key={rowNumber}>
                       <th scope="row">{rowNumber}</th>
-                      {parsedCsv.columns.map((column, index) => <td key={`${column}-${index}`}>{displayCell(source[index] ?? "")}</td>)}
-                      <td>{response?.status === "success" ? formatDisplayResult(result) : ""}</td>
-                      <td>{response?.status === "success" ? rowProbabilitySummary(result) : "Unavailable"}</td>
-                      <td><Badge tone={response?.status === "success" ? "green" : "amber"}>{response?.status === "success" ? "Success" : "Failed"}</Badge></td>
-                      <td>{response?.status === "error" ? response.error : ""}</td>
+                      {parsedCsv.columns.map((column, index) => <td key={`${column}-${index}`} data-label={column}>{displayCell(source[index] ?? "")}</td>)}
+                      <td data-label="Prediction">{response?.status === "success" ? formatDisplayResult(result) : ""}</td>
+                      <td data-label="Class probabilities">{response?.status === "success" ? rowProbabilitySummary(result) : "Unavailable"}</td>
+                      <td data-label="Status"><Badge tone={response?.status === "success" ? "green" : "amber"}>{response?.status === "success" ? "Success" : "Failed"}</Badge></td>
+                      <td data-label="Error">{response?.status === "error" ? response.error : ""}</td>
                     </tr>
                   );
                 })}
@@ -592,7 +593,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
           </div>
           {resultPageCount > 1 && (
             <div className="playground-model-pagination">
-              <span>Rows {(resultsPage - 1) * RESULT_ROWS_PER_PAGE + 1}–{Math.min(resultsPage * RESULT_ROWS_PER_PAGE, displayRows.length)} of {displayRows.length.toLocaleString()}</span>
+              <span>Rows {(resultsPage - 1) * RESULT_ROWS_PER_PAGE + 1}–{Math.min(resultsPage * RESULT_ROWS_PER_PAGE, displayRows.length)} of {displayRows.length.toLocaleString(intlLocale(currentLocale()))}</span>
               <div>
                 <Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={resultsPage <= 1} onClick={() => setResultsPage((page) => Math.max(1, page - 1))}>Previous</Button>
                 <Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={resultsPage >= resultPageCount} onClick={() => setResultsPage((page) => Math.min(resultPageCount, page + 1))}>Next</Button>

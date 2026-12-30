@@ -67,14 +67,14 @@ function EvaluationTable({
             <tr>
               <th scope="row">Evaluation context</th>
               {models.map((model) => (
-                <td key={model.id}>{registryEvaluationContextLabel(model, source)}</td>
+                <td key={model.id} data-label={`${model.model_name} v${model.version}`}>{registryEvaluationContextLabel(model, source)}</td>
               ))}
             </tr>
             {metricNames.map((metric) => (
               <tr key={metric}>
                 <th scope="row">{metric}</th>
                 {models.map((model) => (
-                  <td key={model.id}>
+                  <td key={model.id} data-label={`${model.model_name} v${model.version}`}>
                     {formatRegistryComparisonMetric(registryEvaluationMetrics(model, source)[metric])}
                   </td>
                 ))}
@@ -102,16 +102,16 @@ function ComparisonTable({ models }: { models: ModelRegistryDetail[] }) {
         <tbody>
           <tr>
             <th scope="row">Algorithm</th>
-            {models.map((model) => <td key={model.id}>{model.model_name ?? "Not recorded"}</td>)}
+            {models.map((model) => <td key={model.id} data-label={`${model.model_name} v${model.version}`}>{model.model_name ?? "Not recorded"}</td>)}
           </tr>
           <tr>
             <th scope="row">Task and target</th>
-            {models.map((model) => <td key={model.id}>{model.task_type} · {model.target_column}</td>)}
+            {models.map((model) => <td key={model.id} data-label={`${model.model_name} v${model.version}`}>{model.task_type} · {model.target_column}</td>)}
           </tr>
           <tr>
             <th scope="row">Dataset</th>
             {models.map((model) => (
-              <td key={model.id}>
+              <td key={model.id} data-label={`${model.model_name} v${model.version}`}>
                 {model.dataset_name ?? "Dataset name unavailable"}
                 <small className="model-comparison-identity">{model.session_id}</small>
               </td>
@@ -119,16 +119,16 @@ function ComparisonTable({ models }: { models: ModelRegistryDetail[] }) {
           </tr>
           <tr>
             <th scope="row">Source Run</th>
-            {models.map((model) => <td key={model.id}><code>{model.run_id}</code></td>)}
+            {models.map((model) => <td key={model.id} data-label={`${model.model_name} v${model.version}`}><code>{model.run_id}</code></td>)}
           </tr>
           <tr>
             <th scope="row">Hyperparameters</th>
-            {models.map((model) => <td key={model.id} className="model-comparison-configuration">{displayConfiguration(model.hyperparameters)}</td>)}
+            {models.map((model) => <td key={model.id} data-label={`${model.model_name} v${model.version}`} className="model-comparison-configuration">{displayConfiguration(model.hyperparameters)}</td>)}
           </tr>
           <tr>
             <th scope="row">Preprocessing</th>
             {models.map((model) => (
-              <td key={model.id} className="model-comparison-configuration">
+              <td key={model.id} data-label={`${model.model_name} v${model.version}`} className="model-comparison-configuration">
                 {displayConfiguration(model.training_configuration.preprocessing_config)}
               </td>
             ))}

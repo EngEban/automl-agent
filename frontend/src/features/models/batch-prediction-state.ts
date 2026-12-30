@@ -1,3 +1,4 @@
+import { currentLocale, intlLocale } from "../i18n/locale.ts";
 import { csvCell } from "../../lib/csv.ts";
 
 export interface ParsedBatchCsv {
@@ -36,7 +37,7 @@ function createCsvParser(maxRows: number) {
     records.push(row);
     row = [];
     if (records.length > maxRows + 1) {
-      throw new Error(`The CSV contains more than ${maxRows.toLocaleString()} data rows.`);
+      throw new Error(`The CSV contains more than ${maxRows.toLocaleString(intlLocale(currentLocale()))} data rows.`);
     }
   };
 

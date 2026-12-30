@@ -31,7 +31,7 @@ def test_ci_actions_are_sha_pinned():
 
 def test_ci_proves_light_worker_and_beat_and_pillow_expiry():
     ci = _read(".github/workflows/ci.yml")
-    assert "autodata-worker-light" in ci and "inspect ping" in ci
+    assert "autodata-worker-light" in ci and "worker_healthcheck.py" in ci
     assert "celerybeat-heartbeat" in ci
     assert "Pillow CVE ignore expiry" in ci
     assert "perf-flaky" in ci and "check_flaky.py" in ci

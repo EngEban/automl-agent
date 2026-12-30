@@ -200,12 +200,14 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=training --concurrency=${TRAINING_WORKER_CONCURRENCY:-2}
-    # INF-H5: workers have no image healthcheck; probe this
-    # worker only (-d), not any worker via broadcast.
+    # INF-H5/INF-LOW: workers have no image healthcheck; probe this
+    # worker only, and prove its pool children are alive -- a bare
+    # `inspect ping` is answered by the parent process even when
+    # the pool is dead (scripts/worker_healthcheck.py).
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
+      test: ["CMD", "python", "scripts/worker_healthcheck.py"]
       interval: 30s
-      timeout: 10s
+      timeout: 15s
       retries: 3
       start_period: 60s
     env_file:
@@ -244,12 +246,14 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=512m,mode=1777"]
     command: celery -A app.worker.worker:celery_app worker --loglevel=info --queues=imports,agent,light --concurrency=${LIGHT_WORKER_CONCURRENCY:-2}
-    # INF-H5: workers have no image healthcheck; probe this
-    # worker only (-d), not any worker via broadcast.
+    # INF-H5/INF-LOW: workers have no image healthcheck; probe this
+    # worker only, and prove its pool children are alive -- a bare
+    # `inspect ping` is answered by the parent process even when
+    # the pool is dead (scripts/worker_healthcheck.py).
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.worker.worker:celery_app inspect ping --timeout=5 -d celery@$$HOSTNAME | grep pong > /dev/null"]
+      test: ["CMD", "python", "scripts/worker_healthcheck.py"]
       interval: 30s
-      timeout: 10s
+      timeout: 15s
       retries: 3
       start_period: 60s
     env_file:

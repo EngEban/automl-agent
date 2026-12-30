@@ -295,7 +295,9 @@ def test_callback_creates_regular_session_and_rejects_replay(db_session, monkeyp
         morsel_set = SimpleCookie()
         morsel_set.load(header)
         for name, morsel in morsel_set.items():
-            if name in {auth_routes.REFRESH_COOKIE, auth_routes.CSRF_COOKIE}:
+            # Skip the legacy Path=/api expiry (empty value); it must
+            # not overwrite the rotated refresh cookie.
+            if name in {auth_routes.REFRESH_COOKIE, auth_routes.CSRF_COOKIE} and morsel.value:
                 auth_cookies[name] = morsel.value
 
     logout_path = "/api/auth/logout"

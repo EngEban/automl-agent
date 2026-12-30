@@ -18,7 +18,7 @@ test("dataset library uses the prototype's search, lifecycle switch, table, and 
   assert.match(page, /<th scope="col">Source<\/th>/);
   assert.match(page, /<th scope="col">Status<\/th>/);
   assert.match(page, /<th scope="col">Created<\/th>/);
-  assert.match(page, /filteredSessions\.length\.toLocaleString\(\).*sessions\.length\.toLocaleString\(\)/s);
+  assert.match(page, /filteredSessions\.length\.toLocaleString\(intlLocale\(currentLocale\(\)\)\).*sessions\.length\.toLocaleString\(intlLocale\(currentLocale\(\)\)\)/s);
   assert.doesNotMatch(page, /Rows × columns/);
 });
 

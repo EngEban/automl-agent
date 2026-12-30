@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -194,8 +195,8 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       <td data-label="Status">
         <Badge tone={presentation.statusTone}>{presentation.statusLabel}</Badge>
         {run.error_summary && <small className="runs-history-error-summary">{run.error_summary}</small>}
-        {run.task_type === "anomaly_detection" && run.anomaly_summary && <small className="runs-history-current-stage">{typeof run.anomaly_summary.detected_anomaly_count === "number" ? `${run.anomaly_summary.detected_anomaly_count.toLocaleString()} anomalous` : "Anomaly run"}{typeof run.anomaly_summary.anomaly_percentage === "number" ? ` · ${run.anomaly_summary.anomaly_percentage.toFixed(2)}%` : ""}</small>}
-        {dr && <small className="runs-history-current-stage">{dr.estimator_name} · {dr.fitted_row_count.toLocaleString()} rows · {dr.raw_selected_feature_count} raw features · {dr.prepared_feature_count} prepared · {dr.output_component_count} components</small>}
+        {run.task_type === "anomaly_detection" && run.anomaly_summary && <small className="runs-history-current-stage">{typeof run.anomaly_summary.detected_anomaly_count === "number" ? `${run.anomaly_summary.detected_anomaly_count.toLocaleString(intlLocale(currentLocale()))} anomalous` : "Anomaly run"}{typeof run.anomaly_summary.anomaly_percentage === "number" ? ` · ${run.anomaly_summary.anomaly_percentage.toFixed(2)}%` : ""}</small>}
+        {dr && <small className="runs-history-current-stage">{dr.estimator_name} · {dr.fitted_row_count.toLocaleString(intlLocale(currentLocale()))} rows · {dr.raw_selected_feature_count} raw features · {dr.prepared_feature_count} prepared · {dr.output_component_count} components</small>}
         {dr && <details><summary>Reduction details</summary>
           <p>Components: {dr.output_component_names.join(", ") || "Unavailable"}</p>
           <p>Model: <code>{dr.model_artifact_id ?? "Unavailable"}</code></p>
@@ -352,7 +353,7 @@ export function RunsHistoryPage() {
     if (!data || data.total === 0) return "No saved runs";
     const first = (data.page - 1) * data.page_size + 1;
     const last = Math.min(data.page * data.page_size, data.total);
-    return `Showing ${first}–${last} of ${data.total.toLocaleString()} runs`;
+    return `Showing ${first}–${last} of ${data.total.toLocaleString(intlLocale(currentLocale()))} runs`;
   }, [data]);
 
   const applySearch = (event: FormEvent<HTMLFormElement>) => {

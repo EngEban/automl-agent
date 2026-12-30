@@ -88,7 +88,17 @@ def test_login_sets_cookie_session(auth_client) -> None:
     assert response.status_code == 200
     assert response.json()["token_type"] == "bearer"
     assert "automl_access" in response.cookies
-    assert "automl_refresh" in response.cookies
+    # Refresh cookie is issued per auth prefix (Path=/api/auth and
+    # /api/v1/auth) plus a legacy Path=/api expiry, so the jar holds
+    # multiple same-name cookies; assert on the raw headers.
+    refresh_headers = [
+        h for k, h in response.headers.multi_items() if k.lower() == "set-cookie"
+        if h.startswith("automl_refresh=")
+    ]
+    refresh_paths = {
+        h.split("Path=")[1].split(";")[0] for h in refresh_headers
+    }
+    assert {"/api/auth", "/api/v1/auth"} <= refresh_paths
     assert "automl_csrf" in response.cookies
     assert response.headers["set-cookie"]
 
@@ -252,7 +262,7 @@ def test_refresh_csrf_403_does_not_report_invalid_session(auth_client) -> None:
     )
 
     assert response.status_code == 403
-    assert client.cookies.get("automl_refresh") is not None
+    assert client.cookies.get("automl_refresh", path="/api/auth") is not None
     assert client.cookies.get("automl_access") is not None
     assert client.cookies.get("automl_csrf") == csrf_cookie
 
@@ -272,7 +282,7 @@ def test_refresh_origin_403_does_not_report_invalid_session(auth_client) -> None
     )
 
     assert response.status_code == 403
-    assert client.cookies.get("automl_refresh") is not None
+    assert client.cookies.get("automl_refresh", path="/api/auth") is not None
     assert client.cookies.get("automl_access") is not None
 
 
@@ -286,25 +296,25 @@ def test_logout_403_is_not_reported_as_success(auth_client) -> None:
     )
 
     assert response.status_code == 403
-    assert client.cookies.get("automl_refresh") is not None
+    assert client.cookies.get("automl_refresh", path="/api/auth") is not None
     assert client.cookies.get("automl_access") is not None
 
 
 def test_session_restore_is_read_only(auth_client) -> None:
     client, _db, _user = auth_client
     login(auth_client)
-    refresh_before = client.cookies.get("automl_refresh")
+    refresh_before = client.cookies.get("automl_refresh", path="/api/auth")
 
     response = client.get("/api/auth/session")
 
     assert response.status_code == 200
-    assert client.cookies.get("automl_refresh") == refresh_before
+    assert client.cookies.get("automl_refresh", path="/api/auth") == refresh_before
 
 
 def test_refresh_rotates_and_old_refresh_is_reuse_protected(auth_client) -> None:
     client, db, _user = auth_client
     login(auth_client)
-    old_refresh = client.cookies.get("automl_refresh")
+    old_refresh = client.cookies.get("automl_refresh", path="/api/auth")
     csrf = client.cookies.get("automl_csrf")
 
     rotated = client.post(
@@ -312,7 +322,7 @@ def test_refresh_rotates_and_old_refresh_is_reuse_protected(auth_client) -> None
         headers=refresh_headers(csrf),
     )
     assert rotated.status_code == 200
-    new_refresh = client.cookies.get("automl_refresh")
+    new_refresh = client.cookies.get("automl_refresh", path="/api/auth")
     assert new_refresh != old_refresh
 
     client.cookies.set("automl_refresh", old_refresh, domain="testserver.local")
@@ -329,7 +339,7 @@ def test_refresh_rotates_and_old_refresh_is_reuse_protected(auth_client) -> None
 def test_same_refresh_request_is_idempotent(auth_client) -> None:
     client, _db, _user = auth_client
     login(auth_client)
-    old_refresh = client.cookies.get("automl_refresh")
+    old_refresh = client.cookies.get("automl_refresh", path="/api/auth")
     old_csrf = client.cookies.get("automl_csrf")
 
     first = client.post(
@@ -352,7 +362,7 @@ def test_same_refresh_request_is_idempotent(auth_client) -> None:
 def test_retry_with_different_idempotency_key_revokes_session(auth_client) -> None:
     client, db, _user = auth_client
     login(auth_client)
-    old_refresh = client.cookies.get("automl_refresh")
+    old_refresh = client.cookies.get("automl_refresh", path="/api/auth")
     old_csrf = client.cookies.get("automl_csrf")
 
     first = client.post(
@@ -380,7 +390,7 @@ def test_retry_with_different_idempotency_key_revokes_session(auth_client) -> No
 def test_refresh_from_another_browser_session(auth_client) -> None:
     client, _db, _user = auth_client
     login(auth_client)
-    refresh = client.cookies.get("automl_refresh")
+    refresh = client.cookies.get("automl_refresh", path="/api/auth")
     csrf = client.cookies.get("automl_csrf")
 
     other = TestClient(app)
@@ -518,7 +528,7 @@ def test_refresh_rejects_invalid_idempotency_key(auth_client) -> None:
 def test_refresh_token_used_as_bearer_and_access_cookie_is_rejected(auth_client) -> None:
     client, _db, _user = auth_client
     login(auth_client)
-    refresh = client.cookies.get("automl_refresh")
+    refresh = client.cookies.get("automl_refresh", path="/api/auth")
 
     bearer = client.get(
         "/api/auth/me",

@@ -229,8 +229,10 @@ def evaluate_predictions(
         if pr is not None:
             pr_aucs.append(pr)
         if roc is None or pr is None or supports[index] == 0:
-            # Excluded from macro AUC / balanced accuracy; declared in
-            # the summary instead of silently inflating the macro mean.
+            # Excluded from macro AUC (undefined there); declared in
+            # the summary.  Macro precision/recall/F1 and balanced
+            # accuracy still count it as 0 over the full class
+            # universe, matching the tabular trainer.
             undefined_classes.append(class_names[index])
     roc_curve: list[ImageCurvePoint] = []
     pr_curve: list[ImageCurvePoint] = []
@@ -246,9 +248,13 @@ def evaluate_predictions(
         roc_auc = macro(roc_aucs) if roc_aucs else None
         pr_auc = macro(pr_aucs) if pr_aucs else None
 
-    balanced_accuracy = macro([
-        recall for recall, support in zip(recalls, supports, strict=False) if support > 0
-    ]) if any(supports) else 0.0
+    # Parity with the tabular trainer (M4): balanced accuracy is the
+    # macro recall over the full class universe, so a class absent
+    # from this split scores 0 instead of being silently omitted
+    # (which reported 1.0 for a split missing a class entirely and
+    # disagreed with macro_recall/macro_f1 above).  Absent classes
+    # are still named in undefined_metric_classes.
+    balanced_accuracy = macro(recalls)
     # Multiclass MCC and Cohen's kappa from the confusion matrix.
     correct = sum(matrix[i][i] for i in range(num_classes))
     row_totals = [sum(row) for row in matrix]

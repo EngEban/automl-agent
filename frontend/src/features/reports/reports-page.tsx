@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { dateTimeLabel } from "../../lib/shared.ts";
 
@@ -776,7 +777,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
           )}
           {artifactFailureCount > 0 && (
             <Alert tone="warning" title="Some sessions could not be checked">
-              Report availability may be incomplete for {artifactFailureCount.toLocaleString()} session artifact request{artifactFailureCount === 1 ? "" : "s"}. Refresh to restart the paginated scan.
+              Report availability may be incomplete for {artifactFailureCount.toLocaleString(intlLocale(currentLocale()))} session artifact request{artifactFailureCount === 1 ? "" : "s"}. Refresh to restart the paginated scan.
             </Alert>
           )}
           {downloadError && <Alert tone="error" title="Report file unavailable">{downloadError}</Alert>}
@@ -786,7 +787,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
             <div className="reports-toolbar-heading">
               <div><span className="section-overline">YOUR SESSION REPORTS</span><h2>Registered reports</h2></div>
               <div className="reports-toolbar-actions">
-                {pageStatus === "ready" && <span className="reports-count">{visibleReports.length.toLocaleString()} shown · {reports.length.toLocaleString()} loaded</span>}
+                {pageStatus === "ready" && <span className="reports-count">{visibleReports.length.toLocaleString(intlLocale(currentLocale()))} shown · {reports.length.toLocaleString(intlLocale(currentLocale()))} loaded</span>}
                 <Button type="button" variant="outline" leadingIcon={<RefreshCw size={14} aria-hidden="true" />} onClick={refreshReports}>Refresh reports</Button>
               </div>
             </div>
@@ -810,7 +811,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
             <p className="reports-data-note">
               {pageRequest.sessionId
                 ? "Showing the selected session. Report status, creation date, and associated run are shown when recorded by the backend."
-                : `${sessionsScanned.toLocaleString()} dataset sessions scanned. The API is paginated; older sessions are checked only when you load more.`}
+                : `${sessionsScanned.toLocaleString(intlLocale(currentLocale()))} dataset sessions scanned. The API is paginated; older sessions are checked only when you load more.`}
             </p>
           </Card>
 
@@ -863,12 +864,12 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
 
           {!pageRequest.sessionId && pageStatus === "ready" && hasMore && (
             <div className="reports-pagination">
-              <p>{sessionsScanned.toLocaleString()} sessions checked. The backend does not return a report total.</p>
+              <p>{sessionsScanned.toLocaleString(intlLocale(currentLocale()))} sessions checked. The backend does not return a report total.</p>
               <Button type="button" variant="outline" loading={loadingMore} disabled={loadingMore} onClick={loadMoreSessions}>Load older sessions</Button>
             </div>
           )}
           {!pageRequest.sessionId && pageStatus === "ready" && !hasMore && sessionsScanned > 0 && (
-            <p className="reports-pagination-note">All {sessionsScanned.toLocaleString()} sessions returned by the API have been checked.</p>
+            <p className="reports-pagination-note">All {sessionsScanned.toLocaleString(intlLocale(currentLocale()))} sessions returned by the API have been checked.</p>
           )}
         </div>
       </AppShell>

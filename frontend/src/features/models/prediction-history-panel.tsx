@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Eye, Trash2 } from "lucide-react";
@@ -83,9 +84,9 @@ function HistoryResult({ detail }: { detail: PredictionHistoryDetail }) {
       </dl>
       {detail.batch_summary && (
         <div className="playground-history-summary" aria-label="Batch prediction summary">
-          <div><span>Total rows</span><strong>{detail.batch_summary.total_rows.toLocaleString()}</strong></div>
-          <div><span>Successful</span><strong>{detail.batch_summary.successful_rows.toLocaleString()}</strong></div>
-          <div><span>Failed</span><strong>{detail.batch_summary.failed_rows.toLocaleString()}</strong></div>
+          <div><span>Total rows</span><strong>{detail.batch_summary.total_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+          <div><span>Successful</span><strong>{detail.batch_summary.successful_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
+          <div><span>Failed</span><strong>{detail.batch_summary.failed_rows.toLocaleString(intlLocale(currentLocale()))}</strong></div>
           <p>Uploaded CSV contents and row inputs are not retained in history.</p>
         </div>
       )}
@@ -269,7 +270,7 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
       <Card className="playground-history-card">
         <div className="playground-section-heading">
           <div><span className="section-overline">PLAYGROUND HISTORY</span><h2>Prediction operations</h2></div>
-          <span>{currentList ? `${currentList.total.toLocaleString()} records` : "Loading"}</span>
+          <span>{currentList ? `${currentList.total.toLocaleString(intlLocale(currentLocale()))} records` : "Loading"}</span>
         </div>
         <p className="playground-hint">History keeps prediction outputs and operation metadata. Feature inputs, credentials, and uploaded CSV contents are not saved.</p>
         <div className="playground-history-filters">
@@ -323,9 +324,9 @@ export function PredictionHistoryPanel({ accessToken, userId, onUnauthorized }: 
           </div>
           {item.batch_summary && (
             <div className="playground-history-inline-summary">
-              <span>{item.batch_summary.total_rows.toLocaleString()} rows</span>
-              <span>{item.batch_summary.successful_rows.toLocaleString()} successful</span>
-              <span>{item.batch_summary.failed_rows.toLocaleString()} failed</span>
+              <span>{item.batch_summary.total_rows.toLocaleString(intlLocale(currentLocale()))} rows</span>
+              <span>{item.batch_summary.successful_rows.toLocaleString(intlLocale(currentLocale()))} successful</span>
+              <span>{item.batch_summary.failed_rows.toLocaleString(intlLocale(currentLocale()))} failed</span>
             </div>
           )}
           <div className="playground-actions">

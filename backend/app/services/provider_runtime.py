@@ -22,6 +22,7 @@ from app.services.provider_credentials import (
 )
 from app.services.provider_endpoint_security import (
     PinnedEndpoint,
+    content_encoding_is_identity,
     openai_chat_completions_url,
     resolve_and_pin_endpoint,
     resolve_and_pin_endpoint_async,
@@ -372,6 +373,13 @@ class _BoundedSyncTransport(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         deadline = time.monotonic() + self._timeout
         response = self._inner.handle_request(request)
+        if not content_encoding_is_identity(response.headers):
+            response.close()
+            raise ProviderRuntimeError(
+                "The provider returned an encoded response, which is "
+                "not accepted.",
+                code="provider_invalid_response",
+            )
         response.stream = _BoundedSyncByteStream(
             response.stream, deadline=deadline, max_bytes=self._max_bytes,
         )
@@ -392,6 +400,13 @@ class _BoundedAsyncTransport(httpx.AsyncBaseTransport):
     ) -> httpx.Response:
         deadline = time.monotonic() + self._timeout
         response = await self._inner.handle_async_request(request)
+        if not content_encoding_is_identity(response.headers):
+            await response.aclose()
+            raise ProviderRuntimeError(
+                "The provider returned an encoded response, which is "
+                "not accepted.",
+                code="provider_invalid_response",
+            )
         response.stream = _BoundedAsyncByteStream(
             response.stream, deadline=deadline, max_bytes=self._max_bytes,
         )
@@ -421,6 +436,7 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
                 max_retries=0,
                 http_client=httpx.AsyncClient(
                     trust_env=False,
+                    headers={"Accept-Encoding": "identity"},
                     transport=_BoundedAsyncTransport(timeout=timeout),
                 ),
             )
@@ -433,6 +449,7 @@ def _openai_sdk_client(provider: RuntimeProvider, *, timeout: float, asynchronou
             max_retries=0,
             http_client=httpx.Client(
                 trust_env=False,
+                headers={"Accept-Encoding": "identity"},
                 transport=_BoundedSyncTransport(timeout=timeout),
             ),
         )
@@ -604,6 +621,12 @@ def _decode_bounded_response(
             "The configured provider endpoint attempted a redirect, which was not followed.",
             code="unsafe_provider_redirect", status_code=response.status_code,
         )
+    if not content_encoding_is_identity(response.headers):
+        raise ProviderRuntimeError(
+            "The provider returned an encoded response, which is "
+            "not accepted.",
+            code="provider_invalid_response",
+        )
     body = bytearray()
     for chunk in response.iter_bytes():
         if deadline is not None and time.monotonic() > deadline:
@@ -658,6 +681,7 @@ async def _direct_completion_async(
         ) as client:
             headers = {
                 "Accept": "application/json",
+                "Accept-Encoding": "identity",
                 "Content-Type": "application/json",
                 "Host": endpoint.host_header,
             }
@@ -688,6 +712,12 @@ async def _direct_completion_async(
                 _raise_status_error(provider, response.status_code)
                 if response.is_redirect:
                     _raise_status_error(provider, response.status_code)
+                if not content_encoding_is_identity(response.headers):
+                    raise ProviderRuntimeError(
+                        "The provider returned an encoded response, "
+                        "which is not accepted.",
+                        code="provider_invalid_response",
+                    )
                 body = bytearray()
                 deadline = time.monotonic() + parameters["timeout"]
                 async for chunk in response.aiter_bytes():
@@ -752,6 +782,7 @@ def _direct_completion_sync(
         ) as client:
             headers = {
                 "Accept": "application/json",
+                "Accept-Encoding": "identity",
                 "Content-Type": "application/json",
                 "Host": endpoint.host_header,
             }

@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
@@ -12,7 +13,7 @@ import { clusterColor, compositeProjectionMatches, decimatePoints, finiteValues,
 
 function format(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value)
-    ? value.toLocaleString(undefined, { maximumSignificantDigits: 5 }) : "Unavailable";
+    ? value.toLocaleString(intlLocale(currentLocale()), { maximumSignificantDigits: 5 }) : "Unavailable";
 }
 
 function Diagnostics({ data }: { data: DimensionalityReductionVisualization }) {
@@ -29,7 +30,7 @@ function Diagnostics({ data }: { data: DimensionalityReductionVisualization }) {
       {ratios.map((ratio, index) => <rect key={index} x={36 + index * 490 / ratios.length} y={148 - Math.max(0, Math.min(1, ratio)) * 130} width={0.8 * 490 / ratios.length} height={Math.max(0, Math.min(1, ratio)) * 130} fill="var(--chart-1)"><title>{`Component ${index + 1}: ratio ${format(ratio)}, cumulative ${format(cumulative[index])}`}</title></rect>)}
       <text x="270" y="172" textAnchor="middle">Component</text>
     </svg></div>}
-    {ratios.length > 0 && <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>{ratios.map((ratio, index) => <tr key={index}><td>{index + 1}</td><td>{format(ratio)}</td><td>{format(cumulative[index])}</td></tr>)}</tbody></table></div>}
+    {ratios.length > 0 && <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Component</th><th>Ratio</th><th>Cumulative</th></tr></thead><tbody>{ratios.map((ratio, index) => <tr key={index}><td data-label="Component">{index + 1}</td><td data-label="Ratio">{format(ratio)}</td><td data-label="Cumulative">{format(cumulative[index])}</td></tr>)}</tbody></table></div>}
   </section>;
   if (data.estimator_id === "dimensionality_reduction.kernel_pca") return <section className="results-section-card">
     <h3>Kernel eigenvalues</h3><p>These describe the centered kernel representation. Standard PCA explained variance is unavailable.</p>
@@ -113,7 +114,7 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
     {display === "loading" && <p role="status">Loading bounded projection sample…</p>}
     {state?.key === key && state.error && <Alert tone="error" title="Projection unavailable">{state.error} <Button type="button" variant="outline" onClick={() => setAttempt((value) => value + 1)}>Retry</Button></Alert>}
     {data && <>
-      <p>{data.estimator_name} · run <code>{data.run_id}</code> · {data.sample_count.toLocaleString()} of {data.row_count.toLocaleString()} fitted rows</p>
+      <p>{data.estimator_name} · run <code>{data.run_id}</code> · {data.sample_count.toLocaleString(intlLocale(currentLocale()))} of {data.row_count.toLocaleString(intlLocale(currentLocale()))} fitted rows</p>
       {composition && "clustering_estimator_id" in data && <p>Clustering · {String(data.clustering_estimator_id)}</p>}
       {composition && <div aria-label="Cluster legend">{clusters.slice(0, 24).map((id) => <span key={id} style={{ marginInlineEnd: 12 }}><span aria-hidden="true" style={{ color: clusterColor(id) }}>●</span> {id === -1 ? "Noise" : `Cluster ${id}`}</span>)}
         {clusters.length > 24 && <span> +{clusters.length - 24} groups; inspect points for their labels</span>}</div>}
@@ -136,9 +137,9 @@ export function DimensionalityReductionVisualizationPanel({ token, sessionId, ru
           <text x="389" y="330" textAnchor="middle">{data.component_names[data.x_index]}</text>
           {data.y_index !== null && <text x="16" y="156" textAnchor="middle" transform="rotate(-90 16 156)">{data.component_names[data.y_index]}</text>}
         </svg></div>
-        {renderedPoints.length < points.length && <p className="results-ranking-note">Showing {renderedPoints.length.toLocaleString()} of {points.length.toLocaleString()} sampled points (decimated for rendering). Row inspection below covers every sampled row.</p>}
+        {renderedPoints.length < points.length && <p className="results-ranking-note">Showing {renderedPoints.length.toLocaleString(intlLocale(currentLocale()))} of {points.length.toLocaleString(intlLocale(currentLocale()))} sampled points (decimated for rendering). Row inspection below covers every sampled row.</p>}
         <TextInput label="Inspect fitted row number" type="number" min={1} step={1} value={rowInput}
-          hint={`Enter a fitted row number present in the sample (1–${data.row_count.toLocaleString()}), or click a point.`}
+          hint={`Enter a fitted row number present in the sample (1–${data.row_count.toLocaleString(intlLocale(currentLocale()))}), or click a point.`}
           onChange={(event) => inspectRow(event.currentTarget.value)} />
         {rowInput && !active && <p className="results-ranking-note" role="status">That row is not in the bounded sample.</p>}
         {active && <p>Source row ID {String(active.source_row_id ?? "Unavailable")} · {data.component_names[data.x_index]} {format(active.x)}{data.y_index !== null && ` · ${data.component_names[data.y_index]} ${format(active.y)}`}{composition && ` · cluster ${active.cluster_id}`}</p>}

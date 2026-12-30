@@ -161,8 +161,12 @@ def test_refresh_cookie_path_covers_v1_alias(auth_client):
     refresh_cookie = [
         header for header in response.headers.get_list("set-cookie")
         if header.startswith("automl_refresh=")
+        and "Max-Age=0" not in header
     ]
-    assert refresh_cookie and "Path=/api;" in refresh_cookie[0]
+    # Narrow per-prefix paths only; never the broad Path=/api.
+    assert {h.split("Path=")[1].split(";")[0] for h in refresh_cookie} == {
+        "/api/auth", "/api/v1/auth",
+    }
     csrf = client.cookies.get("automl_csrf")
     # Cookie jar must actually send the refresh cookie to /api/v1.
     refreshed = client.post(

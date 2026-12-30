@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
@@ -246,8 +247,8 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
             <>
               <div className="visualization-chart-header">
                 <span>{chart === "evaluation"
-                  ? `${response.data.length.toLocaleString("en-US")} holdout metrics`
-                  : `${response.row_count.toLocaleString("en-US")} rows · ${response.sample_count.toLocaleString("en-US")} represented${response.sampled ? " · sampled" : ""}`}</span>
+                  ? `${response.data.length.toLocaleString(intlLocale(currentLocale()))} holdout metrics`
+                  : `${response.row_count.toLocaleString(intlLocale(currentLocale()))} rows · ${response.sample_count.toLocaleString(intlLocale(currentLocale()))} represented${response.sampled ? " · sampled" : ""}`}</span>
                 <div className="visualization-export-actions">
                   <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => downloadSvg(svgRef.current, `${fileStem}.svg`)}>SVG</Button>
                   <Button type="button" variant="outline" leadingIcon={<Download size={14} aria-hidden="true" />} onClick={() => { void downloadPng(svgRef.current, `${fileStem}.png`); }}>PNG</Button>
@@ -269,7 +270,7 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
                       <table className="chart-data-table">
                         <thead><tr>{table.columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
                         <tbody>{table.rows.map((row, index) => (
-                          <tr key={index}>{row.map((cell, cellIndex) => <td key={cellIndex}>{cell}</td>)}</tr>
+                          <tr key={index}>{row.map((cell, cellIndex) => <td key={cellIndex} data-label={table.columns[cellIndex]}>{cell}</td>)}</tr>
                         ))}</tbody>
                       </table>
                     </div>
@@ -343,8 +344,8 @@ export function ResultsVisualizationWorkspace({ token, sessionId, runId, cluster
             <span className={styles.sampleCardLabel}>DATA CONTEXT</span>
             {showResponse && response
               ? chart === "evaluation"
-                ? <><strong>{response.data.length.toLocaleString("en-US")} returned metrics</strong><p>Evaluation values are available only when the selected run persisted structured holdout metrics.</p></>
-                : <><strong>{response.sample_count.toLocaleString("en-US")} of {response.row_count.toLocaleString("en-US")} rows represented</strong><p>{response.sampled ? "A bounded sample was returned by the visualization service." : "The response indicates that no additional sampling was applied."}</p></>
+                ? <><strong>{response.data.length.toLocaleString(intlLocale(currentLocale()))} returned metrics</strong><p>Evaluation values are available only when the selected run persisted structured holdout metrics.</p></>
+                : <><strong>{response.sample_count.toLocaleString(intlLocale(currentLocale()))} of {response.row_count.toLocaleString(intlLocale(currentLocale()))} rows represented</strong><p>{response.sampled ? "A bounded sample was returned by the visualization service." : "The response indicates that no additional sampling was applied."}</p></>
               : <p>Row count, sampling status, and chart limitations appear with the returned visualization.</p>}
           </div>
         </aside>

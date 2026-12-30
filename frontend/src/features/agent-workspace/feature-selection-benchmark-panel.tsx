@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -355,9 +356,9 @@ export function FeatureSelectionBenchmarkPanel({
                     : "analysis-studio-note"}
                   role={sfsEstimate.nearBudget ? "alert" : undefined}
                 >
-                  Estimated SFS benchmark work: {sfsEstimate.fitsPerFold.toLocaleString()} fits
-                  per fold, {sfsEstimate.totalFits.toLocaleString()} across {cvFolds} folds.
-                  Benchmark budget: {BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString()} fits.
+                  Estimated SFS benchmark work: {sfsEstimate.fitsPerFold.toLocaleString(intlLocale(currentLocale()))} fits
+                  per fold, {sfsEstimate.totalFits.toLocaleString(intlLocale(currentLocale()))} across {cvFolds} folds.
+                  Benchmark budget: {BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString(intlLocale(currentLocale()))} fits.
                   {sfsEstimate.overTotalBudget || sfsEstimate.overPerFitBudget
                     ? " This exceeds the budget and cannot be submitted."
                     : sfsEstimate.nearBudget ? " This is close to the fit budget." : ""}
@@ -519,7 +520,7 @@ export function FeatureSelectionBenchmarkPanel({
             {benchmark.heartbeat_at && active && (
               <div>
                 <dt>Last heartbeat</dt>
-                <dd>{new Date(benchmark.heartbeat_at).toLocaleString()}</dd>
+                <dd>{new Date(benchmark.heartbeat_at).toLocaleString(intlLocale(currentLocale()))}</dd>
               </div>
             )}
           </dl>

@@ -14,7 +14,7 @@ from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import chi2, f_classif, f_regression, mutual_info_classif, mutual_info_regression
 from sklearn.linear_model import Lasso, LogisticRegression, Ridge
-from sklearn.metrics import get_scorer
+from sklearn.metrics import f1_score, get_scorer, make_scorer, recall_score
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import MaxAbsScaler
@@ -207,6 +207,34 @@ def _correlation_matrix(X, indices, means, variances, n_rows):
         np.abs(covariance), denominator,
         out=np.zeros_like(covariance), where=denominator > 0,
     )
+
+
+def _make_sfs_scorer(scoring: str, scorer_name: str, y: Any):
+    """SFS inner-CV scorer with the full training label universe.
+
+    sklearn's f1_macro / balanced_accuracy average only over labels
+    present in a validation fold, so a class absent from a grouped
+    inner fold was silently omitted -- inflating the score versus
+    the trainer's macro metrics, which average over the full label
+    universe with absent classes scoring 0 (M4, and image macro
+    metrics likewise).  Pin macro F1 / balanced accuracy to that
+    universe; other scorers keep their sklearn definition.
+    """
+    if scoring in {"F1_Macro", "Balanced_Accuracy"}:
+        labels = sorted(pd.Series(y).unique().tolist(), key=lambda v: str(v))
+        metric = f1_score if scoring == "F1_Macro" else recall_score
+
+        def _macro_over_universe(y_true, y_pred, _metric=metric,
+                                 _labels=labels):
+            # A wrapper, not make_scorer(metric, labels=...): sklearn's
+            # scorer validates the default pos_label=1 against the
+            # label list for binary estimators, which rejects string
+            # labels even though average="macro" ignores pos_label.
+            return _metric(y_true, y_pred, average="macro",
+                           labels=_labels, zero_division=0)
+
+        return make_scorer(_macro_over_universe)
+    return get_scorer(scorer_name)
 
 
 class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
@@ -530,7 +558,7 @@ class TrainingFeatureSelector(BaseEstimator, TransformerMixin):
         if scorer_name is None:
             raise FeatureSelectionError(f"SFS does not support cv_scoring '{scoring}'.")
         try:
-            scorer = get_scorer(scorer_name)
+            scorer = _make_sfs_scorer(scoring, scorer_name, y)
         except (KeyError, ValueError) as exc:
             raise FeatureSelectionError(
                 f"SFS scoring metric '{scoring}' is unavailable in scikit-learn {sklearn.__version__}."

@@ -47,6 +47,20 @@ from app.schemas.image_classification import (
 
 SPLIT_NAMES = ("train", "val", "test")
 
+# Near-duplicate (phash Hamming <= 4) grouping bounds.  At or below
+# the pairwise limit every hashed pair is compared directly.  Above
+# it an exact banded search runs instead (see _near_duplicate_links);
+# only when the banded candidate-pair upper bound exceeds the budget
+# does grouping degrade to identical phashes, and that degradation is
+# recorded in split provenance instead of happening silently.
+_NEAR_DUPLICATE_PAIRWISE_LIMIT = 4000
+_NEAR_DUPLICATE_CANDIDATE_BUDGET = 8_000_000
+_NEAR_DUPLICATE_MAX_HAMMING = 4
+# Five bands partition the 64 phash bits; two hashes within Hamming
+# distance 4 differ in at most four bands, so at least one band is
+# identical (pigeonhole) and band buckets contain every near pair.
+_PHASH_BANDS = ((51, 13), (38, 13), (25, 13), (12, 13), (0, 12))
+
 
 @dataclass(frozen=True)
 class ManifestImage:
@@ -68,6 +82,9 @@ class SplitResult:
     config: ImageSplitConfig
     # counts[split][class_name]
     counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    # How near-duplicate grouping actually ran for this split (mode,
+    # hashed count, degraded flag); surfaced verbatim in provenance.
+    duplicate_grouping_info: dict[str, Any] | None = None
 
     @property
     def assignment_fingerprint(self) -> str:
@@ -80,6 +97,7 @@ class SplitResult:
         return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
     def provenance(self) -> dict[str, Any]:
+        grouping_info = self._duplicate_grouping_info()
         return {
             "seed": self.config.seed,
             "ratios": {
@@ -92,11 +110,8 @@ class SplitResult:
             "group_by": self.config.group_by,
             "explicit_group_count": len(set(self.config.group_manifest.values())) if self.config.group_by == "explicit" else None,
             "group_duplicates": self.config.group_duplicates,
-            "duplicate_grouping": (
-                "union_find_exact_and_near_duplicate_phash"
-                if self.config.group_duplicates
-                else "disabled"
-            ),
+            "duplicate_grouping": grouping_info["duplicate_grouping"],
+            "near_duplicate_grouping": grouping_info,
             "class_names": list(self.class_names),
             "missing_classes": {
                 split: [name for name in self.class_names
@@ -107,6 +122,34 @@ class SplitResult:
             "assignment_fingerprint": self.assignment_fingerprint,
             **self._strategy_disclosure(),
         }
+
+    def _duplicate_grouping_info(self) -> dict[str, Any]:
+        """Near-duplicate grouping mode actually used, for provenance.
+
+        The split strategies record the info from the component build;
+        a manually constructed result recomputes the plan from its
+        items so provenance never claims near-duplicate protection
+        that the bounded search did not provide.
+        """
+        if not self.config.group_duplicates:
+            return {
+                "mode": "disabled",
+                "duplicate_grouping": "disabled",
+                "hashed_image_count": 0,
+                "distinct_phash_count": 0,
+                "pairwise_limit": _NEAR_DUPLICATE_PAIRWISE_LIMIT,
+                "candidate_pair_budget": _NEAR_DUPLICATE_CANDIDATE_BUDGET,
+                "candidate_pair_upper_bound": 0,
+                "degraded": False,
+                "warning": None,
+            }
+        if self.duplicate_grouping_info is not None:
+            return dict(self.duplicate_grouping_info)
+        hashed = _hashed_items(
+            [item for items in self.splits.values() for item in items]
+        )
+        _links, info = _near_duplicate_links(hashed)
+        return info
 
     def _strategy_disclosure(self) -> dict[str, Any]:
         """ML-15: name what the time strategy actually does.
@@ -217,7 +260,7 @@ def _class_targets(count: int, ratios: dict[str, float]) -> dict[str, int]:
 
 
 
-def _finish_split(splits, classes, config):
+def _finish_split(splits, classes, config, duplicate_grouping_info=None):
     for split in SPLIT_NAMES:
         splits[split].sort(key=lambda item: item.relative_path)
     counts = {
@@ -260,7 +303,8 @@ def _finish_split(splits, classes, config):
                 "split (" + "; ".join(missing[:6]) + "); adjust groups/"
                 "ratios or use the stratified strategy."
             )
-    return SplitResult(splits=splits, class_names=classes, config=config, counts=counts)
+    return SplitResult(splits=splits, class_names=classes, config=config, counts=counts,
+                       duplicate_grouping_info=duplicate_grouping_info)
 
 
 def _split_source(items, classes, config):
@@ -274,8 +318,10 @@ def _split_source(items, classes, config):
     # recorded splits moves together to train, so no copy leaks into
     # validation/test.
     forced_train: set[int] = set()
+    grouping_info = None
     if config.group_duplicates:
-        for component in _duplicate_components(items):
+        components, grouping_info = _duplicate_components_with_info(items)
+        for component in components:
             recorded = {items[index].source_split for index in component}
             if len(recorded) > 1:
                 forced_train.update(component)
@@ -284,7 +330,7 @@ def _split_source(items, classes, config):
         splits[target].append(item)
     if not splits["test"] and not splits["val"]:
         raise ValueError("Recorded source splits contain no validation/test images.")
-    return _finish_split(splits, classes, config)
+    return _finish_split(splits, classes, config, grouping_info)
 
 
 def _union_find_components(keys: list, links: Iterable[tuple]) -> dict:
@@ -320,40 +366,134 @@ def _union_find_components(keys: list, links: Iterable[tuple]) -> dict:
     return components
 
 
-def _duplicate_components(
+def _hashed_items(
     items: Sequence[ManifestImage],
-) -> list[list[int]]:
+) -> list[tuple[int, str]]:
+    """(index, phash) pairs eligible for near-duplicate grouping.
+
+    Degenerate average hashes (all-0/all-1, e.g. solid-colour images)
+    carry no spatial information: a solid red and a solid blue image
+    share phash ffff... without being near-duplicates.  They still
+    link by exact content hash in the component builder.
+    """
+    return [(index, item.phash) for index, item in enumerate(items)
+            if item.phash
+            and item.phash not in {"0000000000000000",
+                                   "ffffffffffffffff"}]
+
+
+def _near_duplicate_links(
+    hashed: list[tuple[int, str]],
+) -> tuple[list[tuple[int, str]], dict[str, Any]]:
+    """Union-find links for phash near-duplicates + grouping provenance.
+
+    Exact at any dataset size the candidate budget allows: at or
+    below the pairwise limit all pairs are compared; above it,
+    identical phashes collapse to one representative each and a
+    five-band pigeonhole search (see _PHASH_BANDS) enumerates every
+    pair that could be within Hamming distance 4.  Only when the
+    candidate-pair upper bound exceeds the budget -- adversarially
+    correlated hashes -- does grouping degrade to identical phashes
+    only, and the returned info then says so explicitly (mode,
+    degraded flag, warning) for split provenance instead of the
+    protection weakening silently.
+    """
+    links: list[tuple[int, str]] = []
+    distinct = len({phash for _index, phash in hashed})
+    info: dict[str, Any] = {
+        "mode": "pairwise_exact",
+        "duplicate_grouping": "union_find_exact_and_near_duplicate_phash",
+        "hashed_image_count": len(hashed),
+        "distinct_phash_count": distinct,
+        "pairwise_limit": _NEAR_DUPLICATE_PAIRWISE_LIMIT,
+        "candidate_pair_budget": _NEAR_DUPLICATE_CANDIDATE_BUDGET,
+        "candidate_pair_upper_bound": len(hashed) * (len(hashed) - 1) // 2,
+        "degraded": False,
+        "warning": None,
+    }
+    values = [(index, int(phash, 16)) for index, phash in hashed]
+    if len(hashed) <= _NEAR_DUPLICATE_PAIRWISE_LIMIT:
+        for a in range(len(values)):
+            for b in range(a + 1, len(values)):
+                if (values[a][1] ^ values[b][1]).bit_count() <= (
+                        _NEAR_DUPLICATE_MAX_HAMMING):
+                    links.append((values[a][0], f"near:{values[b][0]}"))
+                    links.append((values[b][0], f"near:{values[b][0]}"))
+        return links, info
+    # Large datasets: identical phashes always group together.
+    links.extend((index, f"phash:{phash}") for index, phash in hashed)
+    representatives: dict[str, tuple[int, int]] = {}
+    for (index, phash), (_i, value) in zip(hashed, values, strict=True):
+        representatives.setdefault(phash, (index, value))
+    reps = list(representatives.values())
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for position, (_index, value) in enumerate(reps):
+        for band, (shift, width) in enumerate(_PHASH_BANDS):
+            key = (band, (value >> shift) & ((1 << width) - 1))
+            buckets.setdefault(key, []).append(position)
+    upper_bound = sum(
+        len(bucket) * (len(bucket) - 1) // 2 for bucket in buckets.values()
+    )
+    info["candidate_pair_upper_bound"] = upper_bound
+    if upper_bound > _NEAR_DUPLICATE_CANDIDATE_BUDGET:
+        info.update({
+            "mode": "identical_phash_only",
+            "duplicate_grouping": (
+                "union_find_exact_and_identical_phash_only_"
+                "near_duplicate_degraded"
+            ),
+            "degraded": True,
+            "warning": (
+                f"Near-duplicate grouping degraded: {len(hashed)} hashed "
+                f"images produced a candidate-pair upper bound of "
+                f"{upper_bound}, above the budget of "
+                f"{_NEAR_DUPLICATE_CANDIDATE_BUDGET}; only exact "
+                "duplicates and identical perceptual hashes were grouped, "
+                "so near-duplicates with different hashes may straddle "
+                "splits."
+            ),
+        })
+        return links, info
+    info["mode"] = "banded_exact"
+    candidates: set[tuple[int, int]] = set()
+    for bucket in buckets.values():
+        for a in range(len(bucket)):
+            for b in range(a + 1, len(bucket)):
+                candidates.add((bucket[a], bucket[b]))
+    for a, b in candidates:
+        if (reps[a][1] ^ reps[b][1]).bit_count() <= (
+                _NEAR_DUPLICATE_MAX_HAMMING):
+            links.append((reps[a][0], f"near:{reps[b][0]}"))
+            links.append((reps[b][0], f"near:{reps[b][0]}"))
+    return links, info
+
+
+def _duplicate_components_with_info(
+    items: Sequence[ManifestImage],
+) -> tuple[list[list[int]], dict[str, Any]]:
     """Union-find components over exact + near duplicates (ML-11).
 
     Exact duplicates link by content hash; near-duplicates link when
-    their perceptual (average) hashes are within Hamming distance 4.
-    Pairwise comparison is bounded: above 4000 hashed images only
-    identical phashes link.  Every split strategy uses these
+    their perceptual (average) hashes are within Hamming distance 4
+    (see _near_duplicate_links for the bounded exact search and its
+    disclosed degradation).  Every split strategy uses these
     components so near-duplicates cannot leak in group/time/source
     splits the way they already could not in stratified splits.
     """
     links: list[tuple[int, str]] = [
         (index, f"sha:{item.sha256}") for index, item in enumerate(items)
     ]
-    # Degenerate average hashes (all-0/all-1, e.g. solid-colour
-    # images) carry no spatial information: a solid red and a solid
-    # blue image share phash ffff... without being near-duplicates.
-    # They still link by exact content hash above.
-    hashed = [(index, item.phash) for index, item in enumerate(items)
-              if item.phash
-              and item.phash not in {"0000000000000000",
-                                     "ffffffffffffffff"}]
-    if len(hashed) <= 4000:
-        for a in range(len(hashed)):
-            for b in range(a + 1, len(hashed)):
-                if bin(int(hashed[a][1], 16)
-                       ^ int(hashed[b][1], 16)).count("1") <= 4:
-                    links.append((hashed[a][0], f"near:{hashed[b][0]}"))
-                    links.append((hashed[b][0], f"near:{hashed[b][0]}"))
-    else:  # large datasets: identical phash still groups together
-        links.extend((index, f"phash:{phash}") for index, phash in hashed)
+    near_links, info = _near_duplicate_links(_hashed_items(items))
+    links.extend(near_links)
     components = _union_find_components(list(range(len(items))), links)
-    return list(components.values())
+    return list(components.values()), info
+
+
+def _duplicate_components(
+    items: Sequence[ManifestImage],
+) -> list[list[int]]:
+    components, _info = _duplicate_components_with_info(items)
+    return components
 
 
 def _group_key(item, config, resolved_groups=None):
@@ -395,6 +535,7 @@ def _split_group(items, classes, config, ratios):
     # near-duplicate phash pair (ML-11): linkage is transitive, so
     # A~B and B~C keep A, B, C in one component — a per-group
     # canonical key would split C away and leak.
+    grouping_info = None
     if config.group_duplicates:
         group_key_by_index: dict[int, str] = {}
         index_by_id = {id(item): index for index, item in enumerate(items)}
@@ -405,7 +546,9 @@ def _split_group(items, classes, config, ratios):
             (key, f"sha:{item.sha256}")
             for key, group in groups.items() for item in group
         ]
-        for component in _duplicate_components(items):
+        duplicate_components, grouping_info = (
+            _duplicate_components_with_info(items))
+        for component in duplicate_components:
             if len(component) > 1:
                 marker = f"component:{min(component)}"
                 links.extend(
@@ -450,7 +593,7 @@ def _split_group(items, classes, config, ratios):
         splits[chosen].extend(group)
         for item in group:
             remaining[item.class_name][chosen] -= 1
-    return _finish_split(splits, classes, config)
+    return _finish_split(splits, classes, config, grouping_info)
 
 
 _DATE_PATTERNS = [
@@ -504,11 +647,13 @@ def _split_time(items, classes, config, ratios):
             "Time split needs dates (YYYYMMDD) or epoch timestamps in "
             "filenames for at least 80% of images."
         )
+    grouping_info = None
     if config.group_duplicates:
         # ML-11: near-duplicates follow their component too, positioned
         # by its earliest dated member.
+        components, grouping_info = _duplicate_components_with_info(items)
         groups = [[items[index] for index in indices]
-                  for indices in _duplicate_components(items)]
+                  for indices in components]
     else:
         groups = [[item] for item in items]
 
@@ -546,7 +691,7 @@ def _split_time(items, classes, config, ratios):
         splits[chosen].extend(group)
         for item in group:
             remaining[item.class_name][chosen] -= 1
-    return _finish_split(splits, classes, config)
+    return _finish_split(splits, classes, config, grouping_info)
 
 
 def split_images(
@@ -599,9 +744,11 @@ def split_images(
     # Group exact + near duplicates into components (or singletons
     # when disabled) via the shared helper every strategy uses.
     component_size_by_path: dict[str, int] = {}
+    grouping_info = None
     if config.group_duplicates:
         groups = {}
-        for indices in _duplicate_components(items):
+        components, grouping_info = _duplicate_components_with_info(items)
+        for indices in components:
             group = [items[index] for index in indices]
             groups[f"component:{indices[0]}"] = group
             for item in group:
@@ -706,7 +853,7 @@ def split_images(
                         splits[donor].remove(item)
                         splits[split].append(item)
                         break
-    return _finish_split(splits, classes, config)
+    return _finish_split(splits, classes, config, grouping_info)
 
 
 def convert_to_rgb(image: Image.Image) -> Image.Image:

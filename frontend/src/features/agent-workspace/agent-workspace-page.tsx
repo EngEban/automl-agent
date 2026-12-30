@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
 import dynamic from "next/dynamic";
@@ -182,7 +183,7 @@ function metadataColumns(session: SessionDetails | null): string[] {
 
 function metadataNumber(session: SessionDetails, key: string): string {
   const value = session.dataset_meta[key];
-  return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString() : "—";
+  return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString(intlLocale(currentLocale())) : "—";
 }
 
 function dateLabel(value: string): string {
@@ -1461,7 +1462,7 @@ function AgentWorkspacePageContent() {
                   onKeyDown={handleComposerKeyDown}
                 />
                 <div className="agent-composer-footer">
-                  <span>Enter to send · Shift+Enter for a new line{draft.length > 18_000 ? ` · ${draft.length.toLocaleString()}/20,000` : ""}</span>
+                  <span>Enter to send · Shift+Enter for a new line{draft.length > 18_000 ? ` · ${draft.length.toLocaleString(intlLocale(currentLocale()))}/20,000` : ""}</span>
                   <Button type="submit" loading={isSubmitting} disabled={!session || Boolean(session.archived_at) || messagesState !== "ready" || !draft.trim() || isRunActive} leadingIcon={<Send size={14} />}>
                     {isRunActive ? "Agent working" : isAwaitingInput ? "Reply" : session?.archived_at ? "Archived" : "Send"}
                   </Button>

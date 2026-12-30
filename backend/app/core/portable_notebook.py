@@ -1413,7 +1413,16 @@ def _union_components(keys, links):
 
 
 def duplicate_components(items):
-    """Exact + near-duplicate (phash Hamming <= 4) components (ML-11)."""
+    """Exact + near-duplicate (phash Hamming <= 4) components (ML-11).
+
+    Mirrors the backend bounded exact search: pairwise at or below
+    4000 hashed images, otherwise identical phashes collapse to
+    representatives and a five-band pigeonhole search enumerates
+    every pair that could be within Hamming distance 4.  Only when
+    the candidate-pair upper bound exceeds the budget does grouping
+    degrade to identical phashes, with a printed warning (the
+    backend records the same degradation in split provenance).
+    """
     links = [(index, f"sha:{item['sha256']}")
              for index, item in enumerate(items)]
     # Degenerate all-0/all-1 average hashes (solid images) carry no
@@ -1422,15 +1431,47 @@ def duplicate_components(items):
               if item.get("phash")
               and item["phash"] not in {"0000000000000000",
                                         "ffffffffffffffff"}]
+    values = [(index, int(phash, 16)) for index, phash in hashed]
     if len(hashed) <= 4000:
-        for a in range(len(hashed)):
-            for b in range(a + 1, len(hashed)):
-                if bin(int(hashed[a][1], 16)
-                       ^ int(hashed[b][1], 16)).count("1") <= 4:
-                    links.append((hashed[a][0], f"near:{hashed[b][0]}"))
-                    links.append((hashed[b][0], f"near:{hashed[b][0]}"))
+        for a in range(len(values)):
+            for b in range(a + 1, len(values)):
+                if bin(values[a][1] ^ values[b][1]).count("1") <= 4:
+                    links.append((values[a][0], f"near:{values[b][0]}"))
+                    links.append((values[b][0], f"near:{values[b][0]}"))
     else:
         links.extend((index, f"phash:{phash}") for index, phash in hashed)
+        representatives = {}
+        for (index, phash), (_i, value) in zip(hashed, values):
+            representatives.setdefault(phash, (index, value))
+        reps = list(representatives.values())
+        buckets = {}
+        for position, (_index, value) in enumerate(reps):
+            for band, (shift, width) in enumerate(
+                    ((51, 13), (38, 13), (25, 13), (12, 13), (0, 12))):
+                key = (band, (value >> shift) & ((1 << width) - 1))
+                buckets.setdefault(key, []).append(position)
+        upper_bound = sum(
+            len(bucket) * (len(bucket) - 1) // 2
+            for bucket in buckets.values())
+        if upper_bound > 8_000_000:
+            print(
+                "WARNING: near-duplicate grouping degraded: "
+                f"{len(hashed)} hashed images produced a candidate-pair "
+                f"upper bound of {upper_bound}, above the budget of "
+                "8000000; only exact duplicates and identical perceptual "
+                "hashes were grouped, so near-duplicates with different "
+                "hashes may straddle splits (the backend records this "
+                "degradation in split provenance).")
+        else:
+            candidates = set()
+            for bucket in buckets.values():
+                for a in range(len(bucket)):
+                    for b in range(a + 1, len(bucket)):
+                        candidates.add((bucket[a], bucket[b]))
+            for a, b in candidates:
+                if bin(reps[a][1] ^ reps[b][1]).count("1") <= 4:
+                    links.append((reps[a][0], f"near:{reps[b][0]}"))
+                    links.append((reps[b][0], f"near:{reps[b][0]}"))
     return list(_union_components(list(range(len(items))), links).values())
 
 
@@ -2293,7 +2334,12 @@ def build_image_portable_notebook(
             "which can change which source_split copy survives.\n"
             "- Near-duplicate grouping uses the same average-hash "
             "threshold as ingestion, recomputed from the supplied "
-            "images; undecodable images get no near-duplicate grouping.\n"
+            "images; undecodable images get no near-duplicate grouping. "
+            "Above 4000 hashed images an exact banded search replaces "
+            "pairwise comparison within a candidate-pair budget; if "
+            "that budget is exceeded, grouping degrades to identical "
+            "hashes only, the notebook prints a warning, and the "
+            "backend records the degradation in split provenance.\n"
             "- The verified fingerprint covers class + content hash "
             "only, not source_split/original_path, so the same content "
             "arranged in different source folders passes verification "

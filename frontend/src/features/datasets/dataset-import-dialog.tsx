@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useRef, useState } from "react";
 import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
@@ -406,11 +407,11 @@ export function DatasetImportDialog({
                   <h3>{uciPreview.name}</h3>
                   {uciPreview.description && <p>{uciPreview.description}</p>}
                   <p>
-                    UCI ID {uciPreview.uci_id}: {uciPreview.row_count?.toLocaleString() ?? "Unknown"} rows,{" "}
-                    {uciPreview.column_count?.toLocaleString() ?? "Unknown"} columns.
+                    UCI ID {uciPreview.uci_id}: {uciPreview.row_count?.toLocaleString(intlLocale(currentLocale())) ?? "Unknown"} rows,{" "}
+                    {uciPreview.column_count?.toLocaleString(intlLocale(currentLocale())) ?? "Unknown"} columns.
                   </p>
                   <p>
-                    Missing values: {uciPreview.missing_total.toLocaleString()}
+                    Missing values: {uciPreview.missing_total.toLocaleString(intlLocale(currentLocale()))}
                     {uciPreview.id_columns.length > 0
                       ? ` · ID columns excluded from features: ${uciPreview.id_columns.join(", ")}`
                       : ""}
@@ -444,7 +445,7 @@ export function DatasetImportDialog({
                         {uciPreview.sample_rows.map((row, index) => (
                           <tr key={index}>
                             {uciPreview.columns.map((column) => (
-                              <td key={column.name}>{String(row[column.name] ?? "")}</td>
+                              <td key={column.name} data-label={column.name}>{String(row[column.name] ?? "")}</td>
                             ))}
                           </tr>
                         ))}
@@ -461,11 +462,11 @@ export function DatasetImportDialog({
                         <tbody>
                           {uciPreview.columns.map((column) => (
                             <tr key={column.name}>
-                              <td>{column.name}</td>
-                              <td>{column.role}</td>
-                              <td>{column.data_type}</td>
-                              <td>{column.missing_count.toLocaleString()}</td>
-                              <td>{column.description || "—"}</td>
+                              <td data-label="Variable">{column.name}</td>
+                              <td data-label="Role">{column.role}</td>
+                              <td data-label="Type">{column.data_type}</td>
+                              <td data-label="Missing">{column.missing_count.toLocaleString(intlLocale(currentLocale()))}</td>
+                              <td data-label="Description">{column.description || "—"}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -504,8 +505,8 @@ export function DatasetImportDialog({
               <section className="dataset-url-preview" aria-live="polite">
                 <h3>Dataset preview ready</h3>
                 <p>
-                  {preview.row_count?.toLocaleString() ?? "Unknown"} rows,{" "}
-                  {preview.columns.length.toLocaleString()} columns. Showing up to five rows.
+                  {preview.row_count?.toLocaleString(intlLocale(currentLocale())) ?? "Unknown"} rows,{" "}
+                  {preview.columns.length.toLocaleString(intlLocale(currentLocale()))} columns. Showing up to five rows.
                 </p>
                 <p className="dataset-import-progress">
                   This preview is saved for up to 10 minutes and will be reused during import.
@@ -517,7 +518,7 @@ export function DatasetImportDialog({
                       {preview.sample_rows.map((row, index) => (
                         <tr key={index}>
                           {preview.columns.map((column) => (
-                            <td key={column}>{String(row[column] ?? "")}</td>
+                            <td key={column} data-label={column}>{String(row[column] ?? "")}</td>
                           ))}
                         </tr>
                       ))}

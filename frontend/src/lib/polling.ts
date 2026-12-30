@@ -99,13 +99,29 @@ export function createPollLoop(options: PollLoopOptions): PollLoop {
     }
   };
 
+  // FE-L1: terminal exit (run -> false, give-up) must release the
+  // visibility subscription too, not only stop(); otherwise every
+  // finished loop leaks a document listener and a later start()
+  // overwrites the unsubscribe handle, stacking listeners.
+  const releaseVisibility = () => {
+    unsubscribeVisibility?.();
+    unsubscribeVisibility = null;
+  };
+
+  const finish = () => {
+    stopped = true;
+    pendingWhileHidden = false;
+    clearTimer();
+    releaseVisibility();
+  };
+
   const attempt = async (): Promise<void> => {
     if (stopped) return;
     try {
       const keepGoing = await options.run();
       consecutiveErrors = 0;
       if (!keepGoing) {
-        stopped = true;
+        finish();
         return;
       }
       schedule(options.intervalMs);
@@ -114,7 +130,7 @@ export function createPollLoop(options: PollLoopOptions): PollLoop {
       options.onError?.(error, consecutiveErrors);
       if (stopped) return;
       if (consecutiveErrors >= maxConsecutiveErrors) {
-        stopped = true;
+        finish();
         options.onGiveUp?.(error);
         return;
       }
@@ -135,13 +151,7 @@ export function createPollLoop(options: PollLoopOptions): PollLoop {
       unsubscribeVisibility = subscribeVisibility(onVisibilityChange);
       schedule(options.intervalMs);
     },
-    stop: () => {
-      stopped = true;
-      pendingWhileHidden = false;
-      clearTimer();
-      unsubscribeVisibility?.();
-      unsubscribeVisibility = null;
-    },
+    stop: finish,
     get running() {
       return !stopped;
     },

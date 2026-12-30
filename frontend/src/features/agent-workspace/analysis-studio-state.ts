@@ -1,3 +1,4 @@
+import { currentLocale, intlLocale } from "../i18n/locale.ts";
 import type {
   AnalysisOptions,
   CvScoring,
@@ -140,15 +141,15 @@ export function validateFeatureSelectionDraft(
           featureCount, topK, draft.direction, innerFolds,
         );
         if (benchmarkEstimate?.overPerFitBudget) {
-          return `This SFS candidate is estimated to require ${benchmarkEstimate.fitsPerFold.toLocaleString()} estimator fits per fold, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit per-fit budget with convergence retries. Reduce top_k, source features, or folds.`;
+          return `This SFS candidate is estimated to require ${benchmarkEstimate.fitsPerFold.toLocaleString(intlLocale(currentLocale()))} estimator fits per fold, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString(intlLocale(currentLocale()))}-fit per-fit budget with convergence retries. Reduce top_k, source features, or folds.`;
         }
         if (benchmarkEstimate?.overTotalBudget) {
-          return `This SFS candidate is estimated to require ${benchmarkEstimate.totalFits.toLocaleString()} estimator fits across ${innerFolds} benchmark folds, above the benchmark budget of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString()}. Reduce top_k, source features, or folds.`;
+          return `This SFS candidate is estimated to require ${benchmarkEstimate.totalFits.toLocaleString(intlLocale(currentLocale()))} estimator fits across ${innerFolds} benchmark folds, above the benchmark budget of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString(intlLocale(currentLocale()))}. Reduce top_k, source features, or folds.`;
         }
       } else {
         const estimate = estimateSfsFitCost(featureCount, topK, draft.direction, innerFolds);
         if (estimate?.overBudget) {
-          return `This SFS setup is estimated to require up to ${estimate.maxEstimatorFitsWithRetries.toLocaleString()} estimator fits, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString()}-fit budget. Adjust top_k or the selection direction.`;
+          return `This SFS setup is estimated to require up to ${estimate.maxEstimatorFitsWithRetries.toLocaleString(intlLocale(currentLocale()))} estimator fits, above the ${SFS_ESTIMATOR_FIT_BUDGET.toLocaleString(intlLocale(currentLocale()))}-fit budget. Adjust top_k or the selection direction.`;
         }
       }
     }
@@ -362,7 +363,7 @@ export function benchmarkCandidateWarnings(
       );
       if (estimate?.nearBudget && !estimate.overTotalBudget) {
         warnings.push(
-          `SFS uses over half the benchmark fit budget (estimated ${estimate.totalFits.toLocaleString()} of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString()} fits across ${cvFolds} folds).`,
+          `SFS uses over half the benchmark fit budget (estimated ${estimate.totalFits.toLocaleString(intlLocale(currentLocale()))} of ${BENCHMARK_SFS_MAX_TOTAL_ESTIMATOR_FITS.toLocaleString(intlLocale(currentLocale()))} fits across ${cvFolds} folds).`,
         );
       }
     }

@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, Download } from "lucide-react";
@@ -22,7 +23,7 @@ function finite(value: unknown): number | null {
 
 function fmt(value: unknown, digits = 5): string {
   const number = finite(value);
-  return number === null ? "Unavailable" : number.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return number === null ? "Unavailable" : number.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: digits });
 }
 
 function safeSourceId(value: unknown): string {
@@ -123,8 +124,8 @@ export function AnomalyRunResults({
           <div><dt>Dataset</dt><dd>{datasetName}</dd></div>
           <div><dt>Algorithm</dt><dd>{result.estimator_name}</dd></div>
           <div><dt>Estimator ID</dt><dd><code>{result.estimator_id}</code></dd></div>
-          <div><dt>Processed rows</dt><dd>{processed.toLocaleString()}</dd></div>
-          <div><dt>Selected features</dt><dd>{featureCount.toLocaleString()}</dd></div>
+          <div><dt>Processed rows</dt><dd>{processed.toLocaleString(intlLocale(currentLocale()))}</dd></div>
+          <div><dt>Selected features</dt><dd>{featureCount.toLocaleString(intlLocale(currentLocale()))}</dd></div>
           <div><dt>Run status</dt><dd>{runStatus}</dd></div>
           <div><dt>Data scope</dt><dd>{String(result.execution_metadata.source_row_scope ?? "unknown").replaceAll("_", " ")}</dd></div>
           {novelty !== undefined && <div><dt>LOF novelty</dt><dd>{novelty ? "On · unseen-row scoring" : "Off · fitted-row detection"}</dd></div>}
@@ -136,10 +137,10 @@ export function AnomalyRunResults({
       <Card className="results-section-card">
         <div className="results-section-heading"><div><span className="section-overline">SCORE SUMMARY</span><h2>Normal and anomalous observations</h2></div></div>
         <dl className="results-overview-grid">
-          <div><dt>Total rows analyzed</dt><dd>{processed.toLocaleString()}</dd></div>
-          <div><dt>Normal observations</dt><dd>{inliers?.toLocaleString() ?? "Unavailable"}</dd></div>
-          <div><dt>Anomalous observations</dt><dd>{anomalies?.toLocaleString() ?? "Unavailable"}</dd></div>
-          <div><dt>Anomaly share</dt><dd>{anomalyPercent === null ? "Unavailable" : `${anomalyPercent.toLocaleString(undefined, { maximumFractionDigits: 3 })}%`}</dd></div>
+          <div><dt>Total rows analyzed</dt><dd>{processed.toLocaleString(intlLocale(currentLocale()))}</dd></div>
+          <div><dt>Normal observations</dt><dd>{inliers?.toLocaleString(intlLocale(currentLocale())) ?? "Unavailable"}</dd></div>
+          <div><dt>Anomalous observations</dt><dd>{anomalies?.toLocaleString(intlLocale(currentLocale())) ?? "Unavailable"}</dd></div>
+          <div><dt>Anomaly share</dt><dd>{anomalyPercent === null ? "Unavailable" : `${anomalyPercent.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 3 })}%`}</dd></div>
           <div><dt>Raw score method</dt><dd>{String(summary.raw_score_method ?? "Unavailable")}</dd></div>
           <div><dt>Raw score direction</dt><dd>{String(summary.raw_score_direction ?? "Unavailable").replaceAll("_", " ")}</dd></div>
           <div><dt>Decision threshold</dt><dd>{threshold.available === true ? fmt(threshold.anomaly_score_threshold) : "Unavailable"}</dd></div>
@@ -171,9 +172,9 @@ export function AnomalyRunResults({
         {error && <Alert tone="error" title="Anomaly rows unavailable">{error}</Alert>}
         {loading && <p role="status">Loading anomaly rows…</p>}
         {page && <>
-          <p className="results-section-caption">{page.total.toLocaleString()} rows · {page.source_row_scope.replaceAll("_", " ")} scope · raw {page.raw_score_method} ({page.raw_score_direction.replaceAll("_", " ")})</p>
-          {page.items.length ? <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Fitted row</th><th>Source row ID</th><th>Model label</th><th>Raw score</th><th>Normalized anomaly score</th><th>Threshold classification</th></tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td>{(item.row_index + 1).toLocaleString()}</td><td>{safeSourceId(item.source_row_id)}</td><td>{item.model_label === -1 ? "−1 · anomaly" : "+1 · inlier"}</td><td>{fmt(item.raw_score)}</td><td>{fmt(item.anomaly_score)}</td><td>{item.threshold_classification ?? "Unavailable"}</td></tr>)}</tbody></table></div> : <p className="results-unavailable-copy">No fitted-row anomaly output is available for this filter.</p>}
-          <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString() : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString()} of {page.total.toLocaleString()}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</Button></div></div>
+          <p className="results-section-caption">{page.total.toLocaleString(intlLocale(currentLocale()))} rows · {page.source_row_scope.replaceAll("_", " ")} scope · raw {page.raw_score_method} ({page.raw_score_direction.replaceAll("_", " ")})</p>
+          {page.items.length ? <div className="results-table-scroll"><table className="results-table"><thead><tr><th>Fitted row</th><th>Source row ID</th><th>Model label</th><th>Raw score</th><th>Normalized anomaly score</th><th>Threshold classification</th></tr></thead><tbody>{page.items.map((item) => <tr key={item.row_index}><td data-label="Fitted row">{(item.row_index + 1).toLocaleString(intlLocale(currentLocale()))}</td><td data-label="Source row ID">{safeSourceId(item.source_row_id)}</td><td data-label="Model label">{item.model_label === -1 ? "−1 · anomaly" : "+1 · inlier"}</td><td data-label="Raw score">{fmt(item.raw_score)}</td><td data-label="Normalized anomaly score">{fmt(item.anomaly_score)}</td><td data-label="Threshold classification">{item.threshold_classification ?? "Unavailable"}</td></tr>)}</tbody></table></div> : <p className="results-unavailable-copy">No fitted-row anomaly output is available for this filter.</p>}
+          <div className="playground-model-pagination"><span>Rows {page.total ? (page.offset + 1).toLocaleString(intlLocale(currentLocale())) : 0}–{Math.min(page.offset + page.items.length, page.total).toLocaleString(intlLocale(currentLocale()))} of {page.total.toLocaleString(intlLocale(currentLocale()))}</span><div><Button type="button" variant="outline" leadingIcon={<ChevronLeft size={14} aria-hidden="true" />} disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</Button><Button type="button" variant="outline" leadingIcon={<ChevronRight size={14} aria-hidden="true" />} disabled={offset + PAGE_SIZE >= page.total || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</Button></div></div>
         </>}
       </Card> : <Alert tone="info" title="Fitted-row outputs are unavailable">{novelty ? "LOF novelty mode scores unseen rows and does not produce fitted-row labels." : "This execution did not return fitted-row anomaly labels and scores."}</Alert>}
       {!!Object.keys(featureSchema).length && <Card className="results-section-card"><h3>Fitted feature schema</h3><ul>{Object.entries(featureSchema).map(([name, dataType]) => <li key={name}><strong>{name}</strong> · {dataType}</li>)}</ul></Card>}

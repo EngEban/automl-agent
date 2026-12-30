@@ -1,4 +1,5 @@
 "use client";
+import { intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { currentLocale, formatDate as formatDateForLocale } from "../i18n/locale.ts";
@@ -467,7 +468,7 @@ export function ModelRegistryPage({ initialRunId }: { initialRunId?: string }) {
         {contentState === "ready" && data && (
           <>
             <p className="model-registry-count">
-              Showing {(data.page - 1) * data.page_size + 1}–{Math.min(data.page * data.page_size, data.total)} of {data.total.toLocaleString()} model versions
+              Showing {(data.page - 1) * data.page_size + 1}–{Math.min(data.page * data.page_size, data.total)} of {data.total.toLocaleString(intlLocale(currentLocale()))} model versions
             </p>
             {groups.map((group) => (
               <Card className="model-registry-experiment" key={group.experimentId}>

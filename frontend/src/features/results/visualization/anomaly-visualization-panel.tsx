@@ -1,4 +1,5 @@
 "use client";
+import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useState } from "react";
 import { Alert } from "@/components/ui/feedback";
@@ -81,10 +82,10 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
     {loading && <p role="status">Loading bounded anomaly summaries…</p>}
     {response && <>
       <div className="clustering-visualization-metrics">
-        <div><span>Normal observations</span><strong>{(response.distribution.inlier ?? 0).toLocaleString()}</strong></div>
-        <div><span>Anomalous observations</span><strong>{(response.distribution.anomaly ?? 0).toLocaleString()}</strong></div>
+        <div><span>Normal observations</span><strong>{(response.distribution.inlier ?? 0).toLocaleString(intlLocale(currentLocale()))}</strong></div>
+        <div><span>Anomalous observations</span><strong>{(response.distribution.anomaly ?? 0).toLocaleString(intlLocale(currentLocale()))}</strong></div>
         <div><span>Anomaly share</span><strong>{response.anomaly_percentage === null ? "Unavailable" : `${response.anomaly_percentage.toFixed(2)}%`}</strong></div>
-        <div><span>Sample</span><strong>{response.sample_count.toLocaleString()} / {response.row_count.toLocaleString()}</strong></div>
+        <div><span>Sample</span><strong>{response.sample_count.toLocaleString(intlLocale(currentLocale()))} / {response.row_count.toLocaleString(intlLocale(currentLocale()))}</strong></div>
       </div>
       {!response.fitted_row_outputs_available ? <Alert tone="info" title="Fitted-row scores are unavailable">LOF novelty mode fits a reference model but does not score its fitted rows. Score unseen records from Playground to inspect returned scores.</Alert> : <>
         <section className="results-section-card">
@@ -102,7 +103,7 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
         </section>
         <section className="results-section-card">
           <h3>Score quantiles</h3>
-          <ul className="results-detail-metrics">{Object.entries(response.score_quantiles).map(([name, value]) => <li key={name}><span>{name.toUpperCase()}</span><strong>{value.toLocaleString(undefined, { maximumFractionDigits: 5 })}</strong></li>)}</ul>
+          <ul className="results-detail-metrics">{Object.entries(response.score_quantiles).map(([name, value]) => <li key={name}><span>{name.toUpperCase()}</span><strong>{value.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 5 })}</strong></li>)}</ul>
         </section>
         <section className="results-section-card">
           <div className="results-section-heading"><div><h3>{y ? "Two-feature anomaly view" : "Feature versus anomaly score"}</h3></div></div>
@@ -118,7 +119,7 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
           </svg></div>}
           <p className="results-ranking-note">{y ? `${x} vs ${y}; colors show model labels.` : `Horizontal axis: ${x}. Vertical position: normalized anomaly score.`} Green means normal observation; red means anomalous observation.</p>
         </section>
-        <section className="results-section-card"><h3>Top anomalous observations</h3><div className="results-table-scroll"><table className="results-table"><thead><tr><th>Fitted row</th><th>Source row ID</th><th>Model label</th><th>Normalized anomaly score</th></tr></thead><tbody>{response.top_anomalies.slice(0, 25).map((point) => <tr key={point.row_index}><td>{(point.row_index + 1).toLocaleString()}</td><td>{point.source_row_id == null ? "Unavailable" : String(point.source_row_id)}</td><td>{point.normalized_label}</td><td>{point.anomaly_score.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td></tr>)}</tbody></table></div></section>
+        <section className="results-section-card"><h3>Top anomalous observations</h3><div className="results-table-scroll"><table className="results-table"><thead><tr><th>Fitted row</th><th>Source row ID</th><th>Model label</th><th>Normalized anomaly score</th></tr></thead><tbody>{response.top_anomalies.slice(0, 25).map((point) => <tr key={point.row_index}><td data-label="Fitted row">{(point.row_index + 1).toLocaleString(intlLocale(currentLocale()))}</td><td data-label="Source row ID">{point.source_row_id == null ? "Unavailable" : String(point.source_row_id)}</td><td data-label="Model label">{point.normalized_label}</td><td data-label="Normalized anomaly score">{point.anomaly_score.toLocaleString(intlLocale(currentLocale()), { maximumFractionDigits: 6 })}</td></tr>)}</tbody></table></div></section>
         {external.status === "completed" && <section className="results-section-card"><h3>Optional in-sample evaluation</h3><p className="results-ranking-note">Post-fit evaluation from explicitly supplied labels; these values are not independent holdout metrics.</p><div className="clustering-visualization-metrics">{["precision", "recall", "f1", "balanced_accuracy", "roc_auc", "average_precision"].flatMap((name) => { const value = externalMetrics[name]; return typeof value === "number" && Number.isFinite(value) ? [<div key={name}><span>{name.replaceAll("_", " ")}</span><strong>{value.toFixed(4)}</strong></div>] : []; })}</div></section>}
       </>}
       {response.limitations.map((item) => <p className="results-ranking-note" key={item}>{item}</p>)}
