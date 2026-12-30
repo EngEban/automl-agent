@@ -6,9 +6,8 @@ docker/e2e jobs. CSRF behavior itself is covered by test_csrf_http.py.
 
 PR #45 resolution note: the audit line (INF-H5/H6, INF-M7/M12)
 already carries real healthchecks, so these assertions follow that
-version: /ready (not /health) on the API stage only, destination-
-pinned worker pings read to EOF (grep pong >/dev/null, never
-grep -q), a beat heartbeat-file check, and a frontend that starts
+version: /ready (not /health) on the API stage only, pool-proving worker_healthcheck.py destination-pinned to
+celery@$HOSTNAME (INF-LOW, supersedes shell ping/grep), a beat heartbeat-file check, and a frontend that starts
 without waiting for a healthy backend. The staged-HTML cleanup on
 success is likewise already present, kept on failure so acks_late
 redelivery stays possible.
@@ -65,13 +64,16 @@ def test_workers_and_beat_have_real_healthchecks() -> None:
     for worker in ("autodata-worker", "autodata-worker-light"):
         block = _service_block(compose, worker)
         assert block.count("healthcheck:") == 1
-        assert "inspect ping" in block
-        # Target this container's own worker, not any worker that
-        # happens to answer the broadcast; read to EOF (grep -q
-        # closes the pipe and can kill the writer under pipefail).
-        assert "celery@$$HOSTNAME" in block  # $$ escapes compose interpolation
-        assert "grep pong > /dev/null" in block
-        assert "grep -q" not in block
+        # INF-LOW: pool-proving script, destination-pinned to this
+        # container's own worker (celery@$HOSTNAME) inside the
+        # script; no shell ping/grep pipe to break under pipefail.
+        assert "scripts/worker_healthcheck.py" in block
+        code = "\n".join(
+            line for line in block.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert "inspect ping" not in code
+        assert "grep" not in code
     beat = _service_block(compose, "autodata-beat")
     assert beat.count("healthcheck:") == 1
     # Heartbeat-file liveness, not a /proc cmdline grep.

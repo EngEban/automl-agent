@@ -34,13 +34,18 @@ def test_beat_healthcheck_is_heartbeat_not_grep():
 
 
 def test_worker_healthcheck_pings_own_worker():
+    # INF-LOW supersedes the H5 shell ping: worker_healthcheck.py
+    # destination-pins celery@$HOSTNAME itself and additionally
+    # proves the prefork pool children are alive (inspect ping
+    # alone is answered by the parent even with a dead pool).
     services = _compose()["services"]
     for name in ("autodata-worker", "autodata-worker-light"):
-        test = " ".join(services[name]["healthcheck"]["test"])
-        assert "inspect ping" in test and "$$HOSTNAME" in test
-        # grep -q closes the pipe on first match; under pipefail
-        # that kills the writer. Healthcheck must read to EOF.
-        assert "grep -q" not in test
+        test = services[name]["healthcheck"]["test"]
+        assert test == ["CMD", "python", "scripts/worker_healthcheck.py"], name
+    script = (REPO / "backend/scripts/worker_healthcheck.py").read_text()
+    assert "os.environ.get" in script and "HOSTNAME" in script
+    assert "inspect.ping()" in script and "inspect.stats()" in script
+    assert "pid_alive" in script
 
 
 def test_dockerfile_healthcheck_only_on_api_stage():
