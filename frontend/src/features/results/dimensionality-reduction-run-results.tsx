@@ -14,6 +14,7 @@ import {
   getDimensionalityReductionSummary,
 } from "./results-api";
 import type { AnalysisRunStatus, DimensionalityReductionResultsPage, DimensionalityReductionSummary } from "@/types/api";
+import { saveBlobAsDownload } from "@/lib/download";
 
 const PAGE_SIZE = 100;
 const COMPONENT_PAGE_SIZE = 12;
@@ -95,12 +96,7 @@ export function DimensionalityReductionRunResults({
     setDownloading(true);
     try {
       const file = await downloadDimensionalityReductionResults(token, sessionId, resultArtifactId);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename || "dimensionality_reduction_results.csv";
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlobAsDownload(file.blob, file.filename || "dimensionality_reduction_results.csv");
     } catch (reason) {
       if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized();
       else setPageError(reason instanceof ApiError ? reason.message : "The projection CSV could not be downloaded.");
@@ -136,7 +132,7 @@ export function DimensionalityReductionRunResults({
       {iterations !== null && <p className="results-ranking-note">FastICA iterations: {iterations.toLocaleString(intlLocale(currentLocale()))} · convergence: {stats.converged === true ? "converged" : stats.converged === false ? "not converged" : "not reported"}.</p>}
       {result.warnings.length > 0 && <Alert tone="warning" title="Run notes"><ul>{result.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></Alert>}
       {playgroundHref && <Link className="button button-outline" href={playgroundHref}>Open fitted model in Playground <ExternalLink size={14} aria-hidden="true" /></Link>}
-      <a className="button button-outline" href="#dimensionality-reduction-visualization">Open in Visualization Lab <ExternalLink size={14} aria-hidden="true" /></a>
+      <Link className="button button-outline" href="#dimensionality-reduction-visualization">Open in Visualization Lab <ExternalLink size={14} aria-hidden="true" /></Link>
     </Card>
 
     <Card className="results-section-card">

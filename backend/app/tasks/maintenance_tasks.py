@@ -29,6 +29,10 @@ def run_maintenance_task() -> dict:
     reject_on_worker_lost=True,
 )
 def dispatch_email_outbox_task() -> dict:
+    from app.config.settings import is_desktop_local, settings
+
+    if is_desktop_local(settings):
+        return {"status": "disabled_desktop"}
     from app.db.session import SessionLocal
     from app.services.email_outbox import dispatch_pending
 
@@ -38,10 +42,10 @@ def dispatch_email_outbox_task() -> dict:
 
 @celery_app.task(name="maintenance.backup", acks_late=True, reject_on_worker_lost=True)
 def run_backup_task() -> dict:
-    from app.config.settings import settings
+    from app.config.settings import is_desktop_local, settings
     from app.services.backup_service import create_backup
 
-    if not settings.BACKUP_DIR:
+    if is_desktop_local(settings) or not settings.BACKUP_DIR:
         return {"status": "disabled"}
     result = create_backup()
     return {"status": "ok", "archive": result["archive"], "bytes": result["bytes"]}

@@ -16,6 +16,7 @@ from app.api.errors import install_error_handlers
 from app.api.router import router
 from app.config.settings import (
     is_desktop_environment,
+    is_desktop_local,
     is_remote_deployment,
     settings,
     validate_security_settings,
@@ -86,11 +87,13 @@ async def lifespan(app: FastAPI):
                 )
             await asyncio.sleep(settings.MAINTENANCE_INTERVAL_SECONDS)
 
-    # Production: Celery Beat is the single maintenance scheduler;
-    # every API worker starting its own loop would duplicate passes.
+    # Production and desktop: Celery Beat is the single maintenance
+    # scheduler; every API worker starting its own loop would
+    # duplicate passes (on desktop the sidecar always supervises a
+    # beat child, so the lifespan loop would double every pass).
     # Local development without Beat keeps the lifespan loop.
     maintenance_task = None
-    if not is_remote_deployment(settings):
+    if not is_remote_deployment(settings) and not is_desktop_local(settings):
         maintenance_task = asyncio.create_task(_maintenance_loop())
     try:
         yield
@@ -100,7 +103,11 @@ async def lifespan(app: FastAPI):
     logger.info("Application shutting down.")
 
 
-_docs_enabled = settings.ENABLE_API_DOCS or not is_remote_deployment(settings)
+# Desktop sidecar never serves API docs, even if ENABLE_API_DOCS was
+# set before the entrypoint forced it off.
+_docs_enabled = (
+    settings.ENABLE_API_DOCS or not is_remote_deployment(settings)
+) and not is_desktop_local(settings)
 app = FastAPI(
     title="Melyron API",
     description="Automated data analysis with an AI agent + English PDF reports",
@@ -264,7 +271,9 @@ async def metrics():
     """
     from fastapi.responses import PlainTextResponse
 
-    if is_remote_deployment(settings) and not settings.ENABLE_METRICS:
+    if is_desktop_local(settings) or (
+        is_remote_deployment(settings) and not settings.ENABLE_METRICS
+    ):
         return PlainTextResponse("Not found", status_code=404)
     return PlainTextResponse(
         metrics_service.render_prometheus(),

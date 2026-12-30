@@ -107,7 +107,10 @@ export function getApiBaseUrl(): string {
   );
 }
 
-export const API_BASE_URL = getApiBaseUrl();
+// Deliberately no module-level API_BASE_URL constant: evaluating it
+// at import time pins the build-time placeholder (and can throw
+// during prerender) before the desktop shell injects the real
+// loopback origin. Callers use getApiBaseUrl() per request.
 
 export interface ApiRequestOptions<TBody = never>
   extends Omit<RequestInit, "body" | "headers" | "signal"> {

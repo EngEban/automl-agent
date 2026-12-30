@@ -308,7 +308,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // the sidecar may still be starting on first paint.
       let result: AuthTokenResponse;
       if (isDesktopRuntime()) {
-        const delaysMs = [0, 1000, 2000, 4000, 8000];
+        // Cold start on a slow Windows laptop: PyInstaller unpack,
+        // migrations and the shell's own 90s health wait can all
+        // outlast a short retry ladder, and giving up early strands
+        // the user on an "unavailable" screen with no sign-in to
+        // fall back to. Keep retrying for at least 120s of delays
+        // (plus each attempt's timeout) before surfacing failure.
+        const delaysMs = [
+          0, 1000, 2000, 4000, 8000, 10000, 10000, 15000, 15000,
+          20000, 20000, 20000,
+        ];
         let lastError: unknown = null;
         result = undefined as unknown as AuthTokenResponse;
         for (const delay of delaysMs) {

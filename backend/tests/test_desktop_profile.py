@@ -32,7 +32,24 @@ from app.services.state_store import (
 
 
 def desktop_settings(tmp_path: Path, **overrides) -> Settings:
+    import base64
+
     values = desktop_profile_defaults(tmp_path, port=54321)
+    # The sidecar generates these into secrets.env before Settings is
+    # imported; desktop validation refuses to boot without them.
+    values.update(
+        {
+            "SECRET_KEY": "s" * 48,
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": base64.urlsafe_b64encode(
+                b"P" * 32
+            ).decode(),
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY": base64.urlsafe_b64encode(
+                b"N" * 32
+            ).decode(),
+            "ARTIFACT_SIGNING_KEY": "a" * 48,
+            "REFRESH_RESPONSE_ENCRYPTION_KEY": "r" * 48,
+        }
+    )
     values.update(overrides)
     return Settings(**values)
 
@@ -57,8 +74,8 @@ def test_desktop_profile_is_local_sqlite(tmp_path) -> None:
     assert backend_kind(config.CELERY_BROKER_URL) == "sqlite"
     assert backend_kind(config.CELERY_RESULT_BACKEND) == "sqlite"
     assert backend_kind(config.REDIS_STATE_URL) == "sqlite"
-    # Startup guard: desktop must boot without mail/Redis/Postgres and
-    # without remote-hardening secrets.
+    # Startup guard: desktop must boot without mail/Redis/Postgres,
+    # with its generated per-install secrets.
     validate_security_settings(config)
     # Every Tauri webview origin must be allowed or the packaged app
     # cannot reach its own sidecar (Windows http/https, Linux tauri://).
@@ -67,6 +84,10 @@ def test_desktop_profile_is_local_sqlite(tmp_path) -> None:
         "https://tauri.localhost",
         "tauri://localhost",
     } <= set(config.CORS_ORIGINS)
+    assert config.REGISTRATION_MODE == "closed"
+    assert config.ENABLE_API_DOCS is False
+    assert config.ENABLE_METRICS is False
+    assert config.IMAGE_TRAIN_MAX_DATALOADER_WORKERS == 0
 
 
 def test_desktop_with_public_urls_is_still_remote(tmp_path) -> None:

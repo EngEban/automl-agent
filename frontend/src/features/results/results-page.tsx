@@ -4,7 +4,7 @@ import { currentLocale, intlLocale } from "@/features/i18n/locale";
 import dynamic from "next/dynamic";
 import { isRecord, dateTimeLabel } from "../../lib/shared.ts";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { ArrowUpRight, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -58,6 +58,8 @@ import type {
   SessionListItem,
 } from "@/types/api";
 import styles from "./results-page.module.css";
+import { saveBlobAsDownload } from "@/lib/download";
+import { isDesktopRuntime, openExternalUrl } from "@/lib/runtime";
 import {
   METRIC_DIRECTIONS, agentWorkspaceHref, commonComparisonMetrics, isAuthorizationError,
   metricLabel, metricValueLabel, readComparisonRows, recordOf,
@@ -406,6 +408,11 @@ export function ResultsPage({
   embedded?: boolean;
 }) {
   const { accessToken, logout } = useAuth();
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const [selectedSessionId, setSelectedSessionId] = useState(initialSessionId);
   const selectedRunId = initialRunId;
   const [selectionErrorMessage, setSelectionErrorMessage] = useState(selectionError);
@@ -773,20 +780,13 @@ export function ResultsPage({
         undefined,
         selectedRunId ?? undefined,
       );
-      const objectUrl = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
       const filenameKey = downloadType === "report"
         ? "pdf"
         : downloadType === "report_html" ? "html" : downloadType;
-      anchor.download = file.filename
+      const feedback = saveBlobAsDownload(file.blob, file.filename
         || artifact.download_filenames?.[filenameKey]
-        || config.fileName;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      setDownloadNotice(`${config.label} download started.`);
+        || config.fileName);
+      setDownloadNotice(isDesktopRuntime() ? feedback : `${config.label} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
         setDownloadError("");
@@ -836,9 +836,6 @@ export function ResultsPage({
         undefined,
         format,
       );
-      const objectUrl = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
       const fallbackFilename = artifact.artifact_type === "report"
         ? `report.${format ?? "pdf"}`
         : artifact.artifact_type === "notebook"
@@ -852,14 +849,10 @@ export function ResultsPage({
                 : artifact.artifact_kind === "legacy_combined_targetless"
                   ? "targetless_legacy.joblib"
                   : "model.pkl";
-      anchor.download = file.filename
+      const feedback = saveBlobAsDownload(file.blob, file.filename
         || artifact.download_filenames?.[format ?? artifact.artifact_type]
-        || fallbackFilename;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      setDownloadNotice(`${artifactLabel} download started.`);
+        || fallbackFilename);
+      setDownloadNotice(isDesktopRuntime() ? feedback : `${artifactLabel} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
         setDownloadError("");
@@ -894,18 +887,14 @@ export function ResultsPage({
         selectedRunId,
         environment,
       );
-      const objectUrl = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = file.filename || `melyron-${environment}-notebook.ipynb`;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      saveBlobAsDownload(file.blob, file.filename || `melyron-${environment}-notebook.ipynb`);
+      let opened = true;
       if (environment !== "download") {
-        window.open(NOTEBOOK_PROVIDERS[environment].url, "_blank", "noopener,noreferrer");
+        opened = await openExternalUrl(NOTEBOOK_PROVIDERS[environment].url);
       }
-      setDownloadNotice(notebookExportNotice(environment));
+      setDownloadNotice(opened
+        ? notebookExportNotice(environment)
+        : `${notebookExportNotice(environment)} Your browser could not be opened automatically — open ${NOTEBOOK_PROVIDERS[environment as Exclude<NotebookEnvironment, "download">].label} yourself to continue.`);
     } catch (error) {
       if (isApiCancelled(error)) {
         setDownloadError("");
@@ -1150,8 +1139,10 @@ export function ResultsPage({
                 </div>
                 <p className="results-unavailable-copy">
                   A self-contained notebook generated from this run&apos;s saved configuration.
-                  Download it on its own, or open it directly in Colab or Kaggle after a
-                  one-time account connection. Your dataset is never uploaded automatically;
+                  {onDesktop
+                    ? " Download it to your Downloads folder, open it directly in Kaggle after a one-time account connection, or upload it to Colab manually — direct Colab opening is not available in the desktop app."
+                    : " Download it on its own, or open it directly in Colab or Kaggle after a one-time account connection."}
+                  {" "}Your dataset is never uploaded automatically;
                   you provide it in the provider yourself.
                 </p>
                 <NotebookHandoffPanel

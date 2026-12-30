@@ -37,6 +37,6 @@ test("results page wires export with loading, failure, and duplicate guards", ()
   assert.match(page, /Preparing notebook/);
   assert.match(page, /Export failed: this run does not have complete saved reproducibility metadata/);
   assert.match(page, /disabled=\{Boolean\(downloadingArtifact\)\}/);
-  assert.match(page, /window\.open\(NOTEBOOK_PROVIDERS\[environment\]\.url, "_blank", "noopener,noreferrer"\)/);
+  assert.match(page, /openExternalUrl\(NOTEBOOK_PROVIDERS\[environment\]\.url\)/);
   assert.match(page, /dataset is never uploaded automatically/);
 });

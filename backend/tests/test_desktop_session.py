@@ -205,3 +205,52 @@ def test_desktop_session_invisible_when_desktop_exposed_remote(
         "/api/auth/login",
         json={"email": "owner@example.com", "password": "wrong password here"},
     ).status_code == 401
+
+
+def test_account_endpoints_hidden_on_desktop(desktop_client):
+    client, _db = desktop_client
+    session = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert session.status_code == 200, session.text
+    headers = {"Authorization": f"Bearer {session.json()['access_token']}"}
+    for method, path in [
+        ("get", "/api/auth/account/profile"),
+        ("patch", "/api/auth/account/profile"),
+        ("post", "/api/auth/account/password"),
+        ("get", "/api/auth/account/sessions"),
+        ("get", "/api/auth/account/export"),
+        ("get", "/api/auth/account/export/archive"),
+        ("post", "/api/auth/account/deactivate"),
+        ("post", "/api/auth/account/delete"),
+    ]:
+        response = client.request(method, path, headers=headers, json={})
+        assert response.status_code == 404, (method, path, response.text)
+    # Unauthenticated too: the surface is absent, not merely locked.
+    assert client.get("/api/auth/account/profile").status_code == 404
+    # Metrics are not served by the sidecar either. (Docs URLs are
+    # decided at app construction from the real desktop profile.)
+    assert client.get("/metrics").status_code == 404
+
+
+def test_desktop_session_clears_scheduled_deletion(desktop_client):
+    from datetime import datetime, timezone
+
+    client, db = desktop_client
+    existing = User(
+        email="owner@example.com",
+        hashed_password=auth_service.get_password_hash("correct horse battery"),
+        is_active=False,
+        deactivated_at=datetime.now(timezone.utc),
+        deletion_scheduled_at=datetime.now(timezone.utc),
+    )
+    db.add(existing)
+    db.commit()
+    db.refresh(existing)
+
+    response = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["id"] == str(existing.id)
+    db.refresh(existing)
+    assert existing.is_active is True
+    assert existing.deactivated_at is None
+    assert existing.deletion_scheduled_at is None
+    assert len(db.scalars(select(User)).all()) == 1

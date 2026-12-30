@@ -13,7 +13,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+# No JS bindings are installed; the webview's only capability
+# permission is opener open_url scoped to the external-link
+# allowlist (see capabilities/). Dialog/single-instance are Rust-only.
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
+tauri-plugin-single-instance = "2"
 
 [profile.release]
 # Smaller installer; panic=abort is deliberately NOT set so a shell

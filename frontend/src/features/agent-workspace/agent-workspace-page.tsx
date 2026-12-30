@@ -1,4 +1,5 @@
 "use client";
+import { desktopAwareSessionMessage } from "@/lib/runtime";
 import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { MelyronRobotVideo } from "@/components/shared/melyron-robot-video";
@@ -391,7 +392,7 @@ function AgentWorkspacePageContent() {
     if (!id) return;
     if (!accessToken) {
       setSessionLoading(false);
-      setSessionError("Your sign-in session is unavailable. Sign in again to open this dataset.");
+      setSessionError(desktopAwareSessionMessage("Your sign-in session is unavailable. Sign in again to open this dataset."));
       return;
     }
 

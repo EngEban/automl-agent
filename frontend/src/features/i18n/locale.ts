@@ -54,7 +54,7 @@ export function writeLocale(
 // Runs in <head> before hydration so RTL users never see an LTR flash.
 // On desktop (Tauri globals present) it forces English/LTR instead:
 // the desktop app does not support Arabic.
-export const LOCALE_BOOTSTRAP_SCRIPT = `try{if(window.__MELYRON_DESKTOP__||window.__TAURI_INTERNALS__||window.__TAURI__){document.documentElement.lang='en';document.documentElement.dir='ltr'}else{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}}catch(e){}`;
+export const LOCALE_BOOTSTRAP_SCRIPT = `try{if(window.__MELYRON_DESKTOP__||window.__TAURI_INTERNALS__||window.__TAURI__){document.documentElement.lang='en';document.documentElement.dir='ltr';document.documentElement.dataset.melyronDesktop='1'}else{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}}catch(e){}`;
 
 const en = {
   "nav.overview": "Overview",

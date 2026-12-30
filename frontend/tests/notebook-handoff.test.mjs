@@ -163,7 +163,8 @@ test("panel wires the handoff contract with popup-safe opening and token hygiene
   }
   // Popup-blocker-safe: blank tab opened synchronously, then redirected.
   assert.match(panel, /window\.open\("about:blank", "_blank"\)/);
-  assert.match(panel, /openedTab\.location\.replace\(result\.url\)/);
+  assert.match(panel, /tab\.location\.replace\(result\.url\)/);
+  assert.match(panel, /openExternalUrl\(result\.url\)/);
   assert.match(panel, /tab\.close\(\)/);
   // Preparing/Opening states and duplicate guards.
   assert.match(panel, /Preparing notebook…/);

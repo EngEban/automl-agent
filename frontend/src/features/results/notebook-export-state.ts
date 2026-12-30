@@ -1,3 +1,5 @@
+import { isDesktopRuntime } from "../../lib/runtime.ts";
+
 export type NotebookEnvironment = "download" | "colab" | "kaggle";
 
 export const NOTEBOOK_PROVIDERS: Record<
@@ -24,9 +26,19 @@ export function notebookExportLabel(environment: NotebookEnvironment): string {
   return "Download Notebook";
 }
 
-export function notebookExportNotice(environment: NotebookEnvironment): string {
+export function notebookExportNotice(
+  environment: NotebookEnvironment,
+  desktop: boolean = isDesktopRuntime(),
+): string {
   if (environment === "download") {
-    return "Portable notebook download started. Place your original dataset beside it before running.";
+    return desktop
+      ? "Notebook saved to your Downloads folder. Place your original dataset beside it before running."
+      : "Portable notebook download started. Place your original dataset beside it before running.";
+  }
+  if (desktop) {
+    return environment === "colab"
+      ? "Notebook saved to your Downloads folder. It was not sent to Google automatically: in Colab choose File → Upload notebook, select the file from your Downloads folder, then upload your original dataset when the loading cell asks."
+      : "Notebook saved to your Downloads folder. It was not sent to Kaggle automatically: import the file from your Downloads folder in Kaggle Notebooks, attach your dataset with Add Input, then set the dataset path in the loading cell.";
   }
   return NOTEBOOK_PROVIDERS[environment].instructions;
 }

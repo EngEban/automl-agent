@@ -37,6 +37,7 @@ import math
 import os
 import re
 import struct
+import sys
 import threading
 import uuid
 import xml.etree.ElementTree as ET
@@ -46,7 +47,7 @@ from typing import Any
 
 from jinja2 import Environment, select_autoescape
 
-from app.config.settings import settings
+from app.config.settings import is_desktop_local, settings
 
 logger = logging.getLogger(__name__)
 
@@ -2248,6 +2249,65 @@ async def _render_pdf_async(
         raise PdfRenderError("PDF rendering timed out.") from exc
 
 
+def _pdf_launch_attempts(
+    platform_name: str | None = None, desktop: bool | None = None
+) -> list[dict[str, Any]]:
+    """Playwright launch kwargs to try, in order.
+
+    The bundled Chromium is always first. On Windows desktop only,
+    fall back to the installed Microsoft Edge (channel="msedge"):
+    the desktop installer does not bundle a Playwright Chromium
+    download, but Edge ships with Windows and renders the same
+    self-contained report HTML. Web/worker images keep the single
+    bundled-Chromium attempt they were built with.
+    """
+    attempts: list[dict[str, Any]] = [{}]
+    is_windows = (platform_name or sys.platform).startswith("win")
+    is_desktop = is_desktop_local(settings) if desktop is None else desktop
+    if is_windows and is_desktop:
+        attempts.append({"channel": "msedge"})
+    return attempts
+
+
+async def _launch_pdf_browser(playwright, timeout_ms: int):
+    """Launch with _pdf_launch_attempts; only launch failures fall back.
+
+    A render failure after a successful launch is not retried on
+    another browser (it would fail identically and could leave a
+    partial PDF). The first attempt gets a bounded slice of the
+    deadline when a fallback exists, so a missing bundled Chromium
+    cannot consume the whole render budget before Edge is tried.
+    """
+    from playwright.async_api import Error as PlaywrightError
+
+    attempts = _pdf_launch_attempts()
+    last_error: Exception | None = None
+    for index, extra in enumerate(attempts):
+        launch_timeout = (
+            min(timeout_ms, 15_000) if index < len(attempts) - 1 else timeout_ms
+        )
+        try:
+            return await playwright.chromium.launch(
+                timeout=launch_timeout,
+                args=["--disable-dev-shm-usage", "--no-first-run"],
+                **extra,
+            )
+        except PlaywrightError as exc:
+            last_error = exc
+            if extra.get("channel"):
+                logger.warning(
+                    "PDF render: Edge channel launch failed (%s)",
+                    type(exc).__name__,
+                )
+            elif len(attempts) > 1:
+                logger.info(
+                    "PDF render: bundled Chromium unavailable, "
+                    "falling back to installed Edge"
+                )
+    assert last_error is not None
+    raise last_error
+
+
 async def _render_pdf_inner(
     html: str,
     output_path: Path,
@@ -2259,10 +2319,7 @@ async def _render_pdf_inner(
 
     try:
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                timeout=timeout_ms,
-                args=["--disable-dev-shm-usage", "--no-first-run"],
-            )
+            browser = await _launch_pdf_browser(playwright, timeout_ms)
             try:
                 # BE-22: report templates contain no script at all
                 # (verified: no <script> in this module); rendering

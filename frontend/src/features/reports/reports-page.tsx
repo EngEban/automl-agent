@@ -46,6 +46,8 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import { createPollLoop } from "@/lib/polling";
 import type { SessionListItem } from "@/types/api";
 import styles from "./reports-page.module.css";
+import { saveBlobAsDownload } from "@/lib/download";
+import { desktopAwareSessionMessage, isDesktopRuntime } from "@/lib/runtime";
 
 const SESSION_PAGE_SIZE = 20;
 const REPORT_IMAGE = "/images/identity/reports.webp";
@@ -83,7 +85,7 @@ function safeDownloadError(error: unknown, format: ReportFormat): string {
   if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return `The ${format.toUpperCase()} request took too long. Please try again.`;
   if (error instanceof ApiError) {
-    if (error.status === 401) return "Your sign-in has expired. Sign in again to access this report.";
+    if (error.status === 401) return desktopAwareSessionMessage("Your sign-in has expired. Sign in again to access this report.");
     if (error.status === 403) return "You do not have permission to access this report.";
     if (error.status === 404) return "The report file is no longer available. Ask the Pipeline Agent to generate it again.";
     if (error.status >= 500) return "The report service is temporarily unavailable. Please try again shortly.";
@@ -96,7 +98,7 @@ function safeGenerationError(error: unknown): string {
   if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "Report generation took too long. Your analysis results are unchanged; try again.";
   if (error instanceof ApiError) {
-    if (error.status === 401) return "Your sign-in has expired. Sign in again to generate this report.";
+    if (error.status === 401) return desktopAwareSessionMessage("Your sign-in has expired. Sign in again to generate this report.");
     if (error.status === 403) return "You do not have permission to generate a report for this session.";
     if (error.status === 404) return "The selected session or run is unavailable to your account.";
     if (error.status === 422) {
@@ -238,7 +240,6 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
   const previewControllerRef = useRef<AbortController | null>(null);
   const downloadControllerRef = useRef<AbortController | null>(null);
   const generationControllerRef = useRef<AbortController | null>(null);
-  const downloadResourcesRef = useRef<Array<{ url: string; timer: number }>>([]);
   const artifactFailureCount = Object.values(artifactFailuresByOffset).reduce((total, count) => total + count, 0);
 
   const revokePreview = useCallback(() => {
@@ -255,10 +256,6 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
     downloadControllerRef.current?.abort();
     generationControllerRef.current?.abort();
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-    for (const resource of downloadResourcesRef.current) {
-      window.clearTimeout(resource.timer);
-      URL.revokeObjectURL(resource.url);
-    }
   }, []);
 
   useEffect(() => {
@@ -333,7 +330,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
         if (isAuthorizationError(error)) {
           logout();
           setPageError(error instanceof ApiError && error.status === 401
-            ? "Your sign-in has expired. Sign in again to access your reports."
+            ? desktopAwareSessionMessage("Your sign-in has expired. Sign in again to access your reports.")
             : "You do not have permission to access these reports.");
         } else {
           setPageError(safeLoadError(error, Boolean(sessionId)));
@@ -549,7 +546,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
       if (isAuthorizationError(error)) {
         logout();
         setPreviewError(error instanceof ApiError && error.status === 401
-          ? "Your sign-in has expired. Sign in again to preview this report."
+          ? desktopAwareSessionMessage("Your sign-in has expired. Sign in again to preview this report.")
           : "You do not have permission to preview this report.");
       } else if (error instanceof Error && error.message === "invalid_report_file") {
         setPreviewError(`The report endpoint did not return a valid ${format.toUpperCase()} file.`);
@@ -579,21 +576,12 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
       if (!validFile) throw new Error("invalid_report_file");
       if (controller.signal.aborted) return;
       const reportBlob = new Blob([file.blob], { type: format === "pdf" ? "application/pdf" : "text/html" });
-      const url = URL.createObjectURL(reportBlob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename
+      const feedback = saveBlobAsDownload(reportBlob, file.filename
         || report.downloadFilenames[format]
-        || `dataset_report.${format}`;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      const timer = window.setTimeout(() => {
-        URL.revokeObjectURL(url);
-        downloadResourcesRef.current = downloadResourcesRef.current.filter((item) => item.url !== url);
-      }, 1000);
-      downloadResourcesRef.current.push({ url, timer });
-      setDownloadNotice(`The ${format.toUpperCase()} download for “${report.sessionName}” has started.`);
+        || `dataset_report.${format}`);
+      setDownloadNotice(isDesktopRuntime()
+        ? feedback
+        : `The ${format.toUpperCase()} download for “${report.sessionName}” has started.`);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (isApiCancelled(error)) {
@@ -603,7 +591,7 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
       if (isAuthorizationError(error)) {
         logout();
         setDownloadError(error instanceof ApiError && error.status === 401
-          ? "Your sign-in has expired. Sign in again to download this report."
+          ? desktopAwareSessionMessage("Your sign-in has expired. Sign in again to download this report.")
           : "You do not have permission to download this report.");
       } else if (error instanceof Error && error.message === "invalid_report_file") {
         setDownloadError(`The report endpoint did not return a valid ${format.toUpperCase()} file.`);

@@ -93,7 +93,7 @@ export function LandingPage() {
           ))}
         </section>
         {!onDesktop && (
-          <section className="landing-desktop" aria-label={t("landing.desktopTitle")}>
+          <section className="landing-desktop" data-hide-on-desktop aria-label={t("landing.desktopTitle")}>
             <div>
               <h2>{t("landing.desktopTitle")}</h2>
               <p>{t("landing.desktopBody")}</p>

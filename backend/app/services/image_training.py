@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from app.config.settings import settings
+from app.config.settings import is_desktop_local, settings
 from app.schemas.image_classification import (
     ImageCheckpointMetadata,
     ImageTrainingConfig,
@@ -878,9 +878,14 @@ def effective_dataloader_workers(requested: int) -> int:
     processes may not have children, so any ``num_workers > 0`` makes
     image training fail outright under the default worker pool.
     Loading then happens in-process (0); non-daemonic contexts keep
-    the requested parallelism.
+    the requested parallelism. Desktop is always in-process: the
+    frozen Windows sidecar's solo/thread Celery pools are not
+    daemonic, but DataLoader workers would re-execute the sidecar
+    binary via multiprocessing spawn and hang or fail.
     """
     if requested <= 0:
+        return 0
+    if is_desktop_local(settings):
         return 0
     if multiprocessing.current_process().daemon:
         return 0

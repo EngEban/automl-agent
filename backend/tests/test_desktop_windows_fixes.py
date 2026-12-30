@@ -1,0 +1,547 @@
+"""Windows desktop backend fixes: supervisor, watchdog, lock, forced
+profile/secrets, resumable migrations, broker reconciliation, PDF
+Edge fallback, dataloader clamp."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import desktop_entry
+from app.config.settings import Settings, desktop_profile_defaults, settings
+
+
+def _desktop_config(tmp_path, **overrides):
+    values = desktop_profile_defaults(tmp_path, port=54321)
+    values.update(
+        {
+            "SECRET_KEY": "s" * 48,
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": base64.urlsafe_b64encode(
+                b"P" * 32
+            ).decode(),
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY": base64.urlsafe_b64encode(
+                b"N" * 32
+            ).decode(),
+            "ARTIFACT_SIGNING_KEY": "a" * 48,
+            "REFRESH_RESPONSE_ENCRYPTION_KEY": "r" * 48,
+        }
+    )
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _set_desktop_settings(monkeypatch, tmp_path):
+    config = _desktop_config(tmp_path)
+    for key, value in desktop_profile_defaults(tmp_path, port=54321).items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(settings, "DEPLOYMENT_MODE", "auto")
+    return config
+
+
+# --- watchdog / child spawning -------------------------------------------
+
+
+def test_watchdog_never_uses_os_kill_signal_zero():
+    source = Path(desktop_entry.__file__).read_text(encoding="utf-8")
+    assert "os.kill(" not in source
+    # Windows liveness is ctypes OpenProcess + WaitForSingleObject.
+    assert "OpenProcess" in source
+    assert "WaitForSingleObject" in source
+    assert "GetProcessTimes" in source  # pid-reuse fencing
+
+
+def test_child_creation_flags_no_window_on_windows():
+    assert desktop_entry._child_creation_flags("nt") == getattr(
+        subprocess, "CREATE_NO_WINDOW", 0x08000000
+    )
+    assert desktop_entry._child_creation_flags("posix") == 0
+
+
+def test_pid_exists_self_and_dead_child():
+    assert desktop_entry._pid_exists(os.getpid())
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=30)
+    assert not desktop_entry._pid_exists(child.pid)
+
+
+def test_parent_watchdog_exits_when_parent_gone():
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        poll_seconds=0,
+        exists_fn=lambda pid, creation=None: False,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+    )
+    assert exits == [True]
+
+
+class _FakeProcess:
+    def __init__(self, returncode=None):
+        self.returncode = returncode
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    def kill(self):
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def test_supervisor_restarts_dead_child_with_backoff():
+    spawned = []
+
+    def spawn(spec):
+        process = _FakeProcess()
+        spawned.append(process)
+        return process
+
+    supervisor = desktop_entry.ChildSupervisor(
+        [desktop_entry.ChildSpec("beat", ("beat",))], spawn_fn=spawn
+    )
+    supervisor.start_all()
+    assert len(spawned) == 1
+    spawned[0].returncode = 1
+    supervisor.poll_once(now=100.0)  # death noticed, restart scheduled
+    assert len(spawned) == 1
+    supervisor.poll_once(now=100.5)  # still backing off (1s)
+    assert len(spawned) == 1
+    supervisor.poll_once(now=101.0)  # restarted
+    assert len(spawned) == 2
+    supervisor.stop()
+    assert spawned[1].terminated
+
+
+def test_data_dir_lock_is_exclusive(tmp_path):
+    with desktop_entry.DataDirLock(tmp_path):
+        with pytest.raises(RuntimeError, match="already using"):
+            desktop_entry.DataDirLock(tmp_path).acquire()
+    # Released: a fresh acquire succeeds (crash recovery needs no
+    # stale-lock cleanup because the OS drops the lock on death).
+    with desktop_entry.DataDirLock(tmp_path):
+        pass
+
+
+# --- forced profile / secrets --------------------------------------------
+
+
+def test_apply_desktop_env_forces_profile_and_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://evil.invalid/db")
+    monkeypatch.setenv("REGISTRATION_MODE", "open")
+    monkeypatch.setenv("ENABLE_API_DOCS", "true")
+    monkeypatch.setenv("SECRET_KEY", "weak")
+    monkeypatch.setenv("MELYRON_PRETRAINED_DOWNLOAD", "deny")
+    data_dir = desktop_entry.apply_desktop_env(tmp_path, 54321)
+    assert data_dir == tmp_path.resolve()
+    assert os.environ["DATABASE_URL"].startswith("sqlite:///")
+    assert "evil" not in os.environ["DATABASE_URL"]
+    assert os.environ["REGISTRATION_MODE"] == "closed"
+    assert os.environ["ENABLE_API_DOCS"] == "false"
+    assert os.environ["ENABLE_METRICS"] == "false"
+    assert len(os.environ["SECRET_KEY"]) >= 32
+    assert os.environ["MELYRON_PRETRAINED_DOWNLOAD"] == "allow"
+    assert os.environ["TORCH_HOME"] == str(tmp_path.resolve() / "torch")
+    assert os.environ["IMAGE_TRAIN_MAX_DATALOADER_WORKERS"] == "0"
+    first_secret = os.environ["SECRET_KEY"]
+    desktop_entry.apply_desktop_env(tmp_path, 54321)
+    assert os.environ["SECRET_KEY"] == first_secret  # never regenerated
+
+
+def test_ensure_secrets_completes_partial_and_rejects_malformed(tmp_path):
+    first = desktop_entry.ensure_secrets(tmp_path)
+    path = tmp_path / "secrets.env"
+    lines = [
+        line for line in path.read_text().splitlines()
+        if not line.startswith("ARTIFACT_SIGNING_KEY=")
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    completed = desktop_entry.ensure_secrets(tmp_path)
+    assert completed["SECRET_KEY"] == first["SECRET_KEY"]
+    assert completed["ARTIFACT_SIGNING_KEY"] != first["ARTIFACT_SIGNING_KEY"]
+
+    path.write_text("SECRET_KEY=short\n")
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        desktop_entry.ensure_secrets(tmp_path)
+
+
+def test_desktop_validation_requires_generated_secrets(tmp_path):
+    from app.config.settings import validate_security_settings
+
+    validate_security_settings(_desktop_config(tmp_path))
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        validate_security_settings(
+            _desktop_config(tmp_path, SECRET_KEY="CHANGE_ME")
+        )
+    with pytest.raises(RuntimeError, match="ENABLE_API_DOCS"):
+        validate_security_settings(
+            _desktop_config(tmp_path, ENABLE_API_DOCS=True)
+        )
+    with pytest.raises(RuntimeError, match="SQLite"):
+        validate_security_settings(
+            _desktop_config(
+                tmp_path, CELERY_BROKER_URL="redis://localhost:6379/0"
+            )
+        )
+
+
+def test_sqlite_url_quoting_roundtrip(tmp_path):
+    from sqlalchemy import create_engine, text
+
+    from app.services.state_store import sqlite_path_from_url
+
+    weird = tmp_path / "a b#c?d%e"
+    weird.mkdir()
+    env = desktop_entry.desktop_env(weird, 54321)
+    assert "file:" in env["DATABASE_URL"] and "uri=true" in env["DATABASE_URL"]
+    assert "%20" in env["DATABASE_URL"] and "%23" in env["DATABASE_URL"]
+    assert sqlite_path_from_url(env["DATABASE_URL"]) == weird / "melyron.db"
+    engine = create_engine(env["DATABASE_URL"])
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE probe (id INTEGER)"))
+    finally:
+        engine.dispose()
+    assert (weird / "melyron.db").exists()
+
+
+# --- migrations ------------------------------------------------------------
+
+
+def _head_revision() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location",
+        str(Path(desktop_entry.__file__).parent / "alembic"),
+    )
+    return ScriptDirectory.from_config(cfg).get_current_head()
+
+
+def _make_db(path: Path, revision: str | None, rows=()):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE probe (value TEXT)")
+        conn.executemany("INSERT INTO probe VALUES (?)", [(r,) for r in rows])
+        if revision is not None:
+            conn.execute(
+                "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO alembic_version VALUES (?)", (revision,)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migration_at_head_skips_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL", desktop_entry._sqlite_url("sqlite", tmp_path / "melyron.db")
+    )
+    _make_db(tmp_path / "melyron.db", _head_revision(), rows=["keep"])
+    (tmp_path / "backups").mkdir()
+    desktop_entry.run_migrations(tmp_path)
+    assert list((tmp_path / "backups").glob("*.db")) == []
+    assert not (tmp_path / ".migration-state.json").exists()
+
+
+def test_migration_failure_restores_backup_and_clears_wal(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL", desktop_entry._sqlite_url("sqlite", tmp_path / "melyron.db")
+    )
+    # A known non-head revision: use the head's down revision chain's
+    # first entry that is not head.
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location",
+        str(Path(desktop_entry.__file__).parent / "alembic"),
+    )
+    revisions = [rev.revision for rev in ScriptDirectory.from_config(cfg).walk_revisions()]
+    old_revision = revisions[-1]
+    _make_db(tmp_path / "melyron.db", old_revision, rows=["original"])
+
+    def boom(*_args, **_kwargs):
+        # Simulate a half-migrated DB with a live WAL sidecar.
+        conn = sqlite3.connect(tmp_path / "melyron.db")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("UPDATE probe SET value='half-migrated'")
+        conn.commit()
+        conn.close()
+        raise RuntimeError("migration exploded")
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    with pytest.raises(SystemExit):
+        desktop_entry.run_migrations(tmp_path)
+    conn = sqlite3.connect(tmp_path / "melyron.db")
+    try:
+        assert conn.execute("SELECT value FROM probe").fetchone()[0] == "original"
+    finally:
+        conn.close()
+    assert not Path(str(tmp_path / "melyron.db") + "-wal").exists()
+    assert not (tmp_path / ".migration-state.json").exists()
+    assert list((tmp_path / "backups").glob("melyron-*.db"))
+
+
+def test_interrupted_fresh_init_resumes(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL", desktop_entry._sqlite_url("sqlite", tmp_path / "melyron.db")
+    )
+    # Partial create_all from a killed first run + the state marker.
+    _make_db(tmp_path / "melyron.db", None, rows=["partial"])
+    desktop_entry._write_migration_state(
+        tmp_path, {"phase": "fresh", "target": [_head_revision()]}
+    )
+    desktop_entry.run_migrations(tmp_path)
+    conn = sqlite3.connect(tmp_path / "melyron.db")
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        revision = conn.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert "users" in tables and "analysis_runs" in tables
+    assert revision == _head_revision()
+    assert not (tmp_path / ".migration-state.json").exists()
+
+
+# --- broker reconciliation -------------------------------------------------
+
+
+def _payload(task_id: str, task_name: str) -> str:
+    return json.dumps(
+        {
+            "body": "W1tdLCB7fSwge30sXQ==",
+            "headers": {"id": task_id, "task": task_name, "expires": None},
+            "properties": {"delivery_info": {"routing_key": "light"}},
+        }
+    )
+
+
+def _broker_db(path: Path, messages):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE kombu_queue (id INTEGER PRIMARY KEY, name VARCHAR(200))"
+        )
+        conn.execute("INSERT INTO kombu_queue VALUES (1, 'light')")
+        conn.execute(
+            "CREATE TABLE kombu_message (id INTEGER PRIMARY KEY, "
+            "visible BOOLEAN, timestamp DATETIME, payload TEXT, "
+            "version SMALLINT, queue_id INTEGER)"
+        )
+        old = (datetime.now() - timedelta(hours=5)).isoformat(sep=" ")
+        for index, (visible, task_id, task_name) in enumerate(messages, 1):
+            conn.execute(
+                "INSERT INTO kombu_message VALUES (?, ?, ?, ?, 1, 1)",
+                (index, int(visible), old, _payload(task_id, task_name)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _results_db(path: Path, rows):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE celery_taskmeta (id INTEGER PRIMARY KEY, "
+            "task_id VARCHAR(155), status VARCHAR(50), result BLOB, "
+            "date_done DATETIME, traceback TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE celery_tasksetmeta (id INTEGER PRIMARY KEY, "
+            "taskset_id VARCHAR(155), result BLOB, date_done DATETIME)"
+        )
+        for index, (task_id, status, age_days) in enumerate(rows, 1):
+            done = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+                days=age_days
+            )
+            conn.execute(
+                "INSERT INTO celery_taskmeta VALUES (?, ?, ?, NULL, ?, NULL)",
+                (index, task_id, status, done.isoformat(sep=" ")),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_desktop_broker_reconciliation(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    from app.db.models import AnalysisRun, Session as SessionModel, User
+    from app.services.desktop_reconciliation import reconcile_desktop_broker
+
+    _set_desktop_settings(monkeypatch, tmp_path)
+    engine = create_engine(f"sqlite:///{tmp_path}/main.db")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    user = User(email="local@melyron.desktop", hashed_password="x", is_active=True)
+    db.add(user)
+    db.flush()
+    session = SessionModel(user_id=user.id, name="t", source_type="upload", source_path="x.csv")
+    db.add(session)
+    db.flush()
+    old = datetime.now(timezone.utc) - timedelta(hours=3)
+    active = AnalysisRun(
+        session_id=session.id, requested_by=user.id, status="queued",
+        task_id="task-active", config_json={}, created_at=old, updated_at=old,
+    )
+    terminal = AnalysisRun(
+        session_id=session.id, requested_by=user.id, status="succeeded",
+        task_id="task-terminal", config_json={}, created_at=old, updated_at=old,
+    )
+    db.add_all([active, terminal])
+    db.commit()
+
+    _broker_db(
+        tmp_path / "broker.db",
+        [
+            (False, "task-active", "run_standard_automl_task"),   # restore
+            (False, "task-terminal", "run_standard_automl_task"),  # prune
+            (True, "task-queued", "maintenance.run"),              # keep
+            (True, "task-queued", "maintenance.run"),              # dup prune
+            (False, "task-maint", "maintenance.run"),              # restore
+            (False, "task-unknown", "some.task"),                  # prune old
+        ],
+    )
+    _results_db(
+        tmp_path / "results.db",
+        [
+            ("task-terminal", "SUCCESS", 0),
+            ("task-old-result", "SUCCESS", 3),   # past desktop expiry
+            ("task-fresh-result", "SUCCESS", 0),
+        ],
+    )
+    state = sqlite3.connect(tmp_path / "state.db")
+    state.execute(
+        "CREATE TABLE run_execution_leases (run_id TEXT PRIMARY KEY, "
+        "attempt_id TEXT, task_id TEXT, state TEXT, heartbeat_ms INTEGER, "
+        "expires_ms INTEGER)"
+    )
+    state.execute(
+        "INSERT INTO run_execution_leases VALUES ('r', 'a', 't', 'finished', 0, 1)"
+    )
+    state.commit()
+    state.close()
+
+    summary = reconcile_desktop_broker(db)
+    assert summary["broker"] == {
+        "pruned": 2, "restored": 2, "duplicates_pruned": 1,
+    }
+    assert summary["results_pruned"] == 1
+    assert summary["leases_pruned"] == 1
+
+    conn = sqlite3.connect(tmp_path / "broker.db")
+    try:
+        remaining = conn.execute(
+            "SELECT visible, payload FROM kombu_message ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    remaining_ids = [
+        (bool(visible), json.loads(payload)["headers"]["id"])
+        for visible, payload in remaining
+    ]
+    assert remaining_ids == [
+        (True, "task-active"),
+        (True, "task-queued"),
+        (True, "task-maint"),
+    ]
+    # The active run was restored, not failed as lost.
+    db.refresh(active)
+    assert active.status == "queued"
+    db.close()
+    engine.dispose()
+
+
+def test_desktop_lost_run_is_failed(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    from app.db.models import AnalysisRun, Session as SessionModel, User
+    from app.services.desktop_reconciliation import reconcile_desktop_broker
+
+    _set_desktop_settings(monkeypatch, tmp_path)
+    engine = create_engine(f"sqlite:///{tmp_path}/main.db")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    user = User(email="local@melyron.desktop", hashed_password="x", is_active=True)
+    db.add(user)
+    db.flush()
+    session = SessionModel(user_id=user.id, name="t", source_type="upload", source_path="x.csv")
+    db.add(session)
+    db.flush()
+    old = datetime.now(timezone.utc) - timedelta(hours=5)
+    run = AnalysisRun(
+        session_id=session.id, requested_by=user.id, status="queued",
+        task_id="task-lost", config_json={}, created_at=old, updated_at=old,
+    )
+    db.add(run)
+    db.commit()
+    _broker_db(tmp_path / "broker.db", [])
+    _results_db(tmp_path / "results.db", [])
+
+    summary = reconcile_desktop_broker(db)
+    assert summary["runs"]["lost_failed"] == 1
+    db.refresh(run)
+    assert run.status == "failed"
+    assert run.error_code == "task_dispatch_lost"
+    db.close()
+    engine.dispose()
+
+
+def test_reconciliation_noop_off_desktop(tmp_path, monkeypatch):
+    from app.services.desktop_reconciliation import reconcile_desktop_broker
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    assert reconcile_desktop_broker(db=None) == {"skipped": "not_desktop"}
+
+
+# --- PDF Edge fallback / dataloader ---------------------------------------
+
+
+def test_pdf_launch_attempts_edge_only_on_windows_desktop():
+    from app.core.report_generator import _pdf_launch_attempts
+
+    assert _pdf_launch_attempts("win32", desktop=True) == [
+        {}, {"channel": "msedge"},
+    ]
+    assert _pdf_launch_attempts("win32", desktop=False) == [{}]
+    assert _pdf_launch_attempts("linux", desktop=True) == [{}]
+
+
+def test_dataloader_workers_zero_on_desktop(tmp_path, monkeypatch):
+    from app.services.image_training import effective_dataloader_workers
+
+    _set_desktop_settings(monkeypatch, tmp_path)
+    assert effective_dataloader_workers(2) == 0
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    assert effective_dataloader_workers(0) == 0

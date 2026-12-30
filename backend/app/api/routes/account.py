@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
@@ -21,7 +21,23 @@ from app.schemas.account import (
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
 
-router = APIRouter()
+
+def _hide_account_on_desktop() -> None:
+    """Account management does not exist on desktop.
+
+    The single local user has no password to change, no email to
+    verify, and no account to deactivate/delete through the API
+    (deleting the app data directory is the desktop equivalent).
+    404 for every account endpoint, before auth, so the surface is
+    simply absent — matching credential auth on desktop.
+    """
+    from app.config.settings import is_desktop_local, settings
+
+    if is_desktop_local(settings):
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+router = APIRouter(dependencies=[Depends(_hide_account_on_desktop)])
 
 
 def _raise_account_error(error: account_service.AccountServiceError) -> None:

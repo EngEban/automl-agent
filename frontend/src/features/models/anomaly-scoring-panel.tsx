@@ -1,4 +1,5 @@
 "use client";
+import { desktopAwareSessionMessage } from "@/lib/runtime";
 import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useState } from "react";
@@ -37,7 +38,7 @@ export function AnomalyScoringPanel({ token, sessionId, onUnauthorized }: { toke
           sessionId,
           status: "error",
           items: [],
-          error: unauthorized ? "Sign in again to load fitted anomaly artifacts." : reason instanceof ApiError ? reason.message : "Fitted anomaly artifacts could not be loaded.",
+          error: unauthorized ? desktopAwareSessionMessage("Sign in again to load fitted anomaly artifacts.") : reason instanceof ApiError ? reason.message : "Fitted anomaly artifacts could not be loaded.",
         });
         if (unauthorized) onUnauthorized();
       });

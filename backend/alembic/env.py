@@ -13,7 +13,14 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
+# An explicit URL on the Alembic config wins (the desktop sidecar
+# points migrations at its data-dir SQLite file even if the Settings
+# singleton was already imported with another profile); otherwise the
+# configured DATABASE_URL is used, as before.
+if not config.get_main_option("sqlalchemy.url"):
+    config.set_main_option(
+        "sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%")
+    )
 
 target_metadata = Base.metadata
 
@@ -21,7 +28,7 @@ target_metadata = Base.metadata
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
     context.configure(
-        url=settings.DATABASE_URL,
+        url=config.get_main_option("sqlalchemy.url") or settings.DATABASE_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

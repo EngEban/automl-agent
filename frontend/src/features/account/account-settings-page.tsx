@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -38,6 +38,11 @@ export function AccountSettingsPage() {
   const router = useRouter();
   // Desktop has no account credentials to manage (auto local
   // session); send direct visits back to the workspace.
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   useEffect(() => {
     if (isDesktopRuntime()) router.replace("/workspace");
   }, [router]);
@@ -63,7 +68,7 @@ export function AccountSettingsPage() {
   }, []);
 
   useEffect(() => {
-    if (!accessToken) return;
+    if (!accessToken || isDesktopRuntime()) return;
     const controller = new AbortController();
     Promise.all([
       getAccountProfile(accessToken, controller.signal),
@@ -195,6 +200,9 @@ export function AccountSettingsPage() {
     }
   }
 
+  // No flash on desktop: the route wrapper is hidden pre-hydration
+  // (data-hide-on-desktop) and nothing renders here once hydrated.
+  if (onDesktop) return null;
   return (
     <AppShell
       title="Account settings"

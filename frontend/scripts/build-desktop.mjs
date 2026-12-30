@@ -4,7 +4,11 @@
 // NEXT_PUBLIC_API_BASE_URL is only a build-time placeholder here: in
 // the desktop app the shell injects the real loopback sidecar origin
 // at launch (src/lib/runtime.ts). It must still be set so prerendering
-// does not throw in resolveApiBaseUrl.
+// does not throw in resolveApiBaseUrl, and it is FORCED to loopback:
+// inheriting a production API URL from the build environment would
+// bake a remote fallback into the desktop bundle, so a missing or
+// late shell injection could send the local session (and data) to
+// the hosted backend instead of failing closed on loopback.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -14,8 +18,7 @@ const frontendDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const env = {
   ...process.env,
   DESKTOP_EXPORT: "1",
-  NEXT_PUBLIC_API_BASE_URL:
-    process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8100",
+  NEXT_PUBLIC_API_BASE_URL: "http://127.0.0.1:8100",
 };
 
 const result = spawnSync("npx", ["next", "build"], {

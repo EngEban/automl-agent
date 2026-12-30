@@ -1,5 +1,6 @@
 "use client";
 
+import { desktopAwareSessionMessage } from "@/lib/runtime";
 import { useEffect, useRef, useState } from "react";
 import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
 import type { ChangeEvent, FormEvent } from "react";
@@ -175,7 +176,7 @@ export function UploadDatasetDialog({
       return;
     }
     if (!user?.id) {
-      setRequestError("Your account could not be verified. Sign in again before uploading.");
+      setRequestError(desktopAwareSessionMessage("Your account could not be verified. Sign in again before uploading."));
       submitGate.current.release();
       return;
     }

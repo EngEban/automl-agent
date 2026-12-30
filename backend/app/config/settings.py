@@ -6,7 +6,7 @@ from pathlib import Path
 import logging
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from cryptography.fernet import Fernet
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -619,10 +619,27 @@ def is_desktop_environment(config: Settings) -> bool:
     return config.ENVIRONMENT.strip().lower() == "desktop"
 
 
+def is_desktop_local(config: Settings) -> bool:
+    """Desktop profile that is not exposed as a remote deployment.
+
+    Every desktop-only behaviour keys off this, never off the
+    ENVIRONMENT string alone: a desktop profile accidentally exposed
+    with public URLs is remote again and keeps the web posture.
+    Defined after is_remote_deployment below at runtime; the name is
+    resolved when called, not when defined.
+    """
+    return is_desktop_environment(config) and not is_remote_deployment(config)
+
+
 def _sqlite_url(prefix: str, path: Path) -> str:
-    # sqlite:////abs/path on POSIX, sqlite:///C:/path on Windows.
-    posix = path.as_posix()
-    return f"{prefix}:///{posix}" if posix.startswith("/") else f"{prefix}:///{posix}"
+    # SQLite URI filename form with a percent-encoded path. The plain
+    # sqlite:////abs/path form cannot represent '?', '#', or '%' in a
+    # real app-data path (SQLAlchemy passes the path through literally
+    # and does not unquote %20-style escapes); the file:...?uri=true
+    # form is unquoted by SQLite itself and works through SQLAlchemy,
+    # the kombu sqla broker, and the Celery db result backend.
+    posix = Path(path).as_posix()
+    return f"{prefix}:///file:{quote(posix, safe='/:')}?uri=true"
 
 
 def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, object]:
@@ -636,9 +653,13 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
     Secrets are deliberately absent: they are generated on first run
     into the data dir, never baked into an installer or this profile.
     """
-    data_dir = Path(data_dir)
+    # Absolute, so API/worker/beat children can never resolve the
+    # SQLite files against different working directories.
+    data_dir = Path(data_dir).expanduser().resolve()
     return {
         "ENVIRONMENT": "desktop",
+        "DEPLOYMENT_MODE": "auto",
+        "STORAGE_BACKEND": "local",
         "API_HOST": "127.0.0.1",
         "API_PORT": port,
         "DATABASE_URL": _sqlite_url("sqlite", data_dir / "melyron.db"),
@@ -660,7 +681,30 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
         # PDF rendering stays in-process (Chromium bundling is a
         # packaging decision, see docs/desktop-architecture.md).
         "REGISTRATION_MODE": "closed",
+        "ALLOW_PUBLIC_REGISTRATION": False,
+        "REGISTRATION_INVITE_CODES": [],
         "REPORT_RENDER_MODE": "local",
+        # No account/mail/OAuth surface and no operator endpoints on
+        # the loopback sidecar; the entrypoint forces these values
+        # over any stray inherited environment.
+        "ENABLE_API_DOCS": False,
+        "ENABLE_METRICS": False,
+        "GOOGLE_CLIENT_ID": "",
+        "GOOGLE_CLIENT_SECRET": "",
+        "GOOGLE_DRIVE_CLIENT_ID": "",
+        "GOOGLE_DRIVE_CLIENT_SECRET": "",
+        "RESEND_API_KEY": "",
+        "BACKUP_DIR": "",
+        "BACKUP_OFFSITE_DIR": "",
+        "BACKUP_PASSPHRASE": "",
+        "ALLOW_UNSIGNED_LEGACY_ARTIFACTS": False,
+        "AUTH_COOKIE_DOMAIN": "",
+        "TRUSTED_PROXY_IPS": "",
+        "TRUSTED_PROXY_HOPS": 0,
+        # DataLoader workers spawn via multiprocessing; in the frozen
+        # Windows sidecar (solo/thread Celery pools) that re-executes
+        # the sidecar binary and hangs/fails. In-process loading only.
+        "IMAGE_TRAIN_MAX_DATALOADER_WORKERS": 0,
         # The webview origin (tauri.localhost) is cross-site to the
         # loopback API; Lax cookies would not be sent on refresh/logout
         # POSTs. None+Secure is the cross-site cookie mode; loopback is
@@ -723,6 +767,72 @@ def validate_security_settings(config: Settings) -> None:
         logger.warning(
             "DEPLOYMENT_MODE=local acknowledged: remote-deployment "
             "hardening is disabled by explicit operator choice."
+        )
+    if is_desktop_environment(config) and not remote:
+        # The sidecar entrypoint forces the desktop profile and
+        # generates per-install secrets before Settings is imported.
+        # Refuse to boot a hand-assembled "desktop" config that drifts
+        # from it (stray inherited env, copied web .env): loopback
+        # only, SQLite queue/state, no registration/docs/metrics/mail,
+        # and strong, purpose-separated generated secrets.
+        if config.API_HOST.strip().lower() not in _LOCAL_HOSTS:
+            raise RuntimeError(
+                "Desktop profile must bind a loopback API_HOST."
+            )
+        for name, url, schemes in (
+            ("DATABASE_URL", config.DATABASE_URL, {"sqlite"}),
+            ("CELERY_BROKER_URL", config.CELERY_BROKER_URL, {"sqla+sqlite", "sqlite"}),
+            ("CELERY_RESULT_BACKEND", config.CELERY_RESULT_BACKEND, {"db+sqlite", "sqlite"}),
+            ("REDIS_STATE_URL", config.REDIS_STATE_URL, {"sqlite"}),
+        ):
+            if urlsplit(url or "").scheme.lower() not in schemes:
+                raise RuntimeError(
+                    f"Desktop profile requires a SQLite {name}."
+                )
+        if config.REGISTRATION_MODE.strip().lower() != "closed":
+            raise RuntimeError("Desktop profile requires REGISTRATION_MODE=closed.")
+        if config.ENABLE_API_DOCS or config.ENABLE_METRICS:
+            raise RuntimeError(
+                "Desktop profile requires ENABLE_API_DOCS and "
+                "ENABLE_METRICS to be false."
+            )
+        if config.REPORT_RENDER_MODE.strip().lower() != "local":
+            raise RuntimeError("Desktop profile requires REPORT_RENDER_MODE=local.")
+        if config.IMAGE_TRAIN_MAX_DATALOADER_WORKERS != 0:
+            raise RuntimeError(
+                "Desktop profile requires IMAGE_TRAIN_MAX_DATALOADER_WORKERS=0."
+            )
+        desktop_secrets = {
+            "SECRET_KEY": config.SECRET_KEY.strip(),
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY": (
+                config.PROVIDER_CREDENTIAL_ENCRYPTION_KEY or ""
+            ).strip(),
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY": (
+                config.NOTEBOOK_HANDOFF_ENCRYPTION_KEY or ""
+            ).strip(),
+            "ARTIFACT_SIGNING_KEY": (config.ARTIFACT_SIGNING_KEY or "").strip(),
+            "REFRESH_RESPONSE_ENCRYPTION_KEY": (
+                config.REFRESH_RESPONSE_ENCRYPTION_KEY or ""
+            ).strip(),
+        }
+        for name, value in desktop_secrets.items():
+            if len(value) < 32 or _PLACEHOLDER_SECRET.search(value):
+                raise RuntimeError(
+                    f"Desktop profile requires a generated {name} of at "
+                    "least 32 characters (the sidecar creates it in the "
+                    "app data directory on first run)."
+                )
+        if len(set(desktop_secrets.values())) != len(desktop_secrets):
+            raise RuntimeError(
+                "Desktop profile secrets must differ per purpose."
+            )
+        _validate_fernet_key(
+            desktop_secrets["PROVIDER_CREDENTIAL_ENCRYPTION_KEY"],
+            "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
+        )
+        _validate_fernet_key(
+            desktop_secrets["NOTEBOOK_HANDOFF_ENCRYPTION_KEY"],
+            "NOTEBOOK_HANDOFF_ENCRYPTION_KEY",
         )
     if remote and config.ALLOW_LOCAL_PROVIDER_ENDPOINTS:
         # Loopback provider endpoints are an SSRF surface on a hosted

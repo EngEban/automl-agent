@@ -1,8 +1,21 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "Least privilege: the frontend needs no Tauri API in Phase 1. It only reads the injected window.__MELYRON_DESKTOP__ config; the sidecar is spawned and owned by Rust, so no shell/execute permission is granted to the webview. Add permissions here one at a time, per window, when a feature actually needs them.",
+  "description": "Least privilege: the only Tauri API granted to the webview is opener open_url, scoped to the Kaggle/Colab/mailto allowlist (the frontend runtime adapter invokes plugin:opener|open_url for notebook handoff and support links). The sidecar is spawned and owned by Rust and dialog/single-instance are Rust-only, so no shell or dialog permission is granted. Navigation and new-window requests are additionally allowlisted in Rust. Add permissions here one at a time, per window, when a feature actually needs them.",
   "identifier": "default",
-  "permissions": [],
+  "permissions": [
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://kaggle.com" },
+        { "url": "https://kaggle.com/**" },
+        { "url": "https://www.kaggle.com" },
+        { "url": "https://www.kaggle.com/**" },
+        { "url": "https://colab.research.google.com" },
+        { "url": "https://colab.research.google.com/**" },
+        { "url": "mailto:*" }
+      ]
+    }
+  ],
   "windows": [
     "main"
   ]

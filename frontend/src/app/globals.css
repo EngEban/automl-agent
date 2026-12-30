@@ -2497,3 +2497,36 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
     display: inline-flex; min-height: 40px; align-items: center;
   }
 }
+
+/* Desktop (Tauri) pre-hydration hiding: LOCALE_BOOTSTRAP_SCRIPT sets
+   data-melyron-desktop on <html> before first paint, so surfaces
+   that do not exist on desktop (sign-in/register/account, the
+   Arabic language switcher) never flash from the prerendered HTML
+   before React removes them. Web is unaffected. */
+html[data-melyron-desktop] [data-hide-on-desktop],
+html[data-melyron-desktop] .language-switcher,
+html[data-melyron-desktop] a[href="/login"],
+html[data-melyron-desktop] a[href^="/login?"],
+html[data-melyron-desktop] a[href="/register"],
+html[data-melyron-desktop] a[href^="/register?"],
+html[data-melyron-desktop] a[href="/workspace/settings/account"] {
+  display: none !important;
+}
+
+/* Download confirmation (lib/download.ts): the desktop WebView has
+   no download shelf, so every save confirms where the file went. */
+.download-feedback {
+  position: fixed;
+  inset-inline-end: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 12px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-elevated);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}

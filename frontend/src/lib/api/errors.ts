@@ -1,4 +1,5 @@
 import { isRecord } from "../shared.ts";
+import { desktopAwareSessionMessage } from "../runtime.ts";
 
 export interface ApiErrorEnvelope {
   code?: string;
@@ -25,6 +26,13 @@ const STATUS_ERRORS: Record<number, { code: string; message: string }> = {
 };
 
 function statusError(status: number): { code: string; message: string } {
+  if (status === 401) {
+    // Desktop has no sign-in to return to; say so instead.
+    return {
+      code: STATUS_ERRORS[401].code,
+      message: desktopAwareSessionMessage(STATUS_ERRORS[401].message),
+    };
+  }
   if (STATUS_ERRORS[status]) return STATUS_ERRORS[status];
   if (status >= 500) {
     return { code: "internal_error", message: "The request could not be completed. Please try again." };

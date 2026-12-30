@@ -1,4 +1,5 @@
 import { csvCell } from "../../../lib/csv.ts";
+import { saveBlobAsDownload, saveUrlAsDownload } from "../../../lib/download.ts";
 
 export function visualizationCsv(data: Array<Record<string, unknown>>): string {
   if (data.length === 0) return "";
@@ -85,25 +86,13 @@ function svgSourceForExport(svg: SVGSVGElement): string {
 
 export function downloadCsv(data: Array<Record<string, unknown>>, filename: string): void {
   if (data.length === 0) return;
-  const blob = new Blob([visualizationCsv(data)], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveBlobAsDownload(new Blob([visualizationCsv(data)], { type: "text/csv;charset=utf-8" }), filename);
 }
 
 export function downloadSvg(svg: SVGSVGElement | null, filename: string): void {
   if (!svg) return;
   const source = svgSourceForExport(svg);
-  const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveBlobAsDownload(new Blob([source], { type: "image/svg+xml;charset=utf-8" }), filename);
 }
 
 export async function downloadPng(
@@ -126,10 +115,7 @@ export async function downloadPng(
       context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim() || "#ffffff";
       context.fillRect(0, 0, width, height);
       context.drawImage(image, 0, 0, width, height);
-      const anchor = document.createElement("a");
-      anchor.href = canvas.toDataURL("image/png");
-      anchor.download = filename;
-      anchor.click();
+      saveUrlAsDownload(canvas.toDataURL("image/png"), filename);
     }
     URL.revokeObjectURL(url);
   };

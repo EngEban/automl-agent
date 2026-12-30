@@ -1,5 +1,6 @@
 "use client";
 
+import { desktopAwareSessionMessage } from "@/lib/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/lib/api/client";
 import {
@@ -83,13 +84,13 @@ function safeMonitorError(error: unknown, area: "status" | "history" | "cancel")
   if (isApiCancelled(error)) return "";
   if (error instanceof ApiTimeoutError) return "The request timed out. Check the connection and try again.";
   if (error instanceof ApiError) {
-    if (error.status === 401) return "Your sign-in session expired. Sign in again to continue.";
+    if (error.status === 401) return desktopAwareSessionMessage("Your sign-in session expired. Sign in again to continue.");
     if (error.status === 404) return "This run is no longer available to this account.";
     if (error.status === 409 && area === "cancel") return "The run changed before cancellation was processed. Its current status was refreshed.";
     if (error.status >= 500) return "The run service is temporarily unavailable.";
   }
   if (error instanceof RunEventStreamError) {
-    if (error.status === 401) return "Your sign-in session expired. Sign in again to continue.";
+    if (error.status === 401) return desktopAwareSessionMessage("Your sign-in session expired. Sign in again to continue.");
     if (error.status === 404) return "Run events are no longer available.";
   }
   if (error instanceof ApiNetworkError) return error.message;

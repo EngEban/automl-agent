@@ -5,8 +5,10 @@ import { test } from "node:test";
 const root = new URL("../", import.meta.url);
 const read = (rel) => readFileSync(new URL(rel, root), "utf8");
 
-const { isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, getCsrfToken, setCsrfToken } =
-  await import("../src/lib/runtime.ts");
+const {
+  isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, getCsrfToken, setCsrfToken,
+  openExternalUrl, desktopAwareSessionMessage,
+} = await import("../src/lib/runtime.ts");
 
 test("web runtime is neutral: no desktop, no override, no download", () => {
   assert.equal(isDesktopRuntime(undefined), false);
@@ -132,7 +134,10 @@ test("desktop has no login: auto local session, auth surfaces hidden", () => {
   const auth = read("src/features/auth/auth-provider.tsx");
   assert.match(auth, /\/auth\/desktop-session/);
   assert.match(auth, /X-Melyron-Desktop-Session/);
-  assert.match(auth, /delaysMs = \[0, 1000, 2000, 4000, 8000\]/);
+  const delays = auth.match(/const delaysMs = \[([\d,\s]+)\]/)[1]
+    .split(",").map((value) => Number(value.trim())).filter(Boolean);
+  assert.ok(delays.reduce((sum, value) => sum + value, 0) >= 120_000,
+    "desktop auth retry ladder must cover at least 120s");
   // Logout on desktop re-bootstraps instead of signing out.
   assert.match(auth, /Desktop has no sign-out/);
   for (const route of [
@@ -151,4 +156,165 @@ test("desktop has no login: auto local session, auth surfaces hidden", () => {
   assert.match(account, /isDesktopRuntime\(\)\) router\.replace\("\/workspace"\)/);
   const protectedRoute = read("src/features/auth/protected-route.tsx");
   assert.match(protectedRoute, /Desktop has no login page/);
+});
+
+test("external URLs go through the shell opener on desktop, window.open on web", async () => {
+  const calls = [];
+  const desktopSource = {
+    __MELYRON_DESKTOP__: { apiBaseUrl: "http://127.0.0.1:51234" },
+    __TAURI_INTERNALS__: {
+      invoke: async (command, args) => { calls.push([command, args]); },
+    },
+  };
+  assert.equal(await openExternalUrl("https://www.kaggle.com/code", { source: desktopSource }), true);
+  assert.deepEqual(calls, [["plugin:opener|open_url", { url: "https://www.kaggle.com/code" }]]);
+
+  // Opener absent/rejecting falls back instead of a dead click.
+  const noOpener = { __MELYRON_DESKTOP__: {} };
+  assert.equal(
+    await openExternalUrl("https://example.com", { source: noOpener, openWindow: () => ({}) }),
+    true,
+  );
+  const rejecting = {
+    __MELYRON_DESKTOP__: {},
+    __TAURI_INTERNALS__: { invoke: async () => { throw new Error("denied"); } },
+  };
+  assert.equal(
+    await openExternalUrl("https://example.com", { source: rejecting, openWindow: () => ({}) }),
+    true,
+  );
+  // Web: plain window.open; unsafe schemes never open anywhere.
+  assert.equal(await openExternalUrl("https://example.com", { source: {}, openWindow: () => ({}) }), true);
+  assert.equal(await openExternalUrl("javascript:alert(1)", { source: desktopSource }), false);
+  assert.equal(await openExternalUrl("http://example.com", { source: {} }), false);
+  assert.equal(await openExternalUrl("mailto:support@example.com", { source: {}, openWindow: () => ({}) }), true);
+
+  // Feature code uses the helper, not raw window.open for real URLs.
+  const panel = read("src/features/results/notebook-handoff-panel.tsx");
+  assert.match(panel, /openExternalUrl\(result\.url\)/);
+  assert.doesNotMatch(panel, /window\.open\(result\.url/);
+  const results = read("src/features/results/results-page.tsx");
+  assert.match(results, /openExternalUrl\(NOTEBOOK_PROVIDERS\[environment\]\.url\)/);
+  assert.doesNotMatch(results, /window\.open\(/);
+});
+
+test("downloads are consolidated with saved-to-Downloads feedback on desktop", async () => {
+  const { downloadFeedbackMessage, saveBlobAsDownload } = await import("../src/lib/download.ts");
+  assert.equal(
+    downloadFeedbackMessage("model.pkl", true),
+    "Saved to your Downloads folder: model.pkl",
+  );
+  assert.equal(downloadFeedbackMessage("model.pkl", false), "Download started: model.pkl");
+
+  const appended = [];
+  const makeNode = () => ({
+    href: "", download: "", className: "", textContent: "",
+    setAttribute() {}, click() {}, remove() {},
+  });
+  const message = saveBlobAsDownload(new Blob(["x"]), "report.pdf", {
+    desktop: true,
+    createObjectURL: () => "blob:fake",
+    revokeObjectURL: () => {},
+    setTimeoutFn: () => 0,
+    documentRef: {
+      createElement: makeNode,
+      querySelector: () => null,
+      body: { appendChild: (node) => appended.push(node) },
+    },
+  });
+  assert.equal(message, "Saved to your Downloads folder: report.pdf");
+  assert.ok(appended.some((node) => node.className === "download-feedback"
+    && node.textContent === message));
+
+  // No feature file hand-rolls an anchor download any more.
+  const { readdirSync } = await import("node:fs");
+  const walk = (dir) => readdirSync(new URL(dir, root), { withFileTypes: true })
+    .flatMap((entry) => entry.isDirectory()
+      ? walk(`${dir}${entry.name}/`)
+      : [`${dir}${entry.name}`]);
+  for (const rel of walk("src/").filter((name) => /\.(ts|tsx)$/.test(name))) {
+    if (rel === "src/lib/download.ts") continue;
+    assert.doesNotMatch(read(rel), /\.download\s*=/, rel);
+  }
+});
+
+test("login/register/account and Arabic switcher cannot flash on desktop", async () => {
+  const { LOCALE_BOOTSTRAP_SCRIPT } = await import("../src/features/i18n/locale.ts");
+  assert.match(LOCALE_BOOTSTRAP_SCRIPT, /dataset\.melyronDesktop='1'/);
+  const css = read("src/app/globals.css");
+  assert.match(css, /html\[data-melyron-desktop\] \[data-hide-on-desktop\]/);
+  assert.match(css, /html\[data-melyron-desktop\] \.language-switcher/);
+  assert.match(css, /a\[href="\/workspace\/settings\/account"\]/);
+  for (const route of [
+    "src/app/login/login-route-client.tsx",
+    "src/app/register/register-route-client.tsx",
+  ]) {
+    const source = read(route);
+    assert.match(source, /data-hide-on-desktop/, route);
+    assert.match(source, /if \(onDesktop\) return null;/, route);
+  }
+  assert.match(read("src/app/workspace/settings/account/page.tsx"), /data-hide-on-desktop/);
+  assert.match(read("src/features/account/account-settings-page.tsx"), /if \(onDesktop\) return null;/);
+  assert.match(read("src/features/i18n/locale-provider.tsx"), /language-switcher" data-hide-on-desktop/);
+});
+
+test("account/sign-in surfaces hidden on desktop with honest local copy", () => {
+  const legal = read("src/features/legal/legal-page.tsx");
+  assert.match(legal, /\{!onDesktop && <> · <Link href="\/login">Sign in<\/Link><\/>\}/);
+  const providers = read("src/features/settings/ai-providers/ai-provider-settings-page.tsx");
+  assert.match(providers, /\{!onDesktop && <Link href="\/workspace\/settings\/account">/);
+  assert.match(providers, /sessionExpired && !isDesktopRuntime\(\)/);
+  const shell = read("src/components/layout/app-shell.tsx");
+  assert.match(shell, /Signed in locally on this computer/);
+  assert.match(shell, /onDesktop \? "Local workspace"/);
+});
+
+test("direct Colab hidden on desktop; manual upload and Kaggle kept", () => {
+  const panel = read("src/features/results/notebook-handoff-panel.tsx");
+  assert.match(panel, /DESKTOP_DIRECT_PROVIDERS: NotebookHandoffProvider\[\] = \["kaggle"\]/);
+  assert.match(panel, /directProviders\.map/);
+  assert.match(panel, /Direct Open in Colab is not available in the desktop app/);
+  assert.match(panel, /saved to your Downloads folder/);
+  // Manual download-and-upload still offers both providers.
+  assert.match(panel, /Download and upload manually/);
+  const results = read("src/features/results/results-page.tsx");
+  assert.match(results, /direct Colab opening is not available in the desktop app/);
+});
+
+test("no pinned API_BASE_URL; desktop build forces loopback placeholder", () => {
+  const client = read("src/lib/api/client.ts");
+  assert.doesNotMatch(client, /export const API_BASE_URL/);
+  const build = read("scripts/build-desktop.mjs");
+  assert.match(build, /NEXT_PUBLIC_API_BASE_URL: "http:\/\/127\.0\.0\.1:8100"/);
+  assert.doesNotMatch(build, /process\.env\.NEXT_PUBLIC_API_BASE_URL \?\?/);
+});
+
+test("401 copy is desktop-honest; web wording preserved", async () => {
+  assert.equal(
+    desktopAwareSessionMessage("Sign in again.", true),
+    "Your local desktop session could not be verified. Restart Melyron, then try again.",
+  );
+  assert.equal(desktopAwareSessionMessage("Sign in again.", false), "Sign in again.");
+  const errors = read("src/lib/api/errors.ts");
+  assert.match(errors, /desktopAwareSessionMessage\(STATUS_ERRORS\[401\]\.message\)/);
+  for (const rel of [
+    "src/features/reports/reports-page.tsx",
+    "src/features/agent-workspace/use-run-monitor.ts",
+    "src/features/datasets/dataset-state.ts",
+    "src/features/settings/ai-providers/provider-error-message.ts",
+  ]) {
+    assert.match(read(rel), /desktopAwareSessionMessage\(/, rel);
+  }
+  const { notebookExportNotice } = await import(
+    "../src/features/results/notebook-export-state.ts"
+  );
+  assert.match(notebookExportNotice("colab", true), /Downloads folder/);
+  assert.match(notebookExportNotice("download", true), /Downloads folder/);
+  assert.match(notebookExportNotice("download", false), /download started/);
+});
+
+test("internal plain anchor is a client-side Link", () => {
+  const dialog = read("src/features/datasets/dataset-import-dialog.tsx");
+  assert.match(dialog, /<Link href="\/workspace\/datasets\?add=image">/);
+  assert.doesNotMatch(dialog, /<a href="\/workspace/);
 });

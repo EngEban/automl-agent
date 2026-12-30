@@ -10,6 +10,7 @@ import type { AnalysisRunStatus, SessionArtifact } from "@/types/api";
 import { downloadDimensionalityReductionResults, downloadSessionArtifactById } from "./results-api";
 import { ClusteringRunResults } from "./clustering-run-results";
 import { compositePredictionAvailable, compositeStageArtifact, currentComposition } from "./composite-workflow-state";
+import { saveBlobAsDownload } from "@/lib/download";
 
 export function CompositionStages({ run }: { run: AnalysisRunStatus }) {
   const composition = currentComposition(run, run.id);
@@ -46,10 +47,7 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
     setBusyDownload(key);
     try {
       const file = await load();
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = file.filename || fallbackName; anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlobAsDownload(file.blob, file.filename || fallbackName);
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 401) onUnauthorized();
       else setError(reason instanceof ApiError ? reason.message : failureMessage);
@@ -105,8 +103,8 @@ export function CompositeRunResults({ token, run, artifacts, onUnauthorized }: {
     {run.targetless_result?.warnings?.length ? <Alert tone="warning" title="Run notes">{run.targetless_result.warnings.join(" · ")}</Alert> : null}
     {error && <Alert tone="error" title="Export unavailable">{error}</Alert>}
     {completed && drArtifact && clusterArtifact && <div className="run-provenance-links">
-      <a className="button button-outline" href="#dimensionality-reduction-visualization">Open colored projection</a>
-      <a className="button button-outline" href="#composite-clustering">Inspect clustering</a>
+      <Link className="button button-outline" href="#dimensionality-reduction-visualization">Open colored projection</Link>
+      <Link className="button button-outline" href="#composite-clustering">Inspect clustering</Link>
       {canPredict ? <Link className="button button-outline" href={playground}>Open composite Playground</Link>
         : <span>New-row prediction unavailable for this fitted clustering model.</span>}
       {hasDeliverables && <Link className="button button-outline" href={`/workspace/reports?session_id=${encodeURIComponent(run.session_id)}&run_id=${encodeURIComponent(run.id)}`}>Reports and notebooks</Link>}

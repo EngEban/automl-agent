@@ -33,6 +33,7 @@ import { ApiError, ApiNetworkError, ApiTimeoutError, isApiCancelled } from "@/li
 import type { RunHistoryItem, RunHistoryPage } from "@/types/api";
 import styles from "./runs-history-page.module.css";
 import { currentLocale, formatDate } from "../i18n/locale.ts";
+import { saveBlobAsDownload } from "@/lib/download";
 
 const PAGE_SIZE = 25;
 
@@ -137,12 +138,7 @@ function RunRow({ run, accessToken, onUnauthorized }: { run: RunHistoryItem; acc
       const file = kind === "csv"
         ? await downloadDimensionalityReductionResults(accessToken, run.session_id, id)
         : await downloadSessionArtifactById(accessToken, run.session_id, id);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename ?? `dimensionality_reduction_${kind}`;
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlobAsDownload(file.blob, file.filename ?? `dimensionality_reduction_${kind}`);
     } catch (error) {
       if (error instanceof ApiError && (error.status === 401)) onUnauthorized();
       else setDownloadError(error instanceof ApiError ? error.message : "This artifact could not be downloaded.");

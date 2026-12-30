@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { isDesktopRuntime } from "@/lib/runtime";
 import { AuthLayout } from "@/features/auth/auth-layout";
@@ -12,11 +12,20 @@ export function RegisterRouteClient() {
   const params = useSearchParams();
   // Desktop has no login/registration: go straight to the workspace,
   // where the auto local session bootstraps.
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   useEffect(() => {
     if (isDesktopRuntime()) router.replace("/workspace");
   }, [router]);
+  // No flash: data-hide-on-desktop hides the prerendered form
+  // before hydration (globals.css), and once hydrated desktop
+  // renders nothing while the redirect lands.
+  if (onDesktop) return null;
   return (
-    <main className="auth-page">
+    <main className="auth-page" data-hide-on-desktop>
       <AuthLayout>
         <RegisterForm
           destination={safeAuthDestination(

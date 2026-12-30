@@ -218,14 +218,14 @@ function UserMenu() {
       {/* FE-14: the accessible name identifies whose menu this is. */}
       <summary className="user-menu-trigger" aria-label={`${t("shell.openMenu")} (${accountLabel})`}>
         <span className="user-avatar" aria-hidden="true">{avatarLabel}</span>
-        <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small dir="auto" className="bidi-isolate">{accountLabel}</small></span>
+        <span className="user-menu-copy"><strong>{onDesktop ? "Local workspace" : isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small dir="auto" className="bidi-isolate">{accountLabel}</small></span>
         <ChevronRight className="user-menu-chevron" size={15} aria-hidden="true" />
       </summary>
       <div className="user-menu-panel">
-        <p>{isAuthenticated ? <span dir="auto" className="bidi-isolate">{accountLabel}</span> : t("shell.signInPrompt")}</p>
+        <p>{onDesktop ? "Signed in locally on this computer — no account or password needed." : isAuthenticated ? <span dir="auto" className="bidi-isolate">{accountLabel}</span> : t("shell.signInPrompt")}</p>
         {logoutError && <p role="alert">{logoutError}</p>}
         {isAuthenticated && (
-          <nav className="user-menu-links" aria-label={t("shell.account")}>
+          <nav className="user-menu-links" aria-label={onDesktop ? "Workspace" : t("shell.account")}>
             {!onDesktop && <Link href="/workspace/settings/account">{t("nav.account")}</Link>}
             <Link href="/workspace/settings/ai-providers">{t("nav.providers")}</Link>
             <Link href="/support">{t("nav.feedback")}</Link>

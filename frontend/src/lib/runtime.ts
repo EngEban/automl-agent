@@ -12,12 +12,22 @@
 
 export interface DesktopRuntimeConfig {
   apiBaseUrl?: unknown;
+  openExternalUrl?: unknown;
+}
+
+interface TauriInternals {
+  invoke?: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+}
+
+interface TauriGlobal {
+  opener?: { openUrl?: (url: string) => Promise<unknown> };
+  core?: { invoke?: TauriInternals["invoke"] };
 }
 
 interface RuntimeGlobals {
   __MELYRON_DESKTOP__?: DesktopRuntimeConfig;
-  __TAURI_INTERNALS__?: unknown;
-  __TAURI__?: unknown;
+  __TAURI_INTERNALS__?: TauriInternals;
+  __TAURI__?: TauriGlobal;
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -104,4 +114,83 @@ export function setCsrfToken(token: string | null): void {
 
 export function getCsrfToken(): string | null {
   return csrfToken;
+}
+
+/**
+ * 401 copy that is honest on desktop: there is no sign-in page or
+ * credential to re-enter there, only the auto local session. Web
+ * callers keep their exact existing message.
+ */
+export function desktopAwareSessionMessage(
+  webMessage: string,
+  desktop: boolean = isDesktopRuntime(),
+): string {
+  return desktop
+    ? "Your local desktop session could not be verified. Restart Melyron, then try again."
+    : webMessage;
+}
+
+function isSafeExternalUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "mailto:") return Boolean(parsed.pathname);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open an external https/mailto URL in the user's real browser (or
+ * mail client). A plain window.open / target=_blank inside the
+ * Tauri WebView either does nothing or navigates the app window
+ * away from Melyron, so on desktop this goes through the shell's
+ * opener plugin (plugin:opener|open_url) when the shell provides
+ * it, falling back to window.open only if the opener is absent or
+ * rejects. On the web it is exactly window.open with noopener.
+ * Returns false for unsafe URLs or when nothing could be opened,
+ * so callers can show a copyable link instead of failing silently.
+ */
+export async function openExternalUrl(
+  url: string,
+  deps: {
+    source?: unknown;
+    openWindow?: (url: string) => unknown;
+  } = {},
+): Promise<boolean> {
+  if (!isSafeExternalUrl(url)) return false;
+  const source = deps.source
+    ?? (typeof window !== "undefined" ? window : undefined);
+  const g = globals(source);
+  if (isDesktopRuntime(source)) {
+    const injected = g.__MELYRON_DESKTOP__?.openExternalUrl;
+    const opener = g.__TAURI__?.opener?.openUrl;
+    const invoke = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
+    try {
+      if (typeof injected === "function") {
+        await (injected as (value: string) => unknown)(url);
+        return true;
+      }
+      if (typeof opener === "function") {
+        await opener(url);
+        return true;
+      }
+      if (typeof invoke === "function") {
+        await invoke("plugin:opener|open_url", { url });
+        return true;
+      }
+    } catch {
+      // Opener missing/denied in this shell build: fall through to
+      // window.open rather than leaving the click dead.
+    }
+  }
+  const openWindow = deps.openWindow
+    ?? ((value: string) => (typeof window !== "undefined"
+      ? window.open(value, "_blank", "noopener,noreferrer")
+      : null));
+  try {
+    return Boolean(openWindow(url));
+  } catch {
+    return false;
+  }
 }

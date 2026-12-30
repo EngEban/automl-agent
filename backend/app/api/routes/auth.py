@@ -21,7 +21,7 @@ from app.db.models import AuditLog, RefreshSession, User
 from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
-from app.config.settings import is_desktop_environment, is_remote_deployment, settings
+from app.config.settings import is_desktop_local, is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -56,7 +56,7 @@ def _is_desktop_local() -> bool:
     ENVIRONMENT string alone: a desktop profile accidentally exposed
     with public URLs is remote again and keeps full web auth.
     """
-    return is_desktop_environment(settings) and not is_remote_deployment(settings)
+    return is_desktop_local(settings)
 
 
 def _require_web_auth() -> None:
@@ -862,17 +862,33 @@ def _provision_desktop_user(db) -> User:
             .where(User.is_active.is_(True), User.deactivated_at.is_(None))
             .order_by(User.created_at.asc(), User.id.asc())
         ).first()
+        if user is None:
+            # No active account: adopt the system user, else the
+            # earliest account of any state. An old install whose only
+            # user deactivated or scheduled deletion through the web
+            # account API must not be bricked — or worse, have its data
+            # hard-deleted by maintenance while a fresh empty local
+            # user is provisioned beside it.
+            user = get_user_by_email(db, DESKTOP_LOCAL_EMAIL) or db.scalars(
+                select(User).order_by(User.created_at.asc(), User.id.asc())
+            ).first()
         if user is not None:
-            return user
-        user = get_user_by_email(db, DESKTOP_LOCAL_EMAIL)
-        if user is not None:
-            # The system user was deactivated through the API; the
-            # desktop app has no other way in, so restore it rather
-            # than bricking the install. Its data is untouched.
-            user.is_active = True
-            user.deactivated_at = None
-            record_audit(db, "auth.desktop_user_restored", actor_user_id=str(user.id))
-            db.commit()
+            # Opening the desktop app is the owner returning: clear
+            # any deactivation / scheduled deletion. Account deletion
+            # is not a desktop feature (the endpoints 404), and a
+            # stale deletion schedule must never erase local data.
+            if (
+                not user.is_active
+                or user.deactivated_at is not None
+                or user.deletion_scheduled_at is not None
+            ):
+                user.is_active = True
+                user.deactivated_at = None
+                user.deletion_scheduled_at = None
+                record_audit(
+                    db, "auth.desktop_user_restored", actor_user_id=str(user.id)
+                )
+                db.commit()
             return user
         user = User(
             email=DESKTOP_LOCAL_EMAIL,

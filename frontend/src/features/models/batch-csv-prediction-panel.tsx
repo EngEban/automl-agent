@@ -28,6 +28,7 @@ import { modelRegistryFailureMessage } from "@/features/models/model-registry-st
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import type { ModelRegistryDetail, ModelRegistryPage, PredictResponse } from "@/types/api";
 import { currentLocale, formatNumber } from "../i18n/locale.ts";
+import { saveBlobAsDownload } from "@/lib/download";
 
 const MAX_BATCH_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_ROWS = MAX_BATCH_CSV_ROWS;
@@ -411,12 +412,7 @@ export function BatchCsvPredictionPanel({ accessToken, userId, sessionId, onUnau
     if (!parsedCsv || !batchResult) return;
     const csv = buildBatchPredictionCsv(parsedCsv.columns, parsedCsv.rows, makeExportRows(displayRows));
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${file?.name.replace(/\.csv$/i, "") || "batch-predictions"}-predictions.csv`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveBlobAsDownload(blob, `${file?.name.replace(/\.csv$/i, "") || "batch-predictions"}-predictions.csv`);
   };
 
   const options = useMemo(() => {

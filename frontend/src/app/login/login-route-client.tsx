@@ -3,7 +3,7 @@
 // Client-side search-param reading so this route works in the desktop
 // static export (no server to resolve searchParams). Behaviour and
 // props are identical to the former server page.
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { isDesktopRuntime } from "@/lib/runtime";
 import { AuthLayout } from "@/features/auth/auth-layout";
@@ -15,12 +15,21 @@ export function LoginRouteClient() {
   const params = useSearchParams();
   // Desktop has no login/registration: go straight to the workspace,
   // where the auto local session bootstraps.
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   useEffect(() => {
     if (isDesktopRuntime()) router.replace("/workspace");
   }, [router]);
+  // No flash: data-hide-on-desktop hides the prerendered form
+  // before hydration (globals.css), and once hydrated desktop
+  // renders nothing while the redirect lands.
+  if (onDesktop) return null;
   const get = (name: string) => firstAuthSearchParam(params.get(name) ?? undefined);
   return (
-    <main className="auth-page">
+    <main className="auth-page" data-hide-on-desktop>
       <AuthLayout>
         <LoginForm
           destination={safeAuthDestination(get("next"))}

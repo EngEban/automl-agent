@@ -128,7 +128,7 @@ export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
     optionRefs.current[next]?.focus();
   }
   return (
-    <fieldset className="language-switcher">
+    <fieldset className="language-switcher" data-hide-on-desktop>
       <legend>{t("shell.language")}</legend>
       <div role="radiogroup" aria-label={t("shell.language")}>
         {options.map((value, index) => (

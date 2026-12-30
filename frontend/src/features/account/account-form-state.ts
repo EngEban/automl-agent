@@ -1,3 +1,4 @@
+import { desktopAwareSessionMessage } from "../../lib/runtime.ts";
 export function validatePasswordChange(currentPassword: string, nextPassword: string, confirmation: string): string | null {
   if (!currentPassword) return "Enter your current password.";
   if (nextPassword.length < 8) return "Use at least 8 characters for the new password.";
@@ -26,7 +27,7 @@ export function accountErrorMessage(error: unknown): string {
   if (detail === "Email changes are unavailable for accounts linked to Google.") return detail;
   if (detail === "Choose a password different from the current password.") return detail;
   if (detail === 'Type "DEACTIVATE" to confirm this action.') return detail;
-  if (status === 401) return "Your sign-in has expired. Sign in again to continue.";
+  if (status === 401) return desktopAwareSessionMessage("Your sign-in has expired. Sign in again to continue.");
   if (status === 403) return "The server could not verify this account action. Check your current password and try again.";
   if (status === 409) return "This account has an active analysis or changed during the request. Resolve it and try again.";
   if (status === 422) return "Check the information and confirmation text, then try again.";

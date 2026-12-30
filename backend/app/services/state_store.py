@@ -55,6 +55,10 @@ def sqlite_path_from_url(url: str) -> Path | None:
     if parsed.scheme.lower() not in SQLITE_SCHEMES:
         return None
     raw = unquote(parsed.path or "")
+    # Desktop URI form: sqlite:///file:/abs/path?uri=true (and
+    # sqlite:///file:C:/path on Windows).
+    if raw.startswith("/file:"):
+        raw = raw[len("/file:"):]
     if not raw or raw == "/:memory:" or ":memory:" in raw:
         return None
     # sqlite:////abs/path -> path=/abs/path (posix) after urlsplit;
