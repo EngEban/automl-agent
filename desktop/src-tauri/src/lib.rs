@@ -177,15 +177,23 @@ fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
             match event {
                 CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
                     let text = String::from_utf8_lossy(&line);
-                    let mutex = state_mutex(&app_handle);
-                    if let Ok(guard) = mutex.lock() {
-                        log_line(&guard.data_dir, &format!("sidecar: {}", text.trim_end()));
+                    // Bind the guard in its own block and clone the
+                    // data dir out; never borrow through a temporary
+                    // guard in an if-let scrutinee (E0597).
+                    let data_dir = {
+                        let mutex = state_mutex(&app_handle);
+                        let guard = mutex.lock().ok();
+                        guard.map(|guard| guard.data_dir.clone())
+                    };
+                    if let Some(data_dir) = data_dir {
+                        log_line(&data_dir, &format!("sidecar: {}", text.trim_end()));
                     }
                 }
                 CommandEvent::Terminated(payload) => {
                     let (should_restart, data_dir) = {
                         let mutex = state_mutex(&app_handle);
-                        match mutex.lock() {
+                        let guard = mutex.lock();
+                        match guard {
                             Ok(mut guard) => {
                                 guard.child = None;
                                 let restart =
@@ -232,7 +240,8 @@ fn spawn_sidecar(app: &AppHandle) -> Result<(), String> {
 
 fn kill_sidecar(app: &AppHandle) {
     let mutex = state_mutex(app);
-    let child = match mutex.lock() {
+    let guard = mutex.lock();
+    let child = match guard {
         Ok(mut guard) => {
             guard.shutting_down = true;
             guard.child.take()
@@ -303,7 +312,8 @@ pub fn run() {
             std::thread::spawn(move || {
                 let healthy = spawn_error.is_none() && wait_for_health(port, HEALTH_TIMEOUT);
                 if healthy {
-                    if let Ok(mut guard) = state_mutex(&app_handle).lock() {
+                    let mutex = state_mutex(&app_handle);
+                    if let Ok(mut guard) = mutex.lock() {
                         guard.restarts = 0;
                     }
                 } else {
@@ -320,7 +330,8 @@ pub fn run() {
                     let _ = window_handle.set_focus();
                     let recovered = wait_for_health(port, Duration::from_secs(300));
                     if recovered {
-                        if let Ok(mut guard) = state_mutex(&app_handle).lock() {
+                        let mutex = state_mutex(&app_handle);
+                        if let Ok(mut guard) = mutex.lock() {
                             guard.restarts = 0;
                         }
                         let _ = window_handle.eval(

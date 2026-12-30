@@ -141,18 +141,22 @@ celery_app.conf.update(
     # is below the ~2h hard limit, so set it above the hard limit
     # plus an hour of ack/redelivery margin. Derived from the same
     # settings as task_time_limit so the two can never drift apart.
-    # visibility_timeout is a Redis transport option; the desktop
-    # sqla+sqlite transport must not receive it.
+    # visibility_timeout is a Redis/SQS transport option. Keep it set
+    # explicitly (above the hard limit) for Redis and for the in-memory
+    # test broker so the invariant is always visible in config; only
+    # the desktop sqla+sqlite transport must not receive it, because
+    # kombu forwards unknown sqla options to SQLAlchemy create_engine,
+    # which rejects them.
     broker_transport_options=(
-        {
+        {}
+        if settings.CELERY_BROKER_URL.startswith(("sqla+", "sqlalchemy+"))
+        else {
             "visibility_timeout": max(
                 settings.CELERY_TASK_TIME_LIMIT_SECONDS,
                 settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
             )
             + 3600,
         }
-        if settings.CELERY_BROKER_URL.startswith(("redis://", "rediss://"))
-        else {}
     ),
 )
 
