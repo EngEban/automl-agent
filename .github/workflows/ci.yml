@@ -258,23 +258,17 @@ jobs:
             $compose logs --tail=200 frontend backend
             exit 1
           fi
-          # Destination-pinned ping (mirrors the compose healthcheck):
-          # a broadcast ping collects replies from both workers, and
-          # piping it into grep -q under pipefail lets grep close the
-          # pipe on the first pong, killing the writer (exit 255, no
-          # output) even though both workers are healthy. Capture the
-          # output first, then test it.
-          ping_out="$($compose exec -T autodata-worker sh -c 'celery -A app.worker.worker:celery_app inspect ping --timeout=10 -d celery@$HOSTNAME')"
-          echo "$ping_out"
-          grep -q pong <<<"$ping_out"
+          # INF-LOW: run the compose healthcheck itself -- it is
+          # destination-pinned (celery@$HOSTNAME inside each worker
+          # container) and proves the pool children are alive, where
+          # a bare `inspect ping` only proves the parent process.
+          $compose exec -T autodata-worker python scripts/worker_healthcheck.py
           # INF-M3: the light worker and beat were never proven by
-          # this job (only the training worker was pinged). Ping
-          # the light worker the same destination-pinned way, and
-          # assert beat's heartbeat file is fresh on the shared
-          # beat_state volume (INF-H6/M7) plus its health status.
-          light_ping_out="$($compose exec -T autodata-worker-light sh -c 'celery -A app.worker.worker:celery_app inspect ping --timeout=10 -d celery@$HOSTNAME')"
-          echo "$light_ping_out"
-          grep -q pong <<<"$light_ping_out"
+          # this job (only the training worker was pinged). Check
+          # the light worker the same way, and assert beat's
+          # heartbeat file is fresh on the shared beat_state volume
+          # (INF-H6/M7) plus its health status.
+          $compose exec -T autodata-worker-light python scripts/worker_healthcheck.py
           $compose exec -T autodata-beat python -c "import os,time,sys; age=time.time()-os.path.getmtime('/beat-state/celerybeat-heartbeat'); print(f'beat heartbeat age {age:.0f}s'); sys.exit(0 if age<=90 else 1)"
           $compose ps -a
       - if: failure()
@@ -376,12 +370,12 @@ jobs:
             exit 1
           fi
           for i in $(seq 1 30); do
-            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep pong > /dev/null; then
+            if docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker python scripts/worker_healthcheck.py e2e-worker > /dev/null; then
               break
             fi
             sleep 5
           done
-          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker celery -A app.worker.worker:celery_app inspect ping --timeout=5 | grep pong > /dev/null
+          docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker python scripts/worker_healthcheck.py e2e-worker > /dev/null
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
@@ -464,12 +458,25 @@ jobs:
       # CVE-2026-137940 (Pillow ImageMath INT32_MIN overflow) has no fixed
       # Pillow release yet and the app does not use PIL.ImageMath; remove
       # this ignore as soon as a fixed Pillow version is available.
-      - run: pip-audit -r backend/requirements.lock.txt --ignore-vuln CVE-2026-137940
+      # GHSA-g75f-g53v-794x (bleach linkify parse_email ReDoS) has
+      # no fixed bleach release (unmaintained upstream) and bleach
+      # is only a transitive dep of kaggle; the app never imports
+      # bleach or calls linkify. Ignore expires 2027-01-31 via the
+      # step above pattern: re-check for a fix or a kaggle release
+      # without bleach before extending.
+      - name: Bleach advisory ignore expiry
+        run: |
+          expiry="2027-01-31"
+          if [ "$(date -u +%F)" \> "$expiry" ]; then
+            echo "::error::GHSA-g75f-g53v-794x pip-audit ignore expired $expiry; check for a fixed bleach/kaggle release, upgrade or consciously extend the expiry in ci.yml"
+            exit 1
+          fi
+      - run: pip-audit -r backend/requirements.lock.txt --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-g75f-g53v-794x
       # INF-18: audit the dev lock too — pytest/ruff/pyright/
       # pip-audit itself run in CI with the repo checked out, so a
       # vulnerable dev-only package is still CI supply chain. Same
       # Pillow ignore (the dev lock includes the runtime lock).
-      - run: pip-audit -r backend/requirements-dev.lock.txt --ignore-vuln CVE-2026-137940
+      - run: pip-audit -r backend/requirements-dev.lock.txt --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-g75f-g53v-794x
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
