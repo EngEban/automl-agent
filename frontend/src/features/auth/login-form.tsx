@@ -10,7 +10,7 @@ import { focusFirstInvalidField, PasswordInput, TextInput } from "@/components/u
 import { useAuth } from "@/features/auth/auth-provider";
 import { AuthError } from "@/features/auth/auth-form-parts";
 import { authErrorMessage } from "@/features/auth/auth-utils";
-import { API_BASE_URL, apiRequest } from "@/lib/api/client";
+import { apiRequest, getApiBaseUrl } from "@/lib/api/client";
 import {
   extractResetTokenFromUrl,
   PASSWORD_RESET_COMPLETE_PATH,
@@ -157,7 +157,7 @@ export function LoginForm({
     setGoogleMessage("");
     setGoogleRedirecting(true);
     try {
-      window.location.assign(buildGoogleLoginStartUrl(API_BASE_URL, destination));
+      window.location.assign(buildGoogleLoginStartUrl(getApiBaseUrl(), destination));
     } catch {
       googleSubmitLock.current = false;
       setGoogleRedirecting(false);

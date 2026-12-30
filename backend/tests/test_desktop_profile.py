@@ -60,6 +60,13 @@ def test_desktop_profile_is_local_sqlite(tmp_path) -> None:
     # Startup guard: desktop must boot without mail/Redis/Postgres and
     # without remote-hardening secrets.
     validate_security_settings(config)
+    # Every Tauri webview origin must be allowed or the packaged app
+    # cannot reach its own sidecar (Windows http/https, Linux tauri://).
+    assert {
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    } <= set(config.CORS_ORIGINS)
 
 
 def test_desktop_with_public_urls_is_still_remote(tmp_path) -> None:
@@ -164,7 +171,7 @@ def test_desktop_entry_env_parity_and_secrets(tmp_path) -> None:
     for key, value in defaults.items():
         expected = (
             '["http://tauri.localhost","https://tauri.localhost",'
-            '"http://127.0.0.1:54321"]'
+            '"tauri://localhost","http://127.0.0.1:54321"]'
             if key == "CORS_ORIGINS"
             else str(value).lower()
             if isinstance(value, bool)

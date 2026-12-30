@@ -97,9 +97,17 @@ export function resolveApiBaseUrl(
  * on the web desktopApiBaseUrl() is null and resolution is unchanged.
  * A desktop static-export build still needs NEXT_PUBLIC_API_BASE_URL
  * set (a loopback placeholder) so prerendering does not throw. */
-export const API_BASE_URL = resolveApiBaseUrl(
-  desktopApiBaseUrl() ?? process.env.NEXT_PUBLIC_API_BASE_URL,
-);
+export function getApiBaseUrl(): string {
+  // Resolve on every call: the desktop shell injects the sidecar
+  // origin via initialization_script, and a module-level constant
+  // evaluated before that injection (or before a sidecar restart)
+  // would pin the build-time placeholder port forever.
+  return resolveApiBaseUrl(
+    desktopApiBaseUrl() ?? process.env.NEXT_PUBLIC_API_BASE_URL,
+  );
+}
+
+export const API_BASE_URL = getApiBaseUrl();
 
 export interface ApiRequestOptions<TBody = never>
   extends Omit<RequestInit, "body" | "headers" | "signal"> {
@@ -388,7 +396,7 @@ export async function apiRequest<TResponse, TBody = never>(
       signal: controller.signal,
       credentials: requestInit.credentials ?? "include",
     };
-    const requestUrl = `${API_BASE_URL}/${routePath}`;
+    const requestUrl = `${getApiBaseUrl()}/${routePath}`;
     const response = onUploadProgress && uploadFormData
       ? await xhrUpload(requestUrl, requestOptions, uploadFormData, onUploadProgress)
       : await fetch(requestUrl, requestOptions);
@@ -520,7 +528,7 @@ export async function apiDownloadFile(
 
   const headers = new Headers({ Accept: "application/octet-stream" });
   const routePath = path.replace(/^\/+/, "").replace(/^api(?:\/|$)/, "");
-  const requestUrl = `${API_BASE_URL}/${routePath}`;
+  const requestUrl = `${getApiBaseUrl()}/${routePath}`;
 
   const sendDownloadRequest = (accessToken: string): Promise<Response> => {
     const requestHeaders = new Headers(headers);

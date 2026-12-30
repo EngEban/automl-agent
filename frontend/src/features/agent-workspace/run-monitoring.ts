@@ -1,5 +1,5 @@
 import {
-  API_BASE_URL,
+  getApiBaseUrl,
   refreshApiSession,
   resolveCurrentAccessToken,
 } from "@/lib/api/client";
@@ -115,7 +115,7 @@ async function fetchEventStream(
   else signal.addEventListener("abort", forwardAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), STREAM_OPEN_TIMEOUT_MS);
   try {
-    return await fetch(`${API_BASE_URL}/runs/${encodeURIComponent(runId)}/events`, {
+    return await fetch(`${getApiBaseUrl()}/runs/${encodeURIComponent(runId)}/events`, {
       method: "GET",
       headers: new Headers({
         Accept: "text/event-stream",

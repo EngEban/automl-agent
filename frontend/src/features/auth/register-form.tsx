@@ -29,26 +29,40 @@ export function RegisterForm({ destination }: { destination: string }) {
   const [submitting, setSubmitting] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [inviteCode, setInviteCode] = useState("");
-  const [registrationMode, setRegistrationMode] = useState<"open" | "invite" | "closed" | "unknown">("unknown");
+  const [registrationMode, setRegistrationMode] = useState<"open" | "invite" | "closed" | "unknown" | "unavailable">("unknown");
   const [modeAttempt, setModeAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
-    apiRequest<{ mode: string }>("/auth/registration", {
-      validateResponse: (value) => assertFields(value, { mode: "nonempty-string" }),
-    })
-      .then((result) => {
+    // The desktop sidecar may still be starting (or restarting) when
+    // this page mounts; retry with backoff instead of leaving the
+    // form on "Checking…" forever after one failed request.
+    const delaysMs = [0, 1000, 2000, 4000, 8000];
+    (async () => {
+      for (const delayMs of delaysMs) {
+        if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
         if (!active) return;
-        // FE-25: map the backend mode strictly.  Anything unrecognized
-        // stays "unknown" (submit disabled) instead of defaulting to
-        // open and letting the user submit into a closed/invite gate.
-        setRegistrationMode(
-          result.mode === "open" || result.mode === "invite" || result.mode === "closed"
-            ? result.mode
-            : "unknown",
-        );
-      })
-      .catch(() => { if (active) setRegistrationMode("unknown"); });
+        try {
+          const result = await apiRequest<{ mode: string }>("/auth/registration", {
+            timeoutMs: 5000,
+            validateResponse: (value) => assertFields(value, { mode: "nonempty-string" }),
+          });
+          if (!active) return;
+          // FE-25: map the backend mode strictly.  Anything
+          // unrecognized stays "unknown" (submit disabled) instead
+          // of defaulting to open into a closed/invite gate.
+          setRegistrationMode(
+            result.mode === "open" || result.mode === "invite" || result.mode === "closed"
+              ? result.mode
+              : "unknown",
+          );
+          return;
+        } catch {
+          // Fall through to the next retry.
+        }
+      }
+      if (active) setRegistrationMode("unavailable");
+    })();
     return () => { active = false; };
   }, [modeAttempt]);
   const submitLock = useRef(false);
@@ -62,7 +76,7 @@ export function RegisterForm({ destination }: { destination: string }) {
     const form = event.currentTarget;
     if (submitLock.current) return;
     // FE-25: never submit while the registration gate is unresolved.
-    if (registrationMode === "unknown" || registrationMode === "closed") return;
+    if (registrationMode === "unknown" || registrationMode === "unavailable" || registrationMode === "closed") return;
     const normalizedEmail = email.trim();
     const nextErrors: { email?: string; password?: string; confirmation?: string; invite?: string; terms?: string } = {};
     if (!isValidEmail(normalizedEmail)) nextErrors.email = t("auth.common.validEmail");
@@ -200,9 +214,9 @@ export function RegisterForm({ destination }: { destination: string }) {
         </p>
         {registrationMode === "closed" ? (
           <p role="status">{t("auth.register.closed")}</p>
-        ) : registrationMode === "unknown" ? (
+        ) : registrationMode === "unknown" || registrationMode === "unavailable" ? (
           <>
-            <p role="status">{t("auth.register.modeUnknown")}</p>
+            <p role="status">{t(registrationMode === "unavailable" ? "auth.register.modeUnavailable" : "auth.register.modeUnknown")}</p>
             <Button className="auth-submit" type="submit" loading={submitting} disabled>
               {t("auth.common.createAccount")}
             </Button>

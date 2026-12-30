@@ -50,7 +50,7 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         "FRONTEND_URL": "http://tauri.localhost",
         "CORS_ORIGINS": (
             '["http://tauri.localhost","https://tauri.localhost",'
-            f'"http://127.0.0.1:{port}"]'
+            f'"tauri://localhost","http://127.0.0.1:{port}"]'
         ),
         "REGISTRATION_MODE": "open",
         "REPORT_RENDER_MODE": "local",

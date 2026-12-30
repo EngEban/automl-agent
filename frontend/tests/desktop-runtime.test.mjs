@@ -70,6 +70,13 @@ test("client.ts prefers the desktop override without changing web resolution", (
     client,
     /desktopApiBaseUrl\(\) \?\? process\.env\.NEXT_PUBLIC_API_BASE_URL/,
   );
+  // Resolved per request, never pinned at module load: a late or
+  // changed shell injection must win over the build placeholder.
+  assert.match(client, /export function getApiBaseUrl\(\)/);
+  assert.match(client, /const requestUrl = `\$\{getApiBaseUrl\(\)\}\//);
+  const register = read("src/features/auth/register-form.tsx");
+  assert.match(register, /delaysMs = \[0, 1000, 2000, 4000, 8000\]/);
+  assert.match(register, /"unavailable"/);
 });
 
 test("landing download section: env link, disabled state, hidden on desktop", () => {

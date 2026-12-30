@@ -14,7 +14,12 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from app.api.errors import install_error_handlers
 from app.api.router import router
-from app.config.settings import is_remote_deployment, settings, validate_security_settings
+from app.config.settings import (
+    is_desktop_environment,
+    is_remote_deployment,
+    settings,
+    validate_security_settings,
+)
 from app.db.session import SessionLocal
 from app.services import metrics as metrics_service
 from app import __version__
@@ -196,6 +201,12 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
+    # Desktop only: the Tauri webview origin is cross-site to the
+    # loopback sidecar, so Chromium/WebView2 sends a Private Network
+    # Access preflight; without this the packaged app cannot reach
+    # its own backend (registration check hung forever). Web/hosted
+    # deployments keep the default refusal.
+    allow_private_network=is_desktop_environment(settings),
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
         "Authorization", "Content-Type", "X-CSRF-Token",

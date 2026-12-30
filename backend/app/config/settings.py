@@ -651,6 +651,7 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
         "CORS_ORIGINS": [
             "http://tauri.localhost",
             "https://tauri.localhost",
+            "tauri://localhost",
             f"http://127.0.0.1:{port}",
         ],
         # Single local user: registration stays closed by default and
