@@ -313,7 +313,8 @@ pub fn run() {
                 let healthy = spawn_error.is_none() && wait_for_health(port, HEALTH_TIMEOUT);
                 if healthy {
                     let mutex = state_mutex(&app_handle);
-                    if let Ok(mut guard) = mutex.lock() {
+                    let lock_result = mutex.lock();
+                    if let Ok(mut guard) = lock_result {
                         guard.restarts = 0;
                     }
                 } else {
@@ -331,7 +332,8 @@ pub fn run() {
                     let recovered = wait_for_health(port, Duration::from_secs(300));
                     if recovered {
                         let mutex = state_mutex(&app_handle);
-                        if let Ok(mut guard) = mutex.lock() {
+                        let lock_result = mutex.lock();
+                        if let Ok(mut guard) = lock_result {
                             guard.restarts = 0;
                         }
                         let _ = window_handle.eval(
