@@ -70,6 +70,28 @@ def test_watchdog_never_uses_os_kill_signal_zero():
     assert "GetProcessTimes" in source  # pid-reuse fencing
 
 
+def test_windows_process_access_includes_synchronize():
+    # Regression: OpenProcess with only PROCESS_QUERY_LIMITED_INFORMATION
+    # makes WaitForSingleObject fail (it requires SYNCHRONIZE), and the
+    # parent watchdog read that failure as "parent dead", exiting with
+    # code 0 ~2s after every Windows launch (shell.log restart loop,
+    # no sidecar output).
+    assert desktop_entry._WINDOWS_PROCESS_ACCESS & desktop_entry._WINDOWS_SYNCHRONIZE
+    assert (
+        desktop_entry._WINDOWS_PROCESS_ACCESS
+        & desktop_entry._WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION
+    )
+
+
+def test_windows_wait_result_classification():
+    assert not desktop_entry._windows_wait_means_alive(
+        desktop_entry._WAIT_OBJECT_0
+    )
+    assert desktop_entry._windows_wait_means_alive(desktop_entry._WAIT_TIMEOUT)
+    # A probe error must never read as parent death.
+    assert desktop_entry._windows_wait_means_alive(desktop_entry._WAIT_FAILED)
+
+
 def test_child_creation_flags_no_window_on_windows():
     assert desktop_entry._child_creation_flags("nt") == getattr(
         subprocess, "CREATE_NO_WINDOW", 0x08000000

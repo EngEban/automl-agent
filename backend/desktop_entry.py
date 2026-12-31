@@ -898,6 +898,34 @@ class ChildSupervisor:
             self._health_log("stopped", state)
 
 
+# Win32 process access rights. WaitForSingleObject requires the
+# SYNCHRONIZE right on the handle; PROCESS_QUERY_LIMITED_INFORMATION
+# alone (the old mask) makes every wait fail with WAIT_FAILED, which
+# the watchdog read as "parent dead" and exited cleanly (code 0)
+# ~2s after every Windows launch -- the restart loop in shell.log
+# with no sidecar output. Query-limited covers GetProcessTimes.
+_WINDOWS_SYNCHRONIZE = 0x00100000
+_WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x00001000
+_WINDOWS_PROCESS_ACCESS = (
+    _WINDOWS_SYNCHRONIZE | _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION
+)
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_WAIT_FAILED = 0xFFFFFFFF
+
+
+def _windows_wait_means_alive(wait_result: int) -> bool:
+    """Classify a WaitForSingleObject(handle, 0) result.
+
+    WAIT_OBJECT_0 is the only proof of death. WAIT_TIMEOUT means the
+    process is still running. WAIT_FAILED is a probe error (e.g. a
+    handle without SYNCHRONIZE): OpenProcess already succeeded, so
+    the process existed a moment ago -- never suicide on a broken
+    probe; the next poll re-checks.
+    """
+    return int(wait_result) != _WAIT_OBJECT_0
+
+
 def _windows_process_handle(pid: int):
     """OpenProcess handle + kernel32, or (None, kernel32, last_error)."""
     import ctypes
@@ -908,9 +936,7 @@ def _windows_process_handle(pid: int):
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    # PROCESS_QUERY_LIMITED_INFORMATION: enough to wait on the process
-    # and read its creation time, no elevation or debug rights needed.
-    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    handle = kernel32.OpenProcess(_WINDOWS_PROCESS_ACCESS, False, int(pid))
     return handle, kernel32, ctypes.get_last_error()
 
 
@@ -972,9 +998,7 @@ def _windows_pid_exists(pid: int, expected_creation: int | None = None) -> bool:
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
         wait_result = kernel32.WaitForSingleObject(handle, 0)
-        if wait_result == 0:  # WAIT_OBJECT_0: process has exited
-            return False
-        if wait_result != 0x102:  # not WAIT_TIMEOUT: treat as gone
+        if not _windows_wait_means_alive(wait_result):
             return False
     finally:
         kernel32.CloseHandle(handle)
@@ -1029,6 +1053,11 @@ def _parent_watchdog(
     while True:
         time.sleep(poll_seconds)
         if getppid() != parent:
+            print(
+                f"Parent watchdog: parent pid changed from {parent}; exiting",
+                file=sys.stderr,
+                flush=True,
+            )
             exit_process()
             return
         try:
@@ -1036,6 +1065,11 @@ def _parent_watchdog(
         except TypeError:
             alive = exists(parent)
         if not alive:
+            print(
+                f"Parent watchdog: parent pid {parent} is gone; exiting",
+                file=sys.stderr,
+                flush=True,
+            )
             exit_process()
             return
 
@@ -1058,6 +1092,12 @@ def serve(data_dir: Path, port: int) -> int:
     stop_monitor = threading.Event()
     try:
         data_dir = apply_desktop_env(data_dir, port)
+        print(
+            f"Melyron desktop backend starting (pid={os.getpid()}, "
+            f"parent={os.getppid()}, port={port})",
+            file=sys.stderr,
+            flush=True,
+        )
         _start_parent_watchdog()
         run_migrations(data_dir)
 
