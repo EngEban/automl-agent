@@ -32,5 +32,5 @@ regexTarget = "line"
 regexes = [
   '''alias="Idempotency-Key"''',
   '''secret = "[a-z]+-[0-9]+-[a-z]+"''',
-  '''"pubkey": "REPLACE_WITH_PUBLIC_KEY_FROM_USER_GENERATED_KEYPAIR"''',
+  '''"pubkey": "REPLACE_WITH_PUBLIC_KEY_FROM_USER_GENERATED_[A-Z]+"''',
 ]

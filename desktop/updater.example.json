@@ -3,7 +3,7 @@
   "plugins": {
     "updater": {
       "pubkey": "REPLACE_ME",
-      "endpoints": ["https://REPLACE_WITH_USER_CONTROLLED_HOST/updates/{{target}}/{{arch}}/{{current_version}}"]
+      "endpoints": ["https://example.invalid/updates/{{target}}/{{arch}}/{{current_version}}"]
     }
   }
 }

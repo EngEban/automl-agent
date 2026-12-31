@@ -786,7 +786,7 @@ window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
     close.textContent = "×";
     close.setAttribute("aria-label", "Dismiss");
     close.style.cssText = "position:absolute;top:2px;right:8px;background:none;border:0;color:inherit;font-size:18px;cursor:pointer";
-    close.onclick = function () { banner.remove(); };
+    close.onclick = function () {{ banner.remove(); }};
     banner.appendChild(close);
   }};
   function showSplash() {{
