@@ -425,7 +425,8 @@ fn api_reinject_script(port: u16) -> String {
 fn maybe_reinject_frontend(app: &AppHandle, generation: u64, port: u16, data_dir: &Path) {
     let needs_reinject = {
         let mutex = state_mutex(app);
-        match mutex.lock() {
+        let locked = mutex.lock();
+        match locked {
             Ok(guard) => {
                 guard.generation == generation
                     && guard.child.is_some()
