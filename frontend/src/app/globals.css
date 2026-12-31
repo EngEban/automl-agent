@@ -2358,8 +2358,8 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
 .global-search-results small { color: var(--text-muted); }
 .sidebar-badge { margin-inline-start: auto; min-width: 22px; text-align: center; padding: 1px 6px; border-radius: 999px; background: var(--brand-lemon); color: var(--text-on-brand); font-size: 11px; font-weight: 750; }
 .user-menu-links { display: grid; gap: 4px; }
-.user-menu-links a { min-height: 44px; display: flex; align-items: center; padding: 8px 10px; border-radius: 9px; }
-.user-menu-links a:hover { background: var(--surface-muted); }
+.user-menu-links a, .user-menu-links button { min-height: 44px; display: flex; align-items: center; padding: 8px 10px; border: 0; border-radius: 9px; background: transparent; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.user-menu-links a:hover, .user-menu-links button:hover { background: var(--surface-muted); }
 .results-reports-tabs { margin-bottom: 16px; }
 .studio-mode-toggle { display: inline-flex; gap: 6px; margin-top: 12px; }
 .studio-mode-toggle button { min-height: 44px; padding: 8px 18px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text-primary); cursor: pointer; font: inherit; font-weight: 600; }
@@ -2532,16 +2532,39 @@ html[data-melyron-desktop] a[href="/workspace/settings/account"] {
 }
 
 /* Desktop viewport fit + performance (user test notes): landing and
-   auth fill exactly one screen with no page scroll in the app;
-   heavy blur/ambient layers are disabled in WebView. */
+   auth fill exactly one screen with no page scroll in the app at
+   normal window sizes; heavy blur/ambient layers and smooth
+   scrolling are disabled in the WebView (CPU-only laptops), where
+   backdrop-filter over the animated background and animated
+   scroll both stutter. Every no-scroll rule keeps a scroll
+   fallback (overflow-y: auto) so short/small windows can still
+   reach all content instead of clipping it. */
+html[data-melyron-desktop] { scroll-behavior: auto; }
 html[data-melyron-desktop] body { overflow-x: hidden; }
 html[data-melyron-desktop] .ambient-orb { display: none; }
-html[data-melyron-desktop] .app-header,
-html[data-melyron-desktop] .formPanel { backdrop-filter: none; }
+/* All backdrop blur off on desktop, including CSS-module surfaces
+   (auth/reports/results/settings panels) whose hashed class names
+   a class list here cannot name. */
+html[data-melyron-desktop] *,
+html[data-melyron-desktop] *::before,
+html[data-melyron-desktop] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-melyron-desktop] .modal::backdrop { backdrop-filter: none !important; }
 html[data-melyron-desktop] .landing {
   height: 100dvh;
   min-height: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+/* Legal/support pages reuse .landing but are long documents: they
+   must scroll naturally on desktop, never fit one screen, and
+   keep their footer. */
+html[data-melyron-desktop] .landing.legal-shell {
+  height: auto;
+  min-height: 100dvh;
+  overflow: visible;
 }
 html[data-melyron-desktop] .landing-main {
   min-height: 0;
@@ -2550,7 +2573,7 @@ html[data-melyron-desktop] .landing-main {
   align-content: center;
 }
 html[data-melyron-desktop] .landing-cards,
-html[data-melyron-desktop] .landing-footer { display: none; }
+html[data-melyron-desktop] .landing:not(.legal-shell) .landing-footer { display: none; }
 html[data-melyron-desktop] .landing-hero {
   grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
   gap: clamp(16px, 4vw, 56px);
@@ -2559,16 +2582,23 @@ html[data-melyron-desktop] .landing-hero-image {
   border: 0;
   background: transparent;
   padding: 0;
-  max-height: calc(100dvh - 150px);
 }
+/* Robot is square (720x720): constrain by width derived from the
+   available height so the box stays square. Capping only
+   max-height left width at 100% and squashed/cropped the robot. */
 html[data-melyron-desktop] .landing-hero-image > * {
-  max-height: calc(100dvh - 150px);
+  width: min(100%, calc(100dvh - 150px));
+  height: auto;
+  aspect-ratio: 1 / 1;
   margin-inline: auto;
 }
 @media (min-width: 701px) {
   main.auth-page {
     height: 100dvh;
     min-height: 0;
-    overflow: hidden;
+    /* Scroll fallback for short windows: the form panel scrolls
+       internally first (auth-layout module), the page only if the
+       card itself cannot fit. */
+    overflow-y: auto;
   }
 }

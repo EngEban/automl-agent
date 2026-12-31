@@ -198,8 +198,11 @@ function UserMenu() {
     () => isDesktopRuntime(),
     () => false,
   );
-  const accountLabel = onDesktop ? (user?.display_name ?? "Local user") : (user?.email ?? t("shell.guest"));
-  const avatarLabel = (onDesktop ? user?.display_name : user?.email)?.slice(0, 1).toUpperCase() ?? "A";
+  const desktopName = user?.display_name?.trim() ? user.display_name : null;
+  const accountLabel = onDesktop ? (desktopName ?? "Local user") : (user?.email ?? t("shell.guest"));
+  // First code point, not first UTF-16 unit: an emoji-led name
+  // would otherwise render a lone surrogate in the avatar.
+  const avatarLabel = [...((onDesktop ? desktopName : user?.email) ?? "A")][0]?.toUpperCase() ?? "A";
 
   async function handleAccountAction() {
     if (isAuthenticated) {
@@ -229,6 +232,17 @@ function UserMenu() {
         {isAuthenticated && (
           <nav className="user-menu-links" aria-label={onDesktop ? "Workspace" : t("shell.account")}>
             {!onDesktop && <Link href="/workspace/settings/account">{t("nav.account")}</Link>}
+            {onDesktop && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (menuRef.current) menuRef.current.open = false;
+                  window.dispatchEvent(new Event(DESKTOP_RENAME_EVENT));
+                }}
+              >
+                Change name
+              </button>
+            )}
             <Link href="/workspace/settings/ai-providers">{t("nav.providers")}</Link>
             <Link href="/support">{t("nav.feedback")}</Link>
           </nav>
@@ -241,36 +255,79 @@ function UserMenu() {
   );
 }
 
+const DESKTOP_RENAME_EVENT = "melyron:rename-desktop-user";
+
 function DesktopNamePrompt() {
   const { user, accessToken, replaceUser } = useAuth();
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [renaming, setRenaming] = useState(false);
   const onDesktop = useSyncExternalStore(() => () => undefined, () => isDesktopRuntime(), () => false);
-  if (!onDesktop || !user || user.display_name) return null;
+  const currentName = user?.display_name?.trim() ? user.display_name : null;
+  // Rename path: the user menu asks for the prompt again; without
+  // this a mistyped first-run name could never be changed on
+  // desktop (there is no account settings page there).
+  useEffect(() => {
+    if (!onDesktop) return;
+    const open = () => {
+      setName(currentName ?? "");
+      setError("");
+      setRenaming(true);
+    };
+    window.addEventListener(DESKTOP_RENAME_EVENT, open);
+    return () => window.removeEventListener(DESKTOP_RENAME_EVENT, open);
+  }, [onDesktop, currentName]);
+  // Guards: only on desktop, only with a local session that can
+  // actually save (no token = session still restoring; showing a
+  // modal whose Start button silently does nothing would trap the
+  // user), and only when a name is missing or a rename was asked.
+  if (!onDesktop || !user || !accessToken || (currentName && !renaming)) return null;
   async function save() {
-    const cleaned = name.trim();
-    if (!cleaned || !accessToken) return;
+    if (saving) return;
+    // Mirror the backend rule (collapse whitespace, printable,
+    // 1-120 chars) so invalid names fail here with a message
+    // instead of a round-trip error.
+    const cleaned = name.split(/\s+/).filter(Boolean).join(" ");
+    if (!cleaned) {
+      setError("Enter your name to continue.");
+      return;
+    }
+    if (cleaned.length > 120 || /[\u0000-\u001f\u007f]/.test(cleaned)) {
+      setError("Use at most 120 printable characters.");
+      return;
+    }
     setSaving(true); setError("");
     try {
       const updated = await apiRequest<UserRead, { display_name: string }>("/auth/me/display-name", {
-        method: "PATCH", token: accessToken, body: { display_name: cleaned },
+        method: "PATCH", token: accessToken ?? undefined, body: { display_name: cleaned },
       });
       replaceUser(updated);
+      setRenaming(false);
+      setName("");
     } catch {
       setError("Could not save your name. Try again.");
     } finally { setSaving(false); }
   }
+  function cancelRename() {
+    if (saving) return;
+    setRenaming(false);
+    setName("");
+    setError("");
+  }
   return (
     <div role="dialog" aria-modal="true" aria-label="Your name" style={{ position: "fixed", inset: 0, zIndex: 1300, display: "grid", placeItems: "center", background: "rgba(10,10,9,.72)", padding: 20 }}>
       <div className="card" style={{ width: "min(420px, 100%)", padding: 28, display: "grid", gap: 14 }}>
-        <h2 style={{ margin: 0 }}>What should we call you?</h2>
+        <h2 style={{ margin: 0 }}>{renaming ? "Change your name" : "What should we call you?"}</h2>
         <p style={{ margin: 0 }}>Your workspace and data stay on this computer, saved under your name. No email or password needed.</p>
         <label className="field"><span className="field-label">Your name</span>
-          <input className="input" autoFocus maxLength={120} value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void save(); }} placeholder="Your name" />
+          <input className="input" autoFocus maxLength={120} value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void save(); if (e.key === "Escape" && renaming) cancelRename(); }} placeholder="Your name" />
         </label>
         {error && <p role="alert">{error}</p>}
-        <button className="button button-primary" type="button" disabled={!name.trim() || saving} onClick={() => void save()}>{saving ? "Saving…" : "Start"}</button>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button className="button button-primary" type="button" disabled={!name.trim() || saving} onClick={() => void save()}>{saving ? "Saving…" : renaming ? "Save name" : "Start"}</button>
+          {renaming && <button className="button button-outline" type="button" disabled={saving} onClick={cancelRename}>Cancel</button>}
+        </div>
       </div>
     </div>
   );

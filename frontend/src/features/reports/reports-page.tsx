@@ -576,9 +576,11 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
       if (!validFile) throw new Error("invalid_report_file");
       if (controller.signal.aborted) return;
       const reportBlob = new Blob([file.blob], { type: format === "pdf" ? "application/pdf" : "text/html" });
+      // This page shows its own download notice below; suppress
+      // the shared toast so desktop does not confirm twice.
       const feedback = saveBlobAsDownload(reportBlob, file.filename
         || report.downloadFilenames[format]
-        || `dataset_report.${format}`);
+        || `dataset_report.${format}`, { showFeedback: false });
       setDownloadNotice(isDesktopRuntime()
         ? feedback
         : `The ${format.toUpperCase()} download for “${report.sessionName}” has started.`);

@@ -164,7 +164,18 @@ export function NeuralBackground() {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     resize();
     updateMotion();
-    window.addEventListener("resize", resize);
+    // Drag-resizing fires resize continuously; rebuilding the node
+    // graph and reallocating the canvas per event janks the window
+    // drag (worst in the desktop WebView). Debounce to one rebuild
+    // after the size settles, and skip no-op resizes entirely.
+    let resizeTimer = 0;
+    function onResize() {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (window.innerWidth !== width || window.innerHeight !== height) resize();
+      }, 150);
+    }
+    window.addEventListener("resize", onResize);
     window.addEventListener("pointermove", move, { passive: true });
     document.documentElement.addEventListener("pointerleave", leave);
     document.addEventListener("visibilitychange", updateMotion);
@@ -177,7 +188,8 @@ export function NeuralBackground() {
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
-      window.removeEventListener("resize", resize);
+      window.removeEventListener("resize", onResize);
+      window.clearTimeout(resizeTimer);
       window.removeEventListener("pointermove", move);
       document.documentElement.removeEventListener("pointerleave", leave);
       document.removeEventListener("visibilitychange", updateMotion);

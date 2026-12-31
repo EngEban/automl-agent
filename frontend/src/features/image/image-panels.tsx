@@ -685,7 +685,7 @@ export function ImageTrainingPanel({
   meta: ImageDatasetMeta;
   onRunStarted?: (runId: string) => void;
 }) {
-  const [config, setConfig] = useState<ImageTrainingConfig>(() => recommendedImageConfig(meta));
+  const [config, setConfig] = useState<ImageTrainingConfig>(() => recommendedImageConfig(meta, { desktop: isDesktopRuntime() }));
   const [run, setRun] = useState<AnalysisRunStatus | null>(null);
   const [epochs, setEpochs] = useState<EpochPoint[]>([]);
   const [busy, setBusy] = useState(false);
