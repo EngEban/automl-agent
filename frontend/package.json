@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "e2e": "playwright test",
     "e2e:smoke": "playwright test e2e/infrastructure.spec.ts",
-    "test": "node --test \"tests/*.test.mjs\""
+    "test": "node --test \"tests/*.test.mjs\"",
+    "build:desktop": "node scripts/build-desktop.mjs"
   },
   "dependencies": {
     "lucide-react": "1.72.0",
@@ -38,6 +39,10 @@
   "overrides": {
     "cross-spawn@^7.0.0": "7.1.1",
     "semver@^6.0.0": "6.3.2",
-    "minimatch@^10.0.0": "11.0.31"
+    "minimatch@^10.0.0": "11.0.31",
+    "brace-expansion@^1.1.7": "1.1.22",
+    "brace-expansion@^5.1.6": "5.1.6",
+    "esbuild@<0.28.2": "0.28.2",
+    "js-yaml@<4.3.3": "4.3.3"
   }
 }

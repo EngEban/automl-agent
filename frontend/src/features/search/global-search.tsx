@@ -138,7 +138,7 @@ export function GlobalSearch() {
               kind: "model", id: model.id,
               title: `${model.model_name ?? "Model"} v${model.version}`,
               detail: `${model.dataset_name ?? "Dataset"} · ${model.lifecycle_status.replaceAll("_", " ")}`,
-              href: `/workspace/models/${encodeURIComponent(model.id)}`,
+              href: `/workspace/models/detail?id=${encodeURIComponent(model.id)}`,
             });
           }
         }

@@ -7,7 +7,8 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
-export const dynamic = "force-dynamic";
+// No force-dynamic: it breaks the desktop static export. The
+// NODE_ENV gate below keeps this dev-only on every build.
 
 export default function DesignPreviewPage() {
   if (process.env.NODE_ENV !== "development") notFound();

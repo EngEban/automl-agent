@@ -177,6 +177,10 @@ def _sha256_file(path: Path) -> str:
 def _sqlite_path(url: str) -> str | None:
     """Filesystem path from a SQLAlchemy SQLite URL, None for memory."""
     remainder = url.split("://", 1)[-1].split("?", 1)[0]
+    if remainder.startswith("/file:"):
+        # Desktop URI form: sqlite:///file:/abs/path?uri=true
+        path = unquote(remainder[len("/file:"):])
+        return path or None
     if remainder.startswith("//"):
         path = unquote(remainder[1:])  # sqlite:////abs/path
     elif remainder.startswith("/"):

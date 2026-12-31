@@ -4,6 +4,13 @@
 // the locale switcher says so honestly instead of half-translating
 // silently. Direction and lang are applied to <html> before hydration
 // by LOCALE_BOOTSTRAP_SCRIPT and kept in sync by LocaleProvider.
+//
+// The desktop app is English-only (product decision): inside the
+// Tauri shell the locale is forced to English regardless of any
+// stored preference, and the language switcher is not rendered.
+// The web keeps the full English/Arabic choice unchanged.
+
+import { isDesktopRuntime } from "../../lib/runtime.ts";
 
 export const LOCALES = ["en", "ar"] as const;
 export type Locale = (typeof LOCALES)[number];
@@ -18,7 +25,13 @@ export function directionForLocale(locale: Locale): "ltr" | "rtl" {
   return locale === "ar" ? "rtl" : "ltr";
 }
 
-export function readLocale(storage?: Pick<Storage, "getItem"> | null): Locale {
+export function readLocale(
+  storage?: Pick<Storage, "getItem"> | null,
+  desktop: boolean = isDesktopRuntime(),
+): Locale {
+  // Desktop is English-only: a stored Arabic preference (e.g. from
+  // an earlier desktop build) must never surface there.
+  if (desktop) return DEFAULT_LOCALE;
   try {
     const value = storage?.getItem(LOCALE_STORAGE_KEY);
     return isLocale(value) ? value : DEFAULT_LOCALE;
@@ -39,7 +52,9 @@ export function writeLocale(
 }
 
 // Runs in <head> before hydration so RTL users never see an LTR flash.
-export const LOCALE_BOOTSTRAP_SCRIPT = `try{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}catch(e){}`;
+// On desktop (Tauri globals present) it forces English/LTR instead:
+// the desktop app does not support Arabic.
+export const LOCALE_BOOTSTRAP_SCRIPT = `try{if(window.__MELYRON_DESKTOP__||window.__TAURI_INTERNALS__||window.__TAURI__){document.documentElement.lang='en';document.documentElement.dir='ltr';document.documentElement.dataset.melyronDesktop='1'}else{var l=localStorage.getItem(${JSON.stringify(LOCALE_STORAGE_KEY)});if(l==='ar'||l==='en'){document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr'}}}catch(e){}`;
 
 const en = {
   "nav.overview": "Overview",
@@ -143,6 +158,11 @@ const en = {
   "landing.sampleTitle": "Start with a sample",
   "landing.sampleBody":
     "After signing in, one click creates a sample table or sample image set so your first model takes minutes, not setup.",
+  "landing.desktopTitle": "Melyron on your computer",
+  "landing.desktopBody":
+    "The desktop app runs the same tabular and image AutoML locally on your CPU — your datasets stay on your machine, no server needed.",
+  "landing.desktopDownload": "Download for Windows",
+  "landing.desktopUnavailable": "Desktop download coming soon",
   "auth.common.email": "Email address",
   "auth.common.password": "Password",
   "auth.common.confirmPassword": "Confirm password",
@@ -168,6 +188,7 @@ const en = {
   "auth.login.checkInboxTitle": "Check your inbox",
   "auth.login.registeredTitle": "Account created",
   "auth.login.registeredBody": "Email verification is required before sign-in. Check your inbox for the verification link.",
+  "auth.login.registeredDesktopBody": "Your local account is ready. Sign in to start.",
   "auth.login.googleFinishingTitle": "Finishing Google sign-in",
   "auth.login.googleFinishingBody": "Restoring your secure application session…",
   "auth.login.googleErrorTitle": "Google sign-in could not continue",
@@ -209,6 +230,7 @@ const en = {
   "auth.register.readSuffix": "before registering.",
   "auth.register.closed": "Registration is currently closed — Melyron is in private Beta. Existing accounts can sign in.",
   "auth.register.modeUnknown": "Checking whether registration is open…",
+  "auth.register.modeUnavailable": "Could not reach the local backend. Make sure the app finished starting, then retry.",
   "auth.register.modeRetry": "Retry",
   "auth.register.alreadyHave": "Already have an account?",
   "auth.register.acceptTermsError": "Please accept the Beta terms and privacy notice to register.",
@@ -344,6 +366,11 @@ const ar: Record<TranslationKey, string> = {
   "landing.sampleTitle": "ابدأ بعيّنة",
   "landing.sampleBody":
     "بعد تسجيل الدخول، نقرة واحدة تنشئ جدولاً أو صوراً تجريبية ليأخذ نموذجك الأول دقائق لا إعداداً.",
+  "landing.desktopTitle": "Melyron على جهازك",
+  "landing.desktopBody":
+    "يشغّل تطبيق سطح المكتب AutoML نفسه للجداول والصور محلياً على معالج جهازك — بياناتك تبقى على جهازك، دون حاجة إلى خادم.",
+  "landing.desktopDownload": "تنزيل لنظام Windows",
+  "landing.desktopUnavailable": "تنزيل سطح المكتب قريباً",
   "auth.common.email": "البريد الإلكتروني",
   "auth.common.password": "كلمة المرور",
   "auth.common.confirmPassword": "تأكيد كلمة المرور",
@@ -369,6 +396,7 @@ const ar: Record<TranslationKey, string> = {
   "auth.login.checkInboxTitle": "تحقق من بريدك الوارد",
   "auth.login.registeredTitle": "تم إنشاء الحساب",
   "auth.login.registeredBody": "التحقق من البريد مطلوب قبل تسجيل الدخول. تحقق من بريدك الوارد لرابط التحقق.",
+  "auth.login.registeredDesktopBody": "حسابك المحلي جاهز. سجّل الدخول للبدء.",
   "auth.login.googleFinishingTitle": "جارٍ إكمال تسجيل الدخول عبر Google",
   "auth.login.googleFinishingBody": "جارٍ استعادة جلسة التطبيق الآمنة…",
   "auth.login.googleErrorTitle": "تعذّر متابعة تسجيل الدخول عبر Google",
@@ -410,6 +438,7 @@ const ar: Record<TranslationKey, string> = {
   "auth.register.readSuffix": "قبل التسجيل.",
   "auth.register.closed": "التسجيل مغلق حالياً — Melyron في بيتا خاصة. الحسابات الحالية يمكنها تسجيل الدخول.",
   "auth.register.modeUnknown": "جارٍ التحقق مما إذا كان التسجيل مفتوحاً…",
+  "auth.register.modeUnavailable": "تعذّر الوصول إلى الخادم المحلي. تأكد أن التطبيق أكمل بدء التشغيل ثم أعد المحاولة.",
   "auth.register.modeRetry": "إعادة المحاولة",
   "auth.register.alreadyHave": "لديك حساب بالفعل؟",
   "auth.register.acceptTermsError": "يرجى الموافقة على شروط البيتا وإشعار الخصوصية للتسجيل.",
@@ -477,8 +506,9 @@ export function formatDate(
 /**
  * Selected locale outside React (module-level formatters in deep panels).
  * Reads the same storage the provider syncs from; SSR/tests get the
- * default. Panels that must reformat live on switch should use the
- * bound formatters from useLocale instead.
+ * default, and desktop always gets English. Panels that must
+ * reformat live on switch should use the bound formatters from
+ * useLocale instead.
  */
 export function currentLocale(): Locale {
   try {

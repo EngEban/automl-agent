@@ -5,13 +5,19 @@
 // final legal wording, the operator's identity, and a support address
 // are product/legal decisions for the owner before public launch.
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { BrandMark } from "@/components/shared/brand-mark";
 import { LanguageSwitcher } from "@/features/i18n/locale-provider";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
 import { validSupportEmail } from "@/lib/validation";
+import { isDesktopRuntime, openExternalUrl } from "@/lib/runtime";
 
 function LegalShell({ title, children }: { title: string; children: React.ReactNode }) {
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   return (
     <div className="landing">
       <header className="landing-header">
@@ -35,7 +41,7 @@ function LegalShell({ title, children }: { title: string; children: React.ReactN
       </main>
       <footer className="landing-footer">
         <span>{APP_RELEASE_LABEL}</span>
-        <span><Link href="/">Home</Link> · <Link href="/login">Sign in</Link></span>
+        <span><Link href="/">Home</Link>{!onDesktop && <> · <Link href="/login">Sign in</Link></>}</span>
       </footer>
     </div>
   );
@@ -184,6 +190,13 @@ export function SupportPage() {
           <a
             className="button button-outline"
             href={`mailto:${encodeURIComponent(supportEmail).replace("%40", "@")}?subject=${encodeURIComponent("Melyron Beta feedback")}&body=${encodeURIComponent(report)}`}
+            onClick={(event) => {
+              // Inside the desktop WebView a mailto anchor goes
+              // nowhere; hand it to the OS via the shell opener.
+              if (!isDesktopRuntime()) return;
+              event.preventDefault();
+              void openExternalUrl(event.currentTarget.href);
+            }}
           >
             Email support
           </a>

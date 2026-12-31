@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { currentLocale, formatDate } from "../../i18n/locale.ts";
 import type { FormEvent } from "react";
 import Link from "next/link";
@@ -40,6 +40,7 @@ import type {
   SettingsNotice,
 } from "./types";
 import styles from "./ai-provider-settings-page.module.css";
+import { desktopAwareSessionMessage, isDesktopRuntime } from "@/lib/runtime";
 
 interface SettingsData {
   catalog: ProviderCatalogEntry[];
@@ -91,7 +92,7 @@ function noticeForError(error: unknown): SettingsNotice {
   const expired = error instanceof Error && "status" in error && error.status === 401;
   return {
     tone: "error",
-    title: expired ? "Sign-in required" : "Could not complete the request",
+    title: expired ? (isDesktopRuntime() ? "Local session unavailable" : "Sign-in required") : "Could not complete the request",
     message: providerErrorMessage(error),
     sessionExpired: expired,
   };
@@ -108,7 +109,7 @@ function SessionNotice({ notice }: { notice: SettingsNotice }) {
   return (
     <div className="provider-notice">
       <Alert tone={notice.tone} title={notice.title}>{notice.message}</Alert>
-      {notice.sessionExpired && <Link className="provider-signin-link" href="/login">Go to sign in</Link>}
+      {notice.sessionExpired && !isDesktopRuntime() && <Link className="provider-signin-link" href="/login">Go to sign in</Link>}
     </div>
   );
 }
@@ -123,6 +124,11 @@ async function loadSettingsData(token: string, signal?: AbortSignal): Promise<Se
 }
 
 export function AIProviderSettingsPage() {
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const { accessToken } = useAuth();
   // CR4-22: mutations capture the token identity; a late result for a
   // previous user/session is dropped instead of written over the new
@@ -220,7 +226,7 @@ export function AIProviderSettingsPage() {
   }
 
   async function saveProfile(draft: ProfileDraft, existingProfile: ProviderProfile | null) {
-    if (!accessToken) throw new Error("Sign in again to manage AI providers.");
+    if (!accessToken) throw new Error(desktopAwareSessionMessage("Sign in again to manage AI providers."));
     const token = accessToken;
     const { credential, ...profileFields } = draft;
     const needsRetest = Boolean(existingProfile && (
@@ -393,7 +399,7 @@ export function AIProviderSettingsPage() {
     >
       <div className={`provider-settings-page ${styles.page}`}>
         <nav className="account-settings-nav" aria-label="Settings sections">
-          <Link href="/workspace/settings/account">Account &amp; security</Link>
+          {!onDesktop && <Link href="/workspace/settings/account">Account &amp; security</Link>}
           <Link aria-current="page" href="/workspace/settings/ai-providers">AI providers</Link>
         </nav>
         {notice && <SessionNotice notice={notice} />}

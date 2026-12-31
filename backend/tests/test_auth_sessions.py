@@ -763,6 +763,11 @@ def test_all_protected_mutation_routes_share_cookie_auth_dependency() -> None:
         "/api/auth/resend-verification",
         "/api/auth/password-reset/request",
         "/api/auth/password-reset/complete",
+        # Desktop auto local session: not cookie-authenticated (it
+        # mints the session); guarded by desktop-local profile +
+        # loopback peer/Host + Tauri Origin + custom header, and
+        # 404 on web/remote (tests/test_desktop_session.py).
+        "/api/auth/desktop-session",
     }
 
     def dependency_calls(dependant):

@@ -144,7 +144,7 @@ test("FE-25: backend gate failures map back to mode and message", () => {
 
 test("FE-25: unknown mode disables submit and offers retry", () => {
   const source = read("src/features/auth/register-form.tsx");
-  assert.match(source, /registrationMode === "unknown" \|\| registrationMode === "closed"\) return/);
+  assert.match(source, /registrationMode === "unknown" \|\| registrationMode === "unavailable" \|\| registrationMode === "closed"\) return/);
   assert.match(source, /result\.mode === "open" \|\| result\.mode === "invite" \|\| result\.mode === "closed"/);
   assert.doesNotMatch(source, /: "open"\);/);
   assert.match(source, /setModeAttempt/);

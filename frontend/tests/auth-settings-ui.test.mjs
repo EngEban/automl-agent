@@ -16,7 +16,7 @@ const [loginForm, registerForm, authLayout, authStyles, accountPage, providerPag
 
 test("login retains the existing email, Google redirect, session restore, and return-destination flows", () => {
   assert.match(loginForm, /await login\(\{ email: normalizedEmail, password \}\)/);
-  assert.match(loginForm, /buildGoogleLoginStartUrl\(API_BASE_URL, destination\)/);
+  assert.match(loginForm, /buildGoogleLoginStartUrl\(getApiBaseUrl\(\), destination\)/);
   assert.match(loginForm, /verifySession\(\)/);
   assert.match(loginForm, /register\?next=\$\{encodeURIComponent\(destination\)\}/);
 });

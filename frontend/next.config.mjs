@@ -46,14 +46,26 @@ const securityHeaders = [
   },
 ];
 
-const nextConfig = {
-  // INF-12: standalone output lets the Docker runner ship only the
-  // traced runtime files (no devDependencies, no npm as PID 1); the
-  // runner copies public/ and .next/static alongside server.js.
-  output: "standalone",
-  async headers() {
-    return [{ source: "/(.*)", headers: securityHeaders }];
-  },
-};
+// Desktop (Tauri) builds set DESKTOP_EXPORT=1: static export served by
+// the shell from frontend/out, images unoptimized (no image server),
+// and no headers() (unsupported in export; the Tauri CSP in
+// desktop/src-tauri/tauri.conf.json replaces the web CSP there).
+// Web builds are unchanged.
+const desktopExport = process.env.DESKTOP_EXPORT === "1";
+
+const nextConfig = desktopExport
+  ? {
+      output: "export",
+      images: { unoptimized: true },
+    }
+  : {
+      // INF-12: standalone output lets the Docker runner ship only the
+      // traced runtime files (no devDependencies, no npm as PID 1); the
+      // runner copies public/ and .next/static alongside server.js.
+      output: "standalone",
+      async headers() {
+        return [{ source: "/(.*)", headers: securityHeaders }];
+      },
+    };
 
 export default nextConfig;

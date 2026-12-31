@@ -1,3 +1,4 @@
+import { desktopAwareSessionMessage } from "../../lib/runtime.ts";
 import type { SessionDeletePreview, SessionListItem } from "@/types/api";
 
 export type DatasetSortOrder = "newest" | "oldest" | "name_asc" | "name_desc";
@@ -146,7 +147,7 @@ export function datasetImportFailureMessage(error: unknown, source: DatasetImpor
   if (failure.name === "ApiTimeoutError" || failure.name === "ApiNetworkError") {
     return "The import result may be uncertain. Check the Dataset Library before retrying.";
   }
-  if (failure.name === "ApiError" && (failure.status === 401)) return "Your sign-in session expired. Sign in again to continue.";
+  if (failure.name === "ApiError" && (failure.status === 401)) return desktopAwareSessionMessage("Your sign-in session expired. Sign in again to continue.");
   if (source === "uci" && failure.name === "ApiError" && failure.status === 502) {
     return "The UCI Repository could not be reached. Check the connection and try again.";
   }

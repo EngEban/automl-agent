@@ -1,3 +1,4 @@
+import { desktopAwareSessionMessage } from "../../lib/runtime.ts";
 export interface UploadSelection {
   fileName: string;
   fileSize: number;
@@ -175,7 +176,7 @@ export function uploadFailureMessage({
     return "The dataset was rejected. Check the file type, file contents, and session details before retrying.";
   }
   if (status === 401) {
-    return "Your session has expired. Sign in again before retrying the upload.";
+    return desktopAwareSessionMessage("Your session has expired. Sign in again before retrying the upload.");
   }
   if (status === 409) {
     return "The server rejected this retry because its key belongs to a different upload. Check your dataset list before starting a new upload.";

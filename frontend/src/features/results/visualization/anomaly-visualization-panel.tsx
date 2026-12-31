@@ -1,4 +1,5 @@
 "use client";
+import { desktopAwareSessionMessage } from "@/lib/runtime";
 import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useMemo, useState } from "react";
@@ -41,7 +42,7 @@ export function AnomalyVisualizationPanel({ token, sessionId, runId, onUnauthori
       .catch((reason: unknown) => {
         if (controller.signal.aborted || isApiCancelled(reason)) return;
         if (reason instanceof ApiError && (reason.status === 401)) {
-          setQueryState({ key: queryKey, status: "error", error: "Sign in again to load this anomaly visualization." });
+          setQueryState({ key: queryKey, status: "error", error: desktopAwareSessionMessage("Sign in again to load this anomaly visualization.") });
           onUnauthorized?.();
           return;
         }

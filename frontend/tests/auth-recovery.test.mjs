@@ -24,10 +24,15 @@ test("PUX-01: new-password validation mirrors backend limits", () => {
 
 test("PUX-01/FE-M2: reset token is client-only, email_changed still wired", () => {
   const page = readFileSync(new URL("../src/app/login/page.tsx", import.meta.url), "utf8");
-  // FE-M2: the Server Component must not read/pass reset_token, or it
-  // lands in the RSC payload.
-  assert.doesNotMatch(page, /params\.reset_token/);
-  assert.match(page, /params\.email_changed/);
+  const client = readFileSync(
+    new URL("../src/app/login/login-route-client.tsx", import.meta.url),
+    "utf8",
+  );
+  // FE-M2: neither the Server Component nor the route client may
+  // read/pass reset_token; LoginForm owns it client-side.
+  assert.doesNotMatch(page, /reset_token/);
+  assert.doesNotMatch(client, /get\("reset_token"\)/);
+  assert.match(client, /get\("email_changed"\)/);
   const form = readFileSync(
     new URL("../src/features/auth/login-form.tsx", import.meta.url),
     "utf8",

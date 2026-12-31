@@ -40,8 +40,12 @@ test("shared session and run query values retain UUID validation", () => {
 });
 
 test("the legacy Reports route redirects to the unified Results page", () => {
-  const route = readFileSync(new URL("../src/app/workspace/reports/page.tsx", import.meta.url), "utf8");
-  assert.match(route, /tab: "reports"/);
+  const route = readFileSync(
+    new URL("../src/app/workspace/reports/reports-route-client.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(route, /set\("tab", "reports"\)/);
+  assert.match(route, /resultsReportsHref/);
 });
 
 test("PUX-13: the unified page tabs Results and Reports with one context", () => {

@@ -19,10 +19,18 @@ useDefault = true
 #    only while PR-range scans still cover that historical commit;
 #    once the base of every open PR is past it, delete pattern 2
 #    (and this note) instead of letting it mask future secrets.
+# 3. desktop/updater.example.json originally carried a long
+#    REPLACE_WITH_... placeholder as the Tauri updater "pubkey";
+#    generic-api-key flags it on entropy. It is a public placeholder,
+#    not a key (the file now uses a short REPLACE_ME). Exact-value
+#    pattern only, so PR-range scans covering that commit stay clean
+#    without masking any real key; delete once no open PR range
+#    covers the original placeholder commit.
 [allowlist]
-description = "Idempotency-Key header name and historical synthetic test value"
+description = "Idempotency-Key header name, historical synthetic test value, updater pubkey placeholder"
 regexTarget = "line"
 regexes = [
   '''alias="Idempotency-Key"''',
   '''secret = "[a-z]+-[0-9]+-[a-z]+"''',
+  '''"pubkey": "REPLACE_WITH_PUBLIC_KEY_FROM_USER_GENERATED_[A-Z]+"''',
 ]

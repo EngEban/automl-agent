@@ -1,4 +1,5 @@
 import { isRecord } from "../../../lib/shared.ts";
+import { desktopAwareSessionMessage } from "../../../lib/runtime.ts";
 
 const SAFE_PROVIDER_MESSAGES: Record<string, string> = {
   connection_test_required: "Test this provider profile successfully before using it.",
@@ -41,7 +42,7 @@ export function providerErrorMessage(error: unknown, secret = ""): string {
     const detailCode = detail && typeof detail.code === "string" ? detail.code : undefined;
     const safeProviderMessage = detailCode ? SAFE_PROVIDER_MESSAGES[detailCode] : undefined;
     if (safeProviderMessage) message = safeProviderMessage;
-    else if (status === 401) message = "Your sign-in has expired. Sign in again to manage AI providers.";
+    else if (status === 401) message = desktopAwareSessionMessage("Your sign-in has expired. Sign in again to manage AI providers.");
     else if (status === 403) message = "You do not have permission to manage this provider.";
     else if (status === 409 || status === 422) message = error.message;
     else if (status >= 500) message = "The provider service is temporarily unavailable. Please try again.";

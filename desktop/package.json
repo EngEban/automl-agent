@@ -1,0 +1,14 @@
+{
+  "name": "melyron-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tauri v2 shell for Melyron desktop (Phase 1 scaffolding; see README.md)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

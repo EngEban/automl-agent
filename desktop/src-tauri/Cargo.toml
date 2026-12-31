@@ -1,0 +1,35 @@
+[package]
+name = "melyron-desktop"
+version = "0.1.0"
+description = "Melyron desktop shell (Tauri v2, Phase 1 scaffolding)"
+edition = "2021"
+
+[lib]
+name = "melyron_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# Cargo output name is authoritative for the installed executable;
+# mainBinaryName alone was not reflected in the NSIS payload.
+[[bin]]
+name = "Melyron"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+# No JS bindings are installed; the webview's only capability
+# permission is opener open_url scoped to the external-link
+# allowlist (see capabilities/). Dialog/single-instance are Rust-only.
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-single-instance = "2"
+
+[profile.release]
+# Smaller installer; panic=abort is deliberately NOT set so a shell
+# panic cannot skip the sidecar cleanup on the exit path.
+lto = true
+codegen-units = 1
+strip = true

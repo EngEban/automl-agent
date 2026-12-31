@@ -2,6 +2,7 @@
 import { currentLocale, intlLocale } from "@/features/i18n/locale";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { DATASET_NAME_MAX_LENGTH } from "@/lib/validation";
 import type { FormEvent } from "react";
 import { BookOpen, FileUp, Link2, Database } from "lucide-react";
@@ -366,7 +367,7 @@ export function DatasetImportDialog({
           <h3>Import a tabular dataset</h3>
           <p>Upload CSV, TSV, JSON, JSONL, XLS, or XLSX (up to 200 MB) to create a dataset session. This step does not start a run.</p>
           <p className="dataset-import-idempotency">Retries are safe: if an upload is interrupted, retrying reuses the same operation instead of duplicating your dataset.</p>
-          <p>Training images instead? <a href="/workspace/datasets?add=image">Add an image dataset</a> — class folders or labels.csv inside a ZIP.</p>
+          <p>Training images instead? <Link href="/workspace/datasets?add=image">Add an image dataset</Link> — class folders or labels.csv inside a ZIP.</p>
           <Button type="button" leadingIcon={<FileUp size={15} aria-hidden="true" />} onClick={openFileUpload}>
             Continue to file upload
           </Button>

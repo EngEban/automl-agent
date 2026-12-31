@@ -69,6 +69,8 @@ import {
   validateImageConfig,
   type EpochPoint,
 } from "@/features/image/image-state";
+import { saveBlobAsDownload } from "@/lib/download";
+import { isDesktopRuntime } from "@/lib/runtime";
 import { isApiCancelled } from "@/lib/api/client";
 import { shortId } from "@/lib/shared";
 import { apiErrorMessage } from "@/lib/api/errors";
@@ -341,12 +343,7 @@ export function ImageParityPanel({ token, sessionId }: { token: string; sessionI
         <Button type="button" variant="ghost" loading={busy === "export"}
           onClick={() => void run("export", async () => {
             const file = await exportImageDataset(token, sessionId);
-            const url = URL.createObjectURL(file.blob);
-            const anchor = document.createElement("a");
-            anchor.href = url;
-            anchor.download = file.filename || "image-dataset.zip";
-            anchor.click();
-            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            saveBlobAsDownload(file.blob, file.filename || "image-dataset.zip");
           })}>
           Export ZIP
         </Button>
@@ -589,10 +586,7 @@ export function ImageGapsPanel({ token, sessionId }: { token: string; sessionId:
                 if (!onnxModel) throw new Error("Select a registered image model first.");
                 const exported = await exportImageModelOnnx(token, onnxModel.id);
                 const file = await downloadImageModelOnnx(token, onnxModel.id);
-                const url = URL.createObjectURL(file.blob);
-                const anchor = document.createElement("a");
-                anchor.href = url; anchor.download = file.filename || "model.onnx"; anchor.click();
-                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                saveBlobAsDownload(file.blob, file.filename || "model.onnx");
                 setNotice(
                   `ONNX exported for ${imageModelIdentityLabel(onnxModel)} ` +
                   `(validated, max diff ${exported.max_abs_diff}).`,
@@ -1335,16 +1329,9 @@ export function ImageResultsPanel({
       const file = await downloadSessionReport(
         token, sessionId, format, undefined, runId ?? undefined,
       );
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename
+      saveBlobAsDownload(file.blob, file.filename
         || generated.download_filenames[format]
-        || `image-report.${format}`;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        || `image-report.${format}`);
       setReportNotice(
         generated.status === "html_only"
           ? "HTML report generated and downloaded (PDF unavailable in this environment)."
@@ -1388,8 +1375,9 @@ export function ImageResultsPanel({
           Generate &amp; download report
         </Button>
         <span className={styles.note}>
-          Notebook Download / Open in Colab / Open in Kaggle is available in
-          the notebook export section for the selected run.
+          {isDesktopRuntime()
+            ? "Notebook download (saved to your Downloads folder), manual Colab upload, and Open in Kaggle are available in the notebook export section for the selected run. Direct Colab opening is not available in the desktop app."
+            : "Notebook Download / Open in Colab / Open in Kaggle is available in the notebook export section for the selected run."}
         </span>
       </div>
     </div>

@@ -13,6 +13,7 @@ import {
 } from "@/features/auth/protected-route-state";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
 import { useLocale } from "@/features/i18n/locale-provider";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 type VerificationState = "checking" | "verified" | "failed";
 
@@ -47,7 +48,7 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
         lastVerifiedAtRef.current = Date.now();
         setVerification({ userId: userId, state: "verified" });
         setRetryError("");
-      } else if (action === "redirect-login") {
+      } else if (action === "redirect-login" && !isDesktopRuntime()) {
         redirectToLogin();
       } else {
         // CR4-08: unavailable is not invalid — stay, show retry.
@@ -71,8 +72,15 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
   }, [verifySession, redirectToLogin, userId]);
 
   useEffect(() => {
-    if (status === "unauthenticated") redirectToLogin();
-  }, [status, redirectToLogin]);
+    if (status !== "unauthenticated") return;
+    // Desktop has no login page: re-bootstrap the local session
+    // instead of redirecting to credentials that do not exist.
+    if (isDesktopRuntime()) {
+      queueMicrotask(() => { void runVerification(); });
+      return;
+    }
+    redirectToLogin();
+  }, [status, redirectToLogin, runVerification]);
 
   // Initial verification per identity (token refresh does not change
   // user.id, so forms are not remounted — CR4-05 preserved).
@@ -153,7 +161,7 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
     return (
       <main id="workspace-content" className="protected-loading" aria-live="polite" aria-busy="true" tabIndex={-1}>
         <Spinner size="lg" />
-        <p>{status === "unauthenticated" ? t("protected.toSignIn") : t("protected.checkingSession")}</p>
+        <p>{status === "unauthenticated" && !isDesktopRuntime() ? t("protected.toSignIn") : t("protected.checkingSession")}</p>
       </main>
     );
   }

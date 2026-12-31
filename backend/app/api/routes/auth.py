@@ -18,10 +18,10 @@ from app.api.deps import DB, CurrentUser
 from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
 from app.db.crud import get_user_by_email
 from app.db.models import AuditLog, RefreshSession, User
-from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
+from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, DisplayNameUpdate, UserCreate, UserLogin, UserRead, Token
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
-from app.config.settings import is_remote_deployment, settings
+from app.config.settings import is_desktop_local, is_remote_deployment, settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,6 +34,12 @@ REFRESH_COOKIE = "automl_refresh"
 # (audit Low, supersedes the BE-33 tradeoff). Browsers send only the
 # cookie whose Path matches, so rotation state is not doubled.
 REFRESH_COOKIE_PATHS = ("/api/auth", "/api/v1/auth")
+DESKTOP_LOCAL_EMAIL = "local@melyron.desktop"
+DESKTOP_SESSION_HEADER = "x-melyron-desktop-session"
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+# Serializes get-or-create of the single desktop user (the sidecar
+# is one uvicorn process; SQLite has no advisory lock to lean on).
+_DESKTOP_SESSION_LOCK = threading.Lock()
 GOOGLE_STATE_COOKIE = "automl_google_oauth"
 GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 GOOGLE_ERROR_CODES = {
@@ -41,6 +47,26 @@ GOOGLE_ERROR_CODES = {
     "account_conflict", "account_inactive", "provider_unavailable",
     "registration_closed",
 }
+
+
+def _is_desktop_local() -> bool:
+    """Desktop sidecar profile that is not exposed as a remote deploy.
+
+    Every desktop-only auth behaviour keys off this, never off the
+    ENVIRONMENT string alone: a desktop profile accidentally exposed
+    with public URLs is remote again and keeps full web auth.
+    """
+    return is_desktop_local(settings)
+
+
+def _require_web_auth() -> None:
+    """Credential auth does not exist on desktop (auto local session).
+
+    404 rather than 403: the endpoints are simply not part of the
+    desktop product surface.
+    """
+    if _is_desktop_local():
+        raise HTTPException(status_code=404, detail="Not found")
 
 
 def _cookie_options() -> dict:
@@ -102,6 +128,11 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
     csrf_options = _cookie_options()
     csrf_options["httponly"] = False
     response.set_cookie(CSRF_COOKIE, csrf_token, max_age=settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, **csrf_options)
+    # Desktop/cross-origin frontends (Tauri webview origin != API
+    # origin) cannot read the CSRF cookie via document.cookie, so the
+    # same token is also delivered as a header for in-memory storage.
+    # The double-submit check itself is unchanged.
+    response.headers["X-CSRF-Token"] = csrf_token
     return csrf_token
 
 
@@ -309,6 +340,8 @@ def _invite_uses(db, code: str) -> int:
 @router.get("/registration", response_model=dict)
 def registration_status():
     """Public Beta gate state for the register page (no secrets)."""
+    if _is_desktop_local():
+        return {"mode": "closed", "terms_required": False}
     mode = settings.REGISTRATION_MODE.strip().lower()
     if mode not in {"open", "invite", "closed"}:
         mode = "closed"
@@ -325,6 +358,7 @@ _INVITE_REGISTRATION_LOCK = threading.Lock()
 
 @router.post("/register", response_model=dict)
 def register(payload: UserCreate, db: DB):
+    _require_web_auth()
     if settings.REGISTRATION_MODE.strip().lower() == "invite":
         with _INVITE_REGISTRATION_LOCK:
             return _register(payload, db)
@@ -377,10 +411,15 @@ def _register(payload: UserCreate, db: DB):
         db.rollback()
         return neutral
     hashed_pw = auth_service.get_password_hash(payload.password)
+    # Desktop-local profile: loopback-only, single user, no mail
+    # server, so email verification can never complete. The local
+    # account is created active; the remote check ensures a desktop
+    # env accidentally exposed with public URLs keeps verification.
+    desktop_local = _is_desktop_local()
     user = User(
         email=payload.email,
         hashed_password=hashed_pw,
-        is_active=False,
+        is_active=desktop_local,
     )
     db.add(user)
     try:
@@ -406,6 +445,9 @@ def _register(payload: UserCreate, db: DB):
         ))
         db.flush()
     record_audit(db, "auth.register", actor_user_id=str(user.id))
+    if desktop_local:
+        db.commit()
+        return neutral
     if not _email_send_allowed("verification", user.email):
         # Recipient cap exhausted (L3): the account is still created
         # and the response stays neutral, but no mail is queued --
@@ -420,6 +462,7 @@ def _register(payload: UserCreate, db: DB):
 
 @router.get("/verify-email")
 def verify_email(token: str, db: DB):
+    _require_web_auth()
     payload = auth_service.decode_token(token)
     if not payload or payload.get("type") != "verify":
         raise HTTPException(400, "Invalid or expired verification token")
@@ -449,6 +492,7 @@ def verify_email(token: str, db: DB):
 
 @router.get("/verify-email-change")
 def verify_email_change(token: str, db: DB):
+    _require_web_auth()
     payload = auth_service.decode_token(token)
     if (
         not payload
@@ -472,6 +516,7 @@ def _password_fingerprint(user: User) -> str:
 
 @router.post("/resend-verification", response_model=dict)
 def resend_verification(payload: EmailRequest, db: DB):
+    _require_web_auth()
     user = get_user_by_email(db, payload.email)
     if (
         user is not None
@@ -494,6 +539,7 @@ def resend_verification(payload: EmailRequest, db: DB):
 
 @router.post("/password-reset/request", response_model=dict)
 def request_password_reset(payload: EmailRequest, db: DB):
+    _require_web_auth()
     user = get_user_by_email(db, payload.email)
     if (
         user is not None
@@ -519,6 +565,7 @@ def request_password_reset(payload: EmailRequest, db: DB):
 
 @router.post("/password-reset/complete", response_model=dict)
 def complete_password_reset(payload: PasswordResetRequest, db: DB):
+    _require_web_auth()
     claims = auth_service.decode_token(payload.token)
     if not claims or claims.get("type") != "password_reset":
         raise HTTPException(400, "Invalid or expired password reset token")
@@ -555,6 +602,7 @@ def complete_password_reset(payload: PasswordResetRequest, db: DB):
 
 @router.post("/login", response_model=Token)
 def login(payload: UserLogin, response: Response, db: DB):
+    _require_web_auth()
     # Per-account failure bucket (BE-7): IP rotation cannot reset it.
     # BE-M1: reserve the attempt atomically *before* bcrypt instead of
     # peek -> verify -> record, which a parallel batch could exceed.
@@ -636,6 +684,7 @@ def _google_result_redirect(
 
 @router.get("/google/start")
 def google_login_start(db: DB, next: str | None = None):
+    _require_web_auth()
     try:
         client_id, _secret, redirect_uri = auth_service.google_oauth_configuration()
         del client_id, redirect_uri
@@ -699,6 +748,7 @@ async def google_callback_post(request: Request, db: DB):
 
 
 async def google_callback(request: Request, db: DB):
+    _require_web_auth()
     if request.method == "POST":
         params = await request.form()
     else:
@@ -773,13 +823,140 @@ async def google_callback(request: Request, db: DB):
 
 @router.post("/google")
 def reject_legacy_google_code_exchange():
+    _require_web_auth()
     raise HTTPException(
         status_code=410,
         detail="Use the secure Google sign-in redirect flow.",
     )
 
+def _desktop_origin_trusted(origin: str | None) -> bool:
+    """Origin must be a configured desktop webview origin, exactly.
+
+    A random website in the user's browser must not be able to mint
+    a desktop session: its Origin is never in the desktop profile's
+    CORS list, and the custom header below forces a CORS preflight
+    that only those origins pass.
+    """
+    if not origin:
+        return False
+    trusted = {
+        value.strip().rstrip("/").lower()
+        for value in [settings.FRONTEND_URL, *settings.CORS_ORIGINS]
+        if value and value.strip()
+    }
+    return origin.strip().rstrip("/").lower() in trusted
+
+
+def _provision_desktop_user(db) -> User:
+    """The single local user: adopt the earliest active account.
+
+    Installs that registered under the old desktop login flow keep
+    their account (and therefore their datasets/runs). A fresh
+    install gets a system user whose password is a random secret
+    nobody knows, so credential login stays impossible even if the
+    login endpoint were reachable.
+    """
+    with _DESKTOP_SESSION_LOCK:
+        user = db.scalars(
+            select(User)
+            .where(User.is_active.is_(True), User.deactivated_at.is_(None))
+            .order_by(User.created_at.asc(), User.id.asc())
+        ).first()
+        if user is None:
+            # No active account: adopt the system user, else the
+            # earliest account of any state. An old install whose only
+            # user deactivated or scheduled deletion through the web
+            # account API must not be bricked — or worse, have its data
+            # hard-deleted by maintenance while a fresh empty local
+            # user is provisioned beside it.
+            user = get_user_by_email(db, DESKTOP_LOCAL_EMAIL) or db.scalars(
+                select(User).order_by(User.created_at.asc(), User.id.asc())
+            ).first()
+        if user is not None:
+            # Opening the desktop app is the owner returning: clear
+            # any deactivation / scheduled deletion. Account deletion
+            # is not a desktop feature (the endpoints 404), and a
+            # stale deletion schedule must never erase local data.
+            if (
+                not user.is_active
+                or user.deactivated_at is not None
+                or user.deletion_scheduled_at is not None
+            ):
+                user.is_active = True
+                user.deactivated_at = None
+                user.deletion_scheduled_at = None
+                record_audit(
+                    db, "auth.desktop_user_restored", actor_user_id=str(user.id)
+                )
+                db.commit()
+            return user
+        user = User(
+            email=DESKTOP_LOCAL_EMAIL,
+            hashed_password=auth_service.get_password_hash(
+                secrets.token_urlsafe(48)
+            ),
+            is_active=True,
+        )
+        db.add(user)
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            existing = get_user_by_email(db, DESKTOP_LOCAL_EMAIL)
+            if existing is None:
+                raise
+            return existing
+        record_audit(db, "auth.desktop_user_provisioned", actor_user_id=str(user.id))
+        db.commit()
+        return user
+
+
+@router.post("/desktop-session", response_model=Token)
+def desktop_session(request: Request, response: Response, db: DB):
+    """Auto local session for the desktop app: no login, no register.
+
+    Guards, all required: desktop-local profile (never remote),
+    loopback TCP peer, loopback Host (DNS-rebinding), a configured
+    Tauri webview Origin, and a custom header (forces CORS
+    preflight, so cross-site browser calls fail before reaching
+    here). A non-browser local process could forge Origin/header,
+    but it already runs as the user with access to the data dir;
+    that is the desktop trust boundary, same as the DB file itself.
+    """
+    if not _is_desktop_local():
+        raise HTTPException(status_code=404, detail="Not found")
+    client_host = request.client.host if request.client else None
+    if client_host not in _LOOPBACK_HOSTS:
+        raise HTTPException(status_code=403, detail="Desktop session is loopback-only")
+    host_header = request.headers.get("host", "")
+    try:
+        host_name = urlsplit(f"//{host_header}").hostname
+    except ValueError:
+        host_name = None
+    if (host_name or "").lower() not in _LOOPBACK_HOSTS:
+        raise HTTPException(status_code=403, detail="Desktop session is loopback-only")
+    if request.headers.get(DESKTOP_SESSION_HEADER) != "1":
+        raise HTTPException(status_code=403, detail="Desktop session header required")
+    if not _desktop_origin_trusted(request.headers.get("origin")):
+        raise HTTPException(status_code=403, detail="Untrusted desktop origin")
+    user = _provision_desktop_user(db)
+    access_token, _refresh_token = _issue_login_tokens(db, response, user)
+    return {"access_token": access_token, "token_type": "bearer", "user": user}
+
+
 @router.get("/me", response_model=UserRead)
 def get_me(current_user: CurrentUser):
+    return current_user
+
+
+@router.patch("/me/display-name", response_model=UserRead)
+def update_display_name(payload: DisplayNameUpdate, db: DB, current_user: CurrentUser):
+    """Name-only local profile: desktop asks for a name, never email."""
+    if not _is_desktop_local():
+        raise HTTPException(status_code=404, detail="Not found")
+    current_user.display_name = payload.display_name
+    db.commit()
+    db.refresh(current_user)
     return current_user
 
 

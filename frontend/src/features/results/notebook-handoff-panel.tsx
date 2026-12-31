@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent } from "react";
 import { ArrowUpRight, Download, KeyRound, Link2, ShieldCheck, Unlink } from "lucide-react";
 import { Alert } from "@/components/ui/feedback";
@@ -37,6 +37,7 @@ import {
   type NotebookHandoffStatus,
 } from "@/features/results/notebook-handoff-state";
 import { notebookExportLabel } from "@/features/results/notebook-export-state";
+import { isDesktopRuntime, openExternalUrl } from "@/lib/runtime";
 
 interface HandoffNotice {
   tone: "success" | "warning" | "error" | "info";
@@ -57,6 +58,11 @@ interface NotebookHandoffPanelProps {
 }
 
 const PROVIDERS: NotebookHandoffProvider[] = ["colab", "kaggle"];
+// Direct Colab opening needs a Google OAuth round-trip that cannot
+// return into the desktop WebView, so desktop hides the direct
+// Colab action/connection and keeps manual download-and-upload
+// (saved to Downloads) plus direct Kaggle, which needs no redirect.
+const DESKTOP_DIRECT_PROVIDERS: NotebookHandoffProvider[] = ["kaggle"];
 
 export function NotebookHandoffPanel({
   accessToken,
@@ -91,6 +97,12 @@ export function NotebookHandoffPanel({
   const busyRef = useRef(false);
   const connectHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
+  const directProviders = onDesktop ? DESKTOP_DIRECT_PROVIDERS : PROVIDERS;
   const downloadBusy = Boolean(downloadingArtifact);
   const busy = Boolean(busyAction);
 
@@ -224,18 +236,23 @@ export function NotebookHandoffPanel({
         throw new Error("Notebook handoff returned an unusable URL.");
       }
       setOpenPhase("opening");
-      let openedTab = tab;
-      if (openedTab && !openedTab.closed) {
-        openedTab.location.replace(result.url);
+      let opened: boolean;
+      if (isDesktopRuntime()) {
+        // No tabs inside the desktop WebView: hand the URL to the
+        // user's real browser through the shell opener.
+        opened = await openExternalUrl(result.url);
+      } else if (tab && !tab.closed) {
+        tab.location.replace(result.url);
+        opened = true;
       } else {
-        openedTab = window.open(result.url, "_blank", "noopener,noreferrer");
+        opened = await openExternalUrl(result.url);
       }
       setNotice({
         tone: "success",
         title: `Opened in ${label}`,
-        message: openedTab
+        message: opened
           ? notebookHandoffOpenedMessage(provider, result.reused)
-          : `Your notebook is ready in ${label}, but the browser blocked the new tab. Use the link below to open it. Your dataset was not transferred automatically — upload or attach it inside ${label}.`,
+          : `Your notebook is ready in ${label}, but it could not be opened automatically. Use the link below to open it. Your dataset was not transferred automatically — upload or attach it inside ${label}.`,
         link: { href: result.url, label: `Open your notebook in ${label}` },
       });
     } catch (error) {
@@ -271,7 +288,7 @@ export function NotebookHandoffPanel({
       if (action === "open") {
         // Open the tab synchronously with the click so popup blockers allow
         // it, then point it at the provider URL once the backend responds.
-        const tab = window.open("about:blank", "_blank");
+        const tab = isDesktopRuntime() ? null : window.open("about:blank", "_blank");
         if (tab) tab.opener = null;
         await performOpen(provider, tab);
         return;
@@ -437,7 +454,7 @@ export function NotebookHandoffPanel({
         >
           {notebookExportLabel("download")}
         </Button>
-        {PROVIDERS.map((provider) => (
+        {directProviders.map((provider) => (
           <Button
             key={provider}
             type="button"
@@ -452,6 +469,15 @@ export function NotebookHandoffPanel({
         ))}
       </div>
 
+      {onDesktop && (
+        <p className="notebook-handoff-status" role="note">
+          Direct Open in Colab is not available in the desktop app, because
+          Google sign-in cannot return here. Download the notebook instead —
+          it is saved to your Downloads folder — then upload it in Colab
+          manually below. Direct Open in Kaggle still works.
+        </p>
+      )}
+
       <div aria-live="polite">
         {notice && (
           <Alert tone={notice.tone} title={notice.title}>
@@ -459,7 +485,16 @@ export function NotebookHandoffPanel({
             {notice.link && (
               <>
                 {" "}
-                <a href={notice.link.href} target="_blank" rel="noopener noreferrer">
+                <a
+                  href={notice.link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => {
+                    if (!isDesktopRuntime()) return;
+                    event.preventDefault();
+                    void openExternalUrl(notice.link!.href);
+                  }}
+                >
                   {notice.link.label}
                 </a>
               </>
@@ -492,7 +527,7 @@ export function NotebookHandoffPanel({
       )}
       {statusState === "ready" && status && (
         <ul className="notebook-handoff-connections">
-          {PROVIDERS.map((provider) => {
+          {directProviders.map((provider) => {
             const current = providerStatus(status, provider);
             const { label, accountLabel } = NOTEBOOK_HANDOFF_PROVIDERS[provider];
             return (
@@ -524,7 +559,7 @@ export function NotebookHandoffPanel({
         </ul>
       )}
 
-      {connectPanel === "colab" && (
+      {!onDesktop && connectPanel === "colab" && (
         <section className="notebook-handoff-connect" aria-labelledby="notebook-handoff-connect-colab">
           <h3 id="notebook-handoff-connect-colab" ref={connectHeadingRef} tabIndex={-1}>
             <ShieldCheck size={16} aria-hidden="true" /> Connect Google Drive once
@@ -566,6 +601,11 @@ export function NotebookHandoffPanel({
             href={KAGGLE_SETTINGS_URL}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(event) => {
+              if (!isDesktopRuntime()) return;
+              event.preventDefault();
+              void openExternalUrl(KAGGLE_SETTINGS_URL);
+            }}
           >
             <span>Open Kaggle account settings</span>
             <ArrowUpRight size={14} aria-hidden="true" />

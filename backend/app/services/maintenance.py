@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session as DBSession
 
-from app.config.settings import settings
+from app.config.settings import is_desktop_local, settings
 from app.db import crud
 from app.db.models import (
     AuditLog,
@@ -464,7 +464,15 @@ def _delete_collected_user_files(plan: dict) -> None:
 
 
 def _execute_scheduled_deletions(db: DBSession, now: datetime) -> int:
-    """Hard-delete accounts past the retention window (M-09)."""
+    """Hard-delete accounts past the retention window (M-09).
+
+    Never on desktop: account deletion is not a desktop feature (the
+    endpoints 404), the desktop session clears any stale schedule,
+    and maintenance must not erase the single local user's data
+    before that first session happens.
+    """
+    if is_desktop_local(settings):
+        return 0
     cutoff = now - timedelta(days=settings.ACCOUNT_DELETION_RETENTION_DAYS)
     users = db.scalars(
         select(User).where(
@@ -533,6 +541,17 @@ def run_maintenance(db: DBSession) -> dict[str, object]:
         )
 
     step("import_recovery", _recover_imports)
+
+    def _desktop_reconciliation():
+        from app.services.desktop_reconciliation import (
+            reconcile_desktop_broker,
+        )
+
+        return reconcile_desktop_broker(db, now=now)
+
+    # Desktop SQLite broker/result pruning, orphaned-delivery restore,
+    # and stuck-run reconciliation; a no-op on the web profile.
+    step("desktop_reconciliation", _desktop_reconciliation)
     step("import_retention", lambda: _prune_terminal_import_jobs(db, now))
     step("prediction_history_retention", lambda: _prune_prediction_history(db, now))
     step("recommendation_retention", lambda: _prune_recommendations(db, now))
@@ -567,6 +586,10 @@ def run_maintenance(db: DBSession) -> dict[str, object]:
     step("benchmark_retention", _benchmarks)
 
     def _outbox():
+        if is_desktop_local(settings):
+            # No mail on desktop; a stale outbox row from an old
+            # install must not be sent from the sidecar.
+            return {"skipped": "desktop"}
         from app.services.email_outbox import dispatch_pending
 
         return dispatch_pending(db)

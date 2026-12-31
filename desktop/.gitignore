@@ -1,0 +1,12 @@
+# Tauri / Rust build output
+src-tauri/target/
+src-tauri/gen/
+
+# Sidecar binaries are build artifacts (PyInstaller, Phase 3), named
+# with the target triple, e.g. binaries/melyron-backend-x86_64-pc-windows-msvc.exe
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+node_modules/
+dist/
+build/

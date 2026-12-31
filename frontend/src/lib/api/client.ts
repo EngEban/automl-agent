@@ -6,6 +6,7 @@ import {
   parseRetryAfter,
 } from "@/lib/api/errors";
 import { truncateFilename } from "@/lib/download";
+import { desktopApiBaseUrl, getCsrfToken, isDesktopRuntime, setCsrfToken } from "@/lib/runtime";
 import { canRetryAfterAuthRefresh } from "@/lib/api/request-policy";
 import { xhrUpload } from "@/lib/api/upload-transport";
 import type { UploadProgress } from "@/lib/api/upload-transport";
@@ -90,10 +91,35 @@ export function resolveApiBaseUrl(
     : `${backendOrigin}/api`;
 }
 
-/** Backend origin plus the prefix mounted by app.main:app. */
-export const API_BASE_URL = resolveApiBaseUrl(
-  process.env.NEXT_PUBLIC_API_BASE_URL,
-);
+/** Backend origin plus the prefix mounted by app.main:app.
+ * On desktop the Tauri shell injects the sidecar's loopback origin at
+ * launch (lib/runtime.ts) and it wins over the build-time env value;
+ * on the web desktopApiBaseUrl() is null and resolution is unchanged.
+ * A desktop static-export build still needs NEXT_PUBLIC_API_BASE_URL
+ * set (a loopback placeholder) so prerendering does not throw. */
+export function getApiBaseUrl(): string {
+  // Resolve on every call: the desktop shell injects the sidecar
+  // origin via initialization_script, and a module-level constant
+  // evaluated before that injection (or before a sidecar restart)
+  // would pin the build-time placeholder port forever.
+  // Fail closed on desktop: a missing/invalid injected base must
+  // never fall back to the build-time placeholder (localhost:8100),
+  // which could be a foreign process. Web resolution is unchanged
+  // (isDesktopRuntime() is false there, incl. prerender).
+  if (isDesktopRuntime() && !desktopApiBaseUrl()) {
+    throw new ApiConfigurationError(
+      "The Melyron desktop backend address is missing or invalid. Restart Melyron, then try again.",
+    );
+  }
+  return resolveApiBaseUrl(
+    desktopApiBaseUrl() ?? process.env.NEXT_PUBLIC_API_BASE_URL,
+  );
+}
+
+// Deliberately no module-level API_BASE_URL constant: evaluating it
+// at import time pins the build-time placeholder (and can throw
+// during prerender) before the desktop shell injects the real
+// loopback origin. Callers use getApiBaseUrl() per request.
 
 export interface ApiRequestOptions<TBody = never>
   extends Omit<RequestInit, "body" | "headers" | "signal"> {
@@ -339,17 +365,22 @@ export async function apiRequest<TResponse, TBody = never>(
     typeof document !== "undefined"
     && ["POST", "PUT", "PATCH", "DELETE"].includes((requestInit.method ?? "GET").toUpperCase())
   ) {
-    const csrfCookie = document.cookie
-      .split(";")
-      .map((part) => part.trim())
-      .find((part) => part.startsWith("automl_csrf="));
-    if (csrfCookie) {
-      const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
-      if (csrfToken) {
-        try {
-          headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
-        } catch {
-          headers.set("X-CSRF-Token", csrfToken);
+    const storedCsrf = getCsrfToken();
+    if (storedCsrf) {
+      headers.set("X-CSRF-Token", storedCsrf);
+    } else {
+      const csrfCookie = document.cookie
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("automl_csrf="));
+      if (csrfCookie) {
+        const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
+        if (csrfToken) {
+          try {
+            headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+          } catch {
+            headers.set("X-CSRF-Token", csrfToken);
+          }
         }
       }
     }
@@ -377,11 +408,13 @@ export async function apiRequest<TResponse, TBody = never>(
       signal: controller.signal,
       credentials: requestInit.credentials ?? "include",
     };
-    const requestUrl = `${API_BASE_URL}/${routePath}`;
+    const requestUrl = `${getApiBaseUrl()}/${routePath}`;
     const response = onUploadProgress && uploadFormData
       ? await xhrUpload(requestUrl, requestOptions, uploadFormData, onUploadProgress)
       : await fetch(requestUrl, requestOptions);
 
+    const rotatedCsrf = response.headers.get("X-CSRF-Token");
+    if (rotatedCsrf) setCsrfToken(rotatedCsrf);
     if (!response.ok) throw await readError(response);
     if (response.status === 204) return undefined as TResponse;
     // CR4-09: an empty or non-JSON 200 is a contract drift, reported
@@ -507,7 +540,7 @@ export async function apiDownloadFile(
 
   const headers = new Headers({ Accept: "application/octet-stream" });
   const routePath = path.replace(/^\/+/, "").replace(/^api(?:\/|$)/, "");
-  const requestUrl = `${API_BASE_URL}/${routePath}`;
+  const requestUrl = `${getApiBaseUrl()}/${routePath}`;
 
   const sendDownloadRequest = (accessToken: string): Promise<Response> => {
     const requestHeaders = new Headers(headers);

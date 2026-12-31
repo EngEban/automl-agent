@@ -10,6 +10,7 @@ import { Badge, Card } from "@/components/ui/surfaces";
 import { ApiError, isApiCancelled } from "@/lib/api/client";
 import { downloadAnomalyResults, getAnomalyResults } from "./results-api";
 import type { AnomalyResultsPage, TargetlessExecutionResult } from "@/types/api";
+import { saveBlobAsDownload } from "@/lib/download";
 
 const PAGE_SIZE = 100;
 
@@ -92,12 +93,7 @@ export function AnomalyRunResults({
     setDownloading(true);
     try {
       const file = await downloadAnomalyResults(token, sessionId, artifactId);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename || "anomaly_results.csv";
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlobAsDownload(file.blob, file.filename || "anomaly_results.csv");
     } catch (reason) {
       if (reason instanceof ApiError && (reason.status === 401)) onUnauthorized?.();
       else setErrorState({ key: queryKey, message: reason instanceof ApiError ? reason.message : "The anomaly results CSV could not be downloaded." });

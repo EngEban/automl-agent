@@ -32,6 +32,7 @@ import {
   shouldApplyAuthSessionInvalidation,
 } from "@/features/auth/auth-session-state";
 import { assertFields } from "@/lib/api/response-validation";
+import { isDesktopRuntime } from "@/lib/runtime";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
 import type {
   AuthTokenResponse,
@@ -300,7 +301,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const restoreSession = useCallback(async (): Promise<boolean> => {
     const epoch = epochRef.current.begin();
     try {
-      const result = await apiRequest<AuthTokenResponse>("/auth/session");
+      // Desktop has no login: bootstrap the auto local session
+      // (loopback sidecar provisions/adopts the single local user).
+      // The custom header forces a CORS preflight so arbitrary
+      // websites cannot mint desktop sessions. Retry with backoff:
+      // the sidecar may still be starting on first paint.
+      let result: AuthTokenResponse;
+      if (isDesktopRuntime()) {
+        // Cold start on a slow Windows laptop: PyInstaller unpack,
+        // migrations and the shell's own 90s health wait can all
+        // outlast a short retry ladder, and giving up early strands
+        // the user on an "unavailable" screen with no sign-in to
+        // fall back to. Keep retrying for at least 120s of delays
+        // (plus each attempt's timeout) before surfacing failure.
+        const delaysMs = [
+          0, 1000, 2000, 4000, 8000, 10000, 10000, 15000, 15000,
+          20000, 20000, 20000,
+        ];
+        let lastError: unknown = null;
+        result = undefined as unknown as AuthTokenResponse;
+        for (const delay of delaysMs) {
+          if (delay > 0) {
+            await new Promise((resolve) => { window.setTimeout(resolve, delay); });
+          }
+          if (!epochRef.current.isCurrent(epoch)) return false;
+          try {
+            result = await apiRequest<AuthTokenResponse>("/auth/desktop-session", {
+              method: "POST",
+              headers: { "X-Melyron-Desktop-Session": "1" },
+              timeoutMs: 5_000,
+              _allowRefresh: false,
+            });
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            // A definitive rejection (guard/origin) will not heal
+            // by retrying; transport/5xx while starting might.
+            // 408 (timeout) and 429 (rate limited -- the desktop
+            // session limiter during a slow cold start) are
+            // transient too, so they stay in the ladder.
+            if (
+              error instanceof ApiError
+              && error.status >= 400
+              && error.status < 500
+              && error.status !== 408
+              && error.status !== 429
+            ) {
+              throw error;
+            }
+          }
+        }
+        if (lastError) throw lastError;
+      } else {
+        result = await apiRequest<AuthTokenResponse>("/auth/session");
+      }
       if (!isAuthResponse(result)) throw new Error("Unexpected session restoration response.");
       if (!epochRef.current.isCurrent(epoch)) return false;
       clearRefreshedAccessToken();
@@ -315,7 +370,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return true;
     } catch (error) {
       if (!epochRef.current.isCurrent(epoch)) return false;
-      if (error instanceof ApiError && error.status === 401) {
+      if (error instanceof ApiError && error.status === 401 && !isDesktopRuntime()) {
         const refreshed = await refreshSession();
         return Boolean(refreshed);
       }
@@ -352,6 +407,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [invalidateConfirmedSession]);
 
   const login = useCallback(async (credentials: LoginRequest) => {
+    // Desktop has no credential login; bootstrap the local session.
+    if (isDesktopRuntime()) {
+      await restoreSession();
+      return;
+    }
     const epoch = epochRef.current.begin();
     sessionActiveRef.current = false;
     currentTokenRef.current = null;
@@ -385,7 +445,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       throw error;
     }
-  }, [adoptToken, clearRefreshTimer]);
+  }, [adoptToken, clearRefreshTimer, restoreSession]);
 
   const register = useCallback((details: RegisterRequest) =>
     apiRequest<RegisterResponse, RegisterRequest>("/auth/register", {
@@ -395,6 +455,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }), []);
 
   const logout = useCallback(async () => {
+    // Desktop has no sign-out: the local session is the app.
+    // Re-bootstrap it (callers hitting 401 land back authenticated)
+    // and report not-revoked so nothing routes to a login page.
+    if (isDesktopRuntime()) {
+      await restoreSession();
+      return false;
+    }
     // FE-M4: capture the generation this logout belongs to. If a
     // newer login/restore superseded it while the request was in
     // flight, the completion must not sign out (or broadcast-sign-out)
@@ -424,7 +491,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Network/timeouts do not confirm revocation or logout success.
       return false;
     }
-  }, [invalidateConfirmedSession]);
+  }, [invalidateConfirmedSession, restoreSession]);
 
   const verifySession = useCallback(async (): Promise<SessionVerification> => {
     const token = currentTokenRef.current ?? accessToken;

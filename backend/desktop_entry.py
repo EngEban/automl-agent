@@ -1,0 +1,1063 @@
+"""Desktop sidecar entrypoint (PyInstaller target).
+
+Subcommands:
+  serve  --data-dir <dir> --port <n>   API + worker/beat supervision
+  worker --data-dir <dir> --queues <csv> --concurrency <n> --pool <p>
+  beat   --data-dir <dir>              Celery beat (maintenance clock)
+
+Stdlib-only at module level on purpose: the desktop profile must be in
+the environment *before* any app module imports Settings. The profile
+derivation mirrors app.config.settings.desktop_profile_defaults (a
+parity test keeps them in sync) because importing that module would
+freeze web defaults into the Settings singleton first.
+
+The profile is forced, not defaulted: a stray inherited environment
+(a copied web .env exported in the shell that launched the app) must
+never redirect the database, open registration, enable docs/metrics,
+or substitute weaker secrets. Secrets are generated on first run into
+<data-dir>/secrets.env (owner-only where the OS supports it), validated
+on every run, and never baked into the installer or passed on a
+command line.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import errno
+import json
+import multiprocessing
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote
+
+VERSION = "0.1.0"
+
+SECRET_KEYS = (
+    "SECRET_KEY",
+    "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
+    "NOTEBOOK_HANDOFF_ENCRYPTION_KEY",
+    "ARTIFACT_SIGNING_KEY",
+    "REFRESH_RESPONSE_ENCRYPTION_KEY",
+)
+_FERNET_KEYS = {
+    "PROVIDER_CREDENTIAL_ENCRYPTION_KEY",
+    "NOTEBOOK_HANDOFF_ENCRYPTION_KEY",
+}
+_LOCK_FILE_NAME = ".melyron.lock"
+_MIGRATION_STATE_NAME = ".migration-state.json"
+
+
+def _sqlite_url(prefix: str, path: Path) -> str:
+    # SQLite URI filename form, percent-encoded: the plain form cannot
+    # represent '?', '#', or '%' in a real app-data path, and
+    # SQLAlchemy does not unquote escapes outside URI mode.
+    # Mirrors settings._sqlite_url.
+    return f"{prefix}:///file:{quote(Path(path).as_posix(), safe='/:')}?uri=true"
+
+
+def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
+    """Mirror of settings.desktop_profile_defaults, as env strings,
+    plus the env-only desktop decisions (pretrained download, torch
+    cache, no bytecode/user-site writes into the install dir)."""
+    data_dir = Path(data_dir).expanduser().resolve()
+    return {
+        "ENVIRONMENT": "desktop",
+        "DEPLOYMENT_MODE": "auto",
+        "STORAGE_BACKEND": "local",
+        "API_HOST": "127.0.0.1",
+        "API_PORT": str(port),
+        "DATABASE_URL": _sqlite_url("sqlite", data_dir / "melyron.db"),
+        "STORAGE_DIR": str(data_dir / "storage"),
+        # Forced like STORAGE_DIR: settings only derives these from
+        # STORAGE_DIR when unset, so an inherited UPLOAD_DIR etc.
+        # would otherwise write user data outside the data dir.
+        "UPLOAD_DIR": str(data_dir / "storage" / "uploads"),
+        "REPORT_DIR": str(data_dir / "storage" / "reports"),
+        "FIGURE_DIR": str(data_dir / "storage" / "figures"),
+        "MODEL_DIR": str(data_dir / "storage" / "models"),
+        "CELERY_BROKER_URL": _sqlite_url("sqla+sqlite", data_dir / "broker.db"),
+        "CELERY_RESULT_BACKEND": _sqlite_url("db+sqlite", data_dir / "results.db"),
+        "REDIS_STATE_URL": _sqlite_url("sqlite", data_dir / "state.db"),
+        "APP_BASE_URL": f"http://127.0.0.1:{port}",
+        "FRONTEND_URL": "http://tauri.localhost",
+        "CORS_ORIGINS": (
+            '["http://tauri.localhost","https://tauri.localhost",'
+            f'"tauri://localhost","http://127.0.0.1:{port}"]'
+        ),
+        "REGISTRATION_MODE": "closed",
+        "ALLOW_PUBLIC_REGISTRATION": "false",
+        "REGISTRATION_INVITE_CODES": "[]",
+        "REPORT_RENDER_MODE": "local",
+        "ENABLE_API_DOCS": "false",
+        "ENABLE_METRICS": "false",
+        "GOOGLE_CLIENT_ID": "",
+        "GOOGLE_CLIENT_SECRET": "",
+        "GOOGLE_DRIVE_CLIENT_ID": "",
+        "GOOGLE_DRIVE_CLIENT_SECRET": "",
+        "RESEND_API_KEY": "",
+        "BACKUP_DIR": "",
+        "BACKUP_OFFSITE_DIR": "",
+        "BACKUP_PASSPHRASE": "",
+        "ALLOW_UNSIGNED_LEGACY_ARTIFACTS": "false",
+        "AUTH_COOKIE_DOMAIN": "",
+        "TRUSTED_PROXY_IPS": "",
+        "TRUSTED_PROXY_HOPS": "0",
+        "IMAGE_TRAIN_MAX_DATALOADER_WORKERS": "0",
+        # Estimator parallelism spawns joblib/loky workers; in the
+        # frozen sidecar that re-executes the binary (and oversubscribes
+        # a CPU-only laptop already running API + workers). Single-job
+        # estimators on desktop; freeze_support() in main() is the
+        # other half of this guard.
+        "ESTIMATOR_MAX_JOBS": "1",
+        "TARGETLESS_MAX_ESTIMATOR_JOBS": "1",
+        "AUTH_COOKIE_SAMESITE": "none",
+        "AUTH_COOKIE_SECURE": "true",
+        # Pretrained weights are not bundled (installer size); the run
+        # config still requires the user to explicitly opt in and name
+        # the exact weights, and that opt-in is the download consent.
+        # Downloads land in the data dir (TORCH_HOME) so they persist
+        # across upgrades and work offline after the first fetch.
+        "MELYRON_PRETRAINED_DOWNLOAD": "allow",
+        "TORCH_HOME": str(data_dir / "torch"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        # UTF-8 mode for worker/beat children too (the shell sets it
+        # for serve, but a direct desktop_entry run must not fall
+        # back to a Windows code page for paths/logs).
+        "PYTHONUTF8": "1",
+    }
+
+
+def _fernet_key() -> str:
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+
+
+def _generate_secret(key: str) -> str:
+    return _fernet_key() if key in _FERNET_KEYS else secrets.token_urlsafe(48)
+
+
+def _validate_secret_values(values: dict[str, str], path: Path) -> None:
+    """Every present secret must be well-formed; values never logged."""
+    for key, value in values.items():
+        if key not in SECRET_KEYS:
+            continue
+        valid = (
+            len(value) >= 32
+            and not any(char.isspace() for char in value)
+            and not re.search(
+                r"(change[_-]?me|placeholder|example|replace[_-]?me|todo)",
+                value,
+                re.IGNORECASE,
+            )
+        )
+        if valid and key in _FERNET_KEYS:
+            try:
+                valid = len(base64.urlsafe_b64decode(value.encode("ascii"))) == 32
+            except (binascii.Error, ValueError, UnicodeEncodeError):
+                valid = False
+        if not valid:
+            raise RuntimeError(
+                f"{key} in {path} is missing or malformed. Refusing to "
+                "start with a weak or corrupt desktop secret; restore "
+                "secrets.env from backup, or remove the malformed line "
+                "to regenerate it (regenerating an encryption key makes "
+                "previously stored credentials unreadable)."
+            )
+    present = [values[key] for key in SECRET_KEYS if key in values]
+    if len(set(present)) != len(present):
+        raise RuntimeError(
+            f"Desktop secrets in {path} must differ per purpose; "
+            "refusing to start with a reused secret value."
+        )
+
+
+def _atomic_write_text(path: Path, text: str, *, owner_only: bool = False) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    if owner_only:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass  # Windows ACLs: the app-data dir is already per-user.
+    # Windows: antivirus/indexer or a just-exited reader can hold the
+    # destination briefly, making replace fail with PermissionError.
+    # Retry with backoff instead of failing startup over a transient
+    # lock; any other error (or a persistent lock) still raises.
+    delay = 0.05
+    for attempt in range(6):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(delay)
+            delay *= 2
+
+
+def ensure_secrets(data_dir: Path) -> dict[str, str]:
+    """Load <data-dir>/secrets.env, generating/completing it as needed.
+
+    A partial file (crash during first-run generation, a line removed
+    by hand) is completed in place, preserving every existing value;
+    a malformed existing value fails loudly instead of being silently
+    replaced over encrypted data.
+    """
+    path = Path(data_dir) / "secrets.env"
+    values: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                if key.strip() in SECRET_KEYS:
+                    values[key.strip()] = value.strip()
+    _validate_secret_values(values, path)
+    missing = [key for key in SECRET_KEYS if key not in values]
+    if not missing:
+        return values
+    for key in missing:
+        values[key] = _generate_secret(key)
+    _validate_secret_values(values, path)
+    _atomic_write_text(
+        path,
+        "# Generated on first desktop run. Keep private; losing the\n"
+        "# encryption keys makes stored provider credentials unreadable.\n"
+        + "\n".join(f"{key}={values[key]}" for key in SECRET_KEYS)
+        + "\n",
+        owner_only=True,
+    )
+    return values
+
+
+def apply_desktop_env(data_dir: Path, port: int) -> Path:
+    """Force the desktop profile + stored secrets into the environment.
+
+    Forced, not setdefault: inherited values must not weaken or
+    redirect the sidecar. Returns the resolved data directory.
+    """
+    if not 1 <= int(port) <= 65_535:
+        raise RuntimeError(f"Invalid desktop port: {port}")
+    data_dir = Path(data_dir).expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for sub in (
+        "storage",
+        "storage/uploads",
+        "storage/reports",
+        "storage/figures",
+        "storage/models",
+        "logs",
+        "backups",
+        "torch",
+    ):
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
+    for key, value in desktop_env(data_dir, port).items():
+        os.environ[key] = value
+    for key, value in ensure_secrets(data_dir).items():
+        os.environ[key] = value
+    return data_dir
+
+
+class DataDirLock:
+    """Exclusive single-instance lock on the data directory.
+
+    Held by the serve process for its whole lifetime: two sidecars on
+    one data dir would race migrations, the SQLite broker, and beat.
+    Worker/beat children do not take it (they are serve's children).
+    The OS releases the lock when the holder dies, however it dies,
+    so a crashed install never needs stale-lock cleanup.
+    """
+
+    def __init__(self, data_dir: Path) -> None:
+        self._path = Path(data_dir) / _LOCK_FILE_NAME
+        self._handle = None
+
+    def acquire(self) -> "DataDirLock":
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self._path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise RuntimeError(
+                "Another Melyron desktop backend is already using "
+                f"{self._path.parent}. Close the other instance first."
+            ) from exc
+        self._handle = handle
+        try:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n".encode("ascii"))
+            handle.flush()
+        except OSError:
+            pass  # pid stamp is diagnostic only
+        return self
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+
+    def __enter__(self) -> "DataDirLock":
+        return self.acquire()
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+
+def _backend_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent
+
+
+def _database_state(db_path: Path) -> tuple[set[str], list[str]]:
+    """(tables, alembic revisions) of the desktop DB, empty if absent."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return set(), []
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(db_path, timeout=30.0)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            revisions: list[str] = []
+            if "alembic_version" in tables:
+                revisions = [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT version_num FROM alembic_version"
+                    )
+                ]
+            return tables, revisions
+        finally:
+            conn.close()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Desktop database {db_path} cannot be read ({type(exc).__name__}); "
+            "refusing to start over it. Restore it from a backup."
+        ) from exc
+
+
+def _is_fresh_database(db_path: Path) -> bool:
+    tables, revisions = _database_state(db_path)
+    return not revisions and not (tables - {"alembic_version"})
+
+
+def _alembic_config(db_path: Path):
+    from alembic.config import Config
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(_backend_root() / "alembic"))
+    # Explicit target: migrations must hit the data-dir file even if
+    # the Settings singleton was imported under another profile.
+    # '%%' escapes configparser interpolation of percent-encoded paths.
+    cfg.set_main_option(
+        "sqlalchemy.url", _sqlite_url("sqlite", db_path).replace("%", "%%")
+    )
+    return cfg
+
+
+def _migration_state_path(data_dir: Path) -> Path:
+    return Path(data_dir) / _MIGRATION_STATE_NAME
+
+
+def _read_migration_state(data_dir: Path) -> dict | None:
+    path = _migration_state_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"Migration state {path} is unreadable; refusing to guess "
+            "whether a migration was interrupted."
+        ) from exc
+    return state if isinstance(state, dict) else None
+
+
+def _write_migration_state(data_dir: Path, state: dict) -> None:
+    _atomic_write_text(
+        _migration_state_path(data_dir), json.dumps(state, indent=2) + "\n"
+    )
+
+
+def _clear_migration_state(data_dir: Path) -> None:
+    _migration_state_path(data_dir).unlink(missing_ok=True)
+
+
+def _remove_sqlite_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(str(db_path) + suffix).unlink(missing_ok=True)
+
+
+def _backup_database(data_dir: Path, db_path: Path) -> Path:
+    """Consistent pre-migration backup via the SQLite backup API.
+
+    The WAL is checkpointed first and the destination is left in
+    rollback-journal mode, so the backup is one self-contained file
+    with no sidecars to lose.
+    """
+    import sqlite3
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = (
+        Path(data_dir)
+        / "backups"
+        / f"melyron-{stamp}-{os.getpid()}-{secrets.token_hex(3)}.db"
+    )
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    source = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        with contextlib.suppress(sqlite3.Error):
+            source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        dest = sqlite3.connect(backup, timeout=30.0)
+        try:
+            source.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")
+            dest.commit()
+        finally:
+            dest.close()
+    finally:
+        source.close()
+    _remove_sqlite_sidecars(backup)
+    return backup
+
+
+def _prune_backups(data_dir: Path, keep: int = 5) -> None:
+    backups = sorted((Path(data_dir) / "backups").glob("melyron-*.db"))
+    for old in backups[:-keep] if len(backups) > keep else []:
+        old.unlink(missing_ok=True)
+        _remove_sqlite_sidecars(old)
+
+
+def _restore_database_backup(backup: Path, db_path: Path) -> None:
+    """Replace the DB with a backup, WAL sidecars included in the swap.
+
+    Copying only the main file (the old behaviour) left the failed
+    migration's -wal/-shm beside the restored file, and SQLite would
+    replay those pages over the restore on next open.
+    """
+    import sqlite3
+
+    _remove_sqlite_sidecars(db_path)
+    tmp = db_path.with_name(f".{db_path.name}.{os.getpid()}.restore")
+    shutil.copy2(backup, tmp)
+    tmp.replace(db_path)
+    _remove_sqlite_sidecars(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        result = conn.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        conn.close()
+    if not result or result[0] != "ok":
+        raise RuntimeError(
+            f"Restored database {db_path} failed its integrity check."
+        )
+
+
+def run_migrations(data_dir: Path) -> None:
+    """Fresh DB: create_all + stamp head. Existing DB: backup + upgrade.
+
+    Historical migrations target PostgreSQL DDL (ALTER COLUMN,
+    constraint alters) that SQLite cannot execute, and rewriting
+    applied migration history is forbidden. A fresh desktop database
+    therefore gets the current schema directly and is stamped at head;
+    upgrades from a previous desktop version run only the migrations
+    newer than its stamp, which must be authored SQLite-safe (batch
+    mode).
+
+    Resumable: a state file records an in-progress fresh init or
+    upgrade (with its original pre-migration backup). A crash or kill
+    mid-migration resumes on next start instead of treating a partial
+    schema as a legacy database, and a failed upgrade restores the
+    original backup (WAL sidecars removed) and exits non-zero: the
+    app must never start against a half-migrated database. A database
+    already at head skips both backup and upgrade.
+    """
+    data_dir = Path(data_dir).expanduser().resolve()
+    db_path = data_dir / "melyron.db"
+    os.environ.setdefault("DATABASE_URL", _sqlite_url("sqlite", db_path))
+    state = _read_migration_state(data_dir)
+    tables, revisions = _database_state(db_path)
+    cfg = _alembic_config(db_path)
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory.from_config(cfg)
+    heads = set(script.get_heads())
+    if revisions and set(revisions) == heads:
+        _clear_migration_state(data_dir)
+        return
+    known = {rev.revision for rev in script.walk_revisions()}
+    unknown = [rev for rev in revisions if rev not in known]
+    if unknown:
+        raise SystemExit(
+            "Desktop database was created by a newer Melyron version "
+            f"(unknown migration {unknown[0]}); upgrade the app instead "
+            "of starting this version against it."
+        )
+
+    fresh = not revisions and not (tables - {"alembic_version"})
+    interrupted_fresh = (
+        not revisions and state is not None and state.get("phase") == "fresh"
+    )
+    if fresh or interrupted_fresh:
+        if state is None:
+            _write_migration_state(
+                data_dir, {"phase": "fresh", "target": sorted(heads)}
+            )
+        try:
+            from alembic import command
+            from sqlalchemy import create_engine
+
+            from app.db import models as _models  # noqa: F401
+            from app.db.base import Base
+
+            engine = create_engine(_sqlite_url("sqlite", db_path))
+            try:
+                # checkfirst create_all is idempotent, so resuming a
+                # partial fresh init simply completes the schema.
+                Base.metadata.create_all(engine)
+            finally:
+                engine.dispose()
+            command.stamp(cfg, "head")
+        except Exception as exc:
+            # Keep the state file: next start resumes the fresh init
+            # instead of running historical migrations over it.
+            print(
+                f"Desktop database initialisation failed ({exc}); "
+                "it will resume on next start.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        _clear_migration_state(data_dir)
+        return
+
+    backup: Path | None = None
+    if state is not None and state.get("phase") == "upgrade":
+        recorded = state.get("backup")
+        if isinstance(recorded, str) and Path(recorded).exists():
+            # Resume against the original pre-migration backup, not a
+            # fresh backup of the half-migrated intermediate state.
+            backup = Path(recorded)
+    if backup is None:
+        backup = _backup_database(data_dir, db_path)
+        _write_migration_state(
+            data_dir,
+            {
+                "phase": "upgrade",
+                "backup": str(backup),
+                "from": revisions,
+                "target": sorted(heads),
+            },
+        )
+    try:
+        from alembic import command
+
+        command.upgrade(cfg, "head")
+    except Exception as exc:
+        try:
+            _restore_database_backup(backup, db_path)
+        except Exception as restore_exc:
+            print(
+                f"Migration failed ({exc}) and restoring {backup} "
+                f"also failed ({restore_exc}); database left untouched "
+                "for manual recovery.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        _clear_migration_state(data_dir)
+        print(
+            f"Migration failed ({exc}); database restored from {backup}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+    _clear_migration_state(data_dir)
+    _prune_backups(data_dir)
+
+
+def _child_command(*args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, str(Path(__file__).resolve()), *args]
+
+
+def _child_creation_flags(platform_name: str | None = None) -> int:
+    """CREATE_NO_WINDOW on Windows: worker/beat children of the GUI
+    sidecar must never flash (or own) a console window."""
+    if (platform_name or os.name) == "nt":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+@dataclass(frozen=True)
+class ChildSpec:
+    name: str
+    args: tuple[str, ...]
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _ChildState:
+    spec: ChildSpec
+    process: object | None = None
+    restarts: int = 0
+    started_at: float = 0.0
+    next_restart_at: float = 0.0
+
+
+class ChildSupervisor:
+    """Spawn worker/beat children and restart them if they die.
+
+    A crashed worker otherwise leaves the API up but every run queued
+    forever until the user restarts the app. Restarts back off
+    exponentially (capped) so a child that cannot start at all does
+    not spin; a child that ran stably resets its backoff.
+    """
+
+    def __init__(
+        self,
+        specs: list[ChildSpec],
+        *,
+        spawn_fn=None,
+        clock=time.monotonic,
+        max_backoff_seconds: float = 30.0,
+        stable_seconds: float = 60.0,
+    ) -> None:
+        self._states = [_ChildState(spec=spec) for spec in specs]
+        self._spawn_fn = spawn_fn or self._default_spawn
+        self._clock = clock
+        self._max_backoff = max_backoff_seconds
+        self._stable_seconds = stable_seconds
+        self._stopping = threading.Event()
+
+    @staticmethod
+    def _default_spawn(spec: ChildSpec):
+        env = {**os.environ, **spec.extra_env}
+        kwargs: dict = {"env": env, "stdin": subprocess.DEVNULL}
+        flags = _child_creation_flags()
+        if flags:
+            kwargs["creationflags"] = flags
+        return subprocess.Popen(_child_command(*spec.args), **kwargs)
+
+    def _spawn(self, state: _ChildState, now: float) -> None:
+        state.process = self._spawn_fn(state.spec)
+        state.started_at = now
+
+    def start_all(self) -> None:
+        now = self._clock()
+        for state in self._states:
+            try:
+                self._spawn(state, now)
+            except OSError as exc:
+                # API still serves; monitor retries the child.
+                state.restarts = 1
+                state.next_restart_at = now + 1.0
+                print(
+                    f"Desktop {state.spec.name} child failed to start "
+                    f"({exc}); retrying",
+                    file=sys.stderr,
+                )
+
+    def poll_once(self, now: float | None = None) -> None:
+        if self._stopping.is_set():
+            return
+        now = self._clock() if now is None else now
+        for state in self._states:
+            if state.process is None:
+                if now >= state.next_restart_at:
+                    print(
+                        f"Restarting desktop {state.spec.name} child "
+                        f"(attempt {state.restarts})",
+                        file=sys.stderr,
+                    )
+                    try:
+                        self._spawn(state, now)
+                    except OSError as exc:
+                        state.restarts += 1
+                        delay = min(
+                            2.0 ** (state.restarts - 1), self._max_backoff
+                        )
+                        state.next_restart_at = now + delay
+                        print(
+                            f"Desktop {state.spec.name} child failed to "
+                            f"start ({exc}); retrying in {delay:.0f}s",
+                            file=sys.stderr,
+                        )
+                continue
+            returncode = state.process.poll()
+            if returncode is None:
+                continue
+            uptime = now - state.started_at
+            if uptime >= self._stable_seconds:
+                state.restarts = 0
+            state.restarts += 1
+            delay = min(2.0 ** (state.restarts - 1), self._max_backoff)
+            state.process = None
+            state.next_restart_at = now + delay
+            print(
+                f"Desktop {state.spec.name} child exited "
+                f"(code {returncode}); restarting in {delay:.0f}s",
+                file=sys.stderr,
+            )
+
+    def monitor(self, stop_event: threading.Event, interval: float = 0.5) -> None:
+        while not stop_event.wait(interval):
+            try:
+                self.poll_once()
+            except Exception as exc:  # a spawn failure must not kill the API
+                print(
+                    f"Desktop child supervision error ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                )
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self._stopping.set()
+        processes = [
+            state.process for state in self._states if state.process is not None
+        ]
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=timeout)
+        for state in self._states:
+            state.process = None
+
+
+def _windows_process_handle(pid: int):
+    """OpenProcess handle + kernel32, or (None, kernel32, last_error)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    # PROCESS_QUERY_LIMITED_INFORMATION: enough to wait on the process
+    # and read its creation time, no elevation or debug rights needed.
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    return handle, kernel32, ctypes.get_last_error()
+
+
+def _windows_process_creation_time(pid: int) -> int | None:
+    """Process creation FILETIME, to detect pid reuse after death."""
+    import ctypes
+    from ctypes import wintypes
+
+    handle, kernel32, _error = _windows_process_handle(pid)
+    if not handle:
+        return None
+    try:
+        class _FileTime(ctypes.Structure):
+            _fields_ = [
+                ("low", wintypes.DWORD),
+                ("high", wintypes.DWORD),
+            ]
+
+        creation, exit_time, kernel_time, user_time = (
+            _FileTime(), _FileTime(), _FileTime(), _FileTime(),
+        )
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        return (creation.high << 32) | creation.low
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_pid_exists(pid: int, expected_creation: int | None = None) -> bool:
+    """Windows liveness via ctypes.
+
+    Signal-0 probing is not safe on Windows: signal 0 is
+    CTRL_C_EVENT territory and can terminate the target.
+    OpenProcess + WaitForSingleObject is the safe check; a creation
+    time mismatch means the pid was reused by an unrelated process.
+    """
+    from ctypes import wintypes
+
+    handle, kernel32, error = _windows_process_handle(pid)
+    if not handle:
+        # ERROR_ACCESS_DENIED (5): the process exists, we just may not
+        # open it. ERROR_INVALID_PARAMETER (87): no such process.
+        return error == 5
+    try:
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        wait_result = kernel32.WaitForSingleObject(handle, 0)
+        if wait_result == 0:  # WAIT_OBJECT_0: process has exited
+            return False
+        if wait_result != 0x102:  # not WAIT_TIMEOUT: treat as gone
+            return False
+    finally:
+        kernel32.CloseHandle(handle)
+    if expected_creation is not None:
+        creation = _windows_process_creation_time(pid)
+        if creation is not None and creation != expected_creation:
+            return False
+    return True
+
+
+def _pid_exists(pid: int, expected_creation: int | None = None) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _windows_pid_exists(pid, expected_creation)
+    # POSIX: libc kill(pid, 0) is a pure existence/permission probe.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.kill(int(pid), 0) == 0:
+        return True
+    return ctypes.get_errno() == errno.EPERM
+
+
+def _parent_watchdog(
+    parent: int | None = None,
+    *,
+    poll_seconds: float = 2.0,
+    exists_fn=None,
+    ppid_fn=None,
+    exit_fn=None,
+) -> None:
+    """Exit when the supervising parent process dies.
+
+    The Tauri shell kills the sidecar (serve) process; on Windows that
+    is TerminateProcess, which cannot run serve's finally-block child
+    cleanup, so worker/beat children must not outlive it as orphans
+    holding the SQLite files. Serve itself watches the Tauri shell the
+    same way. Liveness is probed without signal 0 (see
+    _windows_pid_exists); pid reuse is fenced by creation time on
+    Windows and by reparenting (ppid change) on POSIX.
+    """
+    parent = os.getppid() if parent is None else parent
+    if parent <= 1:
+        return
+    exists = exists_fn or _pid_exists
+    getppid = ppid_fn or os.getppid
+    exit_process = exit_fn or (lambda: os._exit(0))
+    expected_creation = (
+        _windows_process_creation_time(parent) if os.name == "nt" else None
+    )
+    while True:
+        time.sleep(poll_seconds)
+        if getppid() != parent:
+            exit_process()
+            return
+        try:
+            alive = exists(parent, expected_creation)
+        except TypeError:
+            alive = exists(parent)
+        if not alive:
+            exit_process()
+            return
+
+
+def _start_parent_watchdog() -> None:
+    threading.Thread(
+        target=_parent_watchdog, name="parent-watchdog", daemon=True
+    ).start()
+
+
+def serve(data_dir: Path, port: int) -> int:
+    data_dir = Path(data_dir).expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = DataDirLock(data_dir).acquire()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    supervisor: ChildSupervisor | None = None
+    stop_monitor = threading.Event()
+    try:
+        data_dir = apply_desktop_env(data_dir, port)
+        _start_parent_watchdog()
+        run_migrations(data_dir)
+
+        # Two worker children mirror the compose queue families. Pools
+        # are Windows-safe (Celery prefork does not run on Windows):
+        # training is solo/concurrency 1 (CPU-only, isolation), light
+        # queues use threads. Beat is the single maintenance clock.
+        supervisor = ChildSupervisor(
+            [
+                ChildSpec(
+                    "training-worker",
+                    (
+                        "worker", "--data-dir", str(data_dir),
+                        "--port", str(port), "--queues", "training",
+                        "--concurrency", "1", "--pool", "solo",
+                    ),
+                    {"CELERY_WORKER_PROFILE": "training"},
+                ),
+                ChildSpec(
+                    "light-worker",
+                    (
+                        "worker", "--data-dir", str(data_dir),
+                        "--port", str(port),
+                        "--queues", "light,imports,agent",
+                        "--concurrency", "2", "--pool", "threads",
+                    ),
+                    {"CELERY_WORKER_PROFILE": "light"},
+                ),
+                ChildSpec(
+                    "beat",
+                    ("beat", "--data-dir", str(data_dir), "--port", str(port)),
+                ),
+            ]
+        )
+        def start_workers_later() -> None:
+            # API-first startup: three frozen worker/beat processes
+            # importing the full ML stack concurrently starved uvicorn
+            # on CPU-only Windows laptops (>2 min to first paint).
+            # Give the API a head start; queued work simply waits a
+            # few seconds in the local broker.
+            if stop_monitor.wait(12):
+                return
+            supervisor.start_all()
+            supervisor.monitor(stop_monitor)
+
+        threading.Thread(
+            target=start_workers_later,
+            name="child-supervisor",
+            daemon=True,
+        ).start()
+
+        import uvicorn
+
+        uvicorn.run("app.main:app", host="127.0.0.1", port=port, workers=1)
+    finally:
+        stop_monitor.set()
+        if supervisor is not None:
+            supervisor.stop()
+        lock.release()
+    return 0
+
+
+def worker(data_dir: Path, port: int, queues: str, concurrency: int, pool: str) -> int:
+    data_dir = apply_desktop_env(data_dir, port)
+    _start_parent_watchdog()
+    from app.worker.worker import celery_app
+
+    celery_app.worker_main(
+        [
+            "worker",
+            "--queues", queues,
+            "--concurrency", str(concurrency),
+            "--pool", pool,
+            "--loglevel", "info",
+            "--without-gossip",
+            "--without-mingle",
+        ]
+    )
+    return 0
+
+
+def beat(data_dir: Path, port: int) -> int:
+    data_dir = apply_desktop_env(data_dir, port)
+    _start_parent_watchdog()
+    from app.worker.worker import celery_app
+
+    celery_app.start(
+        [
+            "beat",
+            "--loglevel", "info",
+            "--schedule", str(data_dir / "beat-schedule"),
+        ]
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    # First, before argparse: multiprocessing/joblib workers in the
+    # frozen Windows sidecar re-execute this binary; freeze_support
+    # intercepts those invocations instead of re-running serve/worker
+    # (which would collide with the data-dir lock / spawn recursively).
+    multiprocessing.freeze_support()
+    parser = argparse.ArgumentParser(prog="melyron-backend")
+    parser.add_argument("--version", action="store_true")
+    sub = parser.add_subparsers(dest="command")
+    for name in ("serve", "worker", "beat"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--data-dir", required=True, type=Path)
+        cmd.add_argument("--port", type=int, default=8100)
+        if name == "worker":
+            cmd.add_argument("--queues", default="light")
+            cmd.add_argument("--concurrency", type=int, default=1)
+            cmd.add_argument("--pool", default="solo")
+    args = parser.parse_args(argv)
+    if args.version:
+        print(f"melyron-backend {VERSION}")
+        return 0
+    try:
+        if args.command == "serve":
+            return serve(args.data_dir, args.port)
+        if args.command == "worker":
+            return worker(args.data_dir, args.port, args.queues, args.concurrency, args.pool)
+        if args.command == "beat":
+            return beat(args.data_dir, args.port)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

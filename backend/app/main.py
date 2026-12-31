@@ -14,7 +14,13 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from app.api.errors import install_error_handlers
 from app.api.router import router
-from app.config.settings import is_remote_deployment, settings, validate_security_settings
+from app.config.settings import (
+    is_desktop_environment,
+    is_desktop_local,
+    is_remote_deployment,
+    settings,
+    validate_security_settings,
+)
 from app.db.session import SessionLocal
 from app.services import metrics as metrics_service
 from app import __version__
@@ -81,11 +87,13 @@ async def lifespan(app: FastAPI):
                 )
             await asyncio.sleep(settings.MAINTENANCE_INTERVAL_SECONDS)
 
-    # Production: Celery Beat is the single maintenance scheduler;
-    # every API worker starting its own loop would duplicate passes.
+    # Production and desktop: Celery Beat is the single maintenance
+    # scheduler; every API worker starting its own loop would
+    # duplicate passes (on desktop the sidecar always supervises a
+    # beat child, so the lifespan loop would double every pass).
     # Local development without Beat keeps the lifespan loop.
     maintenance_task = None
-    if not is_remote_deployment(settings):
+    if not is_remote_deployment(settings) and not is_desktop_local(settings):
         maintenance_task = asyncio.create_task(_maintenance_loop())
     try:
         yield
@@ -95,7 +103,11 @@ async def lifespan(app: FastAPI):
     logger.info("Application shutting down.")
 
 
-_docs_enabled = settings.ENABLE_API_DOCS or not is_remote_deployment(settings)
+# Desktop sidecar never serves API docs, even if ENABLE_API_DOCS was
+# set before the entrypoint forced it off.
+_docs_enabled = (
+    settings.ENABLE_API_DOCS or not is_remote_deployment(settings)
+) and not is_desktop_local(settings)
 app = FastAPI(
     title="Melyron API",
     description="Automated data analysis with an AI agent + English PDF reports",
@@ -196,12 +208,19 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
+    # Desktop only: the Tauri webview origin is cross-site to the
+    # loopback sidecar, so Chromium/WebView2 sends a Private Network
+    # Access preflight; without this the packaged app cannot reach
+    # its own backend (registration check hung forever). Web/hosted
+    # deployments keep the default refusal.
+    allow_private_network=is_desktop_environment(settings),
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
         "Authorization", "Content-Type", "X-CSRF-Token",
         "X-Refresh-Idempotency-Key", "X-Request-ID", "Last-Event-ID",
+        "X-Melyron-Desktop-Session",
     ],
-    expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After"],
+    expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After", "X-CSRF-Token"],
 )
 
 app.add_middleware(BodyLimitMiddleware)
@@ -252,7 +271,9 @@ async def metrics():
     """
     from fastapi.responses import PlainTextResponse
 
-    if is_remote_deployment(settings) and not settings.ENABLE_METRICS:
+    if is_desktop_local(settings) or (
+        is_remote_deployment(settings) and not settings.ENABLE_METRICS
+    ):
         return PlainTextResponse("Not found", status_code=404)
     return PlainTextResponse(
         metrics_service.render_prometheus(),
@@ -283,7 +304,21 @@ _readiness_redis_client = None
 
 
 def _readiness_redis_ping() -> bool:
-    """Ping the result-backend Redis with explicit socket timeouts."""
+    """Check the queue/state backend for the active profile.
+
+    Redis (web) is pinged with explicit socket timeouts; the desktop
+    SQLite profile has no server to ping, so the result/state files
+    must simply be openable. A database result backend has no
+    ``.client.ping()`` — calling it would report /ready down forever.
+    """
+    from app.services.state_store import backend_kind, sqlite_path_from_url
+
+    if backend_kind(settings.CELERY_RESULT_BACKEND) == "sqlite":
+        for url in (settings.CELERY_RESULT_BACKEND, settings.REDIS_STATE_URL):
+            path = sqlite_path_from_url(url)
+            if path is not None and not path.parent.exists():
+                return False
+        return True
     global _readiness_redis_client
     url = settings.CELERY_RESULT_BACKEND or ""
     if url.startswith(("redis://", "rediss://")):

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
@@ -23,6 +23,9 @@ import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
 import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
+import { isDesktopRuntime } from "@/lib/runtime";
+import { apiRequest } from "@/lib/api/client";
+import type { UserRead } from "@/types/api";
 
 interface NavigationItem {
   label: string;
@@ -56,6 +59,11 @@ export function SidebarNavItem({ item, collapsed = false, onNavigate }: { item: 
 
 function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHref, sidebarRef, activeRuns }: { collapsed: boolean; onToggle: () => void; onNavigate: () => void; activeItem?: string; homeHref: string; sidebarRef: RefObject<HTMLElement | null>; activeRuns: number }) {
   const { t } = useLocale();
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
   const navigationRef = useRef<HTMLElement>(null);
   const markerRef = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -97,7 +105,7 @@ function WorkspaceSidebar({ collapsed, onToggle, onNavigate, activeItem, homeHre
         {navigationGroups.map((group) => (
           <div className="sidebar-group" key={group.label}>
             <p className="sidebar-group-label">{t(group.labelKey as TranslationKey)}</p>
-            {group.items.map((item) => <SidebarNavItem key={item.key} item={{ ...item, label: t(item.labelKey as TranslationKey), icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem), badge: item.key === "runs" ? activeRuns : undefined }} collapsed={collapsed} onNavigate={onNavigate} />)}
+            {group.items.filter((item) => !onDesktop || item.key !== "account-settings").map((item) => <SidebarNavItem key={item.key} item={{ ...item, label: t(item.labelKey as TranslationKey), icon: navigationIcons[item.key], active: isNavigationItemActive(item.label, activeItem), badge: item.key === "runs" ? activeRuns : undefined }} collapsed={collapsed} onNavigate={onNavigate} />)}
           </div>
         ))}
       </nav>
@@ -185,8 +193,13 @@ function UserMenu() {
   const [logoutError, setLogoutError] = useState("");
   const menuRef = useRef<HTMLDetailsElement | null>(null);
   useDismissibleDetails(menuRef);
-  const accountLabel = user?.email ?? t("shell.guest");
-  const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
+  const onDesktop = useSyncExternalStore(
+    () => () => undefined,
+    () => isDesktopRuntime(),
+    () => false,
+  );
+  const accountLabel = onDesktop ? (user?.display_name ?? "Local user") : (user?.email ?? t("shell.guest"));
+  const avatarLabel = (onDesktop ? user?.display_name : user?.email)?.slice(0, 1).toUpperCase() ?? "A";
 
   async function handleAccountAction() {
     if (isAuthenticated) {
@@ -207,24 +220,59 @@ function UserMenu() {
       {/* FE-14: the accessible name identifies whose menu this is. */}
       <summary className="user-menu-trigger" aria-label={`${t("shell.openMenu")} (${accountLabel})`}>
         <span className="user-avatar" aria-hidden="true">{avatarLabel}</span>
-        <span className="user-menu-copy"><strong>{isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small dir="auto" className="bidi-isolate">{accountLabel}</small></span>
+        <span className="user-menu-copy"><strong>{onDesktop ? "Local workspace" : isAuthenticated ? t("shell.account") : t("shell.guest")}</strong><small dir="auto" className="bidi-isolate">{accountLabel}</small></span>
         <ChevronRight className="user-menu-chevron" size={15} aria-hidden="true" />
       </summary>
       <div className="user-menu-panel">
-        <p>{isAuthenticated ? <span dir="auto" className="bidi-isolate">{accountLabel}</span> : t("shell.signInPrompt")}</p>
+        <p>{onDesktop ? "Signed in locally on this computer — no account or password needed." : isAuthenticated ? <span dir="auto" className="bidi-isolate">{accountLabel}</span> : t("shell.signInPrompt")}</p>
         {logoutError && <p role="alert">{logoutError}</p>}
         {isAuthenticated && (
-          <nav className="user-menu-links" aria-label={t("shell.account")}>
-            <Link href="/workspace/settings/account">{t("nav.account")}</Link>
+          <nav className="user-menu-links" aria-label={onDesktop ? "Workspace" : t("shell.account")}>
+            {!onDesktop && <Link href="/workspace/settings/account">{t("nav.account")}</Link>}
             <Link href="/workspace/settings/ai-providers">{t("nav.providers")}</Link>
             <Link href="/support">{t("nav.feedback")}</Link>
           </nav>
         )}
         <ThemeSelector />
         <LanguageSwitcher />
-        <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>
+        {!onDesktop && <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>}
       </div>
     </details>
+  );
+}
+
+function DesktopNamePrompt() {
+  const { user, accessToken, replaceUser } = useAuth();
+  const [name, setName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const onDesktop = useSyncExternalStore(() => () => undefined, () => isDesktopRuntime(), () => false);
+  if (!onDesktop || !user || user.display_name) return null;
+  async function save() {
+    const cleaned = name.trim();
+    if (!cleaned || !accessToken) return;
+    setSaving(true); setError("");
+    try {
+      const updated = await apiRequest<UserRead, { display_name: string }>("/auth/me/display-name", {
+        method: "PATCH", token: accessToken, body: { display_name: cleaned },
+      });
+      replaceUser(updated);
+    } catch {
+      setError("Could not save your name. Try again.");
+    } finally { setSaving(false); }
+  }
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Your name" style={{ position: "fixed", inset: 0, zIndex: 1300, display: "grid", placeItems: "center", background: "rgba(10,10,9,.72)", padding: 20 }}>
+      <div className="card" style={{ width: "min(420px, 100%)", padding: 28, display: "grid", gap: 14 }}>
+        <h2 style={{ margin: 0 }}>What should we call you?</h2>
+        <p style={{ margin: 0 }}>Your workspace and data stay on this computer, saved under your name. No email or password needed.</p>
+        <label className="field"><span className="field-label">Your name</span>
+          <input className="input" autoFocus maxLength={120} value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void save(); }} placeholder="Your name" />
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <button className="button button-primary" type="button" disabled={!name.trim() || saving} onClick={() => void save()}>{saving ? "Saving…" : "Start"}</button>
+      </div>
+    </div>
   );
 }
 
@@ -377,6 +425,7 @@ export function AppShell({
           layout and targets #workspace-content on workspace routes. */}
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label={t("shell.closeNavigation")} tabIndex={mobileOpen ? 0 : -1} />
       <WorkspaceSidebar activeRuns={activeRuns} sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
+      <DesktopNamePrompt />
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} />
         <main id="workspace-content" className="app-page-content" tabIndex={-1}>

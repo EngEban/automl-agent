@@ -2337,6 +2337,11 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
 .landing-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; }
 .landing-card h2 { font-size: 17px; margin: 0 0 8px; }
 .landing-card p { margin: 0; color: var(--text-secondary); line-height: 1.6; }
+.landing-desktop { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--border); border-radius: var(--radius-container); background: radial-gradient(ellipse at 12% 0%, color-mix(in srgb, var(--brand-lemon) 18%, transparent), transparent 50%), var(--surface); }
+.landing-desktop h2 { font-size: 20px; margin: 0 0 8px; }
+.landing-desktop p { margin: 0; color: var(--text-secondary); line-height: 1.6; max-width: 56ch; }
+.landing-desktop .button { min-height: 44px; }
+.landing-desktop .button[aria-disabled="true"] { opacity: .65; cursor: not-allowed; }
 .landing-footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 18px clamp(16px, 4vw, 48px); color: var(--text-muted); font-size: 13px; border-top: 1px solid var(--border); }
 .dashboard-onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 /* PUX-12/18/21/22 shell: search, badge, user menu links */
@@ -2490,5 +2495,80 @@ dialog.modal:has(.feature-exploration-panel) { width: min(1120px, calc(100% - 28
   /* Breadcrumb links (hidden <=700px, still coarse tablets). */
   .breadcrumbs a {
     display: inline-flex; min-height: 40px; align-items: center;
+  }
+}
+
+/* Desktop (Tauri) pre-hydration hiding: LOCALE_BOOTSTRAP_SCRIPT sets
+   data-melyron-desktop on <html> before first paint, so surfaces
+   that do not exist on desktop (sign-in/register/account, the
+   Arabic language switcher) never flash from the prerendered HTML
+   before React removes them. Web is unaffected. */
+html[data-melyron-desktop] [data-hide-on-desktop],
+html[data-melyron-desktop] .language-switcher,
+html[data-melyron-desktop] a[href="/login"],
+html[data-melyron-desktop] a[href^="/login?"],
+html[data-melyron-desktop] a[href="/register"],
+html[data-melyron-desktop] a[href^="/register?"],
+html[data-melyron-desktop] a[href="/workspace/settings/account"] {
+  display: none !important;
+}
+
+/* Download confirmation (lib/download.ts): the desktop WebView has
+   no download shelf, so every save confirms where the file went. */
+.download-feedback {
+  position: fixed;
+  inset-inline-end: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 12px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-elevated);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+/* Desktop viewport fit + performance (user test notes): landing and
+   auth fill exactly one screen with no page scroll in the app;
+   heavy blur/ambient layers are disabled in WebView. */
+html[data-melyron-desktop] body { overflow-x: hidden; }
+html[data-melyron-desktop] .ambient-orb { display: none; }
+html[data-melyron-desktop] .app-header,
+html[data-melyron-desktop] .formPanel { backdrop-filter: none; }
+html[data-melyron-desktop] .landing {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+html[data-melyron-desktop] .landing-main {
+  min-height: 0;
+  width: min(1280px, 100%);
+  padding-block: clamp(8px, 2vh, 24px);
+  align-content: center;
+}
+html[data-melyron-desktop] .landing-cards,
+html[data-melyron-desktop] .landing-footer { display: none; }
+html[data-melyron-desktop] .landing-hero {
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  gap: clamp(16px, 4vw, 56px);
+}
+html[data-melyron-desktop] .landing-hero-image {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  max-height: calc(100dvh - 150px);
+}
+html[data-melyron-desktop] .landing-hero-image > * {
+  max-height: calc(100dvh - 150px);
+  margin-inline: auto;
+}
+@media (min-width: 701px) {
+  main.auth-page {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
   }
 }

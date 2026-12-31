@@ -84,7 +84,9 @@ export function reconcileModelRegistryPage(page: number, totalPages: number): nu
 }
 
 export function modelVersionDetailHref(modelVersionId: string): string {
-  return `/workspace/models/${encodeURIComponent(modelVersionId)}`;
+  // Query-param route: works in the desktop static export, where
+  // arbitrary [modelVersionId] segments cannot be generated.
+  return `/workspace/models/detail?id=${encodeURIComponent(modelVersionId)}`;
 }
 
 export function modelResultsHref(model: Pick<ModelRegistryItem, "session_id" | "run_id">): string {

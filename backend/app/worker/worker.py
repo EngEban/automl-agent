@@ -7,7 +7,15 @@ from celery import Celery
 
 from celery.signals import beat_init, worker_ready
 
-from app.config.settings import settings, validate_security_settings
+from app.config.settings import is_desktop_local, settings, validate_security_settings
+
+_DESKTOP_LOCAL = is_desktop_local(settings)
+# Desktop results live in a SQLite file the user keeps: keep them a
+# day (the app may be closed overnight, and stuck-run reconciliation
+# reads the persisted outcome on next launch), and let scheduled
+# maintenance prune past that instead of relying on Celery's daily
+# backend-cleanup beat entry firing while the app happens to be open.
+DESKTOP_RESULT_EXPIRES_SECONDS = 86_400
 
 # BLAS/OpenMP thread ceilings (P-09), set before any task module
 # imports numpy/torch so concurrent training tasks share cores
@@ -91,7 +99,7 @@ celery_app.conf.update(
     # Run/import/agent state of record lives in PostgreSQL; the Redis
     # result is only a short-lived recovery signal (P-10), so expire
     # it quickly instead of accumulating two-hour task results.
-    result_expires=3600,
+    result_expires=DESKTOP_RESULT_EXPIRES_SECONDS if _DESKTOP_LOCAL else 3600,
     # Queue isolation (P-02): long training must not head-of-line
     # block imports, agent turns, or maintenance. Compose runs a
     # training worker and a light worker (imports+agent+light) with
@@ -116,20 +124,32 @@ celery_app.conf.update(
     # Beat schedule (H-06): recovery/retention/outbox/backup run on a
     # clock, not when a user happens to open a page. Run exactly one
     # beat process (compose service autodata-beat).
-    beat_schedule={
-        "maintenance": {
-            "task": "maintenance.run",
-            "schedule": float(settings.MAINTENANCE_INTERVAL_SECONDS),
-        },
-        "email-outbox": {
-            "task": "maintenance.dispatch_email_outbox",
-            "schedule": 60.0,
-        },
-        "backup": {
-            "task": "maintenance.backup",
-            "schedule": float(settings.BACKUP_INTERVAL_HOURS * 3600),
-        },
-    },
+    # Desktop: maintenance only. There is no mail server or scheduled
+    # server backup in the single-user sidecar, and beat messages for
+    # them would accumulate in the SQLite broker for nothing.
+    beat_schedule=(
+        {
+            "maintenance": {
+                "task": "maintenance.run",
+                "schedule": float(settings.MAINTENANCE_INTERVAL_SECONDS),
+            },
+        }
+        if _DESKTOP_LOCAL
+        else {
+            "maintenance": {
+                "task": "maintenance.run",
+                "schedule": float(settings.MAINTENANCE_INTERVAL_SECONDS),
+            },
+            "email-outbox": {
+                "task": "maintenance.dispatch_email_outbox",
+                "schedule": 60.0,
+            },
+            "backup": {
+                "task": "maintenance.backup",
+                "schedule": float(settings.BACKUP_INTERVAL_HOURS * 3600),
+            },
+        }
+    ),
     task_soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
     task_time_limit=max(
         settings.CELERY_TASK_TIME_LIMIT_SECONDS,
@@ -141,13 +161,26 @@ celery_app.conf.update(
     # is below the ~2h hard limit, so set it above the hard limit
     # plus an hour of ack/redelivery margin. Derived from the same
     # settings as task_time_limit so the two can never drift apart.
-    broker_transport_options={
-        "visibility_timeout": max(
-            settings.CELERY_TASK_TIME_LIMIT_SECONDS,
-            settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
-        )
-        + 3600,
-    },
+    # visibility_timeout is a Redis/SQS transport option. Keep it set
+    # explicitly (above the hard limit) for Redis and for the in-memory
+    # test broker so the invariant is always visible in config; only
+    # the desktop sqla+sqlite transport must not receive it, because
+    # kombu forwards unknown sqla options to SQLAlchemy create_engine,
+    # which rejects them.
+    broker_transport_options=(
+        # Desktop SQLite broker: wait out writer contention between
+        # API/worker/beat instead of failing publishes with
+        # "database is locked" at the sqlite3 default timeout.
+        {"connect_args": {"timeout": 30.0}}
+        if settings.CELERY_BROKER_URL.startswith(("sqla+", "sqlalchemy+"))
+        else {
+            "visibility_timeout": max(
+                settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+                settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS + 10,
+            )
+            + 3600,
+        }
+    ),
 )
 
 

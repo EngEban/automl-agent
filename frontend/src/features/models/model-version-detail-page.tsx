@@ -17,6 +17,7 @@ import type { ModelRegistryDetail } from "@/types/api";
 import { featureSelectionDisplay, truncationNote } from "@/features/models/feature-selection-registry-state";
 import styles from "./model-version-detail-page.module.css";
 import dynamic from "next/dynamic";
+import { saveBlobAsDownload } from "@/lib/download";
 // FE-16: image evaluation panel loads on demand.
 const ImageEvaluationPanel = dynamic(
   () => import("@/features/image/image-panels").then((m) => m.ImageEvaluationPanel),
@@ -237,12 +238,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
     setDownloadError("");
     try {
       const file = await downloadModelRegistryArtifact(accessToken, model.id);
-      const url = URL.createObjectURL(file.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = file.filename ?? `model_${model.id}.pkl`;
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlobAsDownload(file.blob, file.filename ?? `model_${model.id}.pkl`);
       setDownloadState("idle");
     } catch (downloadFailure) {
       setDownloadState("error");
@@ -375,7 +371,7 @@ export function ModelVersionDetailPage({ modelVersionId }: { modelVersionId: str
                 <thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Source run</th><th scope="col">Dataset</th><th scope="col">Evaluation</th><th scope="col">Created</th></tr></thead>
                 <tbody>{model.versions.map((version) => (
                   <tr key={version.id}>
-                    <th scope="row"><Link href={`/workspace/models/${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
+                    <th scope="row"><Link href={`/workspace/models/detail?id=${encodeURIComponent(version.id)}`}>v{version.version}</Link></th>
                     <td data-label="Status"><Badge tone={modelLifecycleStatusTone(version.lifecycle_status)}>{modelLifecycleStatusLabel(version.lifecycle_status)}</Badge></td>
                     <td data-label="Source run"><Link href={modelResultsHref(version)}>{version.run_id}</Link></td>
                     <td data-label="Dataset">{version.dataset_name ?? "Dataset name unavailable"}</td>
