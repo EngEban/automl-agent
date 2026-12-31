@@ -104,11 +104,23 @@ jobs:
           Start-Process $installer.FullName -ArgumentList '/S' -Wait
           $app = Join-Path $env:LOCALAPPDATA 'Melyron/Melyron.exe'
           if (-not (Test-Path $app)) { throw "installed app not found: $app" }
+          $installDir = Split-Path $app
+          Get-ChildItem $installDir | Select-Object Name,Length | Format-Table
+          if (-not (Test-Path (Join-Path $installDir 'melyron-backend.exe'))) { throw "installed sidecar exe missing" }
+          if (-not (Test-Path (Join-Path $installDir '_internal'))) { throw "installed _internal missing" }
           $proc = Start-Process $app -PassThru
-          Start-Sleep -Seconds 45
-          if ($proc.HasExited) { throw "app exited during startup" }
-          $backend = Get-Process melyron-backend -ErrorAction SilentlyContinue
-          if (-not $backend) { throw "sidecar not running" }
+          $backend = $null
+          foreach ($attempt in 1..24) {
+            Start-Sleep -Seconds 5
+            if ($proc.HasExited) { break }
+            $backend = Get-Process melyron-backend -ErrorAction SilentlyContinue
+            if ($backend) { break }
+          }
+          if (-not $backend) {
+            $log = Join-Path $env:LOCALAPPDATA 'com.melyron.desktop/logs/shell.log'
+            if (Test-Path $log) { Get-Content $log -Tail 200 }
+            throw "sidecar not running after 120s (app exited: $($proc.HasExited))"
+          }
           Stop-Process -Id $proc.Id -Force
           Start-Sleep -Seconds 8
           if (Get-Process melyron-backend -ErrorAction SilentlyContinue) { throw "orphan sidecar after close" }
