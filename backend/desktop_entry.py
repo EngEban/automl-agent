@@ -27,6 +27,7 @@ import binascii
 import contextlib
 import errno
 import json
+import multiprocessing
 import os
 import re
 import secrets
@@ -77,6 +78,13 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         "API_PORT": str(port),
         "DATABASE_URL": _sqlite_url("sqlite", data_dir / "melyron.db"),
         "STORAGE_DIR": str(data_dir / "storage"),
+        # Forced like STORAGE_DIR: settings only derives these from
+        # STORAGE_DIR when unset, so an inherited UPLOAD_DIR etc.
+        # would otherwise write user data outside the data dir.
+        "UPLOAD_DIR": str(data_dir / "storage" / "uploads"),
+        "REPORT_DIR": str(data_dir / "storage" / "reports"),
+        "FIGURE_DIR": str(data_dir / "storage" / "figures"),
+        "MODEL_DIR": str(data_dir / "storage" / "models"),
         "CELERY_BROKER_URL": _sqlite_url("sqla+sqlite", data_dir / "broker.db"),
         "CELERY_RESULT_BACKEND": _sqlite_url("db+sqlite", data_dir / "results.db"),
         "REDIS_STATE_URL": _sqlite_url("sqlite", data_dir / "state.db"),
@@ -105,6 +113,13 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         "TRUSTED_PROXY_IPS": "",
         "TRUSTED_PROXY_HOPS": "0",
         "IMAGE_TRAIN_MAX_DATALOADER_WORKERS": "0",
+        # Estimator parallelism spawns joblib/loky workers; in the
+        # frozen sidecar that re-executes the binary (and oversubscribes
+        # a CPU-only laptop already running API + workers). Single-job
+        # estimators on desktop; freeze_support() in main() is the
+        # other half of this guard.
+        "ESTIMATOR_MAX_JOBS": "1",
+        "TARGETLESS_MAX_ESTIMATOR_JOBS": "1",
         "AUTH_COOKIE_SAMESITE": "none",
         "AUTH_COOKIE_SECURE": "true",
         # Pretrained weights are not bundled (installer size); the run
@@ -116,6 +131,10 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         "TORCH_HOME": str(data_dir / "torch"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
+        # UTF-8 mode for worker/beat children too (the shell sets it
+        # for serve, but a direct desktop_entry run must not fall
+        # back to a Windows code page for paths/logs).
+        "PYTHONUTF8": "1",
     }
 
 
@@ -170,7 +189,21 @@ def _atomic_write_text(path: Path, text: str, *, owner_only: bool = False) -> No
             os.chmod(tmp, 0o600)
         except OSError:
             pass  # Windows ACLs: the app-data dir is already per-user.
-    tmp.replace(path)
+    # Windows: antivirus/indexer or a just-exited reader can hold the
+    # destination briefly, making replace fail with PermissionError.
+    # Retry with backoff instead of failing startup over a transient
+    # lock; any other error (or a persistent lock) still raises.
+    delay = 0.05
+    for attempt in range(6):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(delay)
+            delay *= 2
 
 
 def ensure_secrets(data_dir: Path) -> dict[str, str]:
@@ -184,7 +217,7 @@ def ensure_secrets(data_dir: Path) -> dict[str, str]:
     path = Path(data_dir) / "secrets.env"
     values: dict[str, str] = {}
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
@@ -218,7 +251,16 @@ def apply_desktop_env(data_dir: Path, port: int) -> Path:
         raise RuntimeError(f"Invalid desktop port: {port}")
     data_dir = Path(data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    for sub in ("storage", "logs", "backups", "torch"):
+    for sub in (
+        "storage",
+        "storage/uploads",
+        "storage/reports",
+        "storage/figures",
+        "storage/models",
+        "logs",
+        "backups",
+        "torch",
+    ):
         (data_dir / sub).mkdir(parents=True, exist_ok=True)
     for key, value in desktop_env(data_dir, port).items():
         os.environ[key] = value
@@ -363,7 +405,7 @@ def _read_migration_state(data_dir: Path) -> dict | None:
     if not path.exists():
         return None
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(
             f"Migration state {path} is unreadable; refusing to guess "
@@ -974,6 +1016,11 @@ def beat(data_dir: Path, port: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # First, before argparse: multiprocessing/joblib workers in the
+    # frozen Windows sidecar re-execute this binary; freeze_support
+    # intercepts those invocations instead of re-running serve/worker
+    # (which would collide with the data-dir lock / spawn recursively).
+    multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(prog="melyron-backend")
     parser.add_argument("--version", action="store_true")
     sub = parser.add_subparsers(dest="command")

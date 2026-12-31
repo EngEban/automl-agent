@@ -338,7 +338,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             lastError = error;
             // A definitive rejection (guard/origin) will not heal
             // by retrying; transport/5xx while starting might.
-            if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+            // 408 (timeout) and 429 (rate limited -- the desktop
+            // session limiter during a slow cold start) are
+            // transient too, so they stay in the ladder.
+            if (
+              error instanceof ApiError
+              && error.status >= 400
+              && error.status < 500
+              && error.status !== 408
+              && error.status !== 429
+            ) {
               throw error;
             }
           }

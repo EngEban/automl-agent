@@ -174,7 +174,11 @@ class SqliteLeaseStore:
                 conn.execute("COMMIT")
                 return True
             except Exception:
-                conn.execute("ROLLBACK")
+                # Guard: if COMMIT already ran (or BEGIN failed) there
+                # is no transaction, and an unguarded ROLLBACK raises
+                # OperationalError masking the original failure.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def renew(
@@ -219,7 +223,11 @@ class SqliteLeaseStore:
                 conn.execute("COMMIT")
                 return True
             except Exception:
-                conn.execute("ROLLBACK")
+                # Guard: if COMMIT already ran (or BEGIN failed) there
+                # is no transaction, and an unguarded ROLLBACK raises
+                # OperationalError masking the original failure.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def finish(
@@ -251,7 +259,11 @@ class SqliteLeaseStore:
                 conn.execute("COMMIT")
                 return True
             except Exception:
-                conn.execute("ROLLBACK")
+                # Guard: if COMMIT already ran (or BEGIN failed) there
+                # is no transaction, and an unguarded ROLLBACK raises
+                # OperationalError masking the original failure.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def inspect(
@@ -298,7 +310,11 @@ class SqliteLeaseStore:
                     return LeaseStatus("finished", row["attempt_id"])
                 return LeaseStatus("unknown")
             except Exception:
-                conn.execute("ROLLBACK")
+                # Guard: if COMMIT already ran (or BEGIN failed) there
+                # is no transaction, and an unguarded ROLLBACK raises
+                # OperationalError masking the original failure.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
 

@@ -100,6 +100,10 @@ fn log_line(data_dir: &Path, message: &str) {
     let log_path = logs_dir.join("shell.log");
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() > 5 * 1024 * 1024 {
+            // Windows rename fails when the destination exists, so
+            // drop the previous rotation first or rotation silently
+            // never happens and shell.log grows unbounded.
+            let _ = fs::remove_file(logs_dir.join("shell.log.1"));
             let _ = fs::rename(&log_path, logs_dir.join("shell.log.1"));
         }
     }
@@ -506,6 +510,17 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
     let (port, data_dir) = {
         let mutex = state_mutex(app);
         let guard = mutex.lock().map_err(|_| "state lock poisoned")?;
+        // Refuse up front: a restart thread racing app exit must not
+        // spawn a sidecar nobody will kill, and a duplicate spawn
+        // must not orphan the already-running child by overwriting
+        // its handle. Rechecked after spawn below, since shutdown
+        // can begin while the process is being created.
+        if guard.shutting_down {
+            return Err("sidecar spawn refused: app is shutting down".to_string());
+        }
+        if guard.child.is_some() {
+            return Err("sidecar spawn refused: already running".to_string());
+        }
         (guard.port, guard.data_dir.clone())
     };
 
@@ -537,6 +552,35 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
     let (mut rx, child) = command
         .spawn()
         .map_err(|e| format!("failed to spawn sidecar: {e}"))?;
+    let child_pid = child.pid();
+
+    // Recheck under the lock: shutdown (or a competing spawn) may
+    // have won while the process was being created. A spawned child
+    // that loses this race is killed immediately -- registering it
+    // would either leak it past exit or orphan the running child.
+    let generation = {
+        let mutex = state_mutex(app);
+        let mut guard = match mutex.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let _ = child.kill();
+                return Err("state lock poisoned".to_string());
+            }
+        };
+        if guard.shutting_down || guard.child.is_some() {
+            let reason = if guard.shutting_down {
+                "app is shutting down"
+            } else {
+                "already running"
+            };
+            drop(guard);
+            let _ = child.kill();
+            return Err(format!("sidecar spawn refused: {reason}"));
+        }
+        guard.child = Some(child);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
+    };
 
     // Record the pid for orphan diagnosis. The shell deliberately
     // does NOT kill a recorded pid on next launch: a pid alone does
@@ -544,21 +588,13 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
     // an unrelated process is worse than a leftover one. The NSIS
     // installer hooks kill the backend image tree before install /
     // uninstall instead.
-    let _ = fs::write(data_dir.join("sidecar.pid"), child.pid().to_string());
+    let _ = fs::write(data_dir.join("sidecar.pid"), child_pid.to_string());
     log_line(
         &data_dir,
-        &format!("sidecar started pid={} port={port}", child.pid()),
+        &format!("sidecar started pid={child_pid} port={port}"),
     );
 
-    let generation = {
-        let mutex = state_mutex(app);
-        let mut guard = mutex.lock().map_err(|_| "state lock poisoned")?;
-        guard.child = Some(child);
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.generation
-    };
-
-    spawn_health_monitor(app.clone(), generation, port, data_dir, is_restart);
+    spawn_health_monitor(app.clone(), generation, port, data_dir.clone(), is_restart);
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -584,9 +620,17 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
                         let guard = mutex.lock();
                         match guard {
                             Ok(mut guard) => {
-                                guard.child = None;
-                                let restart =
-                                    !guard.shutting_down && guard.restarts < MAX_RESTARTS;
+                                // Only the current generation may clear
+                                // the child handle / consume restart
+                                // budget: a stale termination event
+                                // must not orphan a newer sidecar.
+                                let current = guard.generation == generation;
+                                if current {
+                                    guard.child = None;
+                                }
+                                let restart = current
+                                    && !guard.shutting_down
+                                    && guard.restarts < MAX_RESTARTS;
                                 if restart {
                                     guard.restarts += 1;
                                 }

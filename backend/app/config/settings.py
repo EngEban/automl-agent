@@ -664,6 +664,12 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
         "API_PORT": port,
         "DATABASE_URL": _sqlite_url("sqlite", data_dir / "melyron.db"),
         "STORAGE_DIR": data_dir / "storage",
+        # Explicit (not just derived from STORAGE_DIR): an inherited
+        # UPLOAD_DIR etc. must not redirect desktop user data.
+        "UPLOAD_DIR": data_dir / "storage" / "uploads",
+        "REPORT_DIR": data_dir / "storage" / "reports",
+        "FIGURE_DIR": data_dir / "storage" / "figures",
+        "MODEL_DIR": data_dir / "storage" / "models",
         "CELERY_BROKER_URL": _sqlite_url("sqla+sqlite", data_dir / "broker.db"),
         "CELERY_RESULT_BACKEND": _sqlite_url("db+sqlite", data_dir / "results.db"),
         "REDIS_STATE_URL": _sqlite_url("sqlite", data_dir / "state.db"),
@@ -705,6 +711,11 @@ def desktop_profile_defaults(data_dir: Path, port: int = 8100) -> dict[str, obje
         # Windows sidecar (solo/thread Celery pools) that re-executes
         # the sidecar binary and hangs/fails. In-process loading only.
         "IMAGE_TRAIN_MAX_DATALOADER_WORKERS": 0,
+        # Estimator joblib/loky parallelism re-executes the frozen
+        # sidecar binary on Windows; keep estimators single-job on
+        # desktop (mirrored in desktop_entry.desktop_env).
+        "ESTIMATOR_MAX_JOBS": 1,
+        "TARGETLESS_MAX_ESTIMATOR_JOBS": 1,
         # The webview origin (tauri.localhost) is cross-site to the
         # loopback API; Lax cookies would not be sent on refresh/logout
         # POSTs. None+Secure is the cross-site cookie mode; loopback is

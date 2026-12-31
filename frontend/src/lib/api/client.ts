@@ -6,7 +6,7 @@ import {
   parseRetryAfter,
 } from "@/lib/api/errors";
 import { truncateFilename } from "@/lib/download";
-import { desktopApiBaseUrl, getCsrfToken, setCsrfToken } from "@/lib/runtime";
+import { desktopApiBaseUrl, getCsrfToken, isDesktopRuntime, setCsrfToken } from "@/lib/runtime";
 import { canRetryAfterAuthRefresh } from "@/lib/api/request-policy";
 import { xhrUpload } from "@/lib/api/upload-transport";
 import type { UploadProgress } from "@/lib/api/upload-transport";
@@ -102,6 +102,15 @@ export function getApiBaseUrl(): string {
   // origin via initialization_script, and a module-level constant
   // evaluated before that injection (or before a sidecar restart)
   // would pin the build-time placeholder port forever.
+  // Fail closed on desktop: a missing/invalid injected base must
+  // never fall back to the build-time placeholder (localhost:8100),
+  // which could be a foreign process. Web resolution is unchanged
+  // (isDesktopRuntime() is false there, incl. prerender).
+  if (isDesktopRuntime() && !desktopApiBaseUrl()) {
+    throw new ApiConfigurationError(
+      "The Melyron desktop backend address is missing or invalid. Restart Melyron, then try again.",
+    );
+  }
   return resolveApiBaseUrl(
     desktopApiBaseUrl() ?? process.env.NEXT_PUBLIC_API_BASE_URL,
   );

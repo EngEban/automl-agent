@@ -10,15 +10,55 @@ import { isDesktopRuntime } from "./runtime.ts";
  * the user's Downloads folder with no visible confirmation.
  */
 export const OBJECT_URL_REVOKE_DELAY_MS = 1000;
+/** Desktop WebView downloads can take far longer to start/complete
+ * than a browser's (no download shelf, large model/report blobs);
+ * revoking after 1s can cancel them. Hold the URL for a minute. */
+export const DESKTOP_OBJECT_URL_REVOKE_DELAY_MS = 60_000;
 export const MAX_FILENAME_LENGTH = 180;
 export const DOWNLOAD_FEEDBACK_MS = 6000;
 
+const WINDOWS_RESERVED_STEMS = new Set([
+  "con", "prn", "aux", "nul",
+  ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
+]);
+
+/**
+ * Make a filename safe on Windows (the desktop target): replace
+ * invalid characters (<>:"/\\|?* and control chars), strip trailing
+ * dots/spaces Windows silently drops (which would change the name /
+ * break extension matching), and defuse reserved device stems
+ * (CON, NUL, COM1, ... with any extension).
+ */
+export function sanitizeFilename(filename: string): string {
+  const cleaned = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
+  const dot = cleaned.lastIndexOf(".");
+  const hasExtension = dot > 0 && cleaned.length - dot <= 16;
+  let stem = hasExtension ? cleaned.slice(0, dot) : cleaned;
+  const extension = hasExtension ? cleaned.slice(dot).replace(/[. ]+$/, "") : "";
+  stem = stem.replace(/[. ]+$/, "");
+  if (!stem) stem = "download";
+  // Windows reserves the component before the first dot too
+  // (aux.tar.gz is as unusable as aux.txt).
+  const firstComponent = stem.split(".")[0];
+  if (WINDOWS_RESERVED_STEMS.has(firstComponent.toLowerCase())) {
+    stem = `${firstComponent}_${stem.slice(firstComponent.length)}`;
+  }
+  return `${stem}${extension === "." ? "" : extension}`;
+}
+
 export function truncateFilename(filename: string, maxLength = MAX_FILENAME_LENGTH): string {
-  if (filename.length <= maxLength) return filename;
-  const dot = filename.lastIndexOf(".");
-  const extension = dot > 0 && filename.length - dot <= 16 ? filename.slice(dot) : "";
-  const stem = extension ? filename.slice(0, dot) : filename;
-  return `${stem.slice(0, Math.max(1, maxLength - extension.length))}${extension}`;
+  const sanitized = sanitizeFilename(filename);
+  if (sanitized.length <= maxLength) return sanitized;
+  const dot = sanitized.lastIndexOf(".");
+  const extension = dot > 0 && sanitized.length - dot <= 16 ? sanitized.slice(dot) : "";
+  const stem = extension ? sanitized.slice(0, dot) : sanitized;
+  // Truncation can land on a dot/space; strip again so the result
+  // stays Windows-safe.
+  const cut = stem
+    .slice(0, Math.max(1, maxLength - extension.length))
+    .replace(/[. ]+$/, "") || "download";
+  return `${cut}${extension}`;
 }
 
 export function downloadFeedbackMessage(
@@ -92,6 +132,10 @@ export function saveBlobAsDownload(
     ?? ((callback: () => void, ms: number) => window.setTimeout(callback, ms));
   const url = createObjectURL(blob);
   const message = saveUrlAsDownload(url, filename, { ...deps, setTimeoutFn });
-  setTimeoutFn(() => revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
+  const desktop = deps.desktop ?? isDesktopRuntime();
+  setTimeoutFn(
+    () => revokeObjectURL(url),
+    desktop ? DESKTOP_OBJECT_URL_REVOKE_DELAY_MS : OBJECT_URL_REVOKE_DELAY_MS,
+  );
   return message;
 }
