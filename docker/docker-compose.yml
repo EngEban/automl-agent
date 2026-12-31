@@ -52,7 +52,7 @@ services:
     # docker-compose.e2e.yml and ci.yml; Dependabot's
     # docker-compose ecosystem proposes digest updates — keep
     # ci.yml on the same digest manually).
-    image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
     # INF-16: drop all capabilities; the entrypoint starts as root,
     # chowns the data dir and gosu-drops to the postgres user, which
@@ -86,7 +86,7 @@ services:
   redis:
     # INF-10/INF-M4: digest-pinned (same digest as
     # docker-compose.e2e.yml and ci.yml; see postgres note).
-    image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     # INF-16: entrypoint chowns /data then gosu-drops to redis.
     cap_drop: [ALL]
