@@ -1,0 +1,2 @@
+# Historical false positive: docstring mentioning secrets.env, no credential.
+9ece55b8eeafa62e227dd45c40a5547399fa8088:backend/desktop_entry.py:generic-api-key:177

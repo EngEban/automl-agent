@@ -37,7 +37,7 @@
       }
     },
     "resources": {
-      "../dist/melyron-backend/_internal": "_internal"
+      "../dist/melyron-backend/_internal/": "_internal"
     },
     "linux": {
       "deb": {

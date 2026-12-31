@@ -8,6 +8,12 @@ edition = "2021"
 name = "melyron_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Cargo output name is authoritative for the installed executable;
+# mainBinaryName alone was not reflected in the NSIS payload.
+[[bin]]
+name = "Melyron"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

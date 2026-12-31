@@ -529,6 +529,30 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
         (guard.port, guard.data_dir.clone())
     };
 
+    // Packaged-layout diagnostic: PyInstaller onedir needs _internal
+    // beside melyron-backend(.exe). Log the resolved install layout
+    // before spawn so a missing resource tree is distinguishable from
+    // a slow/crashing backend in shell.log and CI smoke failures.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sidecar = exe_dir.join(if cfg!(windows) {
+                "melyron-backend.exe"
+            } else {
+                "melyron-backend"
+            });
+            let internal = exe_dir.join("_internal");
+            log_line(
+                &data_dir,
+                &format!(
+                    "packaged layout exe={} sidecar_exists={} internal_exists={}",
+                    exe.display(),
+                    sidecar.is_file(),
+                    internal.is_dir()
+                ),
+            );
+        }
+    }
+
     let command = app
         .shell()
         .sidecar(SIDECAR_NAME)
