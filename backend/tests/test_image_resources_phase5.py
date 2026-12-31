@@ -5,10 +5,13 @@ machine has no GPU and no live-CUDA claim is made.
 """
 from __future__ import annotations
 
+import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from app.services import image_resources
 from app.services.image_resources import (
     DeviceInfo,
     apply_cpu_thread_limits,
@@ -179,3 +182,42 @@ def test_plan_training_resources_cpu_end_to_end():
     payload = info.as_dict()
     assert payload["requested"] == "cuda"
     assert payload["selected"] == "cpu"
+
+
+def test_module_imports_without_unix_resource_module(monkeypatch):
+    """Windows has no ``resource`` module; importing must not crash.
+
+    Regression: the top-level ``import resource`` killed the Windows
+    desktop sidecar at startup because API routes import
+    ``image_tasks``, which imports this module.
+    """
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "resource", None)
+        reloaded = importlib.reload(image_resources)
+        try:
+            assert reloaded.resource is None
+            snapshot = reloaded.resource_snapshot()
+            assert snapshot["cpu_count"] >= 1
+            # Unknown peak RSS degrades to None, never raises.
+            assert snapshot["process_max_rss_bytes"] is None or (
+                snapshot["process_max_rss_bytes"] > 0
+            )
+        finally:
+            pass
+    importlib.reload(image_resources)
+
+
+def test_windows_peak_rss_fallback(monkeypatch):
+    monkeypatch.setattr(image_resources, "resource", None)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        image_resources, "_windows_peak_working_set_bytes", lambda: 123_456_789
+    )
+    assert image_resources._process_max_rss_bytes() == 123_456_789
+    snapshot = image_resources.resource_snapshot()
+    assert snapshot["process_max_rss_bytes"] == 123_456_789
+
+    monkeypatch.setattr(
+        image_resources, "_windows_peak_working_set_bytes", lambda: None
+    )
+    assert image_resources._process_max_rss_bytes() is None

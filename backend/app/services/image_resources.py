@@ -24,9 +24,18 @@ CPU-only machines with a fake; no live-CUDA claim is made from that.
 from __future__ import annotations
 
 import os
-import resource
+import sys
 from dataclasses import dataclass, field
 from typing import Any
+
+try:
+    # Unix-only stdlib module; absent on Windows, where the desktop
+    # sidecar runs.  A top-level hard import here crashed the whole
+    # backend on Windows because routes import image_tasks, which
+    # imports this module.
+    import resource
+except ImportError:  # pragma: no cover - exercised on Windows
+    resource = None  # type: ignore[assignment]
 
 from app.config.settings import settings
 
@@ -236,12 +245,71 @@ def apply_cpu_thread_limits(
     return threads
 
 
+def _windows_peak_working_set_bytes() -> int | None:
+    """Peak working set via WinAPI; ``None`` when unavailable.
+
+    Monitoring must never break training, so every failure mode
+    (missing DLL, API error) degrades to ``None``.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ProcessMemoryCountersEx(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        counters = _ProcessMemoryCountersEx()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCountersEx),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        ok = psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(counters),
+            counters.cb,
+        )
+        if not ok:
+            return None
+        peak = int(counters.PeakWorkingSetSize)
+        return peak if peak > 0 else None
+    except Exception:
+        return None
+
+
+def _process_max_rss_bytes() -> int | None:
+    """Peak RSS of this process in bytes, or ``None`` if unknown."""
+    if resource is not None:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # ru_maxrss is KiB on Linux, bytes on macOS.
+        factor = 1 if sys.platform == "darwin" else 1024
+        return int(usage.ru_maxrss) * factor
+    if sys.platform == "win32":
+        return _windows_peak_working_set_bytes()
+    return None
+
+
 def resource_snapshot(torch_module: Any | None = None) -> dict[str, Any]:
     """Cheap monitoring snapshot safe for run events/metadata."""
-    usage = resource.getrusage(resource.RUSAGE_SELF)
     snapshot: dict[str, Any] = {
-        # ru_maxrss is KiB on Linux.
-        "process_max_rss_bytes": int(usage.ru_maxrss) * 1024,
+        "process_max_rss_bytes": _process_max_rss_bytes(),
         "cpu_count": os.cpu_count() or 1,
     }
     try:
