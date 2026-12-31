@@ -10,7 +10,8 @@
 .layout {
   display: grid;
   width: min(1180px, 100%);
-  min-height: min(760px, calc(100dvh - 2 * clamp(14px, 3vw, 36px)));
+  height: calc(100dvh - 2 * clamp(14px, 3vw, 36px));
+  max-height: 900px;
   grid-template-columns: minmax(390px, .9fr) minmax(0, 1.1fr);
   overflow: hidden;
   border: 1px solid var(--border);
@@ -132,7 +133,8 @@
 }
 
 .artwork {
-  width: min(100%, 600px);
+  width: min(112%, 720px);
+  transition: transform 500ms var(--motion-ease-standard);
   justify-self: center;
   margin: 16px auto 0;
   overflow: visible;
@@ -337,3 +339,6 @@
   .layout,
   .formContent :global(.auth-form-content-inner) { animation: none; }
 }
+
+.visualPanel:hover .artwork { transform: translateY(-8px) scale(1.035); }
+@media (prefers-reduced-motion: reduce) { .artwork { transition: none; } .visualPanel:hover .artwork { transform: none; } }

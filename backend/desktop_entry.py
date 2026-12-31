@@ -962,10 +962,19 @@ def serve(data_dir: Path, port: int) -> int:
                 ),
             ]
         )
-        supervisor.start_all()
+        def start_workers_later() -> None:
+            # API-first startup: three frozen worker/beat processes
+            # importing the full ML stack concurrently starved uvicorn
+            # on CPU-only Windows laptops (>2 min to first paint).
+            # Give the API a head start; queued work simply waits a
+            # few seconds in the local broker.
+            if stop_monitor.wait(12):
+                return
+            supervisor.start_all()
+            supervisor.monitor(stop_monitor)
+
         threading.Thread(
-            target=supervisor.monitor,
-            args=(stop_monitor,),
+            target=start_workers_later,
             name="child-supervisor",
             daemon=True,
         ).start()

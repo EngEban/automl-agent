@@ -24,6 +24,8 @@ import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
 import { isDesktopRuntime } from "@/lib/runtime";
+import { apiRequest } from "@/lib/api/client";
+import type { UserRead } from "@/types/api";
 
 interface NavigationItem {
   label: string;
@@ -196,8 +198,8 @@ function UserMenu() {
     () => isDesktopRuntime(),
     () => false,
   );
-  const accountLabel = onDesktop ? "Local user" : (user?.email ?? t("shell.guest"));
-  const avatarLabel = user?.email.slice(0, 1).toUpperCase() ?? "A";
+  const accountLabel = onDesktop ? (user?.display_name ?? "Local user") : (user?.email ?? t("shell.guest"));
+  const avatarLabel = (onDesktop ? user?.display_name : user?.email)?.slice(0, 1).toUpperCase() ?? "A";
 
   async function handleAccountAction() {
     if (isAuthenticated) {
@@ -236,6 +238,41 @@ function UserMenu() {
         {!onDesktop && <button type="button" onClick={handleAccountAction}>{isAuthenticated ? t("shell.signOut") : t("shell.signIn")}</button>}
       </div>
     </details>
+  );
+}
+
+function DesktopNamePrompt() {
+  const { user, accessToken, replaceUser } = useAuth();
+  const [name, setName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const onDesktop = useSyncExternalStore(() => () => undefined, () => isDesktopRuntime(), () => false);
+  if (!onDesktop || !user || user.display_name) return null;
+  async function save() {
+    const cleaned = name.trim();
+    if (!cleaned || !accessToken) return;
+    setSaving(true); setError("");
+    try {
+      const updated = await apiRequest<UserRead, { display_name: string }>("/auth/me/display-name", {
+        method: "PATCH", token: accessToken, body: { display_name: cleaned },
+      });
+      replaceUser(updated);
+    } catch {
+      setError("Could not save your name. Try again.");
+    } finally { setSaving(false); }
+  }
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Your name" style={{ position: "fixed", inset: 0, zIndex: 1300, display: "grid", placeItems: "center", background: "rgba(10,10,9,.72)", padding: 20 }}>
+      <div className="card" style={{ width: "min(420px, 100%)", padding: 28, display: "grid", gap: 14 }}>
+        <h2 style={{ margin: 0 }}>What should we call you?</h2>
+        <p style={{ margin: 0 }}>Your workspace and data stay on this computer, saved under your name. No email or password needed.</p>
+        <label className="field"><span className="field-label">Your name</span>
+          <input className="input" autoFocus maxLength={120} value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void save(); }} placeholder="Your name" />
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <button className="button button-primary" type="button" disabled={!name.trim() || saving} onClick={() => void save()}>{saving ? "Saving…" : "Start"}</button>
+      </div>
+    </div>
   );
 }
 
@@ -388,6 +425,7 @@ export function AppShell({
           layout and targets #workspace-content on workspace routes. */}
       <button className="mobile-backdrop" type="button" onClick={() => setMobileOpen(false)} aria-label={t("shell.closeNavigation")} tabIndex={mobileOpen ? 0 : -1} />
       <WorkspaceSidebar activeRuns={activeRuns} sidebarRef={sidebarRef} collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} onNavigate={() => setMobileOpen(false)} activeItem={activeItem} homeHref={homeHref} />
+      <DesktopNamePrompt />
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} />
         <main id="workspace-content" className="app-page-content" tabIndex={-1}>

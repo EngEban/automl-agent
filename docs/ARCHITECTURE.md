@@ -225,7 +225,7 @@ The current SQLAlchemy model metadata defines **30 tables**:
 | Provider profiles | `ai_provider_profiles`, `user_agent_provider_assignments` |
 | Notebook handoff | `notebook_provider_connections`, `notebook_handoff_records`, `notebook_oauth_states` |
 
-The on-disk revision history contains 30 linear revisions, from `0001_initial_schema` through `e5f7a9b2c431`. Do not trust this prose for the head during operations: run `alembic -c backend/alembic.ini heads` (DOC-02). The chain at the time of writing:
+The on-disk revision history contains 31 linear revisions, from `0001_initial_schema` through `a91d2c4e6f80`. Do not trust this prose for the head during operations: run `alembic -c backend/alembic.ini heads` (DOC-02). The chain at the time of writing:
 
 ~~~text
 0001_initial_schema
@@ -258,6 +258,7 @@ The on-disk revision history contains 30 linear revisions, from `0001_initial_sc
   -> a7c3e91b4d20_refresh_response_expiry
   -> b7e1c9a04d52_users_email_lower_unique
   -> e5f7a9b2c431_verify_index_definitions_email_casefold
+  -> a91d2c4e6f80_user_display_name
 ~~~
 
-The current head is `e5f7a9b2c431` in the checked-in revision chain. Apply migrations only through Alembic, as the explicit compose `migrate` profile step after a verified backup. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.
+The current head is `a91d2c4e6f80` in the checked-in revision chain. Apply migrations only through Alembic, as the explicit compose `migrate` profile step after a verified backup. For an existing database, take and verify a backup and confirm its recorded revision/schema before applying an upgrade. See [SETUP.md](SETUP.md) for the command and legacy database adoption guidance.

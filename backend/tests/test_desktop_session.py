@@ -254,3 +254,16 @@ def test_desktop_session_clears_scheduled_deletion(desktop_client):
     assert existing.deactivated_at is None
     assert existing.deletion_scheduled_at is None
     assert len(db.scalars(select(User)).all()) == 1
+
+
+def test_desktop_name_only_profile(desktop_client):
+    client, _db = desktop_client
+    session = client.post("/api/auth/desktop-session", headers=DESKTOP_HEADERS)
+    assert session.status_code == 200, session.text
+    assert session.json()["user"]["display_name"] is None
+    headers = {"Authorization": f"Bearer {session.json()['access_token']}"}
+    response = client.patch(
+        "/api/auth/me/display-name", headers=headers, json={"display_name": "  Eban  Tbail "}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["display_name"] == "Eban Tbail"

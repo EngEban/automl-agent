@@ -2,7 +2,7 @@
   "_comment": "Placeholder only. To enable updates: (1) user generates a Tauri updater signing key pair on their laptop (tauri signer generate), private key goes to a secret store / CI secret, NEVER the repo; losing it means installed apps can never update. (2) Put the PUBLIC key below and an HTTPS endpoint the user controls. (3) Merge into tauri.conf.json under plugins.updater, set bundle.createUpdaterArtifacts=true, register tauri-plugin-updater in src/main.rs, and grant updater:default in capabilities. (4) Test update from the previous packaged version before any release. No endpoint exists while the product is unannounced.",
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_PUBLIC_KEY_FROM_USER_GENERATED_KEYPAIR",
+      "pubkey": "REPLACE_ME",
       "endpoints": ["https://REPLACE_WITH_USER_CONTROLLED_HOST/updates/{{target}}/{{arch}}/{{current_version}}"]
     }
   }

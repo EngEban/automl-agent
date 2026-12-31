@@ -44,6 +44,7 @@ class UserLogin(UserBase):
 
 class UserRead(UserBase):
     id: str
+    display_name: str | None = None
     is_active: bool
     # push_subscription is stored server-side only; echoing it in every
     # login/me response served no client need (CR2-17).
@@ -118,3 +119,17 @@ class PushSubscription(BaseModel):
         ):
             raise ValueError("Push endpoint must be an https URL of a known push service.")
         return value.strip()
+
+
+class DisplayNameUpdate(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def clean_display_name(cls, value):
+        if not isinstance(value, str):
+            return value
+        cleaned = " ".join(value.split())
+        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Display name must be non-empty printable text")
+        return cleaned

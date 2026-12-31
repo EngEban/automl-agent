@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { isDesktopRuntime } from "@/lib/runtime";
 
 type Node = { x: number; y: number; phase: number };
 type Pulse = { edge: number; progress: number; speed: number; color: string };
@@ -30,7 +31,7 @@ export function NeuralBackground() {
       if (!canvas || !context) return;
       width = window.innerWidth;
       height = window.innerHeight;
-      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      const ratio = isDesktopRuntime() ? 1 : Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -100,6 +101,12 @@ export function NeuralBackground() {
     }
 
     function tick(now: number) {
+      // Desktop WebView on CPU-only laptops: cap the ambient canvas
+      // at ~12fps so it never competes with page transitions/scroll.
+      if (isDesktopRuntime() && last && now - last < 80) {
+        frame = requestAnimationFrame(tick);
+        return;
+      }
       const step = last ? Math.min((now - last) / 16.67, 3) : 1;
       last = now;
       time += 0.01 * step;

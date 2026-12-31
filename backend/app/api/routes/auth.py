@@ -18,7 +18,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.csrf import ACCESS_COOKIE, CSRF_COOKIE, validate_csrf as _validate_csrf
 from app.db.crud import get_user_by_email
 from app.db.models import AuditLog, RefreshSession, User
-from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, UserCreate, UserLogin, UserRead, Token
+from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscription, DisplayNameUpdate, UserCreate, UserLogin, UserRead, Token
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
 from app.config.settings import is_desktop_local, is_remote_deployment, settings
@@ -946,6 +946,17 @@ def desktop_session(request: Request, response: Response, db: DB):
 
 @router.get("/me", response_model=UserRead)
 def get_me(current_user: CurrentUser):
+    return current_user
+
+
+@router.patch("/me/display-name", response_model=UserRead)
+def update_display_name(payload: DisplayNameUpdate, db: DB, current_user: CurrentUser):
+    """Name-only local profile: desktop asks for a name, never email."""
+    if not _is_desktop_local():
+        raise HTTPException(status_code=404, detail="Not found")
+    current_user.display_name = payload.display_name
+    db.commit()
+    db.refresh(current_user)
     return current_user
 
 

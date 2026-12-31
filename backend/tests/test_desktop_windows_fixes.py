@@ -18,6 +18,19 @@ import desktop_entry
 from app.config.settings import Settings, desktop_profile_defaults, settings
 
 
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    # apply_desktop_env writes ~47 profile/secret keys straight into
+    # os.environ; monkeypatch only restores keys the test itself set,
+    # so the rest leak into later tests (e.g. AUTH_COOKIE_SECURE=true
+    # breaks test_full_review_m1's SameSite=None refusal check, and
+    # ENVIRONMENT=desktop / DATABASE_URL would poison Settings()).
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
 def _desktop_config(tmp_path, **overrides):
     values = desktop_profile_defaults(tmp_path, port=54321)
     values.update(

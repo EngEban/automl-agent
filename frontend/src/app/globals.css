@@ -2530,3 +2530,45 @@ html[data-melyron-desktop] a[href="/workspace/settings/account"] {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+
+/* Desktop viewport fit + performance (user test notes): landing and
+   auth fill exactly one screen with no page scroll in the app;
+   heavy blur/ambient layers are disabled in WebView. */
+html[data-melyron-desktop] body { overflow-x: hidden; }
+html[data-melyron-desktop] .ambient-orb { display: none; }
+html[data-melyron-desktop] .app-header,
+html[data-melyron-desktop] .formPanel { backdrop-filter: none; }
+html[data-melyron-desktop] .landing {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+html[data-melyron-desktop] .landing-main {
+  min-height: 0;
+  width: min(1280px, 100%);
+  padding-block: clamp(8px, 2vh, 24px);
+  align-content: center;
+}
+html[data-melyron-desktop] .landing-cards,
+html[data-melyron-desktop] .landing-footer { display: none; }
+html[data-melyron-desktop] .landing-hero {
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  gap: clamp(16px, 4vw, 56px);
+}
+html[data-melyron-desktop] .landing-hero-image {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  max-height: calc(100dvh - 150px);
+}
+html[data-melyron-desktop] .landing-hero-image > * {
+  max-height: calc(100dvh - 150px);
+  margin-inline: auto;
+}
+@media (min-width: 701px) {
+  main.auth-page {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+}

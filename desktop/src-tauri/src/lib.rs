@@ -428,17 +428,18 @@ fn spawn_health_monitor(
         let mut banner_shown = banner_already_shown;
         let mut tick: u64 = 0;
         loop {
-            let (alive, restarts) = {
-                let mutex = state_mutex(&app);
-                match mutex.lock() {
-                    Ok(guard) => (
-                        guard.generation == generation
-                            && guard.child.is_some()
-                            && !guard.shutting_down,
-                        guard.restarts,
-                    ),
-                    Err(_) => (false, 0),
-                }
+            // Bind the Arc outside the match: a lock temporary in the
+            // scrutinee of a block-tail match outlives the Arc binding
+            // declared in the same block (E0597, edition 2021).
+            let mutex = state_mutex(&app);
+            let (alive, restarts) = match mutex.lock() {
+                Ok(guard) => (
+                    guard.generation == generation
+                        && guard.child.is_some()
+                        && !guard.shutting_down,
+                    guard.restarts,
+                ),
+                Err(_) => (false, 0),
             };
             if !alive {
                 return;
@@ -463,7 +464,11 @@ fn spawn_health_monitor(
                     .unwrap_or(false);
                 if stable && restarts > 0 {
                     let mutex = state_mutex(&app);
-                    if let Ok(mut guard) = mutex.lock() {
+                    // Bind the lock result first: an if-let scrutinee
+                    // temporary in block-tail position outlives the
+                    // Arc binding declared above it (E0597).
+                    let locked = mutex.lock();
+                    if let Ok(mut guard) = locked {
                         if guard.generation == generation && guard.restarts > 0 {
                             guard.restarts = 0;
                             log_line(&data_dir, "restart budget reset after stable health");
@@ -771,12 +776,18 @@ window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
       banner = document.createElement("div");
       banner.id = BANNER_ID;
       banner.style.cssText =
-        "position:fixed;inset:auto 0 0 0;padding:12px 16px;" +
+        "position:fixed;inset:auto 12px 12px auto;max-width:min(520px,calc(100vw - 24px));padding:10px 36px 10px 14px;border:1px solid #F5E24A;border-radius:10px;" +
         "background:#0A0A09;color:#F5E24A;font-family:sans-serif;" +
         "font-size:14px;z-index:2147483647";
       (document.body || document.documentElement).appendChild(banner);
     }}
     banner.textContent = message;
+    var close = document.createElement("button");
+    close.textContent = "×";
+    close.setAttribute("aria-label", "Dismiss");
+    close.style.cssText = "position:absolute;top:2px;right:8px;background:none;border:0;color:inherit;font-size:18px;cursor:pointer";
+    close.onclick = function () { banner.remove(); };
+    banner.appendChild(close);
   }};
   function showSplash() {{
     if (splashDone() || document.getElementById(SPLASH_ID)) return;

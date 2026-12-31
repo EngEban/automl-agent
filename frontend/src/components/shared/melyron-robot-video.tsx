@@ -51,7 +51,8 @@ export function MelyronRobotVideo({ variant = "hero" }: { variant?: "hero" | "wo
       muted
       loop
       playsInline
-      preload="metadata"
+      preload="auto"
+      ref={(node) => { if (node) node.playbackRate = 1.3; }}
       aria-hidden="true"
       tabIndex={-1}
       data-variant={variant}
