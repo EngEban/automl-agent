@@ -81,9 +81,38 @@ updates:
   - package-ecosystem: docker-compose
     directory: /docker
     schedule: {interval: weekly}
+    # A postgres/redis major is a data-format/protocol migration,
+    # not a digest refresh: postgres 16 -> 19 cannot open a 16 data
+    # volume, and redis 7 -> 8 changes server behavior. Majors are
+    # manual, with a dump/restore (postgres) and client-compat
+    # (redis) plan; digest-only updates within the pinned major
+    # still get PRs. (PR #46 proposed exactly this jump and its
+    # docker/e2e jobs failed.)
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
     groups:
       compose-digests:
         patterns: ["*"]
+  # Desktop shell dependencies were outside Dependabot coverage:
+  # the Tauri CLI (npm, /desktop) and the Rust crates
+  # (/desktop/src-tauri) had no advisory or update PRs at all.
+  - package-ecosystem: npm
+    directory: /desktop
+    schedule: {interval: weekly}
+    groups:
+      desktop-npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  - package-ecosystem: cargo
+    directory: /desktop/src-tauri
+    schedule: {interval: weekly}
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
