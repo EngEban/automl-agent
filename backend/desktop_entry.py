@@ -642,6 +642,17 @@ class _ChildState:
     restarts: int = 0
     started_at: float = 0.0
     next_restart_at: float = 0.0
+    # Crash-cap circuit breaker: set when consecutive unstable
+    # failures hit the cap; cleared by the half-open retry after the
+    # cooldown (or by a stable run, which resets `restarts` first).
+    gave_up: bool = False
+    last_returncode: int | None = None
+
+
+# Health log rotation ceiling, mirroring the shell's shell.log policy
+# (one .1 generation). Events are a few per restart, so this is
+# months of history even for a crash-looping child.
+_HEALTH_LOG_MAX_BYTES = 1_000_000
 
 
 class ChildSupervisor:
@@ -651,6 +662,22 @@ class ChildSupervisor:
     forever until the user restarts the app. Restarts back off
     exponentially (capped) so a child that cannot start at all does
     not spin; a child that ran stably resets its backoff.
+
+    Crash cap: after ``max_restarts`` consecutive unstable failures
+    (spawn errors or exits before ``stable_seconds``) the child is
+    given up on for ``give_up_cooldown_seconds`` instead of
+    crash-looping forever — burning CPU, churning the SQLite broker,
+    and flooding the log on a machine whose user cannot see stderr.
+    After the cooldown one half-open retry is allowed (the cause may
+    have been transient: disk freed, antivirus finished scanning the
+    frozen binary); if it fails unstably again the cap re-engages.
+
+    Health log: every lifecycle event is appended as one JSON line
+    to ``health_log_path`` (``<data-dir>/logs/supervisor.log`` in
+    serve) in addition to stderr, because the packaged GUI has no
+    console and shell.log alone cannot answer "is the worker up, how
+    often has it crashed, has the supervisor given up?". Logging is
+    best-effort: a log failure never breaks supervision.
     """
 
     def __init__(
@@ -661,12 +688,21 @@ class ChildSupervisor:
         clock=time.monotonic,
         max_backoff_seconds: float = 30.0,
         stable_seconds: float = 60.0,
+        max_restarts: int = 8,
+        give_up_cooldown_seconds: float = 300.0,
+        health_log_path: Path | None = None,
     ) -> None:
         self._states = [_ChildState(spec=spec) for spec in specs]
         self._spawn_fn = spawn_fn or self._default_spawn
         self._clock = clock
         self._max_backoff = max_backoff_seconds
         self._stable_seconds = stable_seconds
+        self._max_restarts = max(1, int(max_restarts))
+        self._give_up_cooldown = max(0.0, float(give_up_cooldown_seconds))
+        self._health_log_path = (
+            Path(health_log_path) if health_log_path is not None else None
+        )
+        self._health_log_lock = threading.Lock()
         self._stopping = threading.Event()
 
     @staticmethod
@@ -678,9 +714,91 @@ class ChildSupervisor:
             kwargs["creationflags"] = flags
         return subprocess.Popen(_child_command(*spec.args), **kwargs)
 
+    def _health_log(self, event: str, state: _ChildState, **fields) -> None:
+        """Append one JSON health event; never raise into supervision."""
+        if self._health_log_path is None:
+            return
+        record = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "event": event,
+            "child": state.spec.name,
+            "restarts": state.restarts,
+            "gave_up": state.gave_up,
+            **fields,
+        }
+        try:
+            with self._health_log_lock:
+                path = self._health_log_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if path.stat().st_size >= _HEALTH_LOG_MAX_BYTES:
+                        rotated = path.with_name(path.name + ".1")
+                        rotated.unlink(missing_ok=True)
+                        path.replace(rotated)
+                except OSError:
+                    pass  # missing file or a transient Windows lock
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record) + "\n")
+        except OSError:
+            pass  # health logging must not kill the supervisor
+
+    def health(self) -> dict[str, dict]:
+        """Per-child snapshot: running/pid/restarts/gave-up state."""
+        snapshot: dict[str, dict] = {}
+        for state in self._states:
+            process = state.process
+            snapshot[state.spec.name] = {
+                "running": process is not None and process.poll() is None,
+                "pid": getattr(process, "pid", None),
+                "restarts": state.restarts,
+                "gave_up": state.gave_up,
+                "last_returncode": state.last_returncode,
+                "next_restart_at": (
+                    state.next_restart_at if process is None else None
+                ),
+            }
+        return snapshot
+
     def _spawn(self, state: _ChildState, now: float) -> None:
         state.process = self._spawn_fn(state.spec)
         state.started_at = now
+        self._health_log(
+            "started", state, pid=getattr(state.process, "pid", None)
+        )
+
+    def _schedule_retry(
+        self, state: _ChildState, now: float, *, reason: str, **fields
+    ) -> float:
+        """Count one unstable failure; return the delay until retry.
+
+        Past the crash cap the delay is the give-up cooldown and the
+        child is marked gave_up; the retry after it is half-open
+        (``restarts`` resets in poll_once when it fires).
+        """
+        state.restarts += 1
+        if state.restarts > self._max_restarts:
+            state.gave_up = True
+            delay = self._give_up_cooldown
+            state.next_restart_at = now + delay
+            print(
+                f"Desktop {state.spec.name} child failed "
+                f"{state.restarts} times in a row ({reason}); giving up "
+                f"for {delay:.0f}s before one retry. Queued work waits; "
+                "see logs/supervisor.log.",
+                file=sys.stderr,
+            )
+            self._health_log(
+                "gave_up", state, reason=reason,
+                retry_in_seconds=delay, **fields,
+            )
+            return delay
+        delay = min(2.0 ** (state.restarts - 1), self._max_backoff)
+        state.next_restart_at = now + delay
+        self._health_log(
+            "restart_scheduled", state, reason=reason,
+            retry_in_seconds=delay, **fields,
+        )
+        return delay
 
     def start_all(self) -> None:
         now = self._clock()
@@ -689,13 +807,15 @@ class ChildSupervisor:
                 self._spawn(state, now)
             except OSError as exc:
                 # API still serves; monitor retries the child.
-                state.restarts = 1
-                state.next_restart_at = now + 1.0
-                print(
-                    f"Desktop {state.spec.name} child failed to start "
-                    f"({exc}); retrying",
-                    file=sys.stderr,
+                delay = self._schedule_retry(
+                    state, now, reason=f"spawn_failed: {exc}"
                 )
+                if not state.gave_up:
+                    print(
+                        f"Desktop {state.spec.name} child failed to start "
+                        f"({exc}); retrying in {delay:.0f}s",
+                        file=sys.stderr,
+                    )
 
     def poll_once(self, now: float | None = None) -> None:
         if self._stopping.is_set():
@@ -704,6 +824,13 @@ class ChildSupervisor:
         for state in self._states:
             if state.process is None:
                 if now >= state.next_restart_at:
+                    if state.gave_up:
+                        # Half-open retry after the cooldown: a fresh
+                        # failure budget, so one transient cause does
+                        # not disable the child for the app's lifetime.
+                        state.gave_up = False
+                        state.restarts = 0
+                        self._health_log("retry_after_cooldown", state)
                     print(
                         f"Restarting desktop {state.spec.name} child "
                         f"(attempt {state.restarts})",
@@ -712,32 +839,34 @@ class ChildSupervisor:
                     try:
                         self._spawn(state, now)
                     except OSError as exc:
-                        state.restarts += 1
-                        delay = min(
-                            2.0 ** (state.restarts - 1), self._max_backoff
+                        delay = self._schedule_retry(
+                            state, now, reason=f"spawn_failed: {exc}"
                         )
-                        state.next_restart_at = now + delay
-                        print(
-                            f"Desktop {state.spec.name} child failed to "
-                            f"start ({exc}); retrying in {delay:.0f}s",
-                            file=sys.stderr,
-                        )
+                        if not state.gave_up:
+                            print(
+                                f"Desktop {state.spec.name} child failed to "
+                                f"start ({exc}); retrying in {delay:.0f}s",
+                                file=sys.stderr,
+                            )
                 continue
             returncode = state.process.poll()
             if returncode is None:
                 continue
             uptime = now - state.started_at
+            state.last_returncode = returncode
+            state.process = None
             if uptime >= self._stable_seconds:
                 state.restarts = 0
-            state.restarts += 1
-            delay = min(2.0 ** (state.restarts - 1), self._max_backoff)
-            state.process = None
-            state.next_restart_at = now + delay
-            print(
-                f"Desktop {state.spec.name} child exited "
-                f"(code {returncode}); restarting in {delay:.0f}s",
-                file=sys.stderr,
+            delay = self._schedule_retry(
+                state, now, reason="exited",
+                returncode=returncode, uptime_seconds=round(uptime, 3),
             )
+            if not state.gave_up:
+                print(
+                    f"Desktop {state.spec.name} child exited "
+                    f"(code {returncode}); restarting in {delay:.0f}s",
+                    file=sys.stderr,
+                )
 
     def monitor(self, stop_event: threading.Event, interval: float = 0.5) -> None:
         while not stop_event.wait(interval):
@@ -766,6 +895,7 @@ class ChildSupervisor:
                     process.wait(timeout=timeout)
         for state in self._states:
             state.process = None
+            self._health_log("stopped", state)
 
 
 def _windows_process_handle(pid: int):
@@ -960,7 +1090,10 @@ def serve(data_dir: Path, port: int) -> int:
                     "beat",
                     ("beat", "--data-dir", str(data_dir), "--port", str(port)),
                 ),
-            ]
+            ],
+            # Packaged GUI has no console: supervisor lifecycle and
+            # crash-cap state must be answerable from the data dir.
+            health_log_path=data_dir / "logs" / "supervisor.log",
         )
         def start_workers_later() -> None:
             # API-first startup: three frozen worker/beat processes
@@ -969,6 +1102,32 @@ def serve(data_dir: Path, port: int) -> int:
             # Give the API a head start; queued work simply waits a
             # few seconds in the local broker.
             if stop_monitor.wait(12):
+                return
+            # Startup maintenance reconciliation, before the workers
+            # come up: restore orphaned invisible broker messages and
+            # fail lost runs from the previous session now, instead
+            # of waiting for beat's first scheduled maintenance pass
+            # (up to a full interval after launch). Best-effort by
+            # contract; even an import failure only defers recovery
+            # to scheduled maintenance, never blocks worker startup.
+            try:
+                from app.services.desktop_reconciliation import (
+                    run_startup_reconciliation,
+                )
+
+                summary = run_startup_reconciliation()
+                print(
+                    f"Desktop startup reconciliation: {summary}",
+                    file=sys.stderr,
+                )
+            except Exception as exc:
+                print(
+                    "Desktop startup reconciliation deferred "
+                    f"({type(exc).__name__}: {exc}); scheduled "
+                    "maintenance will retry",
+                    file=sys.stderr,
+                )
+            if stop_monitor.is_set():
                 return
             supervisor.start_all()
             supervisor.monitor(stop_monitor)

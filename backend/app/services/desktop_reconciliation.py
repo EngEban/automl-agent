@@ -577,3 +577,46 @@ def reconcile_desktop_broker(db: DBSession, *, now: datetime | None = None) -> d
     }
     logger.info("Desktop broker reconciliation: %s", summary)
     return summary
+
+
+def run_startup_reconciliation(db: DBSession | None = None) -> dict[str, Any]:
+    """Startup maintenance reconciliation for the desktop sidecar.
+
+    Scheduled maintenance (beat, every MAINTENANCE_INTERVAL_SECONDS)
+    is the steady-state owner of this pass, but it is the wrong
+    trigger for crash recovery: beat's persisted schedule can defer
+    the first pass up to a full interval after launch, and the
+    worker children start seconds after the API. Orphaned invisible
+    broker messages from the previous session (app closed or killed
+    mid-task) would sit unrestored and stuck runs non-terminal for
+    that whole window even though everything needed to recover them
+    is local. The sidecar therefore runs one pass after migrations
+    and before starting the worker/beat children, so restored
+    messages are already visible when the workers come up.
+
+    Only the broker/result/lease/stuck-run reconciliation runs here,
+    not full run_maintenance: retention/storage-counter sweeps are
+    not startup-critical and must not delay worker startup. Beat
+    still runs the full pass on its interval.
+
+    Never raises: a reconciliation failure must not block startup —
+    the API and workers still come up and the next scheduled
+    maintenance pass retries. Returns the pass summary, or
+    {"skipped": "not_desktop"} / {"error": <type name>}.
+    """
+    if not is_desktop_local(settings):
+        return {"skipped": "not_desktop"}
+    try:
+        if db is not None:
+            return reconcile_desktop_broker(db)
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as session:
+            return reconcile_desktop_broker(session)
+    except Exception as exc:
+        logger.warning(
+            "Desktop startup reconciliation deferred (error_type=%s); "
+            "scheduled maintenance will retry",
+            type(exc).__name__,
+        )
+        return {"error": type(exc).__name__}

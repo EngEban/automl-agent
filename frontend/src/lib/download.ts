@@ -23,6 +23,65 @@ const WINDOWS_RESERVED_STEMS = new Set([
   ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
 ]);
 
+/** Compound extensions that must survive truncation as a unit:
+ * keeping only ".gz" would misdescribe a tarball. */
+const COMPOUND_EXTENSIONS = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+const EXTENSION_PATTERN = /^\.[A-Za-z0-9][A-Za-z0-9+_-]{0,14}$/;
+
+/**
+ * Split "stem" / ".ext" only when the suffix really looks like an
+ * extension. A suffix with spaces or other punctuation ("my file.v2
+ * final", "notes. draft") is part of the stem, not an extension to
+ * preserve at the stem's expense during truncation.
+ */
+function splitExtension(cleaned: string): { stem: string; extension: string } {
+  const lower = cleaned.toLowerCase();
+  for (const compound of COMPOUND_EXTENSIONS) {
+    if (lower.endsWith(compound) && cleaned.length > compound.length) {
+      return {
+        stem: cleaned.slice(0, -compound.length),
+        extension: cleaned.slice(-compound.length),
+      };
+    }
+  }
+  const dot = cleaned.lastIndexOf(".");
+  if (dot > 0) {
+    const candidate = cleaned.slice(dot).replace(/[. ]+$/, "");
+    if (EXTENSION_PATTERN.test(candidate)) {
+      return { stem: cleaned.slice(0, dot), extension: candidate };
+    }
+  }
+  // A bare ".pdf" is an extension with no stem, not a hidden file
+  // named ".pdf" that Windows/Explorer would show extensionless.
+  if (dot === 0 && EXTENSION_PATTERN.test(cleaned.replace(/[. ]+$/, ""))) {
+    return { stem: "", extension: cleaned.replace(/[. ]+$/, "") };
+  }
+  return { stem: cleaned, extension: "" };
+}
+
+/** Replace unpaired surrogates, which cannot be encoded in a real
+ * filename on any filesystem, with "_". Valid pairs pass through. */
+function replaceLoneSurrogates(value: string): string {
+  let result = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        result += value.slice(index, index + 2);
+        index += 1;
+      } else {
+        result += "_";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      result += "_";
+    } else {
+      result += value[index];
+    }
+  }
+  return result;
+}
+
 /**
  * Make a filename safe on Windows (the desktop target): replace
  * invalid characters (<>:"/\\|?* and control chars), strip trailing
@@ -31,12 +90,11 @@ const WINDOWS_RESERVED_STEMS = new Set([
  * (CON, NUL, COM1, ... with any extension).
  */
 export function sanitizeFilename(filename: string): string {
-  const cleaned = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
-  const dot = cleaned.lastIndexOf(".");
-  const hasExtension = dot > 0 && cleaned.length - dot <= 16;
-  let stem = hasExtension ? cleaned.slice(0, dot) : cleaned;
-  const extension = hasExtension ? cleaned.slice(dot).replace(/[. ]+$/, "") : "";
-  stem = stem.replace(/[. ]+$/, "");
+  const cleaned = replaceLoneSurrogates(filename)
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
+  const split = splitExtension(cleaned);
+  let stem = split.stem.replace(/[. ]+$/, "");
+  const extension = split.extension;
   if (!stem) stem = "download";
   // Windows reserves the component before the first dot too
   // (aux.tar.gz is as unusable as aux.txt).
@@ -44,20 +102,21 @@ export function sanitizeFilename(filename: string): string {
   if (WINDOWS_RESERVED_STEMS.has(firstComponent.toLowerCase())) {
     stem = `${firstComponent}_${stem.slice(firstComponent.length)}`;
   }
-  return `${stem}${extension === "." ? "" : extension}`;
+  return `${stem}${extension}`;
 }
 
 export function truncateFilename(filename: string, maxLength = MAX_FILENAME_LENGTH): string {
   const sanitized = sanitizeFilename(filename);
   if (sanitized.length <= maxLength) return sanitized;
-  const dot = sanitized.lastIndexOf(".");
-  const extension = dot > 0 && sanitized.length - dot <= 16 ? sanitized.slice(dot) : "";
-  const stem = extension ? sanitized.slice(0, dot) : sanitized;
+  const { stem, extension } = splitExtension(sanitized);
+  let cut = stem.slice(0, Math.max(1, maxLength - extension.length));
+  // Never split a surrogate pair at the cut: a trailing high
+  // surrogate would leave a lone surrogate in the saved filename.
+  const lastCode = cut.charCodeAt(cut.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) cut = cut.slice(0, -1);
   // Truncation can land on a dot/space; strip again so the result
   // stays Windows-safe.
-  const cut = stem
-    .slice(0, Math.max(1, maxLength - extension.length))
-    .replace(/[. ]+$/, "") || "download";
+  cut = cut.replace(/[. ]+$/, "") || "download";
   return `${cut}${extension}`;
 }
 
@@ -75,17 +134,29 @@ interface DownloadDeps {
   createObjectURL?: (blob: Blob) => string;
   revokeObjectURL?: (url: string) => void;
   setTimeoutFn?: (callback: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
   documentRef?: Document;
   desktop?: boolean;
   showFeedback?: boolean;
 }
 
+// The pending feedback-dismissal timer. A second download reuses
+// the toast node, so the first download's timer must be cancelled
+// or it removes the new message after whatever was left of the
+// first message's display time.
+let feedbackTimer: unknown = null;
+
 function showDownloadFeedback(
   message: string,
   documentRef: Document,
   setTimeoutFn: (callback: () => void, ms: number) => unknown,
+  clearTimeoutFn: (handle: unknown) => void,
 ): void {
   try {
+    if (feedbackTimer !== null) {
+      try { clearTimeoutFn(feedbackTimer); } catch { /* stale handle */ }
+      feedbackTimer = null;
+    }
     const existing = documentRef.querySelector?.(".download-feedback");
     const node = (existing ?? documentRef.createElement("div")) as HTMLElement;
     node.className = "download-feedback";
@@ -93,7 +164,10 @@ function showDownloadFeedback(
     node.setAttribute?.("aria-live", "polite");
     node.textContent = message;
     if (!existing) documentRef.body.appendChild(node);
-    setTimeoutFn(() => { node.remove?.(); }, DOWNLOAD_FEEDBACK_MS);
+    feedbackTimer = setTimeoutFn(() => {
+      feedbackTimer = null;
+      node.remove?.();
+    }, DOWNLOAD_FEEDBACK_MS) ?? null;
   } catch {
     // Feedback is best-effort; never fail the download for it.
   }
@@ -107,6 +181,8 @@ export function saveUrlAsDownload(
 ): string {
   const setTimeoutFn = deps.setTimeoutFn
     ?? ((callback: () => void, ms: number) => window.setTimeout(callback, ms));
+  const clearTimeoutFn = deps.clearTimeoutFn
+    ?? ((handle: unknown) => window.clearTimeout(handle as number));
   const documentRef = deps.documentRef ?? document;
   const anchor = documentRef.createElement("a");
   anchor.href = url;
@@ -116,7 +192,7 @@ export function saveUrlAsDownload(
   anchor.remove();
   const message = downloadFeedbackMessage(filename, deps.desktop);
   if (deps.showFeedback !== false) {
-    showDownloadFeedback(message, documentRef, setTimeoutFn);
+    showDownloadFeedback(message, documentRef, setTimeoutFn, clearTimeoutFn);
   }
   return message;
 }

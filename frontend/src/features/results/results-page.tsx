@@ -783,9 +783,10 @@ export function ResultsPage({
       const filenameKey = downloadType === "report"
         ? "pdf"
         : downloadType === "report_html" ? "html" : downloadType;
+      // Own download notice below; no shared toast on top of it.
       const feedback = saveBlobAsDownload(file.blob, file.filename
         || artifact.download_filenames?.[filenameKey]
-        || config.fileName);
+        || config.fileName, { showFeedback: false });
       setDownloadNotice(isDesktopRuntime() ? feedback : `${config.label} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {
@@ -851,7 +852,7 @@ export function ResultsPage({
                   : "model.pkl";
       const feedback = saveBlobAsDownload(file.blob, file.filename
         || artifact.download_filenames?.[format ?? artifact.artifact_type]
-        || fallbackFilename);
+        || fallbackFilename, { showFeedback: false });
       setDownloadNotice(isDesktopRuntime() ? feedback : `${artifactLabel} download started.`);
     } catch (error) {
       if (isApiCancelled(error)) {

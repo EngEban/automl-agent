@@ -10,7 +10,11 @@
 //! kills the sidecar on exit. Automatic restarts are capped so a
 //! crashing backend cannot loop forever; the budget resets only after
 //! a sustained healthy period, and a banner explains restart /
-//! exhausted-budget states instead of leaving a silently dead app.
+//! exhausted-budget states instead of leaving a silently dead app. If
+//! the old port is busy at restart time (a foreign process or an
+//! orphaned worker grabbed it), the restart picks a fresh port and
+//! reinjects the API base into the frontend, reloading it in place so
+//! the baked-in initialization script cannot resurrect the dead port.
 //!
 //! Single instance: a second launch focuses the running window
 //! instead of spawning a second sidecar against the same data dir.
@@ -57,6 +61,10 @@ struct SidecarState {
     restarts: u32,
     shutting_down: bool,
     port: u16,
+    /// Port the frontend was last injected with. Differs from `port`
+    /// after a busy-port restart until the health monitor reinjects
+    /// the new API base and reloads the page.
+    frontend_port: u16,
     data_dir: PathBuf,
     /// Incremented on every spawn so a health monitor belonging to a
     /// previous sidecar generation can tell it is stale and exit.
@@ -80,11 +88,12 @@ fn state_data_dir(app: &AppHandle) -> Option<PathBuf> {
 
 /// Ask the OS for a free loopback port. There is an inherent race
 /// between dropping this listener and the sidecar binding the port; if
-/// the sidecar loses it, it exits and the restart path retries on the
-/// same port (the frontend was already injected with it), and the
-/// health banner surfaces a plain error instead of a blank window.
-/// Health validation checks the response body, so a foreign process
-/// that grabbed the port is not mistaken for our backend.
+/// the sidecar loses it, it exits and the restart path probes the old
+/// port: still bindable means retry it (no frontend reload), busy
+/// means pick a fresh port here and reinject/reload the frontend (see
+/// spawn_sidecar / maybe_reinject_frontend). Health validation checks
+/// the response body, so a foreign process that grabbed the port is
+/// not mistaken for our backend in the meantime.
 fn free_loopback_port() -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -92,28 +101,96 @@ fn free_loopback_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
-fn log_line(data_dir: &Path, message: &str) {
-    let logs_dir = data_dir.join("logs");
-    let _ = fs::create_dir_all(&logs_dir);
-    // Bound shell.log growth (sidecar stdout/stderr land here): rotate
-    // to shell.log.1 past ~5 MB, keeping one previous file.
-    let log_path = logs_dir.join("shell.log");
-    if let Ok(meta) = fs::metadata(&log_path) {
-        if meta.len() > 5 * 1024 * 1024 {
+/// Whether nothing currently holds `port` on loopback. A false
+/// positive is possible while the previous sidecar's sockets drain
+/// (TIME_WAIT without SO_REUSEADDR on the probe); the restart path
+/// retries the probe briefly, and switching ports unnecessarily only
+/// costs one in-place frontend reload, whereas retrying a truly busy
+/// port would crash-loop the sidecar until the restart budget ends.
+fn port_is_bindable(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Bound shell.log growth (sidecar stdout/stderr land here): rotate
+/// to shell.log.1 past ~5 MB, keeping one previous file.
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+struct CachedLog {
+    path: PathBuf,
+    file: fs::File,
+    /// Tracked in memory so rotation needs no metadata syscall per
+    /// line; seeded from the file length on (re)open.
+    len: u64,
+}
+
+/// The open shell.log handle, cached across lines. Sidecar output
+/// arrives line by line, so creating the logs dir, stat-ing for
+/// rotation, and opening/closing the file on every line was several
+/// syscalls of pure overhead per line (worst on Windows). The cache
+/// is dropped and the file reopened only on rotation, a path change,
+/// or a write error, which is also when the directory is (re)created.
+/// Writes stay unbuffered so a crash does not lose the last lines.
+static LOG_CACHE: Mutex<Option<CachedLog>> = Mutex::new(None);
+
+fn open_log_file(logs_dir: &Path, log_path: &Path) -> Option<CachedLog> {
+    fs::create_dir_all(logs_dir).ok()?;
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > LOG_ROTATE_BYTES {
             // Windows rename fails when the destination exists, so
             // drop the previous rotation first or rotation silently
             // never happens and shell.log grows unbounded.
             let _ = fs::remove_file(logs_dir.join("shell.log.1"));
-            let _ = fs::rename(&log_path, logs_dir.join("shell.log.1"));
+            let _ = fs::rename(log_path, logs_dir.join("shell.log.1"));
         }
     }
-    if let Ok(mut file) = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(logs_dir.join("shell.log"))
-    {
-        let _ = writeln!(file, "{message}");
+        .open(log_path)
+        .ok()?;
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Some(CachedLog {
+        path: log_path.to_path_buf(),
+        file,
+        len,
+    })
+}
+
+fn log_line(data_dir: &Path, message: &str) {
+    let logs_dir = data_dir.join("logs");
+    let log_path = logs_dir.join("shell.log");
+    // Keep logging through a poisoned lock: the cached handle is
+    // still usable, and losing shell.log helps nobody.
+    let mut cache = LOG_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let needs_open = match cache.as_ref() {
+        Some(cached) => cached.path != log_path || cached.len > LOG_ROTATE_BYTES,
+        None => true,
+    };
+    if needs_open {
+        // Drop first so rotation can rename the old file (Windows
+        // will not rename a file this process still holds open
+        // without delete sharing on every path).
+        *cache = None;
+        *cache = open_log_file(&logs_dir, &log_path);
     }
+    let write_failed = match cache.as_mut() {
+        Some(cached) => match writeln!(cached.file, "{message}") {
+            Ok(()) => {
+                cached.len += message.len() as u64 + 1;
+                false
+            }
+            Err(_) => true,
+        },
+        None => false,
+    };
+    if write_failed {
+        // Force a reopen (and directory recreate) on the next line
+        // instead of writing into a broken handle forever.
+        *cache = None;
+    }
+    drop(cache);
     eprintln!("[melyron-desktop] {message}");
 }
 
@@ -295,9 +372,13 @@ fn js_string_literal(value: &str) -> String {
     out
 }
 
-fn eval_on_main(app: &AppHandle, script: &str) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.eval(script);
+/// Eval on the main window; false when the window does not exist yet
+/// or the eval was rejected, so callers that must not lose the script
+/// (frontend reinjection) can retry instead of assuming it landed.
+fn eval_on_main(app: &AppHandle, script: &str) -> bool {
+    match app.get_webview_window("main") {
+        Some(window) => window.eval(script).is_ok(),
+        None => false,
     }
 }
 
@@ -318,6 +399,56 @@ fn hide_startup(app: &AppHandle) {
     eval_on_main(
         app,
         "window.__melyronHideStartup && window.__melyronHideStartup()",
+    );
+}
+
+/// Script that points the frontend at a replacement backend port.
+/// The override is stored in sessionStorage *before* reloading
+/// because the initialization script (baked with the original port at
+/// window creation) reruns on every navigation and would otherwise
+/// resurrect the dead port; it reads this override first. The reload
+/// is in place, so the current route survives, and it only happens
+/// when the override verifiably stuck -- otherwise the live
+/// `__MELYRON_DESKTOP__` update is kept and a reload that would
+/// revert the port is skipped.
+fn api_reinject_script(port: u16) -> String {
+    format!(
+        r#"(function(){{var url='http://127.0.0.1:{port}';var stored=false;try{{sessionStorage.setItem('melyron-api-base-url',url);stored=sessionStorage.getItem('melyron-api-base-url')===url;}}catch(e){{}}window.__MELYRON_DESKTOP__={{apiBaseUrl:url}};if(stored)window.location.reload();}})();"#
+    )
+}
+
+/// After a busy-port restart, reinject the new API base into the
+/// frontend and reload it. No-op while the frontend already has this
+/// generation's port; retries on later health ticks if the window is
+/// not there yet, and marks the frontend updated only once the eval
+/// was accepted so a reload loop cannot start.
+fn maybe_reinject_frontend(app: &AppHandle, generation: u64, port: u16, data_dir: &Path) {
+    let needs_reinject = {
+        let mutex = state_mutex(app);
+        let locked = mutex.lock();
+        match locked {
+            Ok(guard) => {
+                guard.generation == generation
+                    && guard.child.is_some()
+                    && !guard.shutting_down
+                    && guard.frontend_port != port
+            }
+            Err(_) => false,
+        }
+    };
+    if !needs_reinject || !eval_on_main(app, &api_reinject_script(port)) {
+        return;
+    }
+    let mutex = state_mutex(app);
+    let locked = mutex.lock();
+    if let Ok(mut guard) = locked {
+        if guard.generation == generation && guard.port == port {
+            guard.frontend_port = port;
+        }
+    }
+    log_line(
+        data_dir,
+        &format!("frontend reinjected with backend port {port} and reloading"),
     );
 }
 
@@ -415,17 +546,26 @@ fn log_denied_navigation(app: &AppHandle, url: &Url) {
 /// HEALTH_TIMEOUT (re-evaled periodically so a page reload does not
 /// lose it), and resets the restart budget after STABLE_HEALTH_RESET
 /// of sustained health. Exits when its sidecar generation ends.
+///
+/// `initial_banner` is the restart message already shown by the
+/// termination handler. It is re-evaled verbatim while the new
+/// sidecar starts -- never overwritten by the generic
+/// not-responding text -- and only escalates to a distinct
+/// did-not-restart message once HEALTH_TIMEOUT passes, so a user who
+/// dismissed the restart message is not nagged with it again but
+/// still sees the escalation.
 fn spawn_health_monitor(
     app: AppHandle,
     generation: u64,
     port: u16,
     data_dir: PathBuf,
-    banner_already_shown: bool,
+    initial_banner: Option<String>,
 ) {
     std::thread::spawn(move || {
         let mut healthy_since: Option<Instant> = None;
         let mut unhealthy_since: Option<Instant> = None;
-        let mut banner_shown = banner_already_shown;
+        let mut banner_message = initial_banner;
+        let mut banner_escalated = false;
         let mut tick: u64 = 0;
         loop {
             // Bind the Arc outside the match: a lock temporary in the
@@ -444,18 +584,27 @@ fn spawn_health_monitor(
             if !alive {
                 return;
             }
+            // Busy-port restart: get the frontend onto this
+            // generation's port before anything else, even while the
+            // sidecar is still starting.
+            maybe_reinject_frontend(&app, generation, port, &data_dir);
             if health_ok(port) {
                 if healthy_since.is_none() {
                     healthy_since = Some(Instant::now());
                     unhealthy_since = None;
-                    banner_shown = false;
+                    banner_message = None;
+                    banner_escalated = false;
                     log_line(&data_dir, "sidecar healthy");
                 }
-                // Re-eval for a few seconds: the first eval can land
-                // before the page (and its splash) has loaded.
-                if healthy_since
-                    .map(|since| since.elapsed() < Duration::from_secs(10))
-                    .unwrap_or(false)
+                // Re-eval for a few seconds (the first eval can land
+                // before the page and its splash have loaded), then
+                // periodically: a later reload must not resurrect a
+                // stale banner, and recovery must clear any banner
+                // dismissal so the next incident shows again.
+                if tick % 5 == 0
+                    || healthy_since
+                        .map(|since| since.elapsed() < Duration::from_secs(10))
+                        .unwrap_or(false)
                 {
                     hide_startup(&app);
                 }
@@ -478,25 +627,28 @@ fn spawn_health_monitor(
             } else {
                 healthy_since = None;
                 let since = *unhealthy_since.get_or_insert_with(Instant::now);
-                if banner_shown {
-                    if tick % 5 == 0 {
-                        show_banner(
-                            &app,
-                            &format!(
-                                "The Melyron backend is not responding yet. Logs: {}",
-                                data_dir.join("logs").display()
-                            ),
-                        );
-                    }
-                } else if since.elapsed() >= HEALTH_TIMEOUT {
-                    banner_shown = true;
-                    show_banner(
-                        &app,
-                        &format!(
+                if since.elapsed() >= HEALTH_TIMEOUT && !banner_escalated {
+                    banner_escalated = true;
+                    let message = if banner_message.is_some() {
+                        format!(
+                            "The Melyron backend did not restart yet. Logs: {}",
+                            data_dir.join("logs").display()
+                        )
+                    } else {
+                        format!(
                             "The Melyron backend did not start yet. Logs: {}",
                             data_dir.join("logs").display()
-                        ),
-                    );
+                        )
+                    };
+                    show_banner(&app, &message);
+                    banner_message = Some(message);
+                } else if let Some(message) = &banner_message {
+                    // Re-eval the *same* message so a reload recovers
+                    // it; the page suppresses it if the user already
+                    // dismissed exactly this text.
+                    if tick % 5 == 0 {
+                        show_banner(&app, message);
+                    }
                 }
             }
             tick = tick.wrapping_add(1);
@@ -511,8 +663,14 @@ fn spawn_health_monitor(
 /// (backend/desktop.env.example documents the profile). No secrets are
 /// passed on the command line, and the inherited environment is
 /// sanitized so shell variables cannot override the desktop profile.
-fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
-    let (port, data_dir) = {
+/// `restart_banner` is Some(message) on the restart path: the message
+/// already shown to the user, handed to the health monitor so it is
+/// preserved (not overwritten) while the new sidecar starts. A
+/// restart also re-probes the old port and switches to a fresh one
+/// when it is busy; the initial spawn trusts the just-picked port.
+fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), String> {
+    let is_restart = restart_banner.is_some();
+    let (mut port, data_dir) = {
         let mutex = state_mutex(app);
         let guard = mutex.lock().map_err(|_| "state lock poisoned")?;
         // Refuse up front: a restart thread racing app exit must not
@@ -528,6 +686,51 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
         }
         (guard.port, guard.data_dir.clone())
     };
+
+    if is_restart {
+        // The previous sidecar may have lost its port to a foreign
+        // process, or an orphaned worker may still hold it; retrying
+        // that port would just crash-loop. Probe briefly first so a
+        // still-draining socket gets a chance to release and the
+        // common restart keeps its port (and needs no reload).
+        let mut busy = true;
+        for attempt in 0..4 {
+            if port_is_bindable(port) {
+                busy = false;
+                break;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if busy {
+            let new_port = free_loopback_port()
+                .map_err(|e| format!("cannot pick a replacement loopback port: {e}"))?;
+            if new_port != port {
+                // Recheck under the lock: shutdown or a competing
+                // spawn may have won during the probe. Only
+                // `port` changes here; `frontend_port` stays on the
+                // old value until the health monitor reinjects and
+                // reloads the frontend onto the new port.
+                let mutex = state_mutex(app);
+                let mut guard = mutex.lock().map_err(|_| "state lock poisoned")?;
+                if guard.shutting_down || guard.child.is_some() || guard.port != port {
+                    return Err(
+                        "sidecar spawn refused: state changed during port probe".to_string()
+                    );
+                }
+                guard.port = new_port;
+                drop(guard);
+                log_line(
+                    &data_dir,
+                    &format!(
+                        "backend port {port} is busy on restart; switching to {new_port}"
+                    ),
+                );
+                port = new_port;
+            }
+        }
+    }
 
     // Packaged-layout diagnostic: PyInstaller onedir needs _internal
     // beside melyron-backend(.exe). Log the resolved install layout
@@ -623,7 +826,7 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
         &format!("sidecar started pid={child_pid} port={port}"),
     );
 
-    spawn_health_monitor(app.clone(), generation, port, data_dir.clone(), is_restart);
+    spawn_health_monitor(app.clone(), generation, port, data_dir.clone(), restart_banner);
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -681,12 +884,10 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
                         ),
                     );
                     if should_restart {
-                        show_banner(
-                            &app_handle,
-                            &format!(
-                                "The Melyron backend stopped and is restarting (attempt {restarts_used} of {MAX_RESTARTS})…"
-                            ),
+                        let restart_message = format!(
+                            "The Melyron backend stopped and is restarting (attempt {restarts_used} of {MAX_RESTARTS})…"
                         );
+                        show_banner(&app_handle, &restart_message);
                         // Small backoff so a crash-on-start backend does
                         // not spin; the restart cap bounds the total.
                         // On its own thread so the async runtime is not
@@ -694,7 +895,9 @@ fn spawn_sidecar(app: &AppHandle, is_restart: bool) -> Result<(), String> {
                         let restart_handle = app_handle.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_secs(2));
-                            if let Err(error) = spawn_sidecar(&restart_handle, true) {
+                            if let Err(error) =
+                                spawn_sidecar(&restart_handle, Some(restart_message))
+                            {
                                 log_line(
                                     &data_dir,
                                     &format!("sidecar restart failed: {error}"),
@@ -761,9 +964,14 @@ fn kill_sidecar(app: &AppHandle) {
 }
 
 /// Initialization script: injected before any app code runs, on every
-/// navigation. Sets the desktop API base, paints the startup splash
-/// (once per session, until the shell hides it on health), defines
-/// the banner helpers the shell evals, and neutralizes the shell
+/// navigation. Sets the desktop API base (a sessionStorage override
+/// left by a busy-port restart wins over the port baked in here, so
+/// reloading after reinjection cannot resurrect the dead port),
+/// paints the startup splash (once per session, until the shell
+/// hides it on health), defines
+/// the banner helpers the shell evals (dismissing a banner sticks for
+/// that exact message across the shell's periodic re-evals and page
+/// reloads, until the backend recovers), and neutralizes the shell
 /// plugin's injected _blank click handler for external links so the
 /// native new-window handler -- with its allowlist -- decides.
 fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
@@ -773,7 +981,15 @@ fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
     };
     format!(
         r#"
-window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
+(function () {{
+  var apiBaseUrl = "http://127.0.0.1:{port}";
+  try {{
+    var override = sessionStorage.getItem("melyron-api-base-url");
+    var match = override && override.match(/^http:\/\/127\.0\.0\.1:([0-9]+)$/);
+    if (match && +match[1] >= 1 && +match[1] <= 65535) apiBaseUrl = override;
+  }} catch (e) {{}}
+  window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: apiBaseUrl }};
+}})();
 (function () {{
   var SPLASH_ID = "melyron-splash";
   var BANNER_ID = "melyron-backend-banner";
@@ -786,6 +1002,9 @@ window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
   }}
   window.__melyronHideStartup = function () {{
     markSplashDone();
+    // Recovery clears the dismissal so a later incident with the
+    // same wording is shown again.
+    try {{ sessionStorage.removeItem("melyron-banner-dismissed"); }} catch (e) {{}}
     var splash = document.getElementById(SPLASH_ID);
     if (splash) splash.remove();
     var banner = document.getElementById(BANNER_ID);
@@ -795,6 +1014,18 @@ window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
     markSplashDone();
     var splash = document.getElementById(SPLASH_ID);
     if (splash) splash.remove();
+    // Dismissal sticks for this exact message: the shell re-evals
+    // the banner periodically and after reloads, and neither may
+    // resurrect a banner the user already closed. A different
+    // message (next restart attempt, escalation, exhausted budget)
+    // still shows.
+    try {{
+      if (sessionStorage.getItem("melyron-banner-dismissed") === message) {{
+        var dismissed = document.getElementById(BANNER_ID);
+        if (dismissed) dismissed.remove();
+        return;
+      }}
+    }} catch (e) {{}}
     var banner = document.getElementById(BANNER_ID);
     if (!banner) {{
       banner = document.createElement("div");
@@ -810,7 +1041,10 @@ window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: "http://127.0.0.1:{port}" }};
     close.textContent = "×";
     close.setAttribute("aria-label", "Dismiss");
     close.style.cssText = "position:absolute;top:2px;right:8px;background:none;border:0;color:inherit;font-size:18px;cursor:pointer";
-    close.onclick = function () {{ banner.remove(); }};
+    close.onclick = function () {{
+      try {{ sessionStorage.setItem("melyron-banner-dismissed", message); }} catch (e) {{}}
+      banner.remove();
+    }};
     banner.appendChild(close);
   }};
   function showSplash() {{
@@ -884,6 +1118,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
         restarts: 0,
         shutting_down: false,
         port,
+        frontend_port: port,
         data_dir: data_dir.clone(),
         generation: 0,
     }))));
@@ -893,7 +1128,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
     // before any frontend module loads. A spawn failure is not fatal
     // here: the window still opens and the banner names the log
     // location instead of a silent blank app.
-    let spawn_error = spawn_sidecar(app.handle(), false).err();
+    let spawn_error = spawn_sidecar(app.handle(), None).err();
     if let Some(error) = &spawn_error {
         log_line(&data_dir, error);
     }
@@ -1122,5 +1357,55 @@ mod tests {
             js_string_literal("a'b\\c</script>"),
             "'a\\'b\\\\c\\u003c/script>'"
         );
+    }
+
+    #[test]
+    fn port_probe_detects_a_busy_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe port");
+        let port = listener.local_addr().expect("probe addr").port();
+        assert!(!port_is_bindable(port), "held port must read busy");
+        drop(listener);
+        assert!(port_is_bindable(port), "released port must read free");
+    }
+
+    #[test]
+    fn reinject_script_stores_override_before_reloading() {
+        let script = api_reinject_script(45678);
+        assert!(script.contains("sessionStorage.setItem('melyron-api-base-url'"));
+        assert!(script.contains("http://127.0.0.1:45678"));
+        assert!(script.contains("window.__MELYRON_DESKTOP__={apiBaseUrl:url}"));
+        assert!(script.contains("if(stored)window.location.reload()"));
+        // No format! brace escapes may leak into the evaluated JS.
+        assert!(!script.contains("{{") && !script.contains("}}"));
+    }
+
+    #[test]
+    fn initialization_script_honours_override_and_sticky_dismissal() {
+        let script = initialization_script(45678, None);
+        assert!(script.contains("http://127.0.0.1:45678"));
+        assert!(script.contains("sessionStorage.getItem(\"melyron-api-base-url\")"));
+        assert!(script.contains("sessionStorage.getItem(\"melyron-banner-dismissed\")"));
+        assert!(script.contains("sessionStorage.setItem(\"melyron-banner-dismissed\", message)"));
+        assert!(script.contains("sessionStorage.removeItem(\"melyron-banner-dismissed\")"));
+        assert!(!script.contains("{{") && !script.contains("}}"));
+    }
+
+    #[test]
+    fn log_lines_append_through_the_cached_handle() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let data_dir = std::env::temp_dir().join(format!(
+            "melyron-log-cache-test-{}-{unique}",
+            std::process::id()
+        ));
+        log_line(&data_dir, "first line");
+        log_line(&data_dir, "second line");
+        let contents = fs::read_to_string(data_dir.join("logs").join("shell.log"))
+            .expect("shell.log written");
+        assert_eq!(contents, "first line\nsecond line\n");
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

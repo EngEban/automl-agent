@@ -73,10 +73,20 @@ export function imageQualityNotes(meta: ImageDatasetMeta): string[] {
   return notes;
 }
 
-/** Sensible defaults mirroring the Agent recommendation heuristics. */
+/**
+ * Sensible defaults mirroring the Agent recommendation heuristics.
+ * On desktop pretrained weights default OFF: they are an explicit
+ * network download, and the desktop app must work offline / on a
+ * weak connection without silently fetching weights on first run.
+ * The user can still switch them on (explicit download) in the
+ * panel. Without pretrained weights there is no backbone to freeze,
+ * so desktop also defaults to fine-tuning from scratch.
+ */
 export function recommendedImageConfig(
   meta: ImageDatasetMeta,
+  options: { desktop?: boolean } = {},
 ): ImageTrainingConfig {
+  const desktop = options.desktop ?? false;
   const total = meta.total_images;
   const architecture =
     total < 500
@@ -95,18 +105,19 @@ export function recommendedImageConfig(
     // Transfer learning is recommended below 5,000 images: training
     // from scratch on small data usually underperforms. The user can
     // switch it off; weights download only when this config runs.
-    pretrained: total < 5000,
-    pretrained_weights: total < 5000 ? PRETRAINED_WEIGHTS[architecture] : null,
+    // Desktop opts out of the default download (see above).
+    pretrained: !desktop && total < 5000,
+    pretrained_weights: !desktop && total < 5000 ? PRETRAINED_WEIGHTS[architecture] : null,
     epochs: total < 500 ? 15 : total < 5000 ? 12 : 10,
     batch_size: 32,
     learning_rate: 0.001,
     weight_decay: 0.0001,
     optimizer: "adamw",
-    training_mode: "transfer",
+    training_mode: desktop ? "fine_tuning" : "transfer",
     loss: "cross_entropy",
     label_smoothing: 0,
     class_weighting: meta.imbalance_ratio >= 2 ? "balanced" : "none",
-    freeze_backbone_epochs: total >= 500 ? 2 : 0,
+    freeze_backbone_epochs: desktop ? 0 : total >= 500 ? 2 : 0,
     early_stopping_patience: 5,
     device: "auto",
     seed: 42,

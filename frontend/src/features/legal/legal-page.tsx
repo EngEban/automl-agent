@@ -19,7 +19,7 @@ function LegalShell({ title, children }: { title: string; children: React.ReactN
     () => false,
   );
   return (
-    <div className="landing">
+    <div className="landing legal-shell">
       <header className="landing-header">
         <Link href="/"><BrandMark /></Link>
         <nav aria-label="Legal">
