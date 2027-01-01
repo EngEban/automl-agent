@@ -70,6 +70,28 @@ def test_watchdog_never_uses_os_kill_signal_zero():
     assert "GetProcessTimes" in source  # pid-reuse fencing
 
 
+def test_windows_process_access_includes_synchronize():
+    # Regression: OpenProcess with only PROCESS_QUERY_LIMITED_INFORMATION
+    # makes WaitForSingleObject fail (it requires SYNCHRONIZE), and the
+    # parent watchdog read that failure as "parent dead", exiting with
+    # code 0 ~2s after every Windows launch (shell.log restart loop,
+    # no sidecar output).
+    assert desktop_entry._WINDOWS_PROCESS_ACCESS & desktop_entry._WINDOWS_SYNCHRONIZE
+    assert (
+        desktop_entry._WINDOWS_PROCESS_ACCESS
+        & desktop_entry._WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION
+    )
+
+
+def test_windows_wait_result_classification():
+    assert not desktop_entry._windows_wait_means_alive(
+        desktop_entry._WAIT_OBJECT_0
+    )
+    assert desktop_entry._windows_wait_means_alive(desktop_entry._WAIT_TIMEOUT)
+    # A probe error must never read as parent death.
+    assert desktop_entry._windows_wait_means_alive(desktop_entry._WAIT_FAILED)
+
+
 def test_child_creation_flags_no_window_on_windows():
     assert desktop_entry._child_creation_flags("nt") == getattr(
         subprocess, "CREATE_NO_WINDOW", 0x08000000
@@ -94,6 +116,177 @@ def test_parent_watchdog_exits_when_parent_gone():
         exit_fn=lambda: exits.append(True),
     )
     assert exits == [True]
+
+
+class _BrokenStderr:
+    """stderr pipe whose reader (the Tauri shell) has died."""
+
+    def write(self, _text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_parent_watchdog_exits_despite_broken_stderr_pipe(monkeypatch):
+    # Regression: force-killing the shell breaks the sidecar's stderr
+    # pipe. The watchdog's "parent is gone" print then raised
+    # BrokenPipeError before os._exit(0), killing the watchdog thread
+    # and leaving serve/worker/beat as orphans (Desktop smoke orphan
+    # check). Logging must never veto teardown.
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        poll_seconds=0,
+        exists_fn=lambda pid, creation=None: False,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+    )
+    assert exits == [True]
+
+
+def test_parent_watchdog_waiter_exits_despite_broken_stderr_pipe(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+
+    class _Waiter:
+        def wait(self, timeout_ms):
+            return True  # parent handle signalled: death proven
+
+        def close(self):
+            pass
+
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        exists_fn=lambda pid, creation=None: True,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+        waiter_fn=lambda pid: _Waiter(),
+    )
+    assert exits == [True]
+
+
+def test_log_stderr_swallows_broken_pipe(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    desktop_entry._log_stderr("must not raise")
+
+
+def test_watchdog_poll_interval_is_short():
+    # Regression: the 2s poll chained shell -> serve -> worker/beat
+    # (up to ~4s plus teardown) and overran the installer smoke's 8s
+    # orphan window after the shell was force-killed. The fallback
+    # poll must stay well under that budget; on Windows the handle
+    # wait below wakes immediately and the interval only slices it.
+    assert desktop_entry._WATCHDOG_POLL_SECONDS <= 0.5
+
+
+def test_parent_watchdog_uses_handle_waiter():
+    # The waiter blocks on the parent handle: False = slice expired,
+    # parent alive; True = handle signalled, parent dead. The polling
+    # probe must not be consulted while the waiter works.
+    results = iter([False, False, True])
+    closed = []
+
+    class _Waiter:
+        def wait(self, timeout_ms):
+            assert timeout_ms == 500
+            return next(results)
+
+        def close(self):
+            closed.append(True)
+
+    def _exists_must_not_run(pid, creation=None):
+        raise AssertionError("polling probe used despite working waiter")
+
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        exists_fn=_exists_must_not_run,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+        waiter_fn=lambda pid: _Waiter(),
+    )
+    assert exits == [True]
+    assert closed == [True]
+
+
+def test_parent_watchdog_waiter_probe_error_falls_back_to_polling():
+    class _Waiter:
+        def wait(self, timeout_ms):
+            return None  # WAIT_FAILED: probe error, not death proof
+
+        def close(self):
+            pass
+
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        poll_seconds=0,
+        exists_fn=lambda pid, creation=None: False,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+        waiter_fn=lambda pid: _Waiter(),
+    )
+    assert exits == [True]
+
+
+def test_windows_parent_waiter_classification(monkeypatch):
+    wait_results = iter(
+        [
+            desktop_entry._WAIT_TIMEOUT,
+            desktop_entry._WAIT_FAILED,
+            desktop_entry._WAIT_OBJECT_0,
+        ]
+    )
+    closed = []
+
+    class _Wait:
+        # ctypes functions accept argtypes/restype assignment; plain
+        # methods do not, so the fake is a callable instance.
+        def __call__(self, handle, timeout_ms):
+            assert handle == 1234
+            return next(wait_results)
+
+    class _Kernel32:
+        WaitForSingleObject = _Wait()
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (1234, _Kernel32(), 0),
+    )
+    waiter = desktop_entry._windows_parent_waiter(424242)
+    assert waiter.wait(500) is False  # alive
+    assert waiter.wait(500) is None  # probe error, never death
+    assert waiter.wait(500) is True  # death proven
+    waiter.close()
+    assert closed == [1234]
+
+
+def test_windows_parent_waiter_open_failure(monkeypatch):
+    class _Kernel32:
+        pass
+
+    # ERROR_INVALID_PARAMETER: no such process, parent already gone.
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (None, _Kernel32(), 87),
+    )
+    waiter = desktop_entry._windows_parent_waiter(424242)
+    assert waiter.wait(500) is True
+
+    # ERROR_ACCESS_DENIED: exists but unopenable; polling must watch it.
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (None, _Kernel32(), 5),
+    )
+    assert desktop_entry._windows_parent_waiter(424242) is None
 
 
 class _FakeProcess:

@@ -57,6 +57,23 @@ _LOCK_FILE_NAME = ".melyron.lock"
 _MIGRATION_STATE_NAME = ".migration-state.json"
 
 
+def _log_stderr(message: str) -> None:
+    """Best-effort stderr log line; never raise into lifecycle code.
+
+    The sidecar's stderr is a pipe owned by the Tauri shell. When the
+    shell is force-killed that pipe breaks, so the parent watchdog's
+    "parent is gone" print raises BrokenPipeError -- and if that
+    exception escapes before ``os._exit(0)`` the watchdog thread dies
+    and the sidecar (plus worker/beat, whose stderr is the same pipe)
+    survives as an orphan holding the SQLite files. Logging must
+    therefore be unable to veto process teardown.
+    """
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
 def _sqlite_url(prefix: str, path: Path) -> str:
     # SQLite URI filename form, percent-encoded: the plain form cannot
     # represent '?', '#', or '%' in a real app-data path, and
@@ -780,12 +797,11 @@ class ChildSupervisor:
             state.gave_up = True
             delay = self._give_up_cooldown
             state.next_restart_at = now + delay
-            print(
+            _log_stderr(
                 f"Desktop {state.spec.name} child failed "
                 f"{state.restarts} times in a row ({reason}); giving up "
                 f"for {delay:.0f}s before one retry. Queued work waits; "
                 "see logs/supervisor.log.",
-                file=sys.stderr,
             )
             self._health_log(
                 "gave_up", state, reason=reason,
@@ -811,10 +827,9 @@ class ChildSupervisor:
                     state, now, reason=f"spawn_failed: {exc}"
                 )
                 if not state.gave_up:
-                    print(
+                    _log_stderr(
                         f"Desktop {state.spec.name} child failed to start "
                         f"({exc}); retrying in {delay:.0f}s",
-                        file=sys.stderr,
                     )
 
     def poll_once(self, now: float | None = None) -> None:
@@ -831,10 +846,9 @@ class ChildSupervisor:
                         state.gave_up = False
                         state.restarts = 0
                         self._health_log("retry_after_cooldown", state)
-                    print(
+                    _log_stderr(
                         f"Restarting desktop {state.spec.name} child "
                         f"(attempt {state.restarts})",
-                        file=sys.stderr,
                     )
                     try:
                         self._spawn(state, now)
@@ -843,10 +857,9 @@ class ChildSupervisor:
                             state, now, reason=f"spawn_failed: {exc}"
                         )
                         if not state.gave_up:
-                            print(
+                            _log_stderr(
                                 f"Desktop {state.spec.name} child failed to "
                                 f"start ({exc}); retrying in {delay:.0f}s",
-                                file=sys.stderr,
                             )
                 continue
             returncode = state.process.poll()
@@ -862,10 +875,9 @@ class ChildSupervisor:
                 returncode=returncode, uptime_seconds=round(uptime, 3),
             )
             if not state.gave_up:
-                print(
+                _log_stderr(
                     f"Desktop {state.spec.name} child exited "
                     f"(code {returncode}); restarting in {delay:.0f}s",
-                    file=sys.stderr,
                 )
 
     def monitor(self, stop_event: threading.Event, interval: float = 0.5) -> None:
@@ -873,9 +885,8 @@ class ChildSupervisor:
             try:
                 self.poll_once()
             except Exception as exc:  # a spawn failure must not kill the API
-                print(
+                _log_stderr(
                     f"Desktop child supervision error ({type(exc).__name__}: {exc})",
-                    file=sys.stderr,
                 )
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -898,6 +909,34 @@ class ChildSupervisor:
             self._health_log("stopped", state)
 
 
+# Win32 process access rights. WaitForSingleObject requires the
+# SYNCHRONIZE right on the handle; PROCESS_QUERY_LIMITED_INFORMATION
+# alone (the old mask) makes every wait fail with WAIT_FAILED, which
+# the watchdog read as "parent dead" and exited cleanly (code 0)
+# ~2s after every Windows launch -- the restart loop in shell.log
+# with no sidecar output. Query-limited covers GetProcessTimes.
+_WINDOWS_SYNCHRONIZE = 0x00100000
+_WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x00001000
+_WINDOWS_PROCESS_ACCESS = (
+    _WINDOWS_SYNCHRONIZE | _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION
+)
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_WAIT_FAILED = 0xFFFFFFFF
+
+
+def _windows_wait_means_alive(wait_result: int) -> bool:
+    """Classify a WaitForSingleObject(handle, 0) result.
+
+    WAIT_OBJECT_0 is the only proof of death. WAIT_TIMEOUT means the
+    process is still running. WAIT_FAILED is a probe error (e.g. a
+    handle without SYNCHRONIZE): OpenProcess already succeeded, so
+    the process existed a moment ago -- never suicide on a broken
+    probe; the next poll re-checks.
+    """
+    return int(wait_result) != _WAIT_OBJECT_0
+
+
 def _windows_process_handle(pid: int):
     """OpenProcess handle + kernel32, or (None, kernel32, last_error)."""
     import ctypes
@@ -908,9 +947,7 @@ def _windows_process_handle(pid: int):
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    # PROCESS_QUERY_LIMITED_INFORMATION: enough to wait on the process
-    # and read its creation time, no elevation or debug rights needed.
-    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    handle = kernel32.OpenProcess(_WINDOWS_PROCESS_ACCESS, False, int(pid))
     return handle, kernel32, ctypes.get_last_error()
 
 
@@ -972,9 +1009,7 @@ def _windows_pid_exists(pid: int, expected_creation: int | None = None) -> bool:
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
         wait_result = kernel32.WaitForSingleObject(handle, 0)
-        if wait_result == 0:  # WAIT_OBJECT_0: process has exited
-            return False
-        if wait_result != 0x102:  # not WAIT_TIMEOUT: treat as gone
+        if not _windows_wait_means_alive(wait_result):
             return False
     finally:
         kernel32.CloseHandle(handle)
@@ -999,13 +1034,84 @@ def _pid_exists(pid: int, expected_creation: int | None = None) -> bool:
     return ctypes.get_errno() == errno.EPERM
 
 
+# Fallback liveness poll cadence. The old 2s interval chained:
+# shell force-killed -> serve notices up to 2s later -> worker/beat
+# notice serve's death up to 2s after that, plus process teardown,
+# which overran the installer smoke's 8s orphan window on a loaded
+# runner. On Windows the watchdog normally blocks on the parent
+# process handle (below) and wakes the instant the parent dies; this
+# interval only bounds the POSIX / probe-error fallback path.
+_WATCHDOG_POLL_SECONDS = 0.5
+
+
+class _WindowsParentWaiter:
+    """Block on the parent process handle until it dies (Windows).
+
+    Holding the handle also fences pid reuse: the handle references
+    the original process object even if its pid is later recycled.
+    ``wait`` returns True only on WAIT_OBJECT_0 (death proven),
+    False on WAIT_TIMEOUT (still running), and None on WAIT_FAILED
+    (probe error -- never proof of death; caller falls back to the
+    polling probe for that iteration).
+    """
+
+    def __init__(self, handle, kernel32, already_dead: bool = False):
+        self._handle = handle
+        self._kernel32 = kernel32
+        self._already_dead = already_dead
+        if handle:
+            import ctypes
+
+            kernel32.WaitForSingleObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+
+    def wait(self, timeout_ms: int) -> bool | None:
+        if self._already_dead:
+            return True
+        result = int(
+            self._kernel32.WaitForSingleObject(
+                self._handle, max(0, int(timeout_ms))
+            )
+        )
+        if result == _WAIT_OBJECT_0:
+            return True
+        if result == _WAIT_TIMEOUT:
+            return False
+        return None
+
+    def close(self) -> None:
+        if self._handle:
+            self._kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
+def _windows_parent_waiter(pid: int) -> _WindowsParentWaiter | None:
+    """Waiter for ``pid``, or None when polling must be used instead.
+
+    ERROR_INVALID_PARAMETER (87) from OpenProcess means no such
+    process: the parent is already gone. ERROR_ACCESS_DENIED (5)
+    means it exists but cannot be opened, so only the polling probe
+    (which treats access-denied as alive) can watch it.
+    """
+    handle, kernel32, error = _windows_process_handle(pid)
+    if handle:
+        return _WindowsParentWaiter(handle, kernel32)
+    if error == 87:
+        return _WindowsParentWaiter(None, kernel32, already_dead=True)
+    return None
+
+
 def _parent_watchdog(
     parent: int | None = None,
     *,
-    poll_seconds: float = 2.0,
+    poll_seconds: float = _WATCHDOG_POLL_SECONDS,
     exists_fn=None,
     ppid_fn=None,
     exit_fn=None,
+    waiter_fn=None,
 ) -> None:
     """Exit when the supervising parent process dies.
 
@@ -1013,8 +1119,11 @@ def _parent_watchdog(
     is TerminateProcess, which cannot run serve's finally-block child
     cleanup, so worker/beat children must not outlive it as orphans
     holding the SQLite files. Serve itself watches the Tauri shell the
-    same way. Liveness is probed without signal 0 (see
-    _windows_pid_exists); pid reuse is fenced by creation time on
+    same way, so force-killing the shell (no cleanup handler runs)
+    still tears the whole tree down: serve exits as soon as the shell
+    handle signals, then worker/beat exit as soon as serve's does.
+    Liveness is probed without signal 0 (see _windows_pid_exists);
+    pid reuse is fenced by the held handle / creation time on
     Windows and by reparenting (ppid change) on POSIX.
     """
     parent = os.getppid() if parent is None else parent
@@ -1026,18 +1135,48 @@ def _parent_watchdog(
     expected_creation = (
         _windows_process_creation_time(parent) if os.name == "nt" else None
     )
-    while True:
-        time.sleep(poll_seconds)
-        if getppid() != parent:
-            exit_process()
-            return
-        try:
-            alive = exists(parent, expected_creation)
-        except TypeError:
-            alive = exists(parent)
-        if not alive:
-            exit_process()
-            return
+    waiter = None
+    if waiter_fn is not None:
+        waiter = waiter_fn(parent)
+    elif exists_fn is None and os.name == "nt":
+        waiter = _windows_parent_waiter(parent)
+    try:
+        while True:
+            if getppid() != parent:
+                _log_stderr(
+                    f"Parent watchdog: parent pid changed from {parent}; "
+                    "exiting"
+                )
+                exit_process()
+                return
+            if waiter is not None:
+                # Blocks until the parent dies or the slice expires;
+                # death wakes it immediately, not at the next poll.
+                dead = waiter.wait(int(poll_seconds * 1000))
+                if dead:
+                    _log_stderr(
+                        f"Parent watchdog: parent pid {parent} is gone; "
+                        "exiting"
+                    )
+                    exit_process()
+                    return
+                if dead is False:
+                    continue
+                # Probe error: fall through to the polling check.
+            try:
+                alive = exists(parent, expected_creation)
+            except TypeError:
+                alive = exists(parent)
+            if not alive:
+                _log_stderr(
+                    f"Parent watchdog: parent pid {parent} is gone; exiting"
+                )
+                exit_process()
+                return
+            time.sleep(poll_seconds)
+    finally:
+        if waiter is not None:
+            waiter.close()
 
 
 def _start_parent_watchdog() -> None:
@@ -1058,6 +1197,12 @@ def serve(data_dir: Path, port: int) -> int:
     stop_monitor = threading.Event()
     try:
         data_dir = apply_desktop_env(data_dir, port)
+        print(
+            f"Melyron desktop backend starting (pid={os.getpid()}, "
+            f"parent={os.getppid()}, port={port})",
+            file=sys.stderr,
+            flush=True,
+        )
         _start_parent_watchdog()
         run_migrations(data_dir)
 
