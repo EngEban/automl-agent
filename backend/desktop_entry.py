@@ -973,6 +973,8 @@ _WINDOWS_PROCESS_ACCESS = (
 _WAIT_OBJECT_0 = 0x00000000
 _WAIT_TIMEOUT = 0x00000102
 _WAIT_FAILED = 0xFFFFFFFF
+_ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_PARAMETER = 87
 
 
 def _windows_wait_means_alive(wait_result: int) -> bool:
@@ -987,6 +989,46 @@ def _windows_wait_means_alive(wait_result: int) -> bool:
     return int(wait_result) != _WAIT_OBJECT_0
 
 
+def _windows_open_process_means_alive(error: int) -> bool:
+    """Classify a failed OpenProcess by its last-error code.
+
+    ERROR_INVALID_PARAMETER (87) is the only OpenProcess failure
+    that proves the pid does not exist. ERROR_ACCESS_DENIED (5)
+    means the process exists but may not be opened. Any other
+    error is indeterminate: a failed probe is not proof of parent
+    death, so the sidecar must not exit on it -- the next poll
+    re-checks. Keeping the Boolean interface avoids a tri-state
+    None ever being read as False by a caller.
+    """
+    return int(error) != _ERROR_INVALID_PARAMETER
+
+
+# Bounded diagnostics for indeterminate OpenProcess failures: at
+# most one line per (pid, error) per minute, and the table itself
+# is capped so a long-lived sidecar cannot grow it without bound.
+_OPEN_PROCESS_LOG_INTERVAL_SECONDS = 60.0
+_OPEN_PROCESS_LOG_MAX_ENTRIES = 128
+_open_process_last_logged: dict[tuple[int, int], float] = {}
+
+
+def _log_windows_open_process_error(pid: int, error: int) -> None:
+    if error in (_ERROR_ACCESS_DENIED, _ERROR_INVALID_PARAMETER):
+        return  # expected classifications, not anomalies
+    now = time.monotonic()
+    key = (int(pid), int(error))
+    last = _open_process_last_logged.get(key)
+    if last is not None and now - last < _OPEN_PROCESS_LOG_INTERVAL_SECONDS:
+        return
+    if len(_open_process_last_logged) >= _OPEN_PROCESS_LOG_MAX_ENTRIES:
+        _open_process_last_logged.clear()
+    _open_process_last_logged[key] = now
+    _log_stderr(
+        f"Parent watchdog: OpenProcess(pid={int(pid)}) failed with "
+        f"unexpected error {int(error)}; treating parent as alive "
+        "(probe failure is not proof of death)"
+    )
+
+
 def _windows_process_handle(pid: int):
     """OpenProcess handle + kernel32, or (None, kernel32, last_error)."""
     import ctypes
@@ -998,6 +1040,8 @@ def _windows_process_handle(pid: int):
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(_WINDOWS_PROCESS_ACCESS, False, int(pid))
+    # Capture immediately: any intervening Win32 call could
+    # overwrite the thread's last-error value.
     return handle, kernel32, ctypes.get_last_error()
 
 
@@ -1062,9 +1106,11 @@ def _windows_pid_exists(pid: int, expected_creation: int | None = None) -> bool:
 
     handle, kernel32, error = _windows_process_handle(pid)
     if not handle:
-        # ERROR_ACCESS_DENIED (5): the process exists, we just may not
-        # open it. ERROR_INVALID_PARAMETER (87): no such process.
-        return error == 5
+        # Only ERROR_INVALID_PARAMETER (87) proves the pid is gone.
+        # ERROR_ACCESS_DENIED (5) and every unexpected error are
+        # indeterminate and must never read as parent death.
+        _log_windows_open_process_error(pid, error)
+        return _windows_open_process_means_alive(error)
     try:
         if expected_creation is not None:
             creation = _windows_creation_time_from_handle(handle, kernel32)
@@ -1165,8 +1211,9 @@ def _windows_parent_waiter(pid: int) -> _WindowsParentWaiter | None:
 
     ERROR_INVALID_PARAMETER (87) from OpenProcess means no such
     process: the parent is already gone. ERROR_ACCESS_DENIED (5)
-    means it exists but cannot be opened, so only the polling probe
-    (which treats access-denied as alive) can watch it.
+    means it exists but cannot be opened, and any other error is
+    indeterminate; both fall back to the polling probe, which
+    treats them conservatively as alive.
     """
     handle, kernel32, error = _windows_process_handle(pid)
     if handle:
@@ -1180,8 +1227,9 @@ def _windows_parent_waiter(pid: int) -> _WindowsParentWaiter | None:
             ),
             get_last_error=getattr(ctypes, "get_last_error", None),
         )
-    if error == 87:
+    if error == _ERROR_INVALID_PARAMETER:
         return _WindowsParentWaiter(None, kernel32, already_dead=True)
+    _log_windows_open_process_error(pid, error)
     return None
 
 

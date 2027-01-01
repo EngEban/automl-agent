@@ -616,14 +616,54 @@ try:
         raise SystemExit(f"best_score metric missing: {metrics!r}")
     if not Path(version["artifact_uri"]).is_file():
         raise SystemExit(f"model artifact missing: {version['artifact_uri']}")
+    # The report artifact must belong to this smoke session (the
+    # session filter above) and be a real PDF: an html_only
+    # fallback registers the same artifact_type with an .html
+    # file, so existence alone proves nothing. Require the .pdf
+    # extension (case-insensitive), a non-empty file, and the
+    # %PDF- signature at offset 0.
     reports = conn.execute(
         "SELECT file_path FROM artifacts WHERE session_id IN (?, ?) "
         "AND artifact_type = 'report'",
         session_ids,
     ).fetchall()
-    report_paths = [row["file_path"] for row in reports if Path(row["file_path"]).is_file()]
-    if not report_paths:
-        raise SystemExit("report artifact was not registered or its file is missing")
+    report_pdf = None
+    report_rejections = []
+    for row in reports:
+        candidate = Path(row["file_path"])
+        if candidate.suffix.casefold() != ".pdf":
+            report_rejections.append(
+                f"{candidate} (extension {candidate.suffix!r} is not .pdf)"
+            )
+            continue
+        if not candidate.is_file():
+            report_rejections.append(f"{candidate} (file missing)")
+            continue
+        size = candidate.stat().st_size
+        if size <= 0:
+            report_rejections.append(f"{candidate} (empty file)")
+            continue
+        with candidate.open("rb") as stream:
+            signature = stream.read(5)
+        if signature != b"%PDF-":
+            report_rejections.append(
+                f"{candidate} (size={size}, signature={signature!r} "
+                "is not %PDF-)"
+            )
+            continue
+        report_pdf = {
+            "path": str(candidate),
+            "name": candidate.name,
+            "size_bytes": size,
+            "signature_ok": True,
+        }
+        break
+    if report_pdf is None:
+        raise SystemExit(
+            "no real PDF report artifact for this session: "
+            f"registered={len(reports)} "
+            f"rejected={report_rejections!r}"
+        )
     print(json.dumps({
         "run_status": run["status"],
         "task_id": run["task_id"],
@@ -631,6 +671,7 @@ try:
         "best_score": metrics["best_score"],
         "model_artifact_exists": True,
         "report_artifact_exists": True,
+        "report_pdf": report_pdf,
     }, sort_keys=True))
 finally:
     conn.close()

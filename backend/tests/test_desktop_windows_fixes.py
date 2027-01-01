@@ -299,6 +299,137 @@ def test_windows_parent_waiter_open_failure(monkeypatch):
     )
     assert desktop_entry._windows_parent_waiter(424242) is None
 
+    # Unknown errors are indeterminate: never already-dead, polling
+    # fallback only.
+    for error in (6, 299):
+        monkeypatch.setattr(
+            desktop_entry,
+            "_windows_process_handle",
+            lambda pid, error=error: (None, _Kernel32(), error),
+        )
+        assert desktop_entry._windows_parent_waiter(424242) is None
+
+
+def test_windows_open_process_error_classification():
+    # Only ERROR_INVALID_PARAMETER (87) proves the pid is gone.
+    assert not desktop_entry._windows_open_process_means_alive(87)
+    # Access denied: exists but unopenable.
+    assert desktop_entry._windows_open_process_means_alive(5)
+    # Unknown/transient probe failures must never read as death.
+    for error in (0, 6, 87 + 1, 299, 1450):
+        assert desktop_entry._windows_open_process_means_alive(error)
+
+
+class _FakeKernel32:
+    """Callable-instance fakes: ctypes functions accept argtypes."""
+
+    def __init__(self, wait_result):
+        self.wait_result = wait_result
+        self.closed = []
+
+        outer = self
+
+        class _Wait:
+            def __call__(self, handle, timeout_ms):
+                assert timeout_ms == 0
+                return outer.wait_result
+
+        self.WaitForSingleObject = _Wait()
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle)
+
+
+@pytest.mark.parametrize(
+    ("wait_result", "alive"),
+    [
+        (desktop_entry._WAIT_TIMEOUT, True),
+        (desktop_entry._WAIT_OBJECT_0, False),
+        # Probe error: never proof of death.
+        (desktop_entry._WAIT_FAILED, True),
+    ],
+)
+def test_windows_pid_exists_wait_classification_and_handle_close(
+    monkeypatch, wait_result, alive
+):
+    kernel32 = _FakeKernel32(wait_result)
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (1234, kernel32, 0),
+    )
+    assert desktop_entry._windows_pid_exists(424242) is alive
+    assert kernel32.closed == [1234]
+
+
+def test_windows_pid_exists_creation_mismatch_closes_handle(monkeypatch):
+    kernel32 = _FakeKernel32(desktop_entry._WAIT_TIMEOUT)
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (1234, kernel32, 0),
+    )
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_creation_time_from_handle",
+        lambda handle, _kernel32: 111,
+    )
+    # Same pid, different creation time: pid was recycled.
+    assert not desktop_entry._windows_pid_exists(
+        424242, expected_creation=222
+    )
+    assert kernel32.closed == [1234]
+
+
+@pytest.mark.parametrize(
+    ("error", "alive"),
+    [(87, False), (5, True), (6, True), (299, True)],
+)
+def test_windows_pid_exists_open_process_errors(monkeypatch, error, alive):
+    desktop_entry._open_process_last_logged.clear()
+    logged = []
+    monkeypatch.setattr(
+        desktop_entry, "_log_stderr", lambda message: logged.append(message)
+    )
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (None, _FakeKernel32(0), error),
+    )
+    assert desktop_entry._windows_pid_exists(424242) is alive
+    if error in (5, 87):
+        assert logged == []  # expected classifications stay quiet
+    else:
+        assert len(logged) == 1
+        assert str(error) in logged[0]
+        # Rate-limited: an immediate repeat does not log again.
+        assert desktop_entry._windows_pid_exists(424242) is alive
+        assert len(logged) == 1
+
+
+def test_unknown_open_process_error_never_exits_watchdog(monkeypatch):
+    # End to end: an indeterminate probe failure keeps the sidecar
+    # alive; only a later proven death (87) exits it.
+    desktop_entry._open_process_last_logged.clear()
+    monkeypatch.setattr(desktop_entry, "_log_stderr", lambda message: None)
+    errors = iter([299, 6, 87])
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_process_handle",
+        lambda pid: (None, _FakeKernel32(0), next(errors)),
+    )
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        poll_seconds=0,
+        exists_fn=lambda pid, creation=None: (
+            desktop_entry._windows_pid_exists(pid, creation)
+        ),
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+    )
+    assert exits == [True]
+
 
 class _FakeProcess:
     def __init__(self, returncode=None):
@@ -879,3 +1010,134 @@ def test_windows_smoke_dbcheck_matches_sqlite_uuid_storage(tmp_path):
     assert evidence["run_status"] == "succeeded"
     assert evidence["model_artifact_exists"] is True
     assert evidence["report_artifact_exists"] is True
+
+
+def _run_smoke_dbcheck(tmp_path, report_name, report_bytes, *, same_session=True):
+    """Run the smoke's embedded dbcheck against a synthetic desktop DB."""
+    import uuid
+
+    smoke = (
+        Path(__file__).resolve().parents[2]
+        / "desktop" / "scripts" / "windows-runtime-smoke.ps1"
+    ).read_text(encoding="utf-8")
+    marker = smoke.index("run row missing/not succeeded")
+    start = smoke.rindex("$python = @'\n", 0, marker) + len("$python = @'\n")
+    end = smoke.index("\n'@", marker)
+    script = smoke[start:end]
+
+    run_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    report_session_id = session_id if same_session else uuid.uuid4()
+    model_file = tmp_path / "model.pkl"
+    model_file.write_bytes(b"model")
+    report_file = tmp_path / report_name
+    report_file.write_bytes(report_bytes)
+    db_path = tmp_path / "melyron.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE analysis_runs (
+            id TEXT, session_id TEXT, status TEXT,
+            task_id TEXT, config_json TEXT
+        );
+        CREATE TABLE experiments (
+            id TEXT, run_id TEXT, session_id TEXT
+        );
+        CREATE TABLE model_versions (
+            experiment_id TEXT, model_name TEXT, artifact_uri TEXT,
+            metrics_json TEXT, created_at TEXT
+        );
+        CREATE TABLE artifacts (
+            session_id TEXT, artifact_type TEXT, file_path TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO analysis_runs VALUES (?, ?, 'succeeded', 'task-1', ?)",
+        (
+            run_id.hex,
+            session_id.hex,
+            json.dumps({"execution_kind": "standard_automl"}),
+        ),
+    )
+    experiment_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO experiments VALUES (?, ?, ?)",
+        (experiment_id, run_id.hex, session_id.hex),
+    )
+    conn.execute(
+        "INSERT INTO model_versions VALUES (?, 'DecisionTree', ?, ?, "
+        "'2027-01-01')",
+        (
+            experiment_id,
+            str(model_file),
+            json.dumps({"best_score": 0.9}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO artifacts VALUES (?, 'report', ?)",
+        (report_session_id.hex, str(report_file)),
+    )
+    conn.commit()
+    conn.close()
+    env = {
+        **os.environ,
+        "MELYRON_SMOKE_DB": str(db_path),
+        "MELYRON_SMOKE_RUN_ID": str(run_id),
+        "MELYRON_SMOKE_SESSION_ID": str(session_id),
+    }
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    ), report_file
+
+
+@pytest.mark.parametrize("report_name", ["report.pdf", "report.PDF"])
+def test_windows_smoke_dbcheck_accepts_real_pdf(tmp_path, report_name):
+    result, report_file = _run_smoke_dbcheck(
+        tmp_path, report_name, b"%PDF-1.7\nbody"
+    )
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert evidence["report_pdf"]["path"] == str(report_file)
+    assert evidence["report_pdf"]["name"] == report_name
+    assert evidence["report_pdf"]["size_bytes"] == report_file.stat().st_size
+    assert evidence["report_pdf"]["signature_ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("report_name", "report_bytes"),
+    [
+        # html_only fallback: existing, non-empty, wrong format.
+        ("report.html", b"<html>report</html>"),
+        # HTML renamed to .pdf: signature check must reject it.
+        ("report.pdf", b"<html>report</html>"),
+        # Empty file with the right extension.
+        ("report.pdf", b""),
+        # Real PDF bytes under a non-PDF extension.
+        ("report.bin", b"%PDF-1.7\nbody"),
+        # Truncated signature.
+        ("report.pdf", b"%PDF"),
+    ],
+)
+def test_windows_smoke_dbcheck_rejects_non_pdf_report(
+    tmp_path, report_name, report_bytes
+):
+    result, _report_file = _run_smoke_dbcheck(
+        tmp_path, report_name, report_bytes
+    )
+    assert result.returncode != 0
+    assert "no real PDF report artifact" in result.stderr
+
+
+def test_windows_smoke_dbcheck_rejects_other_session_report(tmp_path):
+    result, _report_file = _run_smoke_dbcheck(
+        tmp_path, "report.pdf", b"%PDF-1.7\nbody", same_session=False
+    )
+    assert result.returncode != 0
+    assert "no real PDF report artifact" in result.stderr
+    assert "registered=0" in result.stderr
