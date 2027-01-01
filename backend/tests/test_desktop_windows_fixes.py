@@ -118,6 +118,60 @@ def test_parent_watchdog_exits_when_parent_gone():
     assert exits == [True]
 
 
+class _BrokenStderr:
+    """stderr pipe whose reader (the Tauri shell) has died."""
+
+    def write(self, _text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_parent_watchdog_exits_despite_broken_stderr_pipe(monkeypatch):
+    # Regression: force-killing the shell breaks the sidecar's stderr
+    # pipe. The watchdog's "parent is gone" print then raised
+    # BrokenPipeError before os._exit(0), killing the watchdog thread
+    # and leaving serve/worker/beat as orphans (Desktop smoke orphan
+    # check). Logging must never veto teardown.
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        poll_seconds=0,
+        exists_fn=lambda pid, creation=None: False,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+    )
+    assert exits == [True]
+
+
+def test_parent_watchdog_waiter_exits_despite_broken_stderr_pipe(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+
+    class _Waiter:
+        def wait(self, timeout_ms):
+            return True  # parent handle signalled: death proven
+
+        def close(self):
+            pass
+
+    exits = []
+    desktop_entry._parent_watchdog(
+        424242,
+        exists_fn=lambda pid, creation=None: True,
+        ppid_fn=lambda: 424242,
+        exit_fn=lambda: exits.append(True),
+        waiter_fn=lambda pid: _Waiter(),
+    )
+    assert exits == [True]
+
+
+def test_log_stderr_swallows_broken_pipe(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    desktop_entry._log_stderr("must not raise")
+
+
 def test_watchdog_poll_interval_is_short():
     # Regression: the 2s poll chained shell -> serve -> worker/beat
     # (up to ~4s plus teardown) and overran the installer smoke's 8s

@@ -57,6 +57,23 @@ _LOCK_FILE_NAME = ".melyron.lock"
 _MIGRATION_STATE_NAME = ".migration-state.json"
 
 
+def _log_stderr(message: str) -> None:
+    """Best-effort stderr log line; never raise into lifecycle code.
+
+    The sidecar's stderr is a pipe owned by the Tauri shell. When the
+    shell is force-killed that pipe breaks, so the parent watchdog's
+    "parent is gone" print raises BrokenPipeError -- and if that
+    exception escapes before ``os._exit(0)`` the watchdog thread dies
+    and the sidecar (plus worker/beat, whose stderr is the same pipe)
+    survives as an orphan holding the SQLite files. Logging must
+    therefore be unable to veto process teardown.
+    """
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
 def _sqlite_url(prefix: str, path: Path) -> str:
     # SQLite URI filename form, percent-encoded: the plain form cannot
     # represent '?', '#', or '%' in a real app-data path, and
@@ -780,12 +797,11 @@ class ChildSupervisor:
             state.gave_up = True
             delay = self._give_up_cooldown
             state.next_restart_at = now + delay
-            print(
+            _log_stderr(
                 f"Desktop {state.spec.name} child failed "
                 f"{state.restarts} times in a row ({reason}); giving up "
                 f"for {delay:.0f}s before one retry. Queued work waits; "
                 "see logs/supervisor.log.",
-                file=sys.stderr,
             )
             self._health_log(
                 "gave_up", state, reason=reason,
@@ -811,10 +827,9 @@ class ChildSupervisor:
                     state, now, reason=f"spawn_failed: {exc}"
                 )
                 if not state.gave_up:
-                    print(
+                    _log_stderr(
                         f"Desktop {state.spec.name} child failed to start "
                         f"({exc}); retrying in {delay:.0f}s",
-                        file=sys.stderr,
                     )
 
     def poll_once(self, now: float | None = None) -> None:
@@ -831,10 +846,9 @@ class ChildSupervisor:
                         state.gave_up = False
                         state.restarts = 0
                         self._health_log("retry_after_cooldown", state)
-                    print(
+                    _log_stderr(
                         f"Restarting desktop {state.spec.name} child "
                         f"(attempt {state.restarts})",
-                        file=sys.stderr,
                     )
                     try:
                         self._spawn(state, now)
@@ -843,10 +857,9 @@ class ChildSupervisor:
                             state, now, reason=f"spawn_failed: {exc}"
                         )
                         if not state.gave_up:
-                            print(
+                            _log_stderr(
                                 f"Desktop {state.spec.name} child failed to "
                                 f"start ({exc}); retrying in {delay:.0f}s",
-                                file=sys.stderr,
                             )
                 continue
             returncode = state.process.poll()
@@ -862,10 +875,9 @@ class ChildSupervisor:
                 returncode=returncode, uptime_seconds=round(uptime, 3),
             )
             if not state.gave_up:
-                print(
+                _log_stderr(
                     f"Desktop {state.spec.name} child exited "
                     f"(code {returncode}); restarting in {delay:.0f}s",
-                    file=sys.stderr,
                 )
 
     def monitor(self, stop_event: threading.Event, interval: float = 0.5) -> None:
@@ -873,9 +885,8 @@ class ChildSupervisor:
             try:
                 self.poll_once()
             except Exception as exc:  # a spawn failure must not kill the API
-                print(
+                _log_stderr(
                     f"Desktop child supervision error ({type(exc).__name__}: {exc})",
-                    file=sys.stderr,
                 )
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -1132,11 +1143,9 @@ def _parent_watchdog(
     try:
         while True:
             if getppid() != parent:
-                print(
+                _log_stderr(
                     f"Parent watchdog: parent pid changed from {parent}; "
-                    "exiting",
-                    file=sys.stderr,
-                    flush=True,
+                    "exiting"
                 )
                 exit_process()
                 return
@@ -1145,11 +1154,9 @@ def _parent_watchdog(
                 # death wakes it immediately, not at the next poll.
                 dead = waiter.wait(int(poll_seconds * 1000))
                 if dead:
-                    print(
+                    _log_stderr(
                         f"Parent watchdog: parent pid {parent} is gone; "
-                        "exiting",
-                        file=sys.stderr,
-                        flush=True,
+                        "exiting"
                     )
                     exit_process()
                     return
@@ -1161,10 +1168,8 @@ def _parent_watchdog(
             except TypeError:
                 alive = exists(parent)
             if not alive:
-                print(
-                    f"Parent watchdog: parent pid {parent} is gone; exiting",
-                    file=sys.stderr,
-                    flush=True,
+                _log_stderr(
+                    f"Parent watchdog: parent pid {parent} is gone; exiting"
                 )
                 exit_process()
                 return
