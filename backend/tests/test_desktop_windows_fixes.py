@@ -259,9 +259,20 @@ def test_windows_parent_waiter_classification(monkeypatch):
         "_windows_process_handle",
         lambda pid: (1234, _Kernel32(), 0),
     )
+    creation_handles = []
+    monkeypatch.setattr(
+        desktop_entry,
+        "_windows_creation_time_from_handle",
+        lambda handle, kernel32: creation_handles.append(handle) or 999,
+    )
     waiter = desktop_entry._windows_parent_waiter(424242)
+    # Creation time and waiting are tied to the same process object.
+    assert creation_handles == [1234]
+    assert waiter.creation_time == 999
     assert waiter.wait(500) is False  # alive
+    waiter._get_last_error = lambda: 87
     assert waiter.wait(500) is None  # probe error, never death
+    assert waiter.last_error == 87
     assert waiter.wait(500) is True  # death proven
     waiter.close()
     assert closed == [1234]

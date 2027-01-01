@@ -1,0 +1,667 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$InstallerPath,
+    [Parameter(Mandatory = $true)]
+    [string]$DiagnosticsDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$script:InstallDir = Join-Path $env:LOCALAPPDATA 'Melyron'
+$script:AppPath = Join-Path $script:InstallDir 'Melyron.exe'
+$script:SidecarPath = Join-Path $script:InstallDir 'melyron-backend.exe'
+$script:DataDir = Join-Path $env:LOCALAPPDATA 'com.melyron.desktop'
+$script:ShellLog = Join-Path $script:DataDir 'logs/shell.log'
+$script:SupervisorLog = Join-Path $script:DataDir 'logs/supervisor.log'
+$script:AppProcess = $null
+$script:Generation = $null
+$script:Evidence = [ordered]@{}
+
+New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
+$DiagnosticsDir = (Resolve-Path $DiagnosticsDir).Path
+$InstallerPath = (Resolve-Path $InstallerPath).Path
+
+function Write-Step([string]$Message) {
+    Write-Host "[windows-runtime-smoke] $Message"
+}
+
+function Assert-True([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Get-LineCount([string]$Path) {
+    if (-not (Test-Path $Path)) { return 0 }
+    return @(Get-Content -Path $Path -ErrorAction SilentlyContinue).Count
+}
+
+function Get-NewLines([string]$Path, [int]$Offset) {
+    if (-not (Test-Path $Path)) { return @() }
+    $lines = @(Get-Content -Path $Path -ErrorAction SilentlyContinue)
+    if ($lines.Count -le $Offset) { return @() }
+    return @($lines[$Offset..($lines.Count - 1)])
+}
+
+function Get-BackendProcesses {
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'melyron-backend.exe'" -ErrorAction SilentlyContinue)
+}
+
+function Get-ProcessById([int]$ProcessId) {
+    return Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+}
+
+function Wait-Until {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Condition,
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds,
+        [Parameter(Mandatory = $true)][string]$Description,
+        [int]$PollSeconds = 2
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lastError = $null
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $value = & $Condition
+            if ($value) { return $value }
+        } catch {
+            $lastError = $_
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
+    if ($lastError) {
+        throw "Timed out waiting for $Description. Last error: $lastError"
+    }
+    throw "Timed out waiting for $Description."
+}
+
+function Copy-Diagnostics {
+    try {
+        New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
+        foreach ($path in @($script:ShellLog, $script:SupervisorLog)) {
+            if (Test-Path $path) {
+                Copy-Item $path (Join-Path $DiagnosticsDir (Split-Path $path -Leaf)) -Force
+                $rotated = "$path.1"
+                if (Test-Path $rotated) {
+                    Copy-Item $rotated (Join-Path $DiagnosticsDir (Split-Path $rotated -Leaf)) -Force
+                }
+            }
+        }
+        $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -in @('Melyron.exe', 'melyron-backend.exe') } |
+            Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate)
+        $processes | ConvertTo-Json -Depth 4 |
+            Set-Content (Join-Path $DiagnosticsDir 'processes.json') -Encoding utf8
+        if (Test-Path $script:DataDir) {
+            Get-ChildItem $script:DataDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'secrets.env' } |
+                Select-Object FullName, Length, LastWriteTime |
+                ConvertTo-Json -Depth 3 |
+                Set-Content (Join-Path $DiagnosticsDir 'data-files.json') -Encoding utf8
+        }
+        $script:Evidence | ConvertTo-Json -Depth 8 |
+            Set-Content (Join-Path $DiagnosticsDir 'evidence.json') -Encoding utf8
+    } catch {
+        Write-Warning "Could not copy all diagnostics: $_"
+    }
+}
+
+function Install-App([string]$Phase) {
+    Write-Step "Installing NSIS package ($Phase): $InstallerPath"
+    $process = Start-Process $InstallerPath -ArgumentList '/S' -PassThru -Wait
+    if ($process.ExitCode -ne 0) {
+        throw "Installer ($Phase) exited with code $($process.ExitCode)"
+    }
+    Assert-True (Test-Path $script:AppPath) "Installed app missing: $script:AppPath"
+    Assert-True (Test-Path $script:SidecarPath) "Installed sidecar missing: $script:SidecarPath"
+    Assert-True (Test-Path (Join-Path $script:InstallDir '_internal')) 'Installed _internal missing'
+    Get-ChildItem $script:InstallDir | Select-Object Name, Length | Format-Table | Out-Host
+}
+
+function Start-AppGeneration([string]$Phase) {
+    Assert-True (-not (Get-BackendProcesses)) 'Backend process already running before launch'
+    $shellOffset = Get-LineCount $script:ShellLog
+    $supervisorOffset = Get-LineCount $script:SupervisorLog
+    $startedAt = Get-Date
+    Write-Step "Launching installed app ($Phase)"
+    $app = Start-Process $script:AppPath -PassThru
+    $script:AppProcess = $app
+
+    $sidecar = Wait-Until -TimeoutSeconds 180 -Description "sidecar start log ($Phase)" -Condition {
+        if ($app.HasExited) { throw "App exited during startup with code $($app.ExitCode)" }
+        $startMatches = @(Get-NewLines $script:ShellLog $shellOffset |
+            Select-String -Pattern 'sidecar started pid=(\d+) port=(\d+)')
+        if (-not $startMatches) { return $null }
+        $match = $startMatches[-1]
+        return [pscustomobject]@{
+            Pid = [int]$match.Matches[0].Groups[1].Value
+            Port = [int]$match.Matches[0].Groups[2].Value
+        }
+    }
+
+    Wait-Until -TimeoutSeconds 180 -Description "backend /health ($Phase)" -Condition {
+        if ($app.HasExited) { throw "App exited before health with code $($app.ExitCode)" }
+        try {
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($sidecar.Port)/health" -TimeoutSec 3
+            return ($health.status -eq 'healthy')
+        } catch {
+            return $false
+        }
+    } | Out-Null
+
+    $generation = [pscustomobject]@{
+        Phase = $Phase
+        App = $app
+        ServePid = $sidecar.Pid
+        Port = $sidecar.Port
+        StartedAt = $startedAt
+        ShellOffset = $shellOffset
+        SupervisorOffset = $supervisorOffset
+        Workers = @{}
+    }
+    $script:Generation = $generation
+    Write-Step "Backend healthy ($Phase): serve pid=$($sidecar.Pid) port=$($sidecar.Port)"
+    return $generation
+}
+
+function Get-SupervisorEvents($Generation) {
+    $events = @()
+    foreach ($line in Get-NewLines $script:SupervisorLog $Generation.SupervisorOffset) {
+        if (-not $line.Trim()) { continue }
+        try { $events += ($line | ConvertFrom-Json) } catch { }
+    }
+    return @($events)
+}
+
+function Assert-NoSupervisorFailures($Generation) {
+    $bad = @(Get-SupervisorEvents $Generation | Where-Object {
+        $_.event -in @('exited', 'restart_scheduled', 'gave_up', 'spawn_failed')
+    })
+    if ($bad) {
+        throw "Supervisor failure event(s) during $($Generation.Phase): $($bad | ConvertTo-Json -Compress -Depth 5)"
+    }
+    $shellBad = @(Get-NewLines $script:ShellLog $Generation.ShellOffset |
+        Select-String -Pattern 'sidecar terminated')
+    if ($shellBad) {
+        throw "Sidecar terminated during $($Generation.Phase): $($shellBad[-1].Line)"
+    }
+}
+
+function Assert-CommandLine($Process, [string[]]$Fragments, [string]$Role) {
+    Assert-True ($null -ne $Process) "$Role process missing"
+    Assert-True ($Process.ExecutablePath -eq $script:SidecarPath) `
+        "$Role executable mismatch: $($Process.ExecutablePath)"
+    foreach ($fragment in $Fragments) {
+        Assert-True ($Process.CommandLine -like "*$fragment*") `
+            "$Role command line missing '$fragment': $($Process.CommandLine)"
+    }
+}
+
+function Wait-Workers($Generation) {
+    Write-Step "Waiting for training-worker, light-worker and beat ($($Generation.Phase))"
+    $expected = [ordered]@{
+        'training-worker' = @{
+            Queues = @('training'); Profile = 'training'; Pool = 'solo'; Concurrency = 1
+            Fragments = @('worker', '--queues training', '--concurrency 1', '--pool solo')
+        }
+        'light-worker' = @{
+            Queues = @('light', 'imports', 'agent'); Profile = 'light'; Pool = 'threads'; Concurrency = 2
+            Fragments = @('worker', '--queues light,imports,agent', '--concurrency 2', '--pool threads')
+        }
+        'beat' = @{
+            Queues = @('light'); Profile = 'beat'; Pool = $null; Concurrency = $null
+            Fragments = @('beat', '--data-dir')
+        }
+    }
+
+    $workers = Wait-Until -TimeoutSeconds 300 -Description "all supervised children ($($Generation.Phase))" -Condition {
+        Assert-NoSupervisorFailures $Generation
+        $events = @(Get-SupervisorEvents $Generation)
+        $started = @($events | Where-Object { $_.event -eq 'started' })
+        $byChild = @{}
+        foreach ($name in $expected.Keys) {
+            $startMatches = @($started | Where-Object { $_.child -eq $name })
+            if ($startMatches.Count -gt 1) {
+                throw "Duplicate started events for $name during $($Generation.Phase)"
+            }
+            if ($startMatches.Count -eq 1) { $byChild[$name] = $startMatches[0] }
+        }
+        if ($byChild.Count -ne 3) { return $null }
+        return $byChild
+    }
+
+    foreach ($name in $expected.Keys) {
+        $event = $workers[$name]
+        $spec = $expected[$name]
+        Assert-True ($event.role -eq $name) "$name role mismatch: $($event.role)"
+        Assert-True ((@($event.queues) -join ',') -eq ($spec.Queues -join ',')) `
+            "$name queues mismatch: $(@($event.queues) -join ',')"
+        Assert-True ($event.profile -eq $spec.Profile) "$name profile mismatch: $($event.profile)"
+        if ($null -ne $spec.Pool) {
+            Assert-True ($event.pool -eq $spec.Pool) "$name pool mismatch: $($event.pool)"
+            Assert-True ([int]$event.concurrency -eq $spec.Concurrency) `
+                "$name concurrency mismatch: $($event.concurrency)"
+        }
+        if ($name -eq 'beat') {
+            Assert-True ($event.schedule -eq 'maintenance.run') `
+                "beat schedule mismatch: $($event.schedule)"
+        }
+        $process = Get-ProcessById ([int]$event.pid)
+        Assert-CommandLine $process $spec.Fragments $name
+        Assert-True ([int]$process.ParentProcessId -eq [int]$Generation.ServePid) `
+            "$name parent $($process.ParentProcessId) != serve $($Generation.ServePid)"
+        $Generation.Workers[$name] = [pscustomobject]@{
+            Pid = [int]$event.pid
+            Event = $event
+            Process = $process
+        }
+    }
+
+    $serve = Get-ProcessById ([int]$Generation.ServePid)
+    Assert-CommandLine $serve @('serve', '--data-dir', "--port $($Generation.Port)") 'serve'
+    Assert-True ([int]$serve.ParentProcessId -eq [int]$Generation.App.Id) `
+        "serve parent $($serve.ParentProcessId) != app $($Generation.App.Id)"
+
+    # Sustained observation: same PIDs, health, and no failure events.
+    Write-Step "Observing supervised children for 30 seconds ($($Generation.Phase))"
+    foreach ($tick in 1..6) {
+        Start-Sleep -Seconds 5
+        Assert-NoSupervisorFailures $Generation
+        foreach ($name in $expected.Keys) {
+            $pidToCheck = $Generation.Workers[$name].Pid
+            Assert-True ($null -ne (Get-ProcessById $pidToCheck)) `
+                "$name pid $pidToCheck died during sustained observation"
+        }
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($Generation.Port)/health" -TimeoutSec 5
+        Assert-True ($health.status -eq 'healthy') "Backend unhealthy during sustained observation"
+    }
+
+    # Beat schedule state must exist in the per-user data dir and be
+    # touched by this generation. Celery's shelve backend may use
+    # .db/.dat/.bak suffixes depending on the dbm implementation.
+    $beatFiles = @(Get-ChildItem $script:DataDir -File -Filter 'beat-schedule*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt 0 })
+    Assert-True ($beatFiles.Count -ge 1) 'Beat schedule state file missing or empty'
+    $newestBeat = $beatFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Assert-True ($newestBeat.LastWriteTime -ge $Generation.StartedAt.AddSeconds(-5)) `
+        "Beat schedule state was not updated in this generation: $($newestBeat.FullName) $($newestBeat.LastWriteTime)"
+    $beatProcesses = @(Get-BackendProcesses | Where-Object {
+        $_.CommandLine -match '(^|\s)beat(\s|$)'
+    })
+    Assert-True ($beatProcesses.Count -eq 1) "Expected exactly one beat process, found $($beatProcesses.Count)"
+
+    $script:Evidence["workers_$($Generation.Phase)"] = [ordered]@{
+        serve_pid = $Generation.ServePid
+        port = $Generation.Port
+        training_worker_pid = $Generation.Workers['training-worker'].Pid
+        light_worker_pid = $Generation.Workers['light-worker'].Pid
+        beat_pid = $Generation.Workers['beat'].Pid
+        beat_schedule_file = $newestBeat.Name
+        beat_schedule_bytes = $newestBeat.Length
+    }
+    Write-Step "All supervised children proven ($($Generation.Phase))"
+}
+
+function Get-DesktopHeaders($Generation) {
+    $response = Invoke-RestMethod -Method Post `
+        -Uri "http://127.0.0.1:$($Generation.Port)/api/auth/desktop-session" `
+        -Headers @{
+            Origin = 'http://tauri.localhost'
+            'X-Melyron-Desktop-Session' = '1'
+        } -TimeoutSec 30
+    Assert-True (-not [string]::IsNullOrWhiteSpace($response.access_token)) `
+        'Desktop session did not return an access token'
+    # The token is used only in-memory for this smoke process and is
+    # never written to diagnostics.
+    return @{ Authorization = "Bearer $($response.access_token)" }
+}
+
+function Invoke-LightTask($Generation, [string]$Phase) {
+    Write-Step "Submitting real light-queue task ($Phase)"
+    $stdout = Join-Path $DiagnosticsDir "light-task-$Phase.stdout.txt"
+    $stderr = Join-Path $DiagnosticsDir "light-task-$Phase.stderr.txt"
+    $process = Start-Process $script:SidecarPath -ArgumentList @(
+        'smoke-light-task',
+        '--data-dir', $script:DataDir,
+        '--port', [string]$Generation.Port,
+        '--timeout', '180'
+    ) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if (-not $process.WaitForExit(240000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw "Light-task diagnostic timed out ($Phase)"
+    }
+    $output = if (Test-Path $stdout) { Get-Content $stdout -Raw } else { '' }
+    if ($process.ExitCode -ne 0) {
+        $errorOutput = if (Test-Path $stderr) { Get-Content $stderr -Raw } else { '' }
+        throw "Light-task diagnostic failed ($Phase), exit=$($process.ExitCode): $errorOutput $output"
+    }
+    $jsonLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') })[-1]
+    $result = $jsonLine | ConvertFrom-Json
+    Assert-True ($result.queue -eq 'light') "Light task queue mismatch: $($result.queue)"
+    Assert-True ($result.status -eq 'SUCCESS') "Light task status mismatch: $($result.status)"
+    Assert-True ($result.result.status -eq 'disabled_desktop') `
+        "Light task result mismatch: $($result.result.status)"
+
+    # Independently prove the result was persisted in results.db.
+    $env:MELYRON_SMOKE_TASK_ID = [string]$result.task_id
+    $env:MELYRON_SMOKE_RESULTS_DB = Join-Path $script:DataDir 'results.db'
+    $python = @'
+import os
+import sqlite3
+
+path = os.environ["MELYRON_SMOKE_RESULTS_DB"]
+task_id = os.environ["MELYRON_SMOKE_TASK_ID"]
+conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    row = conn.execute(
+        "SELECT status FROM celery_taskmeta WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+finally:
+    conn.close()
+if row is None or row[0] != "SUCCESS":
+    raise SystemExit(f"persisted Celery result missing/not SUCCESS: {row!r}")
+print(row[0])
+'@
+    $persisted = $python | python -
+    if ($LASTEXITCODE -ne 0 -or $persisted -ne 'SUCCESS') {
+        throw "Persisted light-task result verification failed ($Phase): $persisted"
+    }
+    Remove-Item Env:MELYRON_SMOKE_TASK_ID -ErrorAction SilentlyContinue
+    Remove-Item Env:MELYRON_SMOKE_RESULTS_DB -ErrorAction SilentlyContinue
+    $script:Evidence["light_task_$Phase"] = [ordered]@{
+        task_id = $result.task_id
+        queue = $result.queue
+        status = $result.status
+        persisted_status = $persisted
+    }
+    Write-Step "Light-worker round trip proven ($Phase): $($result.task_id)"
+}
+
+function Invoke-AutoMlRun($Generation, $Headers) {
+    Write-Step 'Uploading deterministic tabular dataset and starting Standard AutoML'
+    $csvPath = Join-Path $DiagnosticsDir 'windows-smoke-dataset.csv'
+    $rows = @('feature_a,feature_b,label')
+    foreach ($i in 0..79) {
+        $a = $i % 20
+        $b = [math]::Floor($i / 4) % 10
+        $label = if (($a + $b) -ge 14) { 'yes' } else { 'no' }
+        $rows += "$a,$b,$label"
+    }
+    $rows | Set-Content $csvPath -Encoding ascii
+
+    $uploadHeaders = @{
+        Authorization = $Headers.Authorization
+        'Idempotency-Key' = [guid]::NewGuid().ToString()
+    }
+    $session = Invoke-RestMethod -Method Post `
+        -Uri "http://127.0.0.1:$($Generation.Port)/api/sessions/upload" `
+        -Headers $uploadHeaders `
+        -Form @{
+            name = 'Windows runtime smoke dataset'
+            target_column = 'label'
+            file = Get-Item $csvPath
+        } -TimeoutSec 120
+    Assert-True (-not [string]::IsNullOrWhiteSpace($session.id)) 'Upload did not return a session id'
+
+    $runHeaders = @{
+        Authorization = $Headers.Authorization
+        'Idempotency-Key' = [guid]::NewGuid().ToString()
+    }
+    $body = @{
+        session_id = $session.id
+        options = @{
+            target_column = 'label'
+            task_type = 'classification'
+            model_selection = @('DecisionTree')
+            cv_folds = 2
+            tuning_enabled = $false
+            feature_selection_opt_out = $true
+            random_state = 42
+        }
+    } | ConvertTo-Json -Depth 6
+    $accepted = Invoke-RestMethod -Method Post `
+        -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/standard" `
+        -Headers $runHeaders -ContentType 'application/json' -Body $body -TimeoutSec 120
+    Assert-True (-not [string]::IsNullOrWhiteSpace($accepted.run_id)) 'Standard run was not accepted'
+    Write-Step "Standard AutoML queued: session=$($session.id) run=$($accepted.run_id)"
+
+    $run = Wait-Until -TimeoutSeconds 900 -PollSeconds 5 `
+        -Description 'bounded Standard AutoML run' -Condition {
+            Assert-NoSupervisorFailures $Generation
+            $current = Invoke-RestMethod -Method Get `
+                -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/$($accepted.run_id)" `
+                -Headers $Headers -TimeoutSec 30
+            Write-Step "AutoML status=$($current.status) progress=$($current.progress_percent) step=$($current.current_step)"
+            if ($current.status -in @('failed', 'cancelled', 'partially_completed')) {
+                throw "AutoML run ended $($current.status): $($current.error_code) $($current.error_message)"
+            }
+            if ($current.status -eq 'succeeded') { return $current }
+            return $null
+        }
+
+    $run | ConvertTo-Json -Depth 8 |
+        Set-Content (Join-Path $DiagnosticsDir 'automl-run.json') -Encoding utf8
+    $session | ConvertTo-Json -Depth 8 |
+        Set-Content (Join-Path $DiagnosticsDir 'automl-session.json') -Encoding utf8
+
+    # Verify metrics/model/report registration directly in the real
+    # desktop SQLite database. This is read-only and does not alter
+    # run state.
+    $env:MELYRON_SMOKE_DB = Join-Path $script:DataDir 'melyron.db'
+    $env:MELYRON_SMOKE_RUN_ID = [string]$accepted.run_id
+    $env:MELYRON_SMOKE_SESSION_ID = [string]$session.id
+    $python = @'
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+conn = sqlite3.connect(
+    f"file:{os.environ['MELYRON_SMOKE_DB']}?mode=ro", uri=True, timeout=30
+)
+conn.row_factory = sqlite3.Row
+try:
+    run = conn.execute(
+        "SELECT id, session_id, status, task_id, config_json "
+        "FROM analysis_runs WHERE id = ?",
+        (os.environ["MELYRON_SMOKE_RUN_ID"],),
+    ).fetchone()
+    if run is None or run["status"] != "succeeded":
+        raise SystemExit(f"run row missing/not succeeded: {dict(run) if run else None}")
+    config = json.loads(run["config_json"])
+    if config.get("execution_kind") != "standard_automl":
+        raise SystemExit("run execution_kind is not standard_automl")
+    version = conn.execute(
+        """
+        SELECT mv.model_name, mv.artifact_uri, mv.metrics_json
+        FROM model_versions mv
+        JOIN experiments e ON e.id = mv.experiment_id
+        WHERE e.run_id = ? AND e.session_id = ?
+        ORDER BY mv.created_at DESC
+        LIMIT 1
+        """,
+        (os.environ["MELYRON_SMOKE_RUN_ID"], os.environ["MELYRON_SMOKE_SESSION_ID"]),
+    ).fetchone()
+    if version is None:
+        raise SystemExit("model version was not registered")
+    metrics = json.loads(version["metrics_json"])
+    if not isinstance(metrics.get("best_score"), (int, float)):
+        raise SystemExit(f"best_score metric missing: {metrics!r}")
+    if not Path(version["artifact_uri"]).is_file():
+        raise SystemExit(f"model artifact missing: {version['artifact_uri']}")
+    reports = conn.execute(
+        "SELECT file_path FROM artifacts WHERE session_id = ? "
+        "AND artifact_type = 'report'",
+        (os.environ["MELYRON_SMOKE_SESSION_ID"],),
+    ).fetchall()
+    report_paths = [row["file_path"] for row in reports if Path(row["file_path"]).is_file()]
+    if not report_paths:
+        raise SystemExit("report artifact was not registered or its file is missing")
+    print(json.dumps({
+        "run_status": run["status"],
+        "task_id": run["task_id"],
+        "model_name": version["model_name"],
+        "best_score": metrics["best_score"],
+        "model_artifact_exists": True,
+        "report_artifact_exists": True,
+    }, sort_keys=True))
+finally:
+    conn.close()
+'@
+    $dbEvidence = $python | python -
+    if ($LASTEXITCODE -ne 0) {
+        throw "AutoML database/artifact verification failed: $dbEvidence"
+    }
+    $dbEvidence | Set-Content (Join-Path $DiagnosticsDir 'automl-db-evidence.json') -Encoding utf8
+    Remove-Item Env:MELYRON_SMOKE_DB -ErrorAction SilentlyContinue
+    Remove-Item Env:MELYRON_SMOKE_RUN_ID -ErrorAction SilentlyContinue
+    Remove-Item Env:MELYRON_SMOKE_SESSION_ID -ErrorAction SilentlyContinue
+
+    $script:Evidence['automl'] = [ordered]@{
+        session_id = $session.id
+        run_id = $accepted.run_id
+        status = $run.status
+        db_evidence = ($dbEvidence | ConvertFrom-Json)
+    }
+    Write-Step "Standard AutoML proven through training worker: $($accepted.run_id)"
+    return [pscustomobject]@{ SessionId = $session.id; RunId = $accepted.run_id }
+}
+
+function Stop-AppGeneration($Generation) {
+    Write-Step "Force-closing Tauri shell and verifying no orphans ($($Generation.Phase))"
+    if (-not $Generation.App.HasExited) {
+        Stop-Process -Id $Generation.App.Id -Force
+    }
+    Wait-Until -TimeoutSeconds 60 -Description "all backend processes to exit ($($Generation.Phase))" -Condition {
+        return (-not (Get-BackendProcesses))
+    } | Out-Null
+
+    foreach ($dbName in @('melyron.db', 'broker.db', 'results.db', 'state.db')) {
+        $path = Join-Path $script:DataDir $dbName
+        if (-not (Test-Path $path)) { continue }
+        $stream = $null
+        try {
+            $stream = [System.IO.File]::Open(
+                $path,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+        } catch {
+            throw "SQLite file still held after shutdown: $path ($($_.Exception.Message))"
+        } finally {
+            if ($stream) { $stream.Dispose() }
+        }
+    }
+    if ($script:AppProcess -and $script:AppProcess.Id -eq $Generation.App.Id) {
+        $script:AppProcess = $null
+    }
+    Write-Step "Shutdown clean; no orphan backend and SQLite files unlocked ($($Generation.Phase))"
+}
+
+function Get-SecretsHash {
+    $path = Join-Path $script:DataDir 'secrets.env'
+    Assert-True (Test-Path $path) 'secrets.env missing'
+    return (Get-FileHash $path -Algorithm SHA256).Hash
+}
+
+function Assert-PersistedRun($Generation, $Headers, $AutoMl) {
+    $run = Invoke-RestMethod -Method Get `
+        -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/$($AutoMl.RunId)" `
+        -Headers $Headers -TimeoutSec 30
+    Assert-True ($run.status -eq 'succeeded') `
+        "Persisted AutoML run status changed after restart/upgrade: $($run.status)"
+    $session = Invoke-RestMethod -Method Get `
+        -Uri "http://127.0.0.1:$($Generation.Port)/api/sessions/$($AutoMl.SessionId)" `
+        -Headers $Headers -TimeoutSec 30
+    Assert-True ($session.id -eq $AutoMl.SessionId) 'Persisted session missing after restart/upgrade'
+}
+
+function Uninstall-App {
+    Write-Step 'Uninstalling and verifying install removal with user data preserved'
+    $uninstaller = Join-Path $script:InstallDir 'uninstall.exe'
+    Assert-True (Test-Path $uninstaller) "Uninstaller missing: $uninstaller"
+    $process = Start-Process $uninstaller -ArgumentList '/S' -PassThru -Wait
+    if ($process.ExitCode -ne 0) {
+        throw "Uninstaller exited with code $($process.ExitCode)"
+    }
+    # NSIS uninstallers can relaunch a child copy; wait for the actual
+    # install payload to disappear instead of trusting the parent exit.
+    Wait-Until -TimeoutSeconds 120 -Description 'installed app removal' -Condition {
+        return (-not (Test-Path $script:AppPath) -and -not (Get-BackendProcesses))
+    } | Out-Null
+    Assert-True (Test-Path (Join-Path $script:DataDir 'melyron.db')) `
+        'User database was deleted by uninstall'
+    Assert-True (Test-Path (Join-Path $script:DataDir 'secrets.env')) `
+        'User secrets were deleted by uninstall'
+    Write-Step 'Uninstall proven; per-user data preserved by policy'
+}
+
+try {
+    Assert-True (-not (Get-BackendProcesses)) 'Backend process already running before smoke test'
+    Assert-True (-not (Get-Process Melyron -ErrorAction SilentlyContinue)) `
+        'Melyron app already running before smoke test'
+
+    Install-App 'clean'
+
+    $first = Start-AppGeneration 'first'
+    Wait-Workers $first
+    $headers = Get-DesktopHeaders $first
+    Invoke-LightTask $first 'first'
+    $automl = Invoke-AutoMlRun $first $headers
+    Assert-NoSupervisorFailures $first
+    $secretsHash = Get-SecretsHash
+    Stop-AppGeneration $first
+
+    $second = Start-AppGeneration 'restart'
+    Wait-Workers $second
+    $headers = Get-DesktopHeaders $second
+    Assert-PersistedRun $second $headers $automl
+    Assert-True ((Get-SecretsHash) -eq $secretsHash) 'Secrets changed across restart'
+    Invoke-LightTask $second 'restart'
+    Assert-NoSupervisorFailures $second
+    Stop-AppGeneration $second
+
+    # Upgrade safety: a stale file inside the old PyInstaller tree
+    # must be removed by the NSIS preinstall hook, while user data
+    # and secrets survive the reinstall.
+    $staleMarker = Join-Path $script:InstallDir '_internal/stale-melyron-smoke.txt'
+    'stale' | Set-Content $staleMarker -Encoding ascii
+    Install-App 'upgrade'
+    Assert-True (-not (Test-Path $staleMarker)) `
+        'Stale _internal marker survived upgrade reinstall'
+    Assert-True ((Get-SecretsHash) -eq $secretsHash) 'Secrets changed across upgrade'
+    Assert-True (Test-Path (Join-Path $script:DataDir 'melyron.db')) `
+        'User database missing after upgrade'
+
+    $third = Start-AppGeneration 'upgrade'
+    Wait-Workers $third
+    $headers = Get-DesktopHeaders $third
+    Assert-PersistedRun $third $headers $automl
+    Invoke-LightTask $third 'upgrade'
+    Assert-NoSupervisorFailures $third
+    Stop-AppGeneration $third
+
+    Uninstall-App
+    $script:Evidence['result'] = 'passed'
+    Write-Step 'Windows runtime verification passed'
+} catch {
+    $script:Evidence['result'] = 'failed'
+    $script:Evidence['error'] = $_.Exception.Message
+    throw
+} finally {
+    if ($script:AppProcess -and -not $script:AppProcess.HasExited) {
+        Stop-Process -Id $script:AppProcess.Id -Force -ErrorAction SilentlyContinue
+        try {
+            Wait-Until -TimeoutSeconds 60 -Description 'backend cleanup after failure' -Condition {
+                return (-not (Get-BackendProcesses))
+            } | Out-Null
+        } catch {
+            Write-Warning $_
+        }
+    }
+    Copy-Diagnostics
+}

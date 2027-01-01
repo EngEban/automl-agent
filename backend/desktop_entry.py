@@ -4,6 +4,7 @@ Subcommands:
   serve  --data-dir <dir> --port <n>   API + worker/beat supervision
   worker --data-dir <dir> --queues <csv> --concurrency <n> --pool <p>
   beat   --data-dir <dir>              Celery beat (maintenance clock)
+  smoke-light-task --data-dir <dir>    real light-queue round trip
 
 Stdlib-only at module level on purpose: the desktop profile must be in
 the environment *before* any app module imports Settings. The profile
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
@@ -650,6 +652,16 @@ class ChildSpec:
     name: str
     args: tuple[str, ...]
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Diagnostic identity copied into supervisor.log. These fields are
+    # deliberately explicit instead of parsed back out of argv/env so
+    # the health log proves the intended queue/profile configuration
+    # without ever logging environment values or secrets.
+    role: str | None = None
+    queues: tuple[str, ...] = ()
+    profile: str | None = None
+    pool: str | None = None
+    concurrency: int | None = None
+    schedule: str | None = None
 
 
 @dataclass
@@ -664,6 +676,8 @@ class _ChildState:
     # cooldown (or by a stable run, which resets `restarts` first).
     gave_up: bool = False
     last_returncode: int | None = None
+    last_pid: int | None = None
+    ever_failed: bool = False
 
 
 # Health log rotation ceiling, mirroring the shell's shell.log policy
@@ -739,10 +753,20 @@ class ChildSupervisor:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "event": event,
             "child": state.spec.name,
+            "role": state.spec.role or state.spec.name,
+            "queues": list(state.spec.queues),
+            "profile": state.spec.profile,
+            "pool": state.spec.pool,
+            "concurrency": state.spec.concurrency,
+            "schedule": state.spec.schedule,
             "restarts": state.restarts,
+            "restart_count": state.restarts,
             "gave_up": state.gave_up,
+            "recovered": False,
             **fields,
         }
+        if "reason" in record and "failure_reason" not in record:
+            record["failure_reason"] = record["reason"]
         try:
             with self._health_log_lock:
                 path = self._health_log_path
@@ -779,8 +803,12 @@ class ChildSupervisor:
     def _spawn(self, state: _ChildState, now: float) -> None:
         state.process = self._spawn_fn(state.spec)
         state.started_at = now
+        state.last_pid = getattr(state.process, "pid", None)
         self._health_log(
-            "started", state, pid=getattr(state.process, "pid", None)
+            "started",
+            state,
+            pid=state.last_pid,
+            recovered=state.ever_failed,
         )
 
     def _schedule_retry(
@@ -792,6 +820,7 @@ class ChildSupervisor:
         child is marked gave_up; the retry after it is half-open
         (``restarts`` resets in poll_once when it fires).
         """
+        state.ever_failed = True
         state.restarts += 1
         if state.restarts > self._max_restarts:
             state.gave_up = True
@@ -823,6 +852,9 @@ class ChildSupervisor:
                 self._spawn(state, now)
             except OSError as exc:
                 # API still serves; monitor retries the child.
+                self._health_log(
+                    "spawn_failed", state, reason=f"spawn_failed: {exc}"
+                )
                 delay = self._schedule_retry(
                     state, now, reason=f"spawn_failed: {exc}"
                 )
@@ -853,6 +885,11 @@ class ChildSupervisor:
                     try:
                         self._spawn(state, now)
                     except OSError as exc:
+                        self._health_log(
+                            "spawn_failed",
+                            state,
+                            reason=f"spawn_failed: {exc}",
+                        )
                         delay = self._schedule_retry(
                             state, now, reason=f"spawn_failed: {exc}"
                         )
@@ -867,7 +904,16 @@ class ChildSupervisor:
                 continue
             uptime = now - state.started_at
             state.last_returncode = returncode
+            state.last_pid = getattr(state.process, "pid", state.last_pid)
             state.process = None
+            self._health_log(
+                "exited",
+                state,
+                pid=state.last_pid,
+                reason="exited",
+                returncode=returncode,
+                uptime_seconds=round(uptime, 3),
+            )
             if uptime >= self._stable_seconds:
                 state.restarts = 0
             delay = self._schedule_retry(
@@ -905,8 +951,12 @@ class ChildSupervisor:
                 with contextlib.suppress(Exception):
                     process.wait(timeout=timeout)
         for state in self._states:
+            if state.process is not None:
+                state.last_pid = getattr(
+                    state.process, "pid", state.last_pid
+                )
             state.process = None
-            self._health_log("stopped", state)
+            self._health_log("stopped", state, pid=state.last_pid)
 
 
 # Win32 process access rights. WaitForSingleObject requires the
@@ -951,41 +1001,51 @@ def _windows_process_handle(pid: int):
     return handle, kernel32, ctypes.get_last_error()
 
 
-def _windows_process_creation_time(pid: int) -> int | None:
-    """Process creation FILETIME, to detect pid reuse after death."""
+def _windows_creation_time_from_handle(handle, kernel32) -> int | None:
+    """Creation FILETIME for an already-open process handle.
+
+    Reading it from the same handle that is later waited on ties the
+    PID-reuse fence to the exact process object being monitored; a
+    separate OpenProcess by pid could observe a recycled pid.
+    """
     import ctypes
     from ctypes import wintypes
 
+    class _FileTime(ctypes.Structure):
+        _fields_ = [
+            ("low", wintypes.DWORD),
+            ("high", wintypes.DWORD),
+        ]
+
+    creation, exit_time, kernel_time, user_time = (
+        _FileTime(), _FileTime(), _FileTime(), _FileTime(),
+    )
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    if not kernel32.GetProcessTimes(
+        handle,
+        ctypes.byref(creation),
+        ctypes.byref(exit_time),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        return None
+    return (creation.high << 32) | creation.low
+
+
+def _windows_process_creation_time(pid: int) -> int | None:
+    """Process creation FILETIME, to detect pid reuse after death."""
     handle, kernel32, _error = _windows_process_handle(pid)
     if not handle:
         return None
     try:
-        class _FileTime(ctypes.Structure):
-            _fields_ = [
-                ("low", wintypes.DWORD),
-                ("high", wintypes.DWORD),
-            ]
-
-        creation, exit_time, kernel_time, user_time = (
-            _FileTime(), _FileTime(), _FileTime(), _FileTime(),
-        )
-        kernel32.GetProcessTimes.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(_FileTime),
-            ctypes.POINTER(_FileTime),
-            ctypes.POINTER(_FileTime),
-            ctypes.POINTER(_FileTime),
-        ]
-        kernel32.GetProcessTimes.restype = wintypes.BOOL
-        if not kernel32.GetProcessTimes(
-            handle,
-            ctypes.byref(creation),
-            ctypes.byref(exit_time),
-            ctypes.byref(kernel_time),
-            ctypes.byref(user_time),
-        ):
-            return None
-        return (creation.high << 32) | creation.low
+        return _windows_creation_time_from_handle(handle, kernel32)
     finally:
         kernel32.CloseHandle(handle)
 
@@ -1006,18 +1066,16 @@ def _windows_pid_exists(pid: int, expected_creation: int | None = None) -> bool:
         # open it. ERROR_INVALID_PARAMETER (87): no such process.
         return error == 5
     try:
+        if expected_creation is not None:
+            creation = _windows_creation_time_from_handle(handle, kernel32)
+            if creation is not None and creation != expected_creation:
+                return False
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
         wait_result = kernel32.WaitForSingleObject(handle, 0)
-        if not _windows_wait_means_alive(wait_result):
-            return False
+        return _windows_wait_means_alive(wait_result)
     finally:
         kernel32.CloseHandle(handle)
-    if expected_creation is not None:
-        creation = _windows_process_creation_time(pid)
-        if creation is not None and creation != expected_creation:
-            return False
-    return True
 
 
 def _pid_exists(pid: int, expected_creation: int | None = None) -> bool:
@@ -1055,10 +1113,20 @@ class _WindowsParentWaiter:
     polling probe for that iteration).
     """
 
-    def __init__(self, handle, kernel32, already_dead: bool = False):
+    def __init__(
+        self,
+        handle,
+        kernel32,
+        already_dead: bool = False,
+        creation_time: int | None = None,
+        get_last_error=None,
+    ):
         self._handle = handle
         self._kernel32 = kernel32
         self._already_dead = already_dead
+        self.creation_time = creation_time
+        self.last_error: int | None = None
+        self._get_last_error = get_last_error
         if handle:
             import ctypes
 
@@ -1080,6 +1148,10 @@ class _WindowsParentWaiter:
             return True
         if result == _WAIT_TIMEOUT:
             return False
+        # Capture immediately, before any other Win32 call can
+        # overwrite the thread's last-error value.
+        if self._get_last_error is not None:
+            self.last_error = int(self._get_last_error())
         return None
 
     def close(self) -> None:
@@ -1098,7 +1170,16 @@ def _windows_parent_waiter(pid: int) -> _WindowsParentWaiter | None:
     """
     handle, kernel32, error = _windows_process_handle(pid)
     if handle:
-        return _WindowsParentWaiter(handle, kernel32)
+        import ctypes
+
+        return _WindowsParentWaiter(
+            handle,
+            kernel32,
+            creation_time=_windows_creation_time_from_handle(
+                handle, kernel32
+            ),
+            get_last_error=getattr(ctypes, "get_last_error", None),
+        )
     if error == 87:
         return _WindowsParentWaiter(None, kernel32, already_dead=True)
     return None
@@ -1132,14 +1213,16 @@ def _parent_watchdog(
     exists = exists_fn or _pid_exists
     getppid = ppid_fn or os.getppid
     exit_process = exit_fn or (lambda: os._exit(0))
-    expected_creation = (
-        _windows_process_creation_time(parent) if os.name == "nt" else None
-    )
     waiter = None
     if waiter_fn is not None:
         waiter = waiter_fn(parent)
     elif exists_fn is None and os.name == "nt":
         waiter = _windows_parent_waiter(parent)
+    # Prefer the creation time read from the waiter's own handle.
+    # Only the polling fallback needs a separate creation-time probe.
+    expected_creation = getattr(waiter, "creation_time", None)
+    if expected_creation is None and waiter is None and os.name == "nt":
+        expected_creation = _windows_process_creation_time(parent)
     try:
         while True:
             if getppid() != parent:
@@ -1190,7 +1273,7 @@ def serve(data_dir: Path, port: int) -> int:
     data_dir.mkdir(parents=True, exist_ok=True)
     try:
         lock = DataDirLock(data_dir).acquire()
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     supervisor: ChildSupervisor | None = None
@@ -1220,6 +1303,11 @@ def serve(data_dir: Path, port: int) -> int:
                         "--concurrency", "1", "--pool", "solo",
                     ),
                     {"CELERY_WORKER_PROFILE": "training"},
+                    role="training-worker",
+                    queues=("training",),
+                    profile="training",
+                    pool="solo",
+                    concurrency=1,
                 ),
                 ChildSpec(
                     "light-worker",
@@ -1230,10 +1318,19 @@ def serve(data_dir: Path, port: int) -> int:
                         "--concurrency", "2", "--pool", "threads",
                     ),
                     {"CELERY_WORKER_PROFILE": "light"},
+                    role="light-worker",
+                    queues=("light", "imports", "agent"),
+                    profile="light",
+                    pool="threads",
+                    concurrency=2,
                 ),
                 ChildSpec(
                     "beat",
                     ("beat", "--data-dir", str(data_dir), "--port", str(port)),
+                    role="beat",
+                    queues=("light",),
+                    profile="beat",
+                    schedule="maintenance.run",
                 ),
             ],
             # Packaged GUI has no console: supervisor lifecycle and
@@ -1328,6 +1425,52 @@ def beat(data_dir: Path, port: int) -> int:
     return 0
 
 
+def smoke_light_task(
+    data_dir: Path,
+    port: int,
+    *,
+    timeout_seconds: float = 120.0,
+    celery_app=None,
+) -> dict:
+    """Prove the packaged light worker through the real SQLite broker.
+
+    This is a local sidecar CLI, not an HTTP endpoint. It submits the
+    existing desktop-disabled email-outbox task explicitly to the
+    ``light`` queue and waits for its persisted result. On desktop the
+    task is deterministic and side-effect free (``disabled_desktop``),
+    while still travelling broker -> light worker -> result backend.
+    A direct function call or eager execution would not prove that
+    path, so neither is used here.
+    """
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    apply_desktop_env(data_dir, port)
+    if celery_app is None:
+        from app.worker.worker import celery_app as imported_app
+
+        celery_app = imported_app
+    task_id = str(uuid.uuid4())
+    result = celery_app.send_task(
+        "maintenance.dispatch_email_outbox",
+        task_id=task_id,
+        queue="light",
+    )
+    value = result.get(timeout=timeout_seconds, propagate=True)
+    status = str(getattr(result, "status", ""))
+    if status != "SUCCESS" or value != {"status": "disabled_desktop"}:
+        raise RuntimeError(
+            "Light-worker smoke task returned an unexpected result "
+            f"(status={status!r}, value={value!r})"
+        )
+    return {
+        "task_id": task_id,
+        "task": "maintenance.dispatch_email_outbox",
+        "queue": "light",
+        "status": status,
+        "result": value,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     # First, before argparse: multiprocessing/joblib workers in the
     # frozen Windows sidecar re-execute this binary; freeze_support
@@ -1337,7 +1480,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="melyron-backend")
     parser.add_argument("--version", action="store_true")
     sub = parser.add_subparsers(dest="command")
-    for name in ("serve", "worker", "beat"):
+    for name in ("serve", "worker", "beat", "smoke-light-task"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--data-dir", required=True, type=Path)
         cmd.add_argument("--port", type=int, default=8100)
@@ -1345,6 +1488,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--queues", default="light")
             cmd.add_argument("--concurrency", type=int, default=1)
             cmd.add_argument("--pool", default="solo")
+        if name == "smoke-light-task":
+            cmd.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args(argv)
     if args.version:
         print(f"melyron-backend {VERSION}")
@@ -1356,7 +1501,19 @@ def main(argv: list[str] | None = None) -> int:
             return worker(args.data_dir, args.port, args.queues, args.concurrency, args.pool)
         if args.command == "beat":
             return beat(args.data_dir, args.port)
-    except RuntimeError as exc:
+        if args.command == "smoke-light-task":
+            print(
+                json.dumps(
+                    smoke_light_task(
+                        args.data_dir,
+                        args.port,
+                        timeout_seconds=args.timeout,
+                    ),
+                    sort_keys=True,
+                )
+            )
+            return 0
+    except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     parser.print_help()
