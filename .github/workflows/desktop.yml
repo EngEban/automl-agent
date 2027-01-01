@@ -96,72 +96,24 @@ jobs:
             npm run build -- --bundles appimage,deb
           fi
 
-      - name: Windows installer smoke (install, launch, uninstall)
+      - name: Windows runtime verification (workers, Celery, AutoML, lifecycle)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $installer = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
-          Start-Process $installer.FullName -ArgumentList '/S' -Wait
-          $app = Join-Path $env:LOCALAPPDATA 'Melyron/Melyron.exe'
-          if (-not (Test-Path $app)) { throw "installed app not found: $app" }
-          $installDir = Split-Path $app
-          Get-ChildItem $installDir | Select-Object Name,Length | Format-Table
-          if (-not (Test-Path (Join-Path $installDir 'melyron-backend.exe'))) { throw "installed sidecar exe missing" }
-          if (-not (Test-Path (Join-Path $installDir '_internal'))) { throw "installed _internal missing" }
-          $proc = Start-Process $app -PassThru
-          $log = Join-Path $env:LOCALAPPDATA 'com.melyron.desktop/logs/shell.log'
-          # A live melyron-backend process is not proof: a restart-looping
-          # sidecar (parent-watchdog false positive, exit 0 every ~2s)
-          # passes a process check. Require /health on the logged port,
-          # then the SAME pid still alive 20s later with no termination
-          # in shell.log.
-          $port = $null
-          $healthy = $false
-          foreach ($attempt in 1..36) {
-            Start-Sleep -Seconds 5
-            if ($proc.HasExited) { break }
-            if (Test-Path $log) {
-              $match = Select-String -Path $log -Pattern 'sidecar started pid=\d+ port=(\d+)' |
-                Select-Object -Last 1
-              if ($match) { $port = [int]$match.Matches[0].Groups[1].Value }
-            }
-            if ($port) {
-              try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 3
-                if ($health.status -eq 'healthy') { $healthy = $true; break }
-              } catch { }
-            }
-          }
-          if (-not $healthy) {
-            if (Test-Path $log) { Get-Content $log -Tail 200 }
-            throw "sidecar /health not healthy after 180s (app exited: $($proc.HasExited), port: $port)"
-          }
-          $backendPids = @(Get-Process melyron-backend -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.Id })
-          if (-not $backendPids) { throw "sidecar healthy but no backend process found" }
-          Start-Sleep -Seconds 20
-          $stillAlive = @(Get-Process melyron-backend -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.Id } | Where-Object { $backendPids -contains $_ })
-          if (-not $stillAlive) {
-            if (Test-Path $log) { Get-Content $log -Tail 200 }
-            throw "sidecar pid(s) $backendPids died within 20s of health (restart loop?)"
-          }
-          if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'sidecar terminated' -Quiet)) {
-            Get-Content $log -Tail 200
-            throw "sidecar terminated during smoke test"
-          }
-          try {
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 3
-            if ($health.status -ne 'healthy') { throw "unhealthy after sustained wait" }
-          } catch {
-            if (Test-Path $log) { Get-Content $log -Tail 200 }
-            throw "sidecar /health failed after sustained wait: $_"
-          }
-          Stop-Process -Id $proc.Id -Force
-          Start-Sleep -Seconds 8
-          if (Get-Process melyron-backend -ErrorAction SilentlyContinue) { throw "orphan sidecar after close" }
-          $uninstaller = Join-Path $env:LOCALAPPDATA 'Melyron/uninstall.exe'
-          if (Test-Path $uninstaller) { Start-Process $uninstaller -ArgumentList '/S' -Wait }
+          $installer = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe |
+            Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found" }
+          ./desktop/scripts/windows-runtime-smoke.ps1 `
+            -InstallerPath $installer.FullName `
+            -DiagnosticsDir "$env:RUNNER_TEMP/melyron-windows-diagnostics"
+      - name: Upload Windows runtime diagnostics
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: melyron-windows-diagnostics
+          path: ${{ runner.temp }}/melyron-windows-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Report installer sizes
         shell: bash
         run: |
