@@ -559,8 +559,23 @@ function Invoke-AutoMlRun($Generation, $Headers) {
 import json
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
+
+def _id_forms(value):
+    # The API returns hyphenated UUIDs, but the models use the
+    # PostgreSQL UUID type with as_uuid=False, which stores the
+    # 32-char dehyphenated hex form on SQLite. A raw lookup by
+    # the API form therefore finds no row even after a fully
+    # successful run (proven against SQLAlchemy 2.0.59). Match
+    # either stored form of the exact same id.
+    parsed = uuid.UUID(value)
+    return (str(parsed), parsed.hex)
+
+
+run_ids = _id_forms(os.environ["MELYRON_SMOKE_RUN_ID"])
+session_ids = _id_forms(os.environ["MELYRON_SMOKE_SESSION_ID"])
 conn = sqlite3.connect(
     f"file:{os.environ['MELYRON_SMOKE_DB']}?mode=ro", uri=True, timeout=30
 )
@@ -568,11 +583,18 @@ conn.row_factory = sqlite3.Row
 try:
     run = conn.execute(
         "SELECT id, session_id, status, task_id, config_json "
-        "FROM analysis_runs WHERE id = ?",
-        (os.environ["MELYRON_SMOKE_RUN_ID"],),
+        "FROM analysis_runs WHERE id IN (?, ?)",
+        run_ids,
     ).fetchone()
     if run is None or run["status"] != "succeeded":
-        raise SystemExit(f"run row missing/not succeeded: {dict(run) if run else None}")
+        total = conn.execute(
+            "SELECT COUNT(*) FROM analysis_runs"
+        ).fetchone()[0]
+        raise SystemExit(
+            "run row missing/not succeeded: "
+            f"{dict(run) if run else None} "
+            f"(looked up {run_ids!r}, analysis_runs rows={total})"
+        )
     config = json.loads(run["config_json"])
     if config.get("execution_kind") != "standard_automl":
         raise SystemExit("run execution_kind is not standard_automl")
@@ -581,11 +603,11 @@ try:
         SELECT mv.model_name, mv.artifact_uri, mv.metrics_json
         FROM model_versions mv
         JOIN experiments e ON e.id = mv.experiment_id
-        WHERE e.run_id = ? AND e.session_id = ?
+        WHERE e.run_id IN (?, ?) AND e.session_id IN (?, ?)
         ORDER BY mv.created_at DESC
         LIMIT 1
         """,
-        (os.environ["MELYRON_SMOKE_RUN_ID"], os.environ["MELYRON_SMOKE_SESSION_ID"]),
+        (*run_ids, *session_ids),
     ).fetchone()
     if version is None:
         raise SystemExit("model version was not registered")
@@ -595,9 +617,9 @@ try:
     if not Path(version["artifact_uri"]).is_file():
         raise SystemExit(f"model artifact missing: {version['artifact_uri']}")
     reports = conn.execute(
-        "SELECT file_path FROM artifacts WHERE session_id = ? "
+        "SELECT file_path FROM artifacts WHERE session_id IN (?, ?) "
         "AND artifact_type = 'report'",
-        (os.environ["MELYRON_SMOKE_SESSION_ID"],),
+        session_ids,
     ).fetchall()
     report_paths = [row["file_path"] for row in reports if Path(row["file_path"]).is_file()]
     if not report_paths:

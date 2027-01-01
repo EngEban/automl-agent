@@ -785,3 +785,97 @@ def test_dataloader_workers_zero_on_desktop(tmp_path, monkeypatch):
     assert effective_dataloader_workers(2) == 0
     monkeypatch.setattr(settings, "ENVIRONMENT", "test")
     assert effective_dataloader_workers(0) == 0
+
+
+def test_windows_smoke_dbcheck_matches_sqlite_uuid_storage(tmp_path):
+    # The API returns hyphenated UUIDs, but UUID(as_uuid=False)
+    # stores the 32-char dehyphenated hex form on SQLite, so the
+    # smoke script's raw sqlite lookup by the API form returned
+    # None for a fully succeeded run (Desktop run 53164936130).
+    # Extract the embedded dbcheck and run it against a database
+    # holding the stored form, exactly as on Windows.
+    import uuid
+
+    smoke = (
+        Path(__file__).resolve().parents[2]
+        / "desktop" / "scripts" / "windows-runtime-smoke.ps1"
+    ).read_text(encoding="utf-8")
+    marker = smoke.index("run row missing/not succeeded")
+    start = smoke.rindex("$python = @'\n", 0, marker) + len("$python = @'\n")
+    end = smoke.index("\n'@", marker)
+    script = smoke[start:end]
+
+    run_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    model_file = tmp_path / "model.pkl"
+    model_file.write_bytes(b"model")
+    report_file = tmp_path / "report.pdf"
+    report_file.write_bytes(b"%PDF-smoke")
+    db_path = tmp_path / "melyron.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE analysis_runs (
+            id TEXT, session_id TEXT, status TEXT,
+            task_id TEXT, config_json TEXT
+        );
+        CREATE TABLE experiments (
+            id TEXT, run_id TEXT, session_id TEXT
+        );
+        CREATE TABLE model_versions (
+            experiment_id TEXT, model_name TEXT, artifact_uri TEXT,
+            metrics_json TEXT, created_at TEXT
+        );
+        CREATE TABLE artifacts (
+            session_id TEXT, artifact_type TEXT, file_path TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO analysis_runs VALUES (?, ?, 'succeeded', 'task-1', ?)",
+        (
+            run_id.hex,
+            session_id.hex,
+            json.dumps({"execution_kind": "standard_automl"}),
+        ),
+    )
+    experiment_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO experiments VALUES (?, ?, ?)",
+        (experiment_id, run_id.hex, session_id.hex),
+    )
+    conn.execute(
+        "INSERT INTO model_versions VALUES (?, 'DecisionTree', ?, ?, "
+        "'2027-01-01')",
+        (
+            experiment_id,
+            str(model_file),
+            json.dumps({"best_score": 0.9}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO artifacts VALUES (?, 'report', ?)",
+        (session_id.hex, str(report_file)),
+    )
+    conn.commit()
+    conn.close()
+
+    env = {
+        **os.environ,
+        "MELYRON_SMOKE_DB": str(db_path),
+        "MELYRON_SMOKE_RUN_ID": str(run_id),
+        "MELYRON_SMOKE_SESSION_ID": str(session_id),
+    }
+    result = subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert evidence["run_status"] == "succeeded"
+    assert evidence["model_artifact_exists"] is True
+    assert evidence["report_artifact_exists"] is True
