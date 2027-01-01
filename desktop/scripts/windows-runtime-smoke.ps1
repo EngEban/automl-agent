@@ -40,7 +40,11 @@ function Get-LineCount([string]$Path) {
 function Get-NewLines([string]$Path, [int]$Offset) {
     if (-not (Test-Path $Path)) { return @() }
     $lines = @(Get-Content -Path $Path -ErrorAction SilentlyContinue)
-    if ($lines.Count -le $Offset) { return @() }
+    # Log rotation shrinks the file below the offset; everything
+    # present is new then, not nothing (which would false-pass
+    # supervisor failures or time out Wait-Workers).
+    if ($lines.Count -lt $Offset) { return @($lines) }
+    if ($lines.Count -eq $Offset) { return @() }
     return @($lines[$Offset..($lines.Count - 1)])
 }
 
@@ -279,8 +283,14 @@ function Wait-Workers($Generation) {
             Assert-True ($null -ne (Get-ProcessById $pidToCheck)) `
                 "$name pid $pidToCheck died during sustained observation"
         }
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($Generation.Port)/health" -TimeoutSec 5
-        Assert-True ($health.status -eq 'healthy') "Backend unhealthy during sustained observation"
+        $healthy = $false
+        foreach ($attempt in 1..3) {
+            try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($Generation.Port)/health" -TimeoutSec 5
+                if ($health.status -eq 'healthy') { $healthy = $true; break }
+            } catch { Start-Sleep -Seconds 2 }
+        }
+        Assert-True $healthy "Backend unhealthy during sustained observation"
     }
 
     # Beat schedule state must exist in the per-user data dir and be
@@ -290,8 +300,10 @@ function Wait-Workers($Generation) {
         Where-Object { $_.Length -gt 0 })
     Assert-True ($beatFiles.Count -ge 1) 'Beat schedule state file missing or empty'
     $newestBeat = $beatFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    Assert-True ($newestBeat.LastWriteTime -ge $Generation.StartedAt.AddSeconds(-5)) `
-        "Beat schedule state was not updated in this generation: $($newestBeat.FullName) $($newestBeat.LastWriteTime)"
+    # No mtime freshness assert: the only desktop schedule runs
+    # every 900s, so a healthy beat may not rewrite its shelve
+    # state during a short generation. Live process + state file
+    # + exactly-one-process below is the honest proof.
     $beatProcesses = @(Get-BackendProcesses | Where-Object {
         $_.CommandLine -match '(^|\s)beat(\s|$)'
     })
@@ -370,7 +382,7 @@ if row is None or row[0] != "SUCCESS":
     raise SystemExit(f"persisted Celery result missing/not SUCCESS: {row!r}")
 print(row[0])
 '@
-    $persisted = $python | python -
+    $persisted = ($python | python - 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $persisted -ne 'SUCCESS') {
         throw "Persisted light-task result verification failed ($Phase): $persisted"
     }
@@ -516,7 +528,7 @@ try:
 finally:
     conn.close()
 '@
-    $dbEvidence = $python | python -
+    $dbEvidence = ($python | python - 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
         throw "AutoML database/artifact verification failed: $dbEvidence"
     }

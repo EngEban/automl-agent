@@ -2254,19 +2254,22 @@ def _pdf_launch_attempts(
 ) -> list[dict[str, Any]]:
     """Playwright launch kwargs to try, in order.
 
-    The bundled Chromium is always first. On Windows desktop only,
-    fall back to the installed Microsoft Edge (channel="msedge"):
+    The bundled Chromium is first except on Windows desktop, where
+    the installed Microsoft Edge (channel="msedge") goes first:
     the desktop installer does not bundle a Playwright Chromium
     download, but Edge ships with Windows and renders the same
     self-contained report HTML. Web/worker images keep the single
     bundled-Chromium attempt they were built with.
     """
-    attempts: list[dict[str, Any]] = [{}]
     is_windows = (platform_name or sys.platform).startswith("win")
     is_desktop = is_desktop_local(settings) if desktop is None else desktop
     if is_windows and is_desktop:
-        attempts.append({"channel": "msedge"})
-    return attempts
+        # Edge first on Windows desktop: the installer bundles no
+        # Playwright Chromium download, so trying the bundled
+        # browser first only burns the render budget before the
+        # inevitable fallback. Bundled remains the fallback.
+        return [{"channel": "msedge"}, {}]
+    return [{}]
 
 
 async def _launch_pdf_browser(playwright, timeout_ms: int):

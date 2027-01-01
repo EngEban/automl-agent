@@ -748,8 +748,10 @@ def test_reconciliation_noop_off_desktop(tmp_path, monkeypatch):
 def test_pdf_launch_attempts_edge_only_on_windows_desktop():
     from app.core.report_generator import _pdf_launch_attempts
 
+    # Edge first on Windows desktop: no bundled Chromium ships in
+    # the installer, so the bundled attempt is only a fallback.
     assert _pdf_launch_attempts("win32", desktop=True) == [
-        {}, {"channel": "msedge"},
+        {"channel": "msedge"}, {},
     ]
     assert _pdf_launch_attempts("win32", desktop=False) == [{}]
     assert _pdf_launch_attempts("linux", desktop=True) == [{}]
