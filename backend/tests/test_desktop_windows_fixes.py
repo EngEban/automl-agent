@@ -1141,3 +1141,29 @@ def test_windows_smoke_dbcheck_rejects_other_session_report(tmp_path):
     assert result.returncode != 0
     assert "no real PDF report artifact" in result.stderr
     assert "registered=0" in result.stderr
+
+
+def test_cors_preflight_allows_idempotency_key_header():
+    # Regression: dataset upload (and every idempotent POST) sends
+    # Idempotency-Key, but CORSMiddleware allow_headers omitted it.
+    # The desktop webview is cross-origin to the loopback sidecar,
+    # so its preflight was rejected and the upload surfaced as
+    # "We could not confirm whether the upload completed" without
+    # ever reaching the backend. Same-origin web never preflights.
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    response = TestClient(app).options(
+        "/api/sessions/upload",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": (
+                "authorization,content-type,idempotency-key,x-csrf-token"
+            ),
+        },
+    )
+    assert response.status_code == 200, response.text
+    allowed = response.headers.get("access-control-allow-headers", "")
+    assert "idempotency-key" in allowed.lower()
