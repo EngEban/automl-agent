@@ -100,7 +100,12 @@ Two dependency classes move at different speeds:
 
 Current coupled pins: scikit-learn 1.5.1, NumPy 1.26.4, SciPy
 1.14.0, joblib 1.4.2, pandas 2.2.2, Optuna 3.6.1, Playwright
-1.47.0 (worker image only; the API image ships no Chromium).
+1.66.1 (light-worker image ships the headless shell only; the API
+image ships no Chromium; the Windows desktop renders through the
+installed Edge via `channel="msedge"` and bundles no browser).
+Playwright must never drop below 1.49: earlier releases pass
+`--headless=old` to branded Chrome/Edge channels, and Edge 132+
+removed old headless, so desktop PDF rendering cannot launch.
 Schedule their joint upgrade as its own program with retraining
 support, not as a Dependabot merge.
 

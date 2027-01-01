@@ -48,8 +48,11 @@ pillow==13.0.0
 matplotlib==3.10.8
 seaborn==0.13.2
 
-# PDF reporting
-playwright==1.47.0
+# PDF reporting. Playwright must stay >=1.49: earlier releases pass
+# --headless=old to branded Chrome/Edge channels, and Edge 132+
+# removed old headless, so the Windows desktop PDF render (installed
+# Edge via channel="msedge") cannot launch at all on 1.47/1.48.
+playwright==1.66.1
 jinja2==3.1.6
 
 # Loading from URLs / Excel

@@ -217,6 +217,16 @@ jobs:
             echo "PROVIDER_CREDENTIAL_ENCRYPTION_KEY=$provider_key"
             echo "BACKUP_PASSPHRASE=$backup_passphrase"
             echo "REGISTRATION_MODE=closed"
+            # CI runner memory: one process per role. The production
+            # defaults (2 API workers + 2+2 Celery pool children, each
+            # importing the ML stack) OOM-killed a container (exit
+            # 137) on the 16 GB runner; this job proves the stack
+            # boots and healthchecks pass, not production sizing.
+            echo "API_WORKERS=1"
+            echo "TRAINING_WORKER_CONCURRENCY=1"
+            echo "LIGHT_WORKER_CONCURRENCY=1"
+            echo "BEAT_MEM_LIMIT=1g"
+            echo "FRONTEND_MEM_LIMIT=1g"
           } > .env
           $compose config -q
           # Bind-mounted storage must be writable by uid 10001 (the
@@ -272,7 +282,17 @@ jobs:
           $compose exec -T autodata-beat python -c "import os,time,sys; age=time.time()-os.path.getmtime('/beat-state/celerybeat-heartbeat'); print(f'beat heartbeat age {age:.0f}s'); sys.exit(0 if age<=90 else 1)"
           $compose ps -a
       - if: failure()
-        run: docker compose --env-file .env -f docker/docker-compose.yml logs --tail=200 || true
+        run: |
+          # Annotations are readable without admin log access:
+          # surface container states/exit codes (137 = OOM kill)
+          # plus memory/disk so the failure is diagnosable from
+          # the check page alone.
+          flat() { tr '\n' '~' | tr -s ' ' | cut -c1-3500; }
+          states="$(docker compose --env-file .env -f docker/docker-compose.yml ps -a --format '{{.Service}}={{.State}}/{{.ExitCode}}' 2>&1 | flat)"
+          mem="$(free -m | head -2 | flat)"
+          oom="$(docker compose --env-file .env -f docker/docker-compose.yml ps -aq | xargs -r docker inspect --format '{{.Name}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' 2>&1 | flat)"
+          echo "::error::Docker job failed. containers: $states | oom: $oom | memory: $mem"
+          docker compose --env-file .env -f docker/docker-compose.yml logs --tail=200 || true
       - if: always()
         run: |
           docker compose --env-file .env -f docker/docker-compose.yml down -v || true

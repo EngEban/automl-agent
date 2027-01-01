@@ -55,7 +55,17 @@ def _crashing_supervisor(spawned, **kwargs):
         return process
 
     return desktop_entry.ChildSupervisor(
-        [desktop_entry.ChildSpec("light-worker", ("worker",))],
+        [
+            desktop_entry.ChildSpec(
+                "light-worker",
+                ("worker",),
+                role="light-worker",
+                queues=("light", "imports", "agent"),
+                profile="light",
+                pool="threads",
+                concurrency=2,
+            )
+        ],
         spawn_fn=spawn,
         clock=lambda: 0.0,
         **kwargs,
@@ -131,6 +141,37 @@ def test_supervisor_spawn_failures_also_hit_the_cap():
     assert len(attempts) == 4
 
 
+def test_supervisor_spawn_failure_is_logged_as_its_own_event(tmp_path):
+    log_path = tmp_path / "supervisor.log"
+
+    def spawn(spec):
+        raise OSError("frozen binary blocked")
+
+    supervisor = desktop_entry.ChildSupervisor(
+        [
+            desktop_entry.ChildSpec(
+                "beat",
+                ("beat",),
+                role="beat",
+                queues=("light",),
+                profile="beat",
+                schedule="maintenance.run",
+            )
+        ],
+        spawn_fn=spawn,
+        clock=lambda: 0.0,
+        health_log_path=log_path,
+    )
+    supervisor.start_all()
+    events = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert [event["event"] for event in events] == [
+        "spawn_failed",
+        "restart_scheduled",
+    ]
+    assert events[0]["schedule"] == "maintenance.run"
+    assert "frozen binary blocked" in events[0]["failure_reason"]
+
+
 def test_supervisor_stable_run_resets_crash_budget():
     spawned = []
     supervisor = _crashing_supervisor(
@@ -170,9 +211,23 @@ def test_supervisor_health_log_events_and_rotation(tmp_path, monkeypatch):
     ]
     kinds = [event["event"] for event in events]
     assert kinds[0] == "started"
+    assert "exited" in kinds
     assert "restart_scheduled" in kinds
     assert "gave_up" in kinds
     assert kinds[-1] == "stopped"
+    started = [event for event in events if event["event"] == "started"]
+    assert started[0]["pid"] > 0
+    assert started[0]["role"] == "light-worker"
+    assert started[0]["queues"] == ["light", "imports", "agent"]
+    assert started[0]["profile"] == "light"
+    assert started[0]["pool"] == "threads"
+    assert started[0]["concurrency"] == 2
+    assert started[0]["recovered"] is False
+    assert any(event["recovered"] is True for event in started[1:])
+    exited = next(event for event in events if event["event"] == "exited")
+    assert exited["pid"] == started[0]["pid"]
+    assert exited["failure_reason"] == "exited"
+    assert exited["restart_count"] == exited["restarts"]
     gave_up = next(e for e in events if e["event"] == "gave_up")
     assert gave_up["child"] == "light-worker"
     assert gave_up["gave_up"] is True
@@ -258,3 +313,50 @@ def test_startup_reconciliation_failure_is_deferred_not_raised(
     assert desktop_reconciliation.run_startup_reconciliation(db=object()) == {
         "error": "RuntimeError"
     }
+
+
+def test_smoke_light_task_uses_real_broker_contract(tmp_path):
+    calls = []
+
+    class _Result:
+        status = "SUCCESS"
+
+        def get(self, *, timeout, propagate):
+            calls.append(("get", timeout, propagate))
+            return {"status": "disabled_desktop"}
+
+    class _Celery:
+        def send_task(self, name, *, task_id, queue):
+            calls.append(("send", name, task_id, queue))
+            return _Result()
+
+    result = desktop_entry.smoke_light_task(
+        tmp_path,
+        54321,
+        timeout_seconds=17,
+        celery_app=_Celery(),
+    )
+    assert result["queue"] == "light"
+    assert result["status"] == "SUCCESS"
+    assert result["result"] == {"status": "disabled_desktop"}
+    assert calls[0][0:2] == ("send", "maintenance.dispatch_email_outbox")
+    assert calls[0][2] == result["task_id"]
+    assert calls[0][3] == "light"
+    assert calls[1] == ("get", 17, True)
+
+
+def test_smoke_light_task_rejects_unexpected_result(tmp_path):
+    class _Result:
+        status = "SUCCESS"
+
+        def get(self, *, timeout, propagate):
+            return {"status": "sent"}
+
+    class _Celery:
+        def send_task(self, name, *, task_id, queue):
+            return _Result()
+
+    with pytest.raises(RuntimeError, match="unexpected result"):
+        desktop_entry.smoke_light_task(
+            tmp_path, 54321, celery_app=_Celery()
+        )

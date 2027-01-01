@@ -13,11 +13,11 @@
 #                   which is what docker/docker-compose.e2e.yml
 #                   relies on; production compose always names its
 #                   target explicitly and never ships e2e scripts.
-# The Debian release is pinned explicitly (-bookworm): the floating
-# python:3.12-slim tag moved to trixie, whose renamed t64 packages
-# (libasound2t64 etc.) the pinned Playwright 1.47 install-deps does
-# not know, which broke the runtime-worker build in CI. Move the
-# release pin and the Playwright pin together, deliberately.
+# The Debian release is pinned explicitly (-bookworm) so base-image
+# moves are deliberate, reviewed changes. Playwright 1.66 supports
+# Debian 12/13; its driver Node also needs libatomic.so.1, which the
+# slim images do not ship, so libatomic1 is installed wherever the
+# Playwright CLI/driver runs (builder browser stage, light worker).
 # INF-M4: base images are digest-pinned below (resolved
 # 2026-12-29); Dependabot's docker ecosystem proposes digest
 # updates for FROM lines (see .github/dependabot.yml).
@@ -31,7 +31,7 @@ FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae78
 
 RUN sed -i 's|^URIs: http://deb.debian.org|URIs: https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential libffi-dev \
+        build-essential libffi-dev libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PIP_NO_CACHE_DIR=1 \
@@ -56,7 +56,10 @@ RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad2
 # training-worker targets no longer downloads a browser they never
 # ship.
 FROM builder AS browser
-RUN playwright install chromium
+# Headless shell only: report rendering never opens a headed browser
+# or a branded channel in Docker, so the full Chromium download is
+# dead weight in the light-worker image.
+RUN playwright install --only-shell chromium
 
 FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runtime-base
 
@@ -168,6 +171,7 @@ COPY --from=browser /ms-playwright /ms-playwright
 # apt dependency set for the pinned Playwright version instead of a
 # hand-maintained package list that drifts across Debian releases.
 RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
     && playwright install-deps chromium \
     && rm -rf /var/lib/apt/lists/* \
     && chown -R melyron:melyron /ms-playwright
