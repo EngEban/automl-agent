@@ -217,6 +217,13 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
         "Authorization", "Content-Type", "X-CSRF-Token",
+        # Every idempotent POST (dataset upload, runs, reports, ...)
+        # sends Idempotency-Key. Omitting it here made the desktop
+        # webview's CORS preflight fail (cross-origin tauri.localhost
+        # -> loopback sidecar), so uploads died as a network error
+        # before reaching the backend; same-origin web never
+        # preflights, which hid the omission.
+        "Idempotency-Key",
         "X-Refresh-Idempotency-Key", "X-Request-ID", "Last-Event-ID",
         "X-Melyron-Desktop-Session",
     ],

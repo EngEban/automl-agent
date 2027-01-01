@@ -471,6 +471,30 @@ function Invoke-AutoMlRun($Generation, $Headers) {
     }
     $rows | Set-Content $csvPath -Encoding ascii
 
+    # The packaged webview is cross-origin to the sidecar, so the
+    # browser preflights the upload. A missing allow_headers entry
+    # (Idempotency-Key) rejected that preflight and real uploads
+    # failed as network errors while this direct-API smoke passed.
+    # Prove the exact preflight the webview sends is accepted.
+    try {
+        $preflight = Invoke-WebRequest -Method Options `
+            -Uri "http://127.0.0.1:$($Generation.Port)/api/sessions/upload" `
+            -Headers @{
+                Origin = 'http://tauri.localhost'
+                'Access-Control-Request-Method' = 'POST'
+                'Access-Control-Request-Headers' = 'authorization,content-type,idempotency-key,x-csrf-token'
+                'Access-Control-Request-Private-Network' = 'true'
+            } -TimeoutSec 30
+    } catch {
+        throw "FATAL: Upload CORS preflight rejected: $(Get-HttpErrorText $_)"
+    }
+    Assert-True ($preflight.StatusCode -eq 200) `
+        "Upload CORS preflight status $($preflight.StatusCode)"
+    $allowHeaders = [string]$preflight.Headers['Access-Control-Allow-Headers']
+    Assert-True ($allowHeaders -match 'idempotency-key') `
+        "Upload CORS preflight does not allow Idempotency-Key: $allowHeaders"
+    Write-Step 'Upload CORS preflight proven (Idempotency-Key allowed)'
+
     $uploadHeaders = @{
         Authorization = $Headers.Authorization
         'Idempotency-Key' = [guid]::NewGuid().ToString()
