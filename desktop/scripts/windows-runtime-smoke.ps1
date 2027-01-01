@@ -67,6 +67,11 @@ function Wait-Until {
             $value = & $Condition
             if ($value) { return $value }
         } catch {
+            # Fatal conditions (app exited, supervisor failure, a
+            # terminal AutoML state) must fail fast. Swallowing them
+            # here turned a ~1-minute failure into a full timeout
+            # (the 37-minute Desktop run) and hid the real cause.
+            if ($_.Exception.Message -like 'FATAL:*') { throw }
             $lastError = $_
         }
         Start-Sleep -Seconds $PollSeconds
@@ -130,7 +135,7 @@ function Start-AppGeneration([string]$Phase) {
     $script:AppProcess = $app
 
     $sidecar = Wait-Until -TimeoutSeconds 180 -Description "sidecar start log ($Phase)" -Condition {
-        if ($app.HasExited) { throw "App exited during startup with code $($app.ExitCode)" }
+        if ($app.HasExited) { throw "FATAL: App exited during startup with code $($app.ExitCode)" }
         $startMatches = @(Get-NewLines $script:ShellLog $shellOffset |
             Select-String -Pattern 'sidecar started pid=(\d+) port=(\d+)')
         if (-not $startMatches) { return $null }
@@ -142,7 +147,7 @@ function Start-AppGeneration([string]$Phase) {
     }
 
     Wait-Until -TimeoutSeconds 180 -Description "backend /health ($Phase)" -Condition {
-        if ($app.HasExited) { throw "App exited before health with code $($app.ExitCode)" }
+        if ($app.HasExited) { throw "FATAL: App exited before health with code $($app.ExitCode)" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($sidecar.Port)/health" -TimeoutSec 3
             return ($health.status -eq 'healthy')
@@ -180,12 +185,12 @@ function Assert-NoSupervisorFailures($Generation) {
         $_.event -in @('exited', 'restart_scheduled', 'gave_up', 'spawn_failed')
     })
     if ($bad) {
-        throw "Supervisor failure event(s) during $($Generation.Phase): $($bad | ConvertTo-Json -Compress -Depth 5)"
+        throw "FATAL: Supervisor failure event(s) during $($Generation.Phase): $($bad | ConvertTo-Json -Compress -Depth 5)"
     }
     $shellBad = @(Get-NewLines $script:ShellLog $Generation.ShellOffset |
         Select-String -Pattern 'sidecar terminated')
     if ($shellBad) {
-        throw "Sidecar terminated during $($Generation.Phase): $($shellBad[-1].Line)"
+        throw "FATAL: Sidecar terminated during $($Generation.Phase): $($shellBad[-1].Line)"
     }
 }
 
@@ -224,7 +229,7 @@ function Wait-Workers($Generation) {
         foreach ($name in $expected.Keys) {
             $startMatches = @($started | Where-Object { $_.child -eq $name })
             if ($startMatches.Count -gt 1) {
-                throw "Duplicate started events for $name during $($Generation.Phase)"
+                throw "FATAL: Duplicate started events for $name during $($Generation.Phase)"
             }
             if ($startMatches.Count -eq 1) { $byChild[$name] = $startMatches[0] }
         }
@@ -436,7 +441,7 @@ function Invoke-AutoMlRun($Generation, $Headers) {
                 -Headers $Headers -TimeoutSec 30
             Write-Step "AutoML status=$($current.status) progress=$($current.progress_percent) step=$($current.current_step)"
             if ($current.status -in @('failed', 'cancelled', 'partially_completed')) {
-                throw "AutoML run ended $($current.status): $($current.error_code) $($current.error_message)"
+                throw "FATAL: AutoML run ended $($current.status): $($current.error_code) $($current.error_message) message=$($current.message)"
             }
             if ($current.status -eq 'succeeded') { return $current }
             return $null
@@ -651,6 +656,25 @@ try {
 } catch {
     $script:Evidence['result'] = 'failed'
     $script:Evidence['error'] = $_.Exception.Message
+    # Job logs need admin rights; annotations are readable without
+    # them. Surface the failure plus log tails in one flattened
+    # annotation so the root cause is diagnosable from the check
+    # page alone (diagnostics artifact remains the full record).
+    try {
+        $tails = @()
+        foreach ($logPath in @($script:ShellLog, $script:SupervisorLog)) {
+            if (Test-Path $logPath) {
+                $tails += "== $logPath =="
+                $tails += @(Get-Content $logPath -Tail 25 -ErrorAction SilentlyContinue)
+            }
+        }
+        $flat = (($_.Exception.Message) + ' | ' + ($tails -join ' ~ ')) `
+            -replace '[\r\n]+', '~' -replace '\s+', ' '
+        if ($flat.Length -gt 3500) { $flat = $flat.Substring($flat.Length - 3500) }
+        Write-Host "::error::Windows runtime verification failed: $flat"
+    } catch {
+        Write-Warning "Could not emit failure annotation: $_"
+    }
     throw
 } finally {
     if ($script:AppProcess -and -not $script:AppProcess.HasExited) {

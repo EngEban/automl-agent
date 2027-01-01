@@ -31,9 +31,13 @@ a = Analysis(
     [os.path.join(backend_dir, "desktop_entry.py")],
     pathex=[backend_dir],
     binaries=[],
-    datas=collect_data_files("litellm") + [
+    datas=collect_data_files("litellm") + collect_data_files("playwright") + [
         # litellm loads tokenizer/cost-map JSON from its package dir at
         # import (packaged smoke: anthropic_tokenizer.json missing).
+        # Playwright driver (node + package) for local PDF report
+        # rendering via installed Edge on Windows desktop; without
+        # the driver data the frozen worker cannot launch any
+        # browser and reports degrade to html_only.
         # Alembic migrations run on sidecar startup.
         (os.path.join(backend_dir, "alembic"), "alembic"),
         (os.path.join(backend_dir, "alembic.ini"), "."),
