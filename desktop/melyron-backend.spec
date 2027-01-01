@@ -10,7 +10,11 @@
 # (run from the repo root, with backend deps + PyInstaller installed)
 import os
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
 
 repo_root = os.path.abspath(os.path.join(SPECPATH, ".."))
 backend_dir = os.path.join(repo_root, "backend")
@@ -31,7 +35,21 @@ a = Analysis(
     [os.path.join(backend_dir, "desktop_entry.py")],
     pathex=[backend_dir],
     binaries=[],
-    datas=collect_data_files("litellm") + collect_data_files("playwright") + [
+    datas=collect_data_files("litellm") + collect_data_files("playwright")
+    # importlib.metadata version() lookups with a *variable* argument
+    # (artifact_manifest.dependency_version_snapshot iterates a dict;
+    # image_model_registry iterates torch/torchvision) do not trigger
+    # PyInstaller's literal-call metadata collection. Without these
+    # dist-info trees the frozen training worker silently omits the
+    # versions, validate_model_manifest then rejects the manifest,
+    # and every Standard run fails after training. Ship them all.
+    + copy_metadata("scikit-learn")
+    + copy_metadata("numpy")
+    + copy_metadata("scipy")
+    + copy_metadata("joblib")
+    + copy_metadata("torch")
+    + copy_metadata("torchvision")
+    + [
         # litellm loads tokenizer/cost-map JSON from its package dir at
         # import (packaged smoke: anthropic_tokenizer.json missing).
         # Playwright driver (node + package) for local PDF report
@@ -47,6 +65,11 @@ a = Analysis(
     + collect_submodules("kombu")
     + collect_submodules("uvicorn")
     + collect_submodules("litellm")
+    # Estimators are loaded by string from the model catalog
+    # (import_module("sklearn.tree") etc.) and several sklearn
+    # subpackages are never statically imported by app code; do not
+    # rely solely on hooks-contrib to collect them.
+    + collect_submodules("sklearn")
     + [
         # Celery task modules are loaded by name (worker include list),
         # and ML libraries are imported lazily inside task/service

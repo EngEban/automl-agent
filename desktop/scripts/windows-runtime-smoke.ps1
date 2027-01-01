@@ -19,13 +19,27 @@ $script:SupervisorLog = Join-Path $script:DataDir 'logs/supervisor.log'
 $script:AppProcess = $null
 $script:Generation = $null
 $script:Evidence = [ordered]@{}
+$script:CurrentStep = 'starting'
+$script:StartedAt = Get-Date
 
 New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
 $DiagnosticsDir = (Resolve-Path $DiagnosticsDir).Path
 $InstallerPath = (Resolve-Path $InstallerPath).Path
 
 function Write-Step([string]$Message) {
-    Write-Host "[windows-runtime-smoke] $Message"
+    $script:CurrentStep = $Message
+    $elapsed = [int]((Get-Date) - $script:StartedAt).TotalSeconds
+    Write-Host "[windows-runtime-smoke +${elapsed}s] $Message"
+}
+
+function Get-HttpErrorText($ErrorRecord) {
+    # Invoke-RestMethod throws with the status line only; the
+    # FastAPI detail body is in ErrorDetails and is the actual
+    # diagnosis (422 field, 409 conflict, ...).
+    $detail = $null
+    try { $detail = $ErrorRecord.ErrorDetails.Message } catch { }
+    if ($detail) { return "$($ErrorRecord.Exception.Message) body=$detail" }
+    return $ErrorRecord.Exception.Message
 }
 
 function Assert-True([bool]$Condition, [string]$Message) {
@@ -87,33 +101,53 @@ function Wait-Until {
 }
 
 function Copy-Diagnostics {
+    # Per-item isolation: one locked log must not cancel the rest
+    # of the diagnostics, evidence.json included.
     try {
         New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
-        foreach ($path in @($script:ShellLog, $script:SupervisorLog)) {
-            if (Test-Path $path) {
-                Copy-Item $path (Join-Path $DiagnosticsDir (Split-Path $path -Leaf)) -Force
-                $rotated = "$path.1"
-                if (Test-Path $rotated) {
-                    Copy-Item $rotated (Join-Path $DiagnosticsDir (Split-Path $rotated -Leaf)) -Force
+    } catch {
+        Write-Warning "Could not create diagnostics dir: $_"
+        return
+    }
+    foreach ($path in @($script:ShellLog, $script:SupervisorLog)) {
+        foreach ($candidate in @($path, "$path.1")) {
+            try {
+                if (Test-Path $candidate) {
+                    Copy-Item $candidate (Join-Path $DiagnosticsDir (Split-Path $candidate -Leaf)) -Force
                 }
+            } catch {
+                Write-Warning "Could not copy ${candidate}: $_"
             }
         }
+    }
+    try {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -in @('Melyron.exe', 'melyron-backend.exe') } |
             Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate)
         $processes | ConvertTo-Json -Depth 4 |
             Set-Content (Join-Path $DiagnosticsDir 'processes.json') -Encoding utf8
+    } catch {
+        Write-Warning "Could not snapshot processes: $_"
+    }
+    try {
         if (Test-Path $script:DataDir) {
-            Get-ChildItem $script:DataDir -File -ErrorAction SilentlyContinue |
+            Get-ChildItem $script:DataDir -Recurse -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -ne 'secrets.env' } |
                 Select-Object FullName, Length, LastWriteTime |
                 ConvertTo-Json -Depth 3 |
                 Set-Content (Join-Path $DiagnosticsDir 'data-files.json') -Encoding utf8
         }
+    } catch {
+        Write-Warning "Could not list data files: $_"
+    }
+    try {
+        $script:Evidence['current_step'] = $script:CurrentStep
+        $script:Evidence['elapsed_seconds'] =
+            [int]((Get-Date) - $script:StartedAt).TotalSeconds
         $script:Evidence | ConvertTo-Json -Depth 8 |
             Set-Content (Join-Path $DiagnosticsDir 'evidence.json') -Encoding utf8
     } catch {
-        Write-Warning "Could not copy all diagnostics: $_"
+        Write-Warning "Could not write evidence: $_"
     }
 }
 
@@ -140,6 +174,11 @@ function Start-AppGeneration([string]$Phase) {
 
     $sidecar = Wait-Until -TimeoutSeconds 180 -Description "sidecar start log ($Phase)" -Condition {
         if ($app.HasExited) { throw "FATAL: App exited during startup with code $($app.ExitCode)" }
+        $terminated = @(Get-NewLines $script:ShellLog $shellOffset |
+            Select-String -Pattern 'sidecar terminated')
+        if ($terminated) {
+            throw "FATAL: Sidecar terminated during startup ($Phase): $($terminated[-1].Line)"
+        }
         $startMatches = @(Get-NewLines $script:ShellLog $shellOffset |
             Select-String -Pattern 'sidecar started pid=(\d+) port=(\d+)')
         if (-not $startMatches) { return $null }
@@ -150,8 +189,16 @@ function Start-AppGeneration([string]$Phase) {
         }
     }
 
-    Wait-Until -TimeoutSeconds 180 -Description "backend /health ($Phase)" -Condition {
+    Wait-Until -TimeoutSeconds 300 -Description "backend /health ($Phase)" -Condition {
         if ($app.HasExited) { throw "FATAL: App exited before health with code $($app.ExitCode)" }
+        # A crash-looping sidecar keeps the shell alive (banner), so
+        # app-exit alone never fires; the termination line is the
+        # fail-fast evidence instead of burning the full timeout.
+        $terminated = @(Get-NewLines $script:ShellLog $shellOffset |
+            Select-String -Pattern 'sidecar terminated')
+        if ($terminated) {
+            throw "FATAL: Sidecar terminated before health ($Phase): $($terminated[-1].Line)"
+        }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($sidecar.Port)/health" -TimeoutSec 3
             return ($health.status -eq 'healthy')
@@ -296,10 +343,19 @@ function Wait-Workers($Generation) {
     # Beat schedule state must exist in the per-user data dir and be
     # touched by this generation. Celery's shelve backend may use
     # .db/.dat/.bak suffixes depending on the dbm implementation.
-    $beatFiles = @(Get-ChildItem $script:DataDir -File -Filter 'beat-schedule*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Length -gt 0 })
-    Assert-True ($beatFiles.Count -ge 1) 'Beat schedule state file missing or empty'
-    $newestBeat = $beatFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    # 'started' is spawn, not readiness: beat still has to import
+    # Celery/settings/task modules (frozen, Defender-scanned, three
+    # siblings importing in parallel) before the scheduler writes
+    # its state file. Wait for the file instead of asserting it
+    # exists ~30s after spawn.
+    $newestBeat = Wait-Until -TimeoutSeconds 180 `
+        -Description "beat schedule state file ($($Generation.Phase))" -Condition {
+            Assert-NoSupervisorFailures $Generation
+            $beatFiles = @(Get-ChildItem $script:DataDir -File -Filter 'beat-schedule*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 })
+            if ($beatFiles.Count -lt 1) { return $null }
+            return ($beatFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+        }
     # No mtime freshness assert: the only desktop schedule runs
     # every 900s, so a healthy beat may not rewrite its shelve
     # state during a short generation. Live process + state file
@@ -322,12 +378,16 @@ function Wait-Workers($Generation) {
 }
 
 function Get-DesktopHeaders($Generation) {
-    $response = Invoke-RestMethod -Method Post `
-        -Uri "http://127.0.0.1:$($Generation.Port)/api/auth/desktop-session" `
-        -Headers @{
-            Origin = 'http://tauri.localhost'
-            'X-Melyron-Desktop-Session' = '1'
-        } -TimeoutSec 30
+    try {
+        $response = Invoke-RestMethod -Method Post `
+            -Uri "http://127.0.0.1:$($Generation.Port)/api/auth/desktop-session" `
+            -Headers @{
+                Origin = 'http://tauri.localhost'
+                'X-Melyron-Desktop-Session' = '1'
+            } -TimeoutSec 30
+    } catch {
+        throw "Desktop session request failed: $(Get-HttpErrorText $_)"
+    }
     Assert-True (-not [string]::IsNullOrWhiteSpace($response.access_token)) `
         'Desktop session did not return an access token'
     # The token is used only in-memory for this smoke process and is
@@ -343,9 +403,9 @@ function Invoke-LightTask($Generation, [string]$Phase) {
         'smoke-light-task',
         '--data-dir', $script:DataDir,
         '--port', [string]$Generation.Port,
-        '--timeout', '180'
+        '--timeout', '300'
     ) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    if (-not $process.WaitForExit(240000)) {
+    if (-not $process.WaitForExit(360000)) {
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         throw "Light-task diagnostic timed out ($Phase)"
     }
@@ -382,9 +442,11 @@ if row is None or row[0] != "SUCCESS":
     raise SystemExit(f"persisted Celery result missing/not SUCCESS: {row!r}")
 print(row[0])
 '@
-    $persisted = ($python | python - 2>&1 | Out-String).Trim()
+    $pythonStderr = Join-Path $DiagnosticsDir "light-task-$Phase.dbcheck.stderr.txt"
+    $persisted = ($python | python - 2>$pythonStderr | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $persisted -ne 'SUCCESS') {
-        throw "Persisted light-task result verification failed ($Phase): $persisted"
+        $pythonError = if (Test-Path $pythonStderr) { Get-Content $pythonStderr -Raw } else { '' }
+        throw "Persisted light-task result verification failed ($Phase): stdout=$persisted stderr=$pythonError"
     }
     Remove-Item Env:MELYRON_SMOKE_TASK_ID -ErrorAction SilentlyContinue
     Remove-Item Env:MELYRON_SMOKE_RESULTS_DB -ErrorAction SilentlyContinue
@@ -413,14 +475,18 @@ function Invoke-AutoMlRun($Generation, $Headers) {
         Authorization = $Headers.Authorization
         'Idempotency-Key' = [guid]::NewGuid().ToString()
     }
-    $session = Invoke-RestMethod -Method Post `
-        -Uri "http://127.0.0.1:$($Generation.Port)/api/sessions/upload" `
-        -Headers $uploadHeaders `
-        -Form @{
-            name = 'Windows runtime smoke dataset'
-            target_column = 'label'
-            file = Get-Item $csvPath
-        } -TimeoutSec 120
+    try {
+        $session = Invoke-RestMethod -Method Post `
+            -Uri "http://127.0.0.1:$($Generation.Port)/api/sessions/upload" `
+            -Headers $uploadHeaders `
+            -Form @{
+                name = 'Windows runtime smoke dataset'
+                target_column = 'label'
+                file = Get-Item $csvPath
+            } -TimeoutSec 120
+    } catch {
+        throw "Dataset upload failed: $(Get-HttpErrorText $_)"
+    }
     Assert-True (-not [string]::IsNullOrWhiteSpace($session.id)) 'Upload did not return a session id'
 
     $runHeaders = @{
@@ -439,18 +505,37 @@ function Invoke-AutoMlRun($Generation, $Headers) {
             random_state = 42
         }
     } | ConvertTo-Json -Depth 6
-    $accepted = Invoke-RestMethod -Method Post `
-        -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/standard" `
-        -Headers $runHeaders -ContentType 'application/json' -Body $body -TimeoutSec 120
+    try {
+        $accepted = Invoke-RestMethod -Method Post `
+            -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/standard" `
+            -Headers $runHeaders -ContentType 'application/json' -Body $body -TimeoutSec 120
+    } catch {
+        throw "Standard run submission failed: $(Get-HttpErrorText $_)"
+    }
     Assert-True (-not [string]::IsNullOrWhiteSpace($accepted.run_id)) 'Standard run was not accepted'
     Write-Step "Standard AutoML queued: session=$($session.id) run=$($accepted.run_id)"
 
+    # Access tokens live 15 minutes; a slow-but-healthy run must
+    # not turn into 401 polling until the 900s timeout. Refresh
+    # the desktop session well inside the token lifetime.
+    $script:AutoMlHeaders = $Headers
+    $script:AutoMlHeadersAt = Get-Date
     $run = Wait-Until -TimeoutSeconds 900 -PollSeconds 5 `
         -Description 'bounded Standard AutoML run' -Condition {
             Assert-NoSupervisorFailures $Generation
-            $current = Invoke-RestMethod -Method Get `
-                -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/$($accepted.run_id)" `
-                -Headers $Headers -TimeoutSec 30
+            if (((Get-Date) - $script:AutoMlHeadersAt).TotalSeconds -gt 600) {
+                $script:AutoMlHeaders = Get-DesktopHeaders $Generation
+                $script:AutoMlHeadersAt = Get-Date
+            }
+            try {
+                $current = Invoke-RestMethod -Method Get `
+                    -Uri "http://127.0.0.1:$($Generation.Port)/api/runs/$($accepted.run_id)" `
+                    -Headers $script:AutoMlHeaders -TimeoutSec 30
+            } catch {
+                throw "AutoML status poll failed: $(Get-HttpErrorText $_)"
+            }
+            $current | ConvertTo-Json -Depth 8 |
+                Set-Content (Join-Path $DiagnosticsDir 'automl-run-last.json') -Encoding utf8
             Write-Step "AutoML status=$($current.status) progress=$($current.progress_percent) step=$($current.current_step)"
             if ($current.status -in @('failed', 'cancelled', 'partially_completed')) {
                 throw "FATAL: AutoML run ended $($current.status): $($current.error_code) $($current.error_message) message=$($current.message)"
@@ -528,9 +613,11 @@ try:
 finally:
     conn.close()
 '@
-    $dbEvidence = ($python | python - 2>&1 | Out-String).Trim()
+    $pythonStderr = Join-Path $DiagnosticsDir 'automl-dbcheck.stderr.txt'
+    $dbEvidence = ($python | python - 2>$pythonStderr | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
-        throw "AutoML database/artifact verification failed: $dbEvidence"
+        $pythonError = if (Test-Path $pythonStderr) { Get-Content $pythonStderr -Raw } else { '' }
+        throw "AutoML database/artifact verification failed: stdout=$dbEvidence stderr=$pythonError"
     }
     $dbEvidence | Set-Content (Join-Path $DiagnosticsDir 'automl-db-evidence.json') -Encoding utf8
     Remove-Item Env:MELYRON_SMOKE_DB -ErrorAction SilentlyContinue
@@ -559,18 +646,32 @@ function Stop-AppGeneration($Generation) {
     foreach ($dbName in @('melyron.db', 'broker.db', 'results.db', 'state.db')) {
         $path = Join-Path $script:DataDir $dbName
         if (-not (Test-Path $path)) { continue }
-        $stream = $null
-        try {
-            $stream = [System.IO.File]::Open(
-                $path,
-                [System.IO.FileMode]::Open,
-                [System.IO.FileAccess]::ReadWrite,
-                [System.IO.FileShare]::None
-            )
-        } catch {
-            throw "SQLite file still held after shutdown: $path ($($_.Exception.Message))"
-        } finally {
-            if ($stream) { $stream.Dispose() }
+        # Bounded retry: a transient Defender/indexer hold on a
+        # freshly written DB is not an orphan process. A real
+        # leftover holder still fails after the window.
+        $deadline = (Get-Date).AddSeconds(15)
+        $lastError = $null
+        $opened = $false
+        while ((Get-Date) -lt $deadline) {
+            $stream = $null
+            try {
+                $stream = [System.IO.File]::Open(
+                    $path,
+                    [System.IO.FileMode]::Open,
+                    [System.IO.FileAccess]::ReadWrite,
+                    [System.IO.FileShare]::None
+                )
+                $opened = $true
+                break
+            } catch {
+                $lastError = $_
+                Start-Sleep -Seconds 1
+            } finally {
+                if ($stream) { $stream.Dispose() }
+            }
+        }
+        if (-not $opened) {
+            throw "SQLite file still held after shutdown: $path ($($lastError.Exception.Message))"
         }
     }
     if ($script:AppProcess -and $script:AppProcess.Id -eq $Generation.App.Id) {
@@ -680,9 +781,19 @@ try {
                 $tails += @(Get-Content $logPath -Tail 25 -ErrorAction SilentlyContinue)
             }
         }
-        $flat = (($_.Exception.Message) + ' | ' + ($tails -join ' ~ ')) `
+        $elapsed = [int]((Get-Date) - $script:StartedAt).TotalSeconds
+        $head = "step=[$($script:CurrentStep)] elapsed=${elapsed}s error=$($_.Exception.Message)"
+        $flat = ($head + ' | ' + ($tails -join ' ~ ')) `
             -replace '[\r\n]+', '~' -replace '\s+', ' '
-        if ($flat.Length -gt 3500) { $flat = $flat.Substring($flat.Length - 3500) }
+        # Keep the head (step + error) AND the log tail: keeping
+        # only the last 3500 chars deleted the failure itself.
+        if ($flat.Length -gt 3500) {
+            $flat = $flat.Substring(0, 1400) + ' ... ' +
+                $flat.Substring($flat.Length - 2000)
+        }
+        # Workflow-command escaping: % first, then CR/LF (already
+        # flattened above).
+        $flat = $flat -replace '%', '%25'
         Write-Host "::error::Windows runtime verification failed: $flat"
     } catch {
         Write-Warning "Could not emit failure annotation: $_"
@@ -691,13 +802,24 @@ try {
 } finally {
     if ($script:AppProcess -and -not $script:AppProcess.HasExited) {
         Stop-Process -Id $script:AppProcess.Id -Force -ErrorAction SilentlyContinue
-        try {
-            Wait-Until -TimeoutSeconds 60 -Description 'backend cleanup after failure' -Condition {
+    }
+    # Runner hygiene after a failure (incl. orphan-timeout, where
+    # the shell is already gone): never leave backend processes
+    # behind. The failure itself was already thrown above; this
+    # cleanup cannot mask it.
+    try {
+        $leftover = @(Get-BackendProcesses)
+        if ($leftover) {
+            Write-Warning "Cleaning up $($leftover.Count) leftover backend process(es) after smoke"
+            foreach ($proc in $leftover) {
+                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            Wait-Until -TimeoutSeconds 60 -Description 'backend cleanup after smoke' -Condition {
                 return (-not (Get-BackendProcesses))
             } | Out-Null
-        } catch {
-            Write-Warning $_
         }
+    } catch {
+        Write-Warning $_
     }
     Copy-Diagnostics
 }

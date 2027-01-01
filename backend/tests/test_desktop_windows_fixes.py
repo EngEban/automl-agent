@@ -748,13 +748,34 @@ def test_reconciliation_noop_off_desktop(tmp_path, monkeypatch):
 def test_pdf_launch_attempts_edge_only_on_windows_desktop():
     from app.core.report_generator import _pdf_launch_attempts
 
-    # Edge first on Windows desktop: no bundled Chromium ships in
-    # the installer, so the bundled attempt is only a fallback.
+    # Edge only on Windows desktop: no bundled Chromium ships in
+    # the installer, and a doomed bundled fallback would cap the
+    # Edge launch at the 15s non-final-attempt slice.
     assert _pdf_launch_attempts("win32", desktop=True) == [
-        {"channel": "msedge"}, {},
+        {"channel": "msedge"},
     ]
     assert _pdf_launch_attempts("win32", desktop=False) == [{}]
     assert _pdf_launch_attempts("linux", desktop=True) == [{}]
+
+
+def test_sidecar_spec_ships_dependency_metadata():
+    # artifact_manifest.dependency_version_snapshot() and
+    # image_model_registry look versions up through a variable, so
+    # PyInstaller's literal-call metadata collection never fires;
+    # without explicit copy_metadata the frozen worker omits the
+    # versions and validate_model_manifest fails every Standard
+    # run after training. Guard the spec against regressing.
+    from app.core.artifact_manifest import _DEPENDENCY_DISTRIBUTIONS
+
+    spec = (
+        Path(__file__).resolve().parents[2]
+        / "desktop" / "melyron-backend.spec"
+    ).read_text(encoding="utf-8")
+    for distribution in (
+        *_DEPENDENCY_DISTRIBUTIONS.values(), "torch", "torchvision",
+    ):
+        assert f'copy_metadata("{distribution}")' in spec, distribution
+    assert 'collect_submodules("sklearn")' in spec
 
 
 def test_dataloader_workers_zero_on_desktop(tmp_path, monkeypatch):
