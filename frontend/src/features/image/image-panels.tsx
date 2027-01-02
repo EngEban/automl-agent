@@ -91,6 +91,7 @@ import type {
 } from "@/types/api";
 import styles from "./image-panels.module.css";
 import { validateImageBatch } from "@/lib/validation";
+import { createPreviewUrls } from "@/features/image/preview-urls";
 import { createMutationGuard, mutationIdentity } from "@/lib/mutation-identity";
 
 const errorMessage = apiErrorMessage;
@@ -138,27 +139,23 @@ export function ImageDatasetPanel({
 
   useEffect(() => {
     if (!meta) return;
+    // Lifecycle-safe previews: dispose aborts in-flight downloads
+    // and revokes every object URL, including any that would have
+    // been created after unmount/session switch (the old inline
+    // effect leaked those). See preview-urls.ts.
+    const previewsLoader = createPreviewUrls(meta.preview.slice(0, 12), {
+      fetchBlob: async (item, signal) =>
+        (await downloadImagePreview(token, sessionId, item.relative_path, signal)).blob,
+    });
     let cancelled = false;
-    const urls: string[] = [];
-    Promise.all(
-      meta.preview.slice(0, 12).map(async (item) => {
-        try {
-          const file = await downloadImagePreview(token, sessionId, item.relative_path);
-          const url = URL.createObjectURL(file.blob);
-          urls.push(url);
-          return { url, className: item.class_name };
-        } catch {
-          return null;
-        }
-      }),
-    ).then((items) => {
+    previewsLoader.load().then((items) => {
       if (!cancelled) {
-        setPreviews(items.filter((item): item is { url: string; className: string } => item !== null));
+        setPreviews(items.map(({ item, url }) => ({ url, className: item.class_name })));
       }
     });
     return () => {
       cancelled = true;
-      urls.forEach((url) => URL.revokeObjectURL(url));
+      previewsLoader.dispose();
     };
   }, [meta, token, sessionId]);
 

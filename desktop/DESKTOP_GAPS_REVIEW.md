@@ -66,3 +66,21 @@ Remaining, prioritized:
    (release blocker, accepted while unannounced). MEDIUM.
 8. Window/sidebar state not persisted; min-window layout cliff;
    agent page short-window fit; splash progress. LOW.
+
+Fixed in Batch 05 (feature/windows-full-hardening): E2E
+false-pass oracles (Standard AutoML + clustering/anomaly/dimred
+accepted generic or previous-run "Completed" text) replaced by
+new-run-id binding from the run-monitor DOM (`run-outcome.mjs`,
+unit-tested incl. old-run, in-progress, partial/failed/cancelled
+cases); Playground missing predict action no longer passes —
+single prediction is hard-required; PDF download proof now
+requires signature + stable size + no partial sibling; desktop
++ Start Menu shortcut existence/target asserted at install;
+image preview object-URL leak fixed (abort on unmount, no URL
+created after dispose, revoke exactly once, lifecycle tests).
+Still unproven in the installed UI (see e2e/COVERAGE.md A–J
+matrix): image classification journey, agent execution with a
+mock provider, notebook/bundle downloads, regression/comparison/
+batch prediction, HTML report, large/corrupt/cancel dataset
+paths, launch via shortcut. Standard AutoML success alone does
+not close product E2E coverage.

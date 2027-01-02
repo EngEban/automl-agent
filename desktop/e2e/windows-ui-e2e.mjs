@@ -13,6 +13,7 @@
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { uploadOutcomeFromText } from "./upload-outcome.mjs";
+import { isStablePdf, parseRunIds, runOutcome } from "./run-outcome.mjs";
 
 const DRIVER = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const APP_PATH = required("MELYRON_APP_PATH");
@@ -189,6 +190,38 @@ async function selectUploadedDataset() {
   log("Uploaded dataset selected through DatasetPicker");
 }
 
+
+// Snapshot the run-monitor panel: its own text plus every run id
+// the DOM exposes (monitor code title, results/reports links).
+// Success is bound to a run id that did not exist before the
+// start click (run-outcome.mjs); generic "Completed" page text
+// from a previous run can never pass.
+async function monitorSnapshot() {
+  const snap = await exec(
+    `const panel = document.querySelector('.run-monitor-panel');
+     return {
+       monitorText: panel ? panel.innerText : '',
+       codeTitles: [...document.querySelectorAll('.run-monitor-panel code[title]')]
+         .map((el) => el.getAttribute('title')),
+       hrefs: [...document.querySelectorAll('a[href*="run_id="]')]
+         .map((el) => el.getAttribute('href')),
+     };`,
+  );
+  return { monitorText: snap.monitorText, runIds: parseRunIds(snap) };
+}
+
+async function waitForRunOutcome(beforeIds, label) {
+  const outcome = await waitFor(`${label} terminal outcome (new run id)`, 900, async () => {
+    const snap = await monitorSnapshot();
+    return runOutcome({ beforeIds, currentIds: snap.runIds, monitorText: snap.monitorText });
+  });
+  if (outcome.kind !== "success") {
+    throw new Error(`${label} run ${outcome.runId} did not succeed: ${outcome.detail}`);
+  }
+  log(`${label} proven for run ${outcome.runId}`);
+  return outcome.runId;
+}
+
 async function main() {
   log(`Creating WebDriver session for installed app: ${APP_PATH}`);
   const session = await wd("POST", "/session", {
@@ -306,35 +339,12 @@ async function main() {
   }
   await screenshot("04-analysis-studio.png");
 
+  const beforeStandard = (await monitorSnapshot()).runIds;
   await click(
     await waitForButton("Train without an AI key", 120),
     "Train without an AI key (Standard AutoML)",
   );
-
-  // Real training through the training worker; bounded but cold
-  // Windows runners are slow, so allow 15 minutes.
-  const trainOutcome = await waitFor(
-    "Standard AutoML completion",
-    900,
-    async () => {
-      const text = await bodyText();
-      if (/partially_completed|Partially completed/.test(text)) {
-        return `partial: ${text.slice(0, 2000)}`;
-      }
-      if (/\b(completed|succeeded)\b/i.test(text) &&
-          /100%|best|score|accuracy/i.test(text)) {
-        return "success";
-      }
-      if (/Standard AutoML could not be completed|run failed/i.test(text)) {
-        return `error: ${text.slice(0, 2000)}`;
-      }
-      return null;
-    },
-  );
-  if (trainOutcome !== "success") {
-    throw new Error(`Standard AutoML did not succeed in the UI: ${trainOutcome}`);
-  }
-  log("Standard AutoML proven through the real UI");
+  evidence.standardRunId = await waitForRunOutcome(beforeStandard, "Standard AutoML");
   await screenshot("05-training-complete.png");
 
   // Reports page: a real PDF report must be listed and downloadable.
@@ -367,11 +377,26 @@ async function main() {
       }
       return null;
     });
+    // Download must be complete: size stable across a re-stat and
+    // no partial-download sibling left behind; an HTML error page
+    // saved as .pdf fails the signature check (isStablePdf).
+    await sleep(2000);
+    const settled = await stat(pdf.path);
+    const partials = (await readdir(DOWNLOADS_DIR).catch(() => []))
+      .filter((name) => /\.(crdownload|part|download)$/i.test(name));
     const header = (await readFile(pdf.path)).subarray(0, 5).toString("latin1");
-    if (header !== "%PDF-") {
-      throw new Error(`Downloaded report is not a real PDF (header ${header})`);
+    if (partials.length > 0) {
+      throw new Error(`Report download left partial files: ${partials.join(", ")}`);
     }
-    evidence.report = { file: pdf.name, sizeBytes: pdf.size, signature: header };
+    if (!isStablePdf({ sizeBefore: pdf.size, sizeAfter: settled.size, header })) {
+      throw new Error(
+        `Downloaded report is not a stable real PDF (header ${header}, ${pdf.size} -> ${settled.size} bytes)`,
+      );
+    }
+    evidence.report = {
+      file: pdf.name, sizeBytes: settled.size, signature: header,
+      runId: evidence.standardRunId ?? null,
+    };
     log(`PDF report download proven: ${pdf.name} (${pdf.size} bytes)`);
   } else {
     log("DOWNLOADS_DIR not set; report download click skipped");
@@ -528,24 +553,47 @@ async function featureTour() {
 
   // Playground: open it and, when a predict action is offered for
   // the trained model, run one prediction with the defaults.
-  const playgroundText = await gotoRoute(
+  await gotoRoute(
     "/workspace/playground",
     "Playground",
     /playground|predict|model/i,
   );
-  const predictButton =
-    (await buttonByText("Predict")) ?? (await buttonByText("Run prediction"));
-  if (predictButton) {
-    await click(predictButton, "Predict (playground)");
-    await waitForText(
-      /prediction|predicted|species|Adelie|Chinstrap|Gentoo/i,
-      120,
-      "playground prediction result",
+  // Single prediction is a hard requirement, never a partial pass:
+  // select the trained model version, predict one record, and
+  // require the Predicted result for a penguins species to appear
+  // only after the click. A missing model/button/result fails.
+  const modelSelected = await waitFor("registered model option", 120, async () => {
+    const value = await exec(
+      `const select = [...document.querySelectorAll('select')].find((s) =>
+         [...s.options].some((o) => o.value && /penguins/i.test(o.textContent)));
+       if (!select) return null;
+       const option = [...select.options].find((o) => o.value && /penguins/i.test(o.textContent));
+       const setter = Object.getOwnPropertyDescriptor(
+         window.HTMLSelectElement.prototype, 'value').set;
+       setter.call(select, option.value);
+       select.dispatchEvent(new Event('input', { bubbles: true }));
+       select.dispatchEvent(new Event('change', { bubbles: true }));
+       return option.value;`,
     );
-    log("Playground prediction proven");
-  } else {
-    log(`Playground has no predict action yet; page text: ${playgroundText.slice(0, 300)}`);
-  }
+    return value || null;
+  });
+  log(`Playground model selected: ${modelSelected}`);
+  const beforePredictText = await bodyText();
+  const predictButton = await waitForButton("Predict one record", 120);
+  await click(predictButton, "Predict one record (playground)");
+  await waitFor("playground prediction result", 120, async () => {
+    const text = await bodyText();
+    const proven =
+      text !== beforePredictText &&
+      /Predicted/.test(text) &&
+      /Adelie|Chinstrap|Gentoo/.test(text);
+    if (/Prediction result unavailable|Prediction failed/i.test(text)) {
+      throw new Error(`Playground prediction failed: ${text.slice(0, 1500)}`);
+    }
+    return proven ? true : null;
+  });
+  evidence.playground = { modelVersionId: modelSelected, predicted: true };
+  log("Playground single prediction proven");
   await screenshot("11-playground.png");
 
   // AI Providers settings: page and form must render on desktop
@@ -633,26 +681,10 @@ async function extraAnalysisModes() {
     if (selectAll) {
       await click(selectAll, "Select all eligible features");
     }
-    const beforeText = await bodyText();
+    const beforeIds = (await monitorSnapshot()).runIds;
     await click(await waitForButton(mode.start, 120), mode.start);
-    let sawActive = false;
-    const outcome = await waitFor(`${mode.label} completion`, 900, async () => {
-      const text = await bodyText();
-      if (/\b(queued|running|training|in progress)\b/i.test(text) && text !== beforeText) {
-        sawActive = true;
-      }
-      if (/could not be completed|run failed|partially_completed/i.test(text) && text !== beforeText) {
-        return `error: ${text.slice(0, 2000)}`;
-      }
-      // Never accept the previous run's restored "Completed" copy:
-      // require an observed active phase for THIS run first.
-      if (sawActive && /\b(completed|succeeded)\b/i.test(text)) return "success";
-      return null;
-    });
-    if (outcome !== "success") {
-      throw new Error(`${mode.label} did not succeed in the UI: ${outcome}`);
-    }
-    log(`${mode.label} proven through the real UI`);
+    const runId = await waitForRunOutcome(beforeIds, mode.label);
+    (evidence.extraModes ??= {})[mode.value] = runId;
     await screenshot(`14-${mode.label.toLowerCase().replaceAll(" ", "-")}.png`);
   }
 }

@@ -78,3 +78,35 @@ On failure the script throws with the visible page text, emits a
 `::error::` annotation, and saves `failure.png`; the wrapper
 copies `shell.log`/`supervisor.log` into diagnostics before
 cleaning the disposable CI data directory.
+
+## Batch 05 product coverage matrix (A–J)
+
+Levels: **UI** = proven in the installed-window journey above;
+**API/unit** = proven by backend/frontend tests (file named);
+**unverified** = no honest proof yet — not a pass. Standard
+AutoML success alone does not close this batch.
+
+| Area | UI | API/unit | Unverified |
+|------|----|----------|------------|
+| A First launch | Cold launch, name-only entry, dashboard (steps 1–2); desktop + Start Menu shortcuts exist and target the installed exe (ps1, Batch 05) | Desktop-session tests (`test_desktop_session.py`) | Launching *via* the shortcut (tauri-driver needs the exe path) |
+| B Dataset import | Small CSV upload via dialog, target set, session created (step 4); reopen listed (step 8) | Empty/header-only, encodings, duplicates/missing (`test_data_loader.py`, `test_session_uploads.py`, `test_dataset_versioning_phase1.py`, `test_dataset_lifecycle.py`); URL-import failure (`test_url_import_preview.py`, `test_import_hardening_regression.py`) | Large CSV, corrupt file, cancel-upload, delete-protection in installed UI |
+| C Tabular | Classification Standard AutoML bound to new run id (Batch 05), models/results/runs pages, PDF report | Regression/Optuna/leakage/feature-selection/evaluation/registry/export (`test_standard_automl.py`, `test_tabular_workflow.py`, feature-selection suites, `test_model_registry.py`) | Regression, comparison, batch prediction, model export in installed UI |
+| D Image classification | — | ZIP ingestion, corrupt/duplicate, distribution, CPU training, cancel, prediction, persistence (image phase suites: `test_image_dataset_phase2.py`, `test_image_training_phase4.py`, `test_image_e2e_phase12.py`, parity suites); preview object-URL lifecycle (`image-preview-urls.test.mjs`, Batch 05 fix) | Entire image journey in installed UI (upload→train→predict); no auto pretrained download is unit-level only |
+| E Clustering/Anomaly/DimRed | All three modes, each bound to a new run id + terminal success + finished time (Batch 05; old-run text cannot pass, `windows-e2e-run-outcome.test.mjs`) | Failure/cancel/timeout paths (`test_clustering_core.py`, `test_anomaly_detection.py`, dimred suites) | Artifact content asserted in UI (only run binding + terminal state) |
+| F Playground | Single prediction hard-required: model select → Predict one record → Predicted species; missing button/model/result = FAIL (Batch 05) | Comparison/batch/invalid/incompatible/history (`test_model_playground.py`, `test_batch_csv_prediction.py`, `test_prediction_history.py`, playground state tests) | Comparison, batch, invalid-file, history, download in installed UI |
+| G Reports | PDF download: new file, `%PDF-`, stable size, no partial sibling, bound to Standard run id in evidence (Batch 05) | HTML+PDF generation, contract (`test_report_generator.py`, `test_report_api_contract.py`, `test_standard_report_service.py`) | HTML download, cancel export, Edge-failure path in installed UI |
+| H Notebook export | — | Colab/Kaggle/download content, no secrets/local paths (`test_portable_notebook_export.py`, `test_notebook_handoff.py`, `notebook-export.test.mjs`) | Desktop notebook behaviour in installed UI |
+| I Pipeline Agent | Provider settings render, no key (step 13); Standard/manual proven provider-independent (step 6) | Mock-provider create/execute/failure/timeout/retry/invalid/cancel (`test_pipeline_agent_task12.py`, `test_provider_runtime.py`, `test_e2e_agent.py`) | Agent execution in installed UI (needs mock provider wired into packaged profile) |
+| J Model bundle | — | Export/manifest/integrity/corrupt-incompatible rejection (`test_artifact_manifest.py`, `test_model_registry.py`, `test_dependency_compatibility.py`) | Bundle download/reload in installed UI |
+
+Batch 05 defects fixed: (1) E2E false-pass oracles — Standard
+AutoML and extra modes accepted generic/old-run completed text;
+now bound to a new run id (`run-outcome.mjs`). (2) Playground
+missing predict action logged and passed; now hard FAIL with a
+real single prediction. (3) PDF proof accepted any non-empty
+`.pdf`; now signature + stable size + no partial file.
+(4) Image preview object-URL leak on unmount/session switch
+(in-flight downloads created URLs after cleanup, never revoked,
+fetch never aborted); fixed via `preview-urls.ts` with lifecycle
+tests. (5) Shortcut existence/target was only asserted at
+uninstall in the smoke; now asserted at install in the UI E2E.
