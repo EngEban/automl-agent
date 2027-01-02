@@ -91,7 +91,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -396,7 +396,7 @@ jobs:
             sleep 5
           done
           docker compose -f docker/docker-compose.e2e.yml exec -T e2e-worker python scripts/worker_healthcheck.py e2e-worker > /dev/null
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -497,7 +497,7 @@ jobs:
       # vulnerable dev-only package is still CI supply chain. Same
       # Pillow ignore (the dev lock includes the runtime lock).
       - run: pip-audit -r backend/requirements-dev.lock.txt --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-g75f-g53v-794x
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - run: npm audit --audit-level=moderate
