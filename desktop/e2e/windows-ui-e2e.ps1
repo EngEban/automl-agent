@@ -30,6 +30,11 @@ $DownloadsDir = Join-Path $env:USERPROFILE 'Downloads'
 $CsvPath = Join-Path $PSScriptRoot 'fixtures/penguins.csv'
 $DriverProcess = $null
 $StartedAt = Get-Date
+# HKLM WebView2 policy state, restored in finally (see below).
+$PolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+$PolicyValueName = 'Melyron.exe'
+$PolicyPrevious = $null
+$PolicySet = $false
 
 New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
 $DiagnosticsDir = (Resolve-Path $DiagnosticsDir).Path
@@ -79,17 +84,84 @@ try {
         "Installer exited with code $($installer.ExitCode)"
     Assert-True (Test-Path $AppPath) "Installed app missing: $AppPath"
 
-    # tauri-driver finds msedgedriver through PATH.
-    $env:PATH = "$EdgeDriverDir;$env:PATH"
-    Write-Step 'Starting tauri-driver on port 4444'
-    $DriverProcess = Start-Process $TauriDriverPath `
-        -ArgumentList '--port', '4444' -PassThru `
-        -RedirectStandardOutput (Join-Path $DiagnosticsDir 'tauri-driver.out.log') `
-        -RedirectStandardError (Join-Path $DiagnosticsDir 'tauri-driver.err.log')
-    Wait-Until -TimeoutSeconds 60 -Description 'tauri-driver /status' -Condition {
-        if ($DriverProcess.HasExited) {
-            throw "tauri-driver exited early with code $($DriverProcess.ExitCode)"
+    # Diagnostics first: a DevToolsActivePort session failure is
+    # only diagnosable with the exact Edge / WebView2 / driver
+    # versions and the elevation state in the log.
+    $edgeDriverPath = Join-Path $EdgeDriverDir 'msedgedriver.exe'
+    $driverVersion = (& $edgeDriverPath --version 2>&1 | Out-String).Trim()
+    Write-Step "msedgedriver: $driverVersion"
+    foreach ($regPath in @(
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    )) {
+        $props = Get-ItemProperty $regPath -ErrorAction SilentlyContinue
+        $pv = if ($props -and $props.PSObject.Properties['pv']) {
+            $props.pv
+        } else { $null }
+        if ($pv) { Write-Step "WebView2 runtime version: $pv"; break }
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]$identity
+    $isElevated = $principal.IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    Write-Step "E2E process elevated (administrator): $isElevated"
+
+    # Root cause of "session not created: DevToolsActivePort file
+    # doesn't exist" on GitHub-hosted Windows runners: steps run
+    # elevated, and since WebView2 150 an elevated app ignores the
+    # WEBVIEW2_* environment variables msedgedriver uses to open
+    # the remote-debugging port (MicrosoftEdge/WebView2Feedback
+    # #5640, by design). The debugging port never opens, so the
+    # driver never finds DevToolsActivePort. Real users run the
+    # app non-elevated, so the faithful fix is to drive it
+    # non-elevated too: launch tauri-driver (and therefore
+    # msedgedriver and the app) with a restricted basic-user token
+    # via runas /trustlevel. As a second layer, set the machine
+    # policy WebView2 still honours when elevated, scoped to
+    # Melyron.exe only, and restore it in finally.
+    if ($isElevated) {
+        try {
+            if (-not (Test-Path $PolicyKey)) {
+                New-Item -Path $PolicyKey -Force | Out-Null
+            }
+            $existing = Get-ItemProperty $PolicyKey -ErrorAction SilentlyContinue
+            if ($existing -and $existing.PSObject.Properties[$PolicyValueName]) {
+                $PolicyPrevious = $existing.$PolicyValueName
+            }
+            New-ItemProperty -Path $PolicyKey -Name $PolicyValueName `
+                -PropertyType String -Force `
+                -Value '--remote-debugging-port=0' | Out-Null
+            $PolicySet = $true
+            Write-Step 'Set HKLM WebView2 AdditionalBrowserArguments policy for Melyron.exe'
+        } catch {
+            Write-Warning "Could not set HKLM WebView2 policy: $_"
         }
+    }
+
+    $driverOut = Join-Path $DiagnosticsDir 'tauri-driver.out.log'
+    $driverErr = Join-Path $DiagnosticsDir 'tauri-driver.err.log'
+    if ($isElevated) {
+        # A launcher .cmd keeps quoting exact through runas and
+        # captures driver output; --native-driver removes any PATH
+        # dependence under the restricted token.
+        $launcher = Join-Path $DiagnosticsDir 'launch-tauri-driver.cmd'
+        @(
+            '@echo off'
+            "`"$TauriDriverPath`" --port 4444 --native-driver `"$edgeDriverPath`" > `"$driverOut`" 2> `"$driverErr`""
+        ) | Set-Content -Path $launcher -Encoding Ascii
+        Write-Step 'Starting tauri-driver de-elevated (runas /trustlevel:0x20000) on port 4444'
+        $runas = Join-Path $env:SystemRoot 'System32\runas.exe'
+        $runasArg = '/trustlevel:0x20000 "cmd.exe /c \"' + $launcher + '\""'
+        $DriverProcess = Start-Process $runas -PassThru -ArgumentList $runasArg
+    } else {
+        Write-Step 'Starting tauri-driver on port 4444'
+        $DriverProcess = Start-Process $TauriDriverPath `
+            -ArgumentList '--port', '4444', '--native-driver', $edgeDriverPath `
+            -PassThru `
+            -RedirectStandardOutput $driverOut `
+            -RedirectStandardError $driverErr
+    }
+    Wait-Until -TimeoutSeconds 90 -Description 'tauri-driver /status' -Condition {
         try {
             $status = Invoke-RestMethod -Uri 'http://127.0.0.1:4444/status' -TimeoutSec 3
             return [bool]$status.value.ready
@@ -107,7 +179,16 @@ try {
     Assert-True ($LASTEXITCODE -eq 0) "UI E2E script exited with code $LASTEXITCODE"
     Write-Step 'Windows UI E2E passed'
 } catch {
-    $flat = ($_.Exception.Message -replace '[\r\n]+', '~' -replace '\s+', ' ')
+    $detail = $_.Exception.Message
+    foreach ($logName in @('tauri-driver.out.log', 'tauri-driver.err.log')) {
+        $logPath = Join-Path $DiagnosticsDir $logName
+        if (Test-Path $logPath) {
+            $tail = (Get-Content $logPath -Tail 20 -ErrorAction SilentlyContinue |
+                Out-String).Trim()
+            if ($tail) { $detail += " | $logName tail: $tail" }
+        }
+    }
+    $flat = ($detail -replace '[\r\n]+', '~' -replace '\s+', ' ')
     if ($flat.Length -gt 3000) { $flat = $flat.Substring(0, 3000) }
     Write-Host "::error::Windows UI E2E failed: $($flat -replace '%', '%25')"
     throw
@@ -117,6 +198,22 @@ try {
     try {
         if ($DriverProcess -and -not $DriverProcess.HasExited) {
             Stop-Process -Id $DriverProcess.Id -Force -ErrorAction SilentlyContinue
+        }
+        # The de-elevated driver is not a child we hold a handle
+        # to (runas returns after launching), so stop it by name.
+        Get-Process tauri-driver -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process msedgedriver -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        if ($PolicySet) {
+            if ($null -ne $PolicyPrevious) {
+                New-ItemProperty -Path $PolicyKey -Name $PolicyValueName `
+                    -PropertyType String -Force `
+                    -Value $PolicyPrevious | Out-Null
+            } else {
+                Remove-ItemProperty -Path $PolicyKey `
+                    -Name $PolicyValueName -ErrorAction SilentlyContinue
+            }
         }
         Get-Process Melyron -ErrorAction SilentlyContinue |
             Stop-Process -Force -ErrorAction SilentlyContinue
