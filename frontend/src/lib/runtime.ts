@@ -12,6 +12,7 @@
 
 export interface DesktopRuntimeConfig {
   apiBaseUrl?: unknown;
+  launchSecret?: unknown;
   openExternalUrl?: unknown;
 }
 
@@ -79,6 +80,23 @@ export function desktopApiBaseUrl(
 }
 
 /**
+ * Per-launch desktop session secret injected by the shell in
+ * memory only (never persisted to storage). The sidecar requires
+ * it for POST /auth/desktop-session, so forgeable loopback
+ * Origin/header values alone cannot mint a session. Returns null
+ * on the web or when the injected value is malformed; the caller
+ * then sends no secret and the sidecar fails closed.
+ */
+export function desktopLaunchSecret(
+  source: unknown = typeof window !== "undefined" ? window : undefined,
+): string | null {
+  const raw = globals(source).__MELYRON_DESKTOP__?.launchSecret;
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  return /^[A-Za-z0-9_-]{32,256}$/.test(value) ? value : null;
+}
+
+/**
  * Public desktop download link, from NEXT_PUBLIC_DESKTOP_DOWNLOAD_URL.
  * Unset (the current state: the product is not publicly announced and
  * no installer is published) or non-https values return null, and the
@@ -114,6 +132,63 @@ export function setCsrfToken(token: string | null): void {
 
 export function getCsrfToken(): string | null {
   return csrfToken;
+}
+
+/**
+ * Which CSRF token a mutation should send (Batch 07).
+ *
+ * A readable `automl_csrf` cookie always wins: on the web it is the
+ * current double-submit value, including after another tab rotated
+ * the session (refresh re-issues the cookie). Preferring the
+ * in-memory copy there shadowed the fresh cookie with a stale
+ * token, so every later refresh/mutation failed CSRF (403) until a
+ * reload — a routine cross-tab rotation permanently broke renewal
+ * in the other tab. The in-memory copy is only the fallback for
+ * desktop, where the cookie belongs to the loopback API origin and
+ * document.cookie cannot see it.
+ */
+export function resolveCsrfToken(
+  cookieHeader: string | null | undefined,
+  storedToken: string | null,
+): string | null {
+  if (cookieHeader) {
+    const cookie = cookieHeader
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("automl_csrf="));
+    if (cookie) {
+      const raw = cookie.slice(cookie.indexOf("=") + 1);
+      if (raw) {
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          return raw;
+        }
+      }
+    }
+  }
+  return storedToken && storedToken.trim() ? storedToken : null;
+}
+
+/**
+ * Transport-failure copy that is honest on desktop (Batch 07):
+ * there is no internet connection to check — the loopback backend
+ * sidecar is down, restarting, or wedged. Web copy is unchanged.
+ */
+export function desktopAwareNetworkMessage(
+  desktop: boolean = isDesktopRuntime(),
+): string {
+  return desktop
+    ? "The local Melyron backend could not be reached. It may be restarting; wait a moment and try again. If this keeps happening, restart Melyron."
+    : "The service could not be reached. Check your connection and try again.";
+}
+
+export function desktopAwareTimeoutMessage(
+  desktop: boolean = isDesktopRuntime(),
+): string {
+  return desktop
+    ? "The local Melyron backend did not respond in time. It may still be working or restarting; wait a moment and try again."
+    : "The request took longer than expected.";
 }
 
 /**
@@ -193,4 +268,68 @@ export async function openExternalUrl(
   } catch {
     return false;
   }
+}
+
+/**
+ * Worker-health notice for the desktop banner, from a /health body.
+ *
+ * The sidecar supervisor reports each background child (training /
+ * light worker, beat) in `workers`. A child in the give-up cooldown
+ * means queued work silently waits for minutes, so it always
+ * surfaces; a child restarting repeatedly (3+ consecutive failures)
+ * surfaces as a softer notice, while a single brief restart backoff
+ * and the normal API-first startup delay stay silent. Anything
+ * malformed (web health, older sidecar, foreign body) reads as
+ * "nothing to report" — never as an outage.
+ */
+export function workerHealthNotice(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const workers = (payload as { workers?: unknown }).workers;
+  if (!workers || typeof workers !== "object") return null;
+  const gaveUp: string[] = [];
+  const restarting: string[] = [];
+  let retrySeconds: number | null = null;
+  for (const [name, raw] of Object.entries(workers)) {
+    if (!raw || typeof raw !== "object") continue;
+    const child = raw as {
+      state?: unknown;
+      gave_up?: unknown;
+      restarts?: unknown;
+      retry_in_seconds?: unknown;
+    };
+    const retry = typeof child.retry_in_seconds === "number"
+      && Number.isFinite(child.retry_in_seconds)
+      && child.retry_in_seconds >= 0
+      ? child.retry_in_seconds
+      : null;
+    if (child.state === "gave_up" || child.gave_up === true) {
+      gaveUp.push(name);
+      if (retry !== null) {
+        retrySeconds = retrySeconds === null
+          ? retry
+          : Math.min(retrySeconds, retry);
+      }
+    } else if (
+      child.state === "restarting"
+      && typeof child.restarts === "number"
+      && child.restarts >= 3
+    ) {
+      restarting.push(name);
+    }
+  }
+  if (gaveUp.length > 0) {
+    const retryText = retrySeconds === null
+      ? "Melyron will retry automatically."
+      : retrySeconds < 90
+        ? "Melyron will retry automatically in about a minute."
+        : `Melyron will retry automatically in about ${Math.round(retrySeconds / 60)} minutes.`;
+    return `Background worker stopped after repeated failures (${gaveUp.join(", ")}). `
+      + `Queued work will wait until it recovers. ${retryText} `
+      + "If this keeps happening, restart Melyron.";
+  }
+  if (restarting.length > 0) {
+    return `Background worker is restarting repeatedly (${restarting.join(", ")}). `
+      + "Queued work may be delayed.";
+  }
+  return null;
 }

@@ -122,6 +122,24 @@ trade-off record — do not silently switch.
   it, adding ~150 MB, or degrade report rendering with a clear state),
   native wheels (psycopg2 is not needed on desktop/SQLite and should be
   excluded), and Alembic migrations running from inside the bundle.
+- **Bundle completeness (Batch 08):** the spec explicitly collects
+  every runtime-loaded subsystem (Celery/Kombu transports, SQLAlchemy
+  dialects, sklearn estimators, pandas Excel engines, matplotlib
+  backends, PIL plugins, tiktoken encodings, LiteLLM providers,
+  Alembic/Optuna/Kaggle/UCI/ONNX), package data (LiteLLM JSON,
+  Playwright driver, matplotlib fonts, certifi, tzdata, botocore
+  service models), native libs (ONNX Runtime), and dist-info metadata
+  for every direct dependency; each collect is asserted non-trivial
+  at build time. `melyron-backend self-check [--data-dir <dir>]`
+  imports and exercises each subsystem (tiny fit/predict, torch
+  forward pass, Excel round trip, Agg PNG render, Alembic heads,
+  Playwright driver presence, app routes + Celery task registry) and
+  exits non-zero naming every failed probe. `build-sidecar.py` runs
+  it against the built exe with a scrubbed environment (no
+  PYTHONPATH/PYTHONHOME/VIRTUAL_ENV) and the Windows runtime smoke
+  runs it again on the installed app, so a missing module fails CI
+  instead of a user's first run. Library caches (matplotlib, HF,
+  torch) are forced into the data dir, never the install dir.
 - Migrations: on startup, copy the SQLite file to a timestamped backup in
   the data dir, then run Alembic upgrade in a transaction; a failed
   migration must leave the previous database untouched and surface a plain
@@ -235,7 +253,17 @@ Installer size ≠ installed size — report both per platform.
 - **WebView2**: `downloadBootstrapper` (small; downloads the runtime at
   install time). The offline/fixed-runtime modes add roughly 127–180 MB
   and are only justified if offline installation becomes a real
-  requirement.
+  requirement. **Decision still open (Batch 08):** if offline first
+  install is a real requirement, switch to `offlineInstaller`/
+  `embedBootstrapper` and accept the size; until then the failure
+  modes are explicit, never silent -- the NSIS hooks detect a missing
+  runtime before install (warns that setup will download it and needs
+  internet) and after install (warns the app cannot start yet, with
+  the remedy), the runtime smoke asserts the runtime is registered
+  after install, and a shell that cannot build (missing/corrupt
+  WebView2) shows a native dialog naming the runtime and remedy
+  instead of panicking with no console. Corrupt-runtime repair is
+  Microsoft's installer/Edge repair, not ours; the dialog says so.
 - **Updater**: Tauri updater plugin with signed artifacts
   (`bundle.createUpdaterArtifacts`), `plugins.updater.pubkey` +
   HTTPS `plugins.updater.endpoints`. **Generating the signing key pair is
@@ -466,12 +494,134 @@ the web keeps Arabic and full credential/Google auth unchanged.
   404 + full web auth), loopback TCP peer, loopback Host
   (DNS-rebinding), configured Tauri Origin only, and a custom
   header forcing CORS preflight so arbitrary websites cannot mint
-  sessions. It adopts the earliest active account (installs that
+  sessions, and the per-launch secret (below). It adopts the
+  earliest active account (installs that
   registered under the old flow keep their data) or provisions
   `local@melyron.desktop` with an unknown random password, then
   issues the normal cookie/CSRF session. Credential endpoints
   (register/login/Google/reset/verify) return 404 in the
   desktop-local profile; registration mode is `closed` there.
+- **Per-launch secret + signed health (Batch 01 hardening):** the
+  shell generates a fresh launch secret (32 bytes) and instance id
+  (16 bytes) from OS randomness for every app launch, passes them
+  to the sidecar via its environment (inherited copies are
+  sanitized out first), and injects the secret into the webview
+  in memory only — never storage, disk, logs, or the command
+  line. `desktop-session` requires it
+  (`X-Melyron-Desktop-Launch-Secret`, constant-time compare, fail
+  closed when unconfigured), so another local user who can reach
+  the loopback port cannot forge Origin/header values into a
+  session as the owner. `GET /health` on desktop reports the
+  instance id and, for a fresh shell nonce
+  (`X-Melyron-Health-Nonce`), an HMAC-SHA256 proof keyed by the
+  launch secret; the shell only accepts health with this launch's
+  instance id and a valid proof for its nonce, so a foreign
+  process or a previous launch's orphan on the port is never
+  mistaken for this launch's backend and proofs cannot be
+  replayed. A sidecar restart inside one app launch reuses the
+  pair; the next app launch rotates both. Running the sidecar
+  without the shell generates ephemeral credentials in the
+  entrypoint (profile boots, session stays closed). The Windows
+  smoke mints its API token via the sidecar's local
+  `smoke-desktop-token` CLI (data-dir access, same-user boundary)
+  and asserts 403 without/with a wrong secret plus instance-id
+  rotation across launches.
+- **Worker health visibility + hung sidecar recovery (Batch 02
+  hardening):** the serve supervisor's per-child lifecycle
+  (`starting` / `running` / `restarting` / `gave_up` / `stopped`,
+  restart count, seconds until the next retry) rides in the
+  desktop `GET /health` body as a sanitized `workers` summary plus
+  `workers_degraded` — no pids or return codes on the
+  unauthenticated loopback endpoint, and `status` stays `healthy`
+  while a worker is down so the shell never restart-loops a live
+  API over a down worker. The app shell polls it (desktop only,
+  15s, paused while hidden) and banners a gave-up worker or
+  repeated restarts instead of leaving queued work waiting
+  silently behind a healthy-looking UI. Separately, a sidecar
+  generation that already proved healthy and then fails signed
+  health probes continuously for 60s is treated as hung: the shell
+  fences the generation (its termination event and health monitor
+  read as stale, so the restart budget cannot double-count), kills
+  the process tree, and respawns through the normal capped restart
+  path with a banner. Startup is never killed this way — a slow
+  first launch mid-migration keeps the existing banner-and-wait
+  behaviour — and an exhausted budget still kills the hung child
+  (it holds the database locks) and tells the user to reopen.
+- **Shutdown & recovery (Batch 03 hardening):** closing the
+  window stops the sidecar tree; work never continues in the
+  background. Desktop `GET /health` carries sanitized
+  `active_work` counts (queued/running/cancelling runs, imports,
+  benchmarks; omitted when the count fails, never breaking
+  liveness), and the shell intercepts `CloseRequested`: active
+  work gets a native warning dialog stating the work will stop
+  and may not resume ("Close anyway" / "Keep working"), no active
+  work closes immediately, and an unreachable backend or unknown
+  counts also close immediately so the user is never trapped. A
+  confirmed close shuts down gracefully first: the shell POSTs
+  `/health/shutdown` with the per-launch secret (desktop-local,
+  loopback peer/Host, constant-time secret check; 404 off
+  desktop), serve flips uvicorn `should_exit` (5s drain cap) and
+  its `finally` stops worker/beat children in order and releases
+  the data-dir lock; the shell waits up to 10s for the process to
+  exit, then force-kills the tree as the last resort, so no
+  orphan survives either path. `taskkill` without `/F` is not
+  used: it posts WM_CLOSE to top-level windows the sidecar tree
+  does not have. Hung-sidecar recovery (Batch 02) remains
+  force-only. Windows logoff/shutdown arrives as the same close
+  request; an unanswered dialog cannot block logoff forever --
+  Windows eventually force-terminates and startup reconciliation
+  recovers what it can on next launch. Recovery audit fixes in
+  the same batch: benchmarks orphaned by a lost broker message
+  are re-dispatched by a bounded maintenance sweeper (lease
+  fencing makes over-dispatch safe; previously only an idempotent
+  replay could recover them, holding the active quota forever),
+  and imports carry an execution heartbeat (30s touch under the
+  claim token) so a running import whose worker died is reclaimed
+  and restarted by the next delivery/sweeper within minutes,
+  attempt-capped at 3 with manual retry after, instead of
+  sitting non-terminal until the Celery hard time limit;
+  cancelling imports likewise finalise on a stale heartbeat.
+  Report PDF rendering needs no separate recovery on desktop:
+  `REPORT_RENDER_MODE=local` is forced, so rendering runs inside
+  the run task and is covered by run recovery.
+- **Installer, upgrade & uninstall reliability (Batch 04
+  hardening):** the NSIS hooks are fail-closed gates around the
+  Tauri template, whose own `Delete`/`RMDir`/`File` steps ignore
+  individual failures. An embedded guard script
+  (`desktop/src-tauri/windows/installer-guard.ps1`, extracted to
+  `$PLUGINSDIR` only, never installed) runs in three modes:
+  `precheck` refuses a downgrade over a newer installed version
+  (registry `DisplayVersion`, falling back to the installed
+  shell's file version) before anything is closed or touched —
+  the backend's schema-too-new startup refusal is the second
+  barrier, and `allowDowngrades: false` removes the GUI
+  downgrade path; `preinstall`/`preuninstall` stop only backend
+  processes whose executable is inside this install dir (plus
+  their descendants), never by image name, verify actual exit
+  with a bounded poll, and prove no payload file is locked
+  before any deletion. A shell still running from this install
+  is a blocker, not a kill target. Every guard failure aborts
+  with a clear message and a non-zero error level before files
+  change; the `_internal` wipe aborts if removal fails or files
+  remain; post-install verifies payload + registered version,
+  and post-uninstall verifies the payload is really gone instead
+  of reporting success over locked leftovers. Data policy:
+  install/upgrade never touch the app-data dir, silent uninstall
+  keeps it, and only the template's explicit delete-app-data
+  checkbox removes it; the uninstaller states this to the user.
+  The Windows smoke now also proves: upgrade while the app is
+  running (success only with old processes gone, or clean
+  refusal with payload intact), a same-named process from
+  another directory surviving install/uninstall, downgrade and
+  locked-payload refusals leaving the payload untouched,
+  repeated install after refusals, and uninstall removing
+  payload/shortcuts/registry with no service/task left behind
+  and user data preserved. Honest limit: CI builds one version,
+  so the default upgrade proof is a same-version reinstall with
+  simulated payload change (stale files, corrupted payload, data
+  preservation); a true N→N+1 schema-migration proof requires
+  the smoke's `-PreviousInstallerPath` with a genuinely older
+  build, which no workflow supplies yet.
 - **Frontend:** the auth provider bootstraps the desktop session
   with retry/backoff instead of restoring a login session;
   `/login` and `/register` redirect to `/workspace` on desktop;

@@ -409,6 +409,8 @@ function ReportsPageContent({ initialSessionId, contextRunId, selectionError, on
 
     const loop = createPollLoop({
       intervalMs: 3000,
+      // Batch 07: outlast a sidecar restart before giving up.
+      maxConsecutiveErrors: 30,
       run: pollReportProgress,
       onError: () => {
         setReportProgress({

@@ -28,6 +28,7 @@ import {
   shouldFetchRunResponseSnapshot,
 } from "@/features/agent-workspace/run-state";
 import { RunEventStreamError } from "@/features/agent-workspace/run-monitoring";
+import { shouldResetReconnectBudget } from "@/lib/polling";
 import type { RunEventRead } from "@/types/api";
 import type { AnalysisRunStatus } from "@/types/api";
 
@@ -381,18 +382,27 @@ export function useRunMonitor({
           const response = await openRunEventStream(token, runId, lastEventIdRef.current, streamController.signal);
           if (stopped) return;
           updateMonitor({ streamState: "connected", monitorError: "" });
-          // CR4-07: the reconnect budget is for consecutive failures.
-          // A connection that delivers at least one frame resets it,
-          // so scattered recovered drops over a long run never add
-          // up to a permanent disconnect.
-          await consumeRunEventStream(
-            response,
-            streamController.signal,
-            async (frame) => {
+          // CR4-07/Batch 07: the reconnect budget is for consecutive
+          // failures, but only a connection that stayed up for a
+          // sustained period resets it (see shouldResetReconnectBudget
+          // in lib/polling.ts). Resetting on the first frame let a
+          // flapping backend reconnect forever at the minimum delay.
+          const connectedAt = Date.now();
+          try {
+            await consumeRunEventStream(
+              response,
+              streamController.signal,
+              handleEventFrame,
+            );
+          } catch (streamError) {
+            if (shouldResetReconnectBudget(Date.now() - connectedAt)) {
               reconnects = 0;
-              await handleEventFrame(frame);
-            },
-          );
+            }
+            throw streamError;
+          }
+          if (shouldResetReconnectBudget(Date.now() - connectedAt)) {
+            reconnects = 0;
+          }
           if (stopped || lifecycle.signal.aborted) return;
           if (runRef.current && isTerminalRunStatus(runRef.current.status)) {
             updateMonitor({ streamState: "closed" });

@@ -747,6 +747,106 @@ def _needs_dispatch(record: FeatureSelectionBenchmark) -> bool:
             return True
         stale_after = timedelta(seconds=float(settings.RUN_WORKER_LEASE_SECONDS))
         return _now() - heartbeat > stale_after
+
+
+# Recovery sweeper thresholds (Batch 03). A queued benchmark whose
+# dispatch message was lost (app closed between commit and dispatch,
+# broker message pruned/expired, soft time limit with no redelivery
+# on the desktop SQLite broker) previously waited forever for an
+# idempotent replay that might never come, holding the per-user
+# active quota. The sweeper mirrors import recovery: bounded,
+# CAS-claimed so concurrent sweepers dispatch once, and safe to
+# over-dispatch because execute_benchmark's DB lease fences the
+# actual execution (a duplicate delivery that loses the claim is a
+# no-op, a cancelling row finalises cancelled on reclaim).
+_RECOVERY_QUEUED_STALE_SECONDS = 900
+
+
+def _recovery_heartbeat_stale_seconds() -> float:
+    # Well past the lease the claim itself uses, so a live worker
+    # that is merely delayed is not raced by the sweeper; matches
+    # the desktop reconciliation liveness window.
+    return max(float(settings.RUN_WORKER_LEASE_SECONDS) * 4, 300.0)
+
+
+def recover_stale_benchmarks(
+    db: DBSession,
+    *,
+    dispatch: Callable[[str], None] | None = None,
+    limit: int = 20,
+) -> dict[str, int]:
+    """Re-dispatch benchmarks orphaned by a lost broker message.
+
+    - ``queued`` untouched past the stale threshold: re-dispatched.
+    - ``running``/``cancelling`` with a heartbeat stale past the
+      recovery window (worker died, app closed mid-benchmark):
+      re-dispatched; the redelivered task reclaims through the DB
+      lease, skips finished candidates, and finalises a cancelling
+      row as cancelled. No attempt cap: each reclaim resumes from
+      completed candidates, so progress is monotonic, unlike an
+      import restart.
+    - Without a dispatcher nothing is touched (rows stay for a
+      later pass that can dispatch).
+    """
+    counts = {"redispatched": 0, "dispatch_failed": 0}
+    if dispatch is None:
+        return counts
+    now = _now()
+    queued_before = now - timedelta(seconds=_RECOVERY_QUEUED_STALE_SECONDS)
+    heartbeat_before = now - timedelta(
+        seconds=_recovery_heartbeat_stale_seconds()
+    )
+    candidates = list(
+        db.scalars(
+            select(FeatureSelectionBenchmark)
+            .where(FeatureSelectionBenchmark.status.in_(ACTIVE_STATUSES))
+            .order_by(FeatureSelectionBenchmark.updated_at.asc())
+            .limit(max(1, limit))
+        )
+    )
+    for record in candidates:
+        updated = _aware(record.updated_at)
+        if updated is None:
+            continue
+        if record.status == "queued":
+            if updated > queued_before:
+                continue
+        else:
+            heartbeat = _aware(record.heartbeat_at)
+            if heartbeat is not None and heartbeat > heartbeat_before:
+                continue
+            if updated > heartbeat_before:
+                # A sweeper already re-dispatched recently (the CAS
+                # touch below); give that delivery time to claim.
+                continue
+        # CAS touch: only the sweeper that moves updated_at from
+        # the value it read may dispatch, so overlapping passes
+        # (beat + API maintenance) do not double-dispatch.
+        result = db.execute(
+            update(FeatureSelectionBenchmark)
+            .where(
+                FeatureSelectionBenchmark.id == record.id,
+                FeatureSelectionBenchmark.status == record.status,
+                FeatureSelectionBenchmark.updated_at == record.updated_at,
+            )
+            .values(updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        if result.rowcount != 1:
+            continue
+        try:
+            dispatch(str(record.id))
+            counts["redispatched"] += 1
+        except Exception as exc:
+            logger.warning(
+                "Benchmark recovery dispatch failed "
+                "(benchmark_id=%s error_type=%s)",
+                record.id,
+                type(exc).__name__,
+            )
+            counts["dispatch_failed"] += 1
+    return counts
     return False
 
 

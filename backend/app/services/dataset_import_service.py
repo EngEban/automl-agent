@@ -42,6 +42,18 @@ from app.services.provider_credentials import (
 
 TERMINAL = {"cancelled", "failed", "succeeded"}
 ACTIVE = {"queued", "running", "cancelling"}
+# Execution heartbeat (Batch 03): a running import touches
+# updated_at every interval under its claim token, so "worker died"
+# (app closed mid-import) is distinguishable from "long download"
+# within minutes instead of only after the Celery hard time limit.
+# Ten missed beats = dead. A stale running job is reclaimed by the
+# next delivery / sweeper and restarted from the retained staged
+# upload or encrypted secret; attempts are capped because each
+# restart re-downloads from scratch, and manual retry stays
+# available after the cap.
+IMPORT_HEARTBEAT_SECONDS = 30.0
+IMPORT_HEARTBEAT_STALE_SECONDS = 300.0
+IMPORT_MAX_AUTO_ATTEMPTS = 3
 SUPPORTED = {
     ("image", "url"), ("image", "kaggle"), ("image", "uci"),
     ("image", "sample"), ("image", "upload"),
@@ -295,6 +307,7 @@ def _cas(
     values: dict[str, Any],
     *,
     task_token: str | None = None,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
     """Compare-and-swap a job transition; True only for the winner."""
     stmt = update(DatasetImportJob).where(
@@ -303,6 +316,10 @@ def _cas(
     )
     if task_token is not None:
         stmt = stmt.where(DatasetImportJob.task_id == task_token)
+    if expected_updated_at is not None:
+        stmt = stmt.where(
+            DatasetImportJob.updated_at == expected_updated_at
+        )
     result = db.execute(
         stmt.values(**values, updated_at=_now()),
         execution_options={"synchronize_session": False},
@@ -559,10 +576,15 @@ def recover_stale_import_jobs(
     - ``queued`` past the stale threshold: re-dispatched (the touch
       CAS ensures only one sweeper wins); without a dispatcher it is
       left queued rather than failed.
-    - ``running`` past the lease (longer than the Celery hard time
-      limit, so the worker is certainly gone): marked ``failed`` with
-      ``stale_running``; staged upload/secret are kept for retry.
-    - ``cancelling`` past the stale threshold: finalised cancelled.
+    - ``running`` with a stale execution heartbeat (worker died,
+      e.g. app closed mid-import): re-dispatched so the next
+      delivery reclaims and restarts it from the retained staged
+      upload/secret; past IMPORT_MAX_AUTO_ATTEMPTS, or with no
+      dispatcher past the old hard-limit lease, marked ``failed``
+      with ``stale_running`` for manual retry.
+    - ``cancelling`` with a stale heartbeat: finalised cancelled
+      (a live worker's heartbeat keeps updated_at fresh, so this
+      no longer waits out the Celery hard time limit).
     """
     counts = {"redispatched": 0, "failed": 0, "cancelled": 0}
     # Purge retained secrets from old terminal jobs (retry window).
@@ -613,25 +635,49 @@ def recover_stale_import_jobs(
                 }):
                     counts["failed"] += 1
         elif candidate.status == "running":
-            if age <= settings.DATASET_IMPORT_STALE_RUNNING_SECONDS:
+            if age <= IMPORT_HEARTBEAT_STALE_SECONDS:
+                continue
+            exhausted = (
+                candidate.attempt_count >= IMPORT_MAX_AUTO_ATTEMPTS
+            )
+            if dispatch is not None and not exhausted:
+                # Requeue under CAS on the stale updated_at: one
+                # sweeper wins, overlapping passes see a fresh
+                # queued job, and the next delivery claims it
+                # through the normal queued path. A zombie worker
+                # that wakes up loses its token-fenced finalise.
+                if not _cas(db, job_id, {"running"}, {
+                    "status": "queued", "task_id": None,
+                    "message": "Import queued.",
+                }, expected_updated_at=candidate.updated_at):
+                    continue
+                try:
+                    dispatch(job_id)
+                    counts["redispatched"] += 1
+                except Exception:
+                    pass  # queued-stale sweep retries the dispatch
+                continue
+            if not exhausted and (
+                age <= settings.DATASET_IMPORT_STALE_RUNNING_SECONDS
+            ):
+                # No dispatcher: only fail once the worker is
+                # certainly gone (past the Celery hard limit).
                 continue
             if _cas(db, job_id, {"running"}, {
                 "status": "failed", "error_code": "stale_running",
                 "error_message": "Import worker stopped responding; retry the import.",
                 "message": "Import failed.", "finished_at": _now(),
                 "session_id": None, "task_id": None,
-            }, task_token=candidate.task_id):
+            }, expected_updated_at=candidate.updated_at):
                 counts["failed"] += 1
         elif candidate.status == "cancelling":
-            # A live worker may still be downloading; only finalise
-            # past the running lease, not the queued threshold.
-            if age <= settings.DATASET_IMPORT_STALE_RUNNING_SECONDS:
+            if age <= IMPORT_HEARTBEAT_STALE_SECONDS:
                 continue
             if _cas(db, job_id, {"cancelling"}, {
                 "status": "cancelled", "message": "Import cancelled.",
                 "finished_at": _now(), "session_id": None, "task_id": None,
                 "secret_ciphertext": None, "secret_key_version": None,
-            }):
+            }, expected_updated_at=candidate.updated_at):
                 _cleanup_staged(candidate)
                 counts["cancelled"] += 1
     return counts
@@ -708,10 +754,80 @@ def _finalise_cancelled(db: DBSession, job_id: str, task_token: str) -> None:
     _cas(db, job_id, {"running"}, values, task_token=task_token)
 
 
+class _ImportHeartbeat:
+    """Touch updated_at under the claim token while executing.
+
+    Runs on its own session; a touch that matches no row means the
+    claim was reclaimed or the job left running/cancelling, and the
+    heartbeat stops -- the executing worker's own token-fenced
+    finalise CAS then loses cleanly instead of overwriting the new
+    owner. Failures are swallowed: a missed beat is recoverable,
+    a crashed import over a heartbeat error is not.
+    """
+
+    def __init__(self, session_factory, job_id: str, token: str,
+                 interval: float) -> None:
+        self._factory = session_factory
+        self._job_id = job_id
+        self._token = token
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._factory is None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="import-heartbeat", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                with self._factory() as session:
+                    result = session.execute(
+                        update(DatasetImportJob)
+                        .where(
+                            DatasetImportJob.id == self._job_id,
+                            DatasetImportJob.status.in_(
+                                ("running", "cancelling")
+                            ),
+                            DatasetImportJob.task_id == self._token,
+                        )
+                        .values(updated_at=_now())
+                        .execution_options(synchronize_session=False)
+                    )
+                    session.commit()
+                    if result.rowcount != 1:
+                        return
+            except Exception:
+                continue
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self._interval + 3.0)
+
+
 def execute_import_job(
-    db: DBSession, job_id: str, task_id: str | None = None
+    db: DBSession,
+    job_id: str,
+    task_id: str | None = None,
+    *,
+    session_factory: Callable[[], DBSession] | None = None,
+    heartbeat_seconds: float = IMPORT_HEARTBEAT_SECONDS,
 ) -> dict[str, Any]:
-    """Claim and run one import job exactly once per queued attempt."""
+    """Claim and run one import job exactly once per queued attempt.
+
+    A redelivery that finds the job ``running`` with a stale
+    heartbeat (previous worker died: app closed, crash) reclaims
+    it under a new claim token and restarts from the retained
+    staged upload/secret, bounded by IMPORT_MAX_AUTO_ATTEMPTS;
+    past the cap the job fails as ``stale_running`` for manual
+    retry instead of crash-looping. A fresh heartbeat means a live
+    worker owns it and the duplicate delivery is a no-op.
+    """
     token = task_id or str(uuid.uuid4())
     claimed = _cas(db, job_id, {"queued"}, {
         "status": "running", "progress_percent": 20,
@@ -727,12 +843,52 @@ def execute_import_job(
             _finalise_cancelled(db, job_id, token)
             _cleanup_staged(current)
             current = _refresh(db, job_id) or current
-        # Terminal, already running under another claim, or cancelled:
-        # duplicate delivery is a no-op.
-        return job_payload(current)
+            return job_payload(current)
+        if current.status == "running":
+            updated = _aware(current.updated_at)
+            stale = updated is not None and (
+                _now() - updated
+            ).total_seconds() > IMPORT_HEARTBEAT_STALE_SECONDS
+            if stale and current.attempt_count >= IMPORT_MAX_AUTO_ATTEMPTS:
+                _cas(db, job_id, {"running"}, {
+                    "status": "failed", "error_code": "stale_running",
+                    "error_message": (
+                        "Import worker stopped responding; "
+                        "retry the import."
+                    ),
+                    "message": "Import failed.", "finished_at": _now(),
+                    "session_id": None, "task_id": None,
+                }, expected_updated_at=current.updated_at)
+                current = _refresh(db, job_id) or current
+                return job_payload(current)
+            if stale:
+                # Reclaim: CAS on the exact stale updated_at so two
+                # redeliveries racing a dead claim produce one owner.
+                # The claim token rotates (a restored broker message
+                # carries the original Celery task id, which was the
+                # dead claim's token) so a zombie worker that wakes
+                # up loses every token-fenced write to the new owner.
+                token = f"{token}:reclaim:{uuid.uuid4().hex}"
+                claimed = _cas(db, job_id, {"running"}, {
+                    "status": "running", "progress_percent": 20,
+                    "message": "Downloading and validating dataset.",
+                    "task_id": token,
+                    "attempt_count": DatasetImportJob.attempt_count + 1,
+                }, expected_updated_at=current.updated_at)
+            if not claimed:
+                # Live owner (fresh heartbeat) or lost the reclaim
+                # race: duplicate delivery is a no-op.
+                return job_payload(current)
+        else:
+            # Terminal or cancelled: duplicate delivery is a no-op.
+            return job_payload(current)
     job = _refresh(db, job_id)
     if job is None:  # pragma: no cover - row deleted mid-claim
         return {"status": "missing"}
+    heartbeat = _ImportHeartbeat(
+        session_factory, job_id, token, heartbeat_seconds
+    )
+    heartbeat.start()
     session = None
     try:
         _check_cancel(db, job, token)
@@ -768,5 +924,7 @@ def execute_import_job(
         }, task_token=token):
             _finalise_cancelled(db, job_id, token)
             _cleanup_staged(job)
+    finally:
+        heartbeat.stop()
     current = _refresh(db, job_id)
     return job_payload(current) if current is not None else {"status": "missing"}

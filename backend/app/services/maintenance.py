@@ -542,6 +542,29 @@ def run_maintenance(db: DBSession) -> dict[str, object]:
 
     step("import_recovery", _recover_imports)
 
+    def _recover_benchmarks():
+        from app.services.feature_selection_benchmark import (
+            recover_stale_benchmarks,
+        )
+        from app.tasks.feature_selection_benchmark_tasks import (
+            run_feature_selection_benchmark_task,
+        )
+
+        return recover_stale_benchmarks(
+            db,
+            dispatch=lambda benchmark_id: (
+                run_feature_selection_benchmark_task.apply_async(
+                    args=[benchmark_id], task_id=benchmark_id
+                )
+            ),
+        )
+
+    # Benchmarks orphaned by a lost broker message (no redelivery
+    # on the desktop SQLite broker) previously waited forever for
+    # an idempotent replay; the lease-fenced sweeper re-dispatches
+    # them like import recovery does.
+    step("benchmark_recovery", _recover_benchmarks)
+
     def _desktop_reconciliation():
         from app.services.desktop_reconciliation import (
             reconcile_desktop_broker,

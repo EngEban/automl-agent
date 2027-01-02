@@ -6,8 +6,9 @@ const root = new URL("../", import.meta.url);
 const read = (rel) => readFileSync(new URL(rel, root), "utf8");
 
 const {
-  isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, getCsrfToken, setCsrfToken,
-  openExternalUrl, desktopAwareSessionMessage,
+  isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, desktopLaunchSecret,
+  getCsrfToken, setCsrfToken,
+  openExternalUrl, desktopAwareSessionMessage, workerHealthNotice,
 } = await import("../src/lib/runtime.ts");
 
 test("web runtime is neutral: no desktop, no override, no download", () => {
@@ -134,6 +135,8 @@ test("desktop has no login: auto local session, auth surfaces hidden", () => {
   const auth = read("src/features/auth/auth-provider.tsx");
   assert.match(auth, /\/auth\/desktop-session/);
   assert.match(auth, /X-Melyron-Desktop-Session/);
+  assert.match(auth, /X-Melyron-Desktop-Launch-Secret/);
+  assert.match(auth, /desktopLaunchSecret\(\)/);
   const delays = auth.match(/const delaysMs = \[([\d,\s]+)\]/)[1]
     .split(",").map((value) => Number(value.trim())).filter(Boolean);
   assert.ok(delays.reduce((sum, value) => sum + value, 0) >= 120_000,
@@ -317,4 +320,57 @@ test("internal plain anchor is a client-side Link", () => {
   const dialog = read("src/features/datasets/dataset-import-dialog.tsx");
   assert.match(dialog, /<Link href="\/workspace\/datasets\?add=image">/);
   assert.doesNotMatch(dialog, /<a href="\/workspace/);
+});
+
+test("per-launch desktop secret is read from shell injection only", () => {
+  const secret = "a".repeat(64);
+  assert.equal(
+    desktopLaunchSecret({ __MELYRON_DESKTOP__: { launchSecret: secret } }),
+    secret,
+  );
+  // Web / missing / malformed values yield null (sidecar fails closed).
+  assert.equal(desktopLaunchSecret(undefined), null);
+  assert.equal(desktopLaunchSecret({}), null);
+  assert.equal(desktopLaunchSecret({ __MELYRON_DESKTOP__: {} }), null);
+  for (const bad of ["short", "has spaces in it padding padding", 42, null]) {
+    assert.equal(
+      desktopLaunchSecret({ __MELYRON_DESKTOP__: { launchSecret: bad } }),
+      null,
+      String(bad),
+    );
+  }
+  // The secret is never persisted by the runtime adapter.
+  const runtime = read("src/lib/runtime.ts");
+  assert.doesNotMatch(runtime, /sessionStorage|localStorage/);
+});
+
+test("worker health notice surfaces gave-up and repeated restarts only", () => {
+  // Web health / older sidecar / malformed bodies: nothing to report.
+  for (const payload of [null, undefined, {}, { status: "healthy" },
+    { workers: null }, { workers: { beat: "running" } }]) {
+    assert.equal(workerHealthNotice(payload), null);
+  }
+  // Normal startup and a single brief restart stay silent.
+  assert.equal(workerHealthNotice({ workers: {
+    "training-worker": { state: "starting", restarts: 0 },
+    "light-worker": { state: "restarting", restarts: 1 },
+    beat: { state: "running", restarts: 0 },
+  } }), null);
+  // Repeated restarts surface a softer notice.
+  assert.match(workerHealthNotice({ workers: {
+    "light-worker": { state: "restarting", restarts: 3 },
+  } }), /restarting repeatedly \(light-worker\)/);
+  // Give-up cooldown surfaces with the retry wait.
+  const notice = workerHealthNotice({ workers: {
+    "training-worker": { state: "gave_up", gave_up: true, restarts: 9, retry_in_seconds: 240 },
+    beat: { state: "running", restarts: 0 },
+  } });
+  assert.match(notice, /stopped after repeated failures \(training-worker\)/);
+  assert.match(notice, /retry automatically in about 4 minutes/);
+  assert.match(notice, /restart Melyron/);
+  // The banner is wired into the app shell, desktop-gated.
+  const shell = read("src/components/layout/app-shell.tsx");
+  assert.match(shell, /DesktopWorkerHealthBanner/);
+  assert.match(shell, /workerHealthNotice\(payload\)/);
+  assert.match(shell, /15_000/);
 });

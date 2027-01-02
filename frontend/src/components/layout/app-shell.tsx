@@ -23,7 +23,7 @@ import { elementDirection, nextRadioIndex } from "@/components/ui/radio-group";
 import { useDismissibleDetails } from "@/components/ui/use-dismissible-details";
 import { listRunHistory } from "@/features/runs/runs-history-api";
 import { APP_RELEASE_LABEL } from "@/lib/app-version";
-import { isDesktopRuntime } from "@/lib/runtime";
+import { desktopApiBaseUrl, isDesktopRuntime, workerHealthNotice } from "@/lib/runtime";
 import { apiRequest } from "@/lib/api/client";
 import type { UserRead } from "@/types/api";
 
@@ -333,6 +333,89 @@ function DesktopNamePrompt() {
   );
 }
 
+/**
+ * Desktop worker-health banner: a background worker in the
+ * supervisor's give-up cooldown used to be visible only in
+ * supervisor.log while queued runs waited silently. Polls the
+ * sidecar /health worker summary (desktop only, 15s, paused while
+ * hidden like the active-runs indicator) and shows the notice from
+ * workerHealthNotice; a failed probe shows nothing here — the
+ * shell's own backend banner owns sidecar-down states.
+ */
+function DesktopWorkerHealthBanner() {
+  const onDesktop = useSyncExternalStore(() => () => undefined, () => isDesktopRuntime(), () => false);
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!onDesktop) return;
+    let cancelled = false;
+    let inFlight = false;
+    const load = async () => {
+      // Batch 07: visibility toggles must not stack overlapping
+      // probes whose responses can land out of order.
+      if (inFlight) return;
+      const base = desktopApiBaseUrl();
+      if (!base) {
+        if (!cancelled) setNotice(null);
+        return;
+      }
+      inFlight = true;
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 3000);
+        const response = await fetch(`${base}/health`, { signal: controller.signal });
+        window.clearTimeout(timer);
+        if (!response.ok) throw new Error(`health ${response.status}`);
+        const payload: unknown = await response.json();
+        if (!cancelled) setNotice(workerHealthNotice(payload));
+      } catch {
+        // Batch 07: a failed probe means the worker state is
+        // unknown (backend down/restarting — the shell banner owns
+        // that state). Keeping the last worker notice up would
+        // claim a specific worker failure that may already have
+        // recovered during the restart.
+        if (!cancelled) setNotice(null);
+      } finally {
+        inFlight = false;
+      }
+    };
+    void load();
+    let interval: number | null = null;
+    const startInterval = () => {
+      if (interval === null) interval = window.setInterval(load, 15_000);
+    };
+    const stopInterval = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopInterval();
+      } else {
+        void load();
+        startInterval();
+      }
+    };
+    if (document.visibilityState !== "hidden") startInterval();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      stopInterval();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [onDesktop]);
+  if (!onDesktop || !notice) return null;
+  return (
+    <div className="alert alert-warning" role="alert" style={{ margin: "12px 16px 0" }}>
+      <div>
+        <strong>Background worker needs attention</strong>
+        <p className="alert-message">{notice}</p>
+      </div>
+    </div>
+  );
+}
+
 export function Header({
   breadcrumbs,
   mobileOpen,
@@ -485,6 +568,7 @@ export function AppShell({
       <DesktopNamePrompt />
       <div className="app-main-column">
         <Header mobileMenuButtonRef={mobileMenuButtonRef} breadcrumbs={breadcrumbs} mobileOpen={mobileOpen} onToggleMobileNavigation={() => setMobileOpen((value) => !value)} />
+        <DesktopWorkerHealthBanner />
         <main id="workspace-content" className="app-page-content" tabIndex={-1}>
           {!hidePageHeader && <PageHeader title={title} eyebrow={eyebrow} description={description} actions={actions} />}
           <div className="app-content-inner">{children}</div>

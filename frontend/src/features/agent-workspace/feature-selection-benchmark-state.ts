@@ -181,7 +181,9 @@ export function isBenchmarkActive(
 }
 
 export const BENCHMARK_POLL_INTERVAL_MS = 2_000;
-export const BENCHMARK_POLL_MAX_ERRORS = 10;
+// Batch 07: 30 failures at the 15s backoff cap ≈ 7 minutes, so a
+// sidecar restart does not permanently freeze a live benchmark.
+export const BENCHMARK_POLL_MAX_ERRORS = 30;
 
 /**
  * Polling decision for live benchmark status: poll while active, back off

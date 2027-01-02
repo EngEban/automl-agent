@@ -5,6 +5,8 @@ Subcommands:
   worker --data-dir <dir> --queues <csv> --concurrency <n> --pool <p>
   beat   --data-dir <dir>              Celery beat (maintenance clock)
   smoke-light-task --data-dir <dir>    real light-queue round trip
+  smoke-desktop-token --data-dir <dir> local session token (smoke)
+  self-check [--data-dir <dir>]        frozen-bundle completeness probe
 
 Stdlib-only at module level on purpose: the desktop profile must be in
 the environment *before* any app module imports Settings. The profile
@@ -153,6 +155,12 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         # across upgrades and work offline after the first fetch.
         "MELYRON_PRETRAINED_DOWNLOAD": "allow",
         "TORCH_HOME": str(data_dir / "torch"),
+        # Library caches must land in the data dir, never the install
+        # dir (read-only for other users, wiped on upgrade) or a
+        # profile dir that may not exist in a locked-down account:
+        # matplotlib font cache, Hugging Face/tokenizer downloads.
+        "MPLCONFIGDIR": str(data_dir / "matplotlib"),
+        "HF_HOME": str(data_dir / "huggingface"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
         # UTF-8 mode for worker/beat children too (the shell sets it
@@ -265,6 +273,34 @@ def ensure_secrets(data_dir: Path) -> dict[str, str]:
     return values
 
 
+_LAUNCH_SECRET_ENV = "MELYRON_DESKTOP_LAUNCH_SECRET"
+_INSTANCE_ID_ENV = "MELYRON_DESKTOP_INSTANCE_ID"
+_LAUNCH_VALUE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def ensure_launch_credentials() -> None:
+    """Per-launch secret + instance id for this process tree.
+
+    The Tauri shell generates both for every app launch and passes
+    them through the sidecar environment; valid shell values are
+    preserved verbatim (worker/beat children inherit serve's, and
+    the webview was injected with the same secret). When the
+    sidecar is run without the shell (manual serve, worker/beat or
+    smoke CLIs), ephemeral values are generated here instead: the
+    profile still boots and health still carries an identity, but
+    nobody else knows the secret, so desktop-session stays closed
+    rather than falling back to forgeable loopback headers.
+    Malformed inherited values are replaced, never trusted.
+    Values are never logged or written to disk.
+    """
+    secret = os.environ.get(_LAUNCH_SECRET_ENV, "").strip()
+    if len(secret) < 32 or not _LAUNCH_VALUE_RE.match(secret):
+        os.environ[_LAUNCH_SECRET_ENV] = secrets.token_hex(32)
+    instance = os.environ.get(_INSTANCE_ID_ENV, "").strip()
+    if len(instance) < 16 or not _LAUNCH_VALUE_RE.match(instance):
+        os.environ[_INSTANCE_ID_ENV] = secrets.token_hex(16)
+
+
 def apply_desktop_env(data_dir: Path, port: int) -> Path:
     """Force the desktop profile + stored secrets into the environment.
 
@@ -290,6 +326,7 @@ def apply_desktop_env(data_dir: Path, port: int) -> Path:
         os.environ[key] = value
     for key, value in ensure_secrets(data_dir).items():
         os.environ[key] = value
+    ensure_launch_credentials()
     return data_dir
 
 
@@ -683,6 +720,11 @@ class _ChildState:
     last_returncode: int | None = None
     last_pid: int | None = None
     ever_failed: bool = False
+    # Distinguishes "not spawned yet" (API-first startup delay) from
+    # "spawned, died, waiting out a restart backoff" in health():
+    # the former is normal startup, the latter is degradation the
+    # UI may need to surface.
+    ever_started: bool = False
 
 
 # Health log rotation ceiling, mirroring the shell's shell.log policy
@@ -740,6 +782,12 @@ class ChildSupervisor:
         )
         self._health_log_lock = threading.Lock()
         self._stopping = threading.Event()
+        # health() is read from the API thread (worker visibility in
+        # /health) while the monitor thread mutates child state; the
+        # lock keeps one snapshot internally consistent. Reentrant
+        # because poll_once/start_all hold it across helpers that
+        # also touch state.
+        self._state_lock = threading.RLock()
 
     @staticmethod
     def _default_spawn(spec: ChildSpec):
@@ -788,25 +836,56 @@ class ChildSupervisor:
         except OSError:
             pass  # health logging must not kill the supervisor
 
-    def health(self) -> dict[str, dict]:
-        """Per-child snapshot: running/pid/restarts/gave-up state."""
+    def health(self, now: float | None = None) -> dict[str, dict]:
+        """Per-child snapshot: state/running/pid/restarts/gave-up.
+
+        ``state`` is the UI-facing lifecycle: ``starting`` (not yet
+        spawned; the API-first startup delay), ``running``,
+        ``restarting`` (died or failed to spawn, backoff pending),
+        ``gave_up`` (crash cap hit, cooldown pending) or
+        ``stopped`` (supervisor shutting down).
+        ``retry_in_seconds`` is relative because ``next_restart_at``
+        is a monotonic timestamp that means nothing outside this
+        process; it is kept for the existing tests/log consumers.
+        """
+        now = self._clock() if now is None else now
         snapshot: dict[str, dict] = {}
-        for state in self._states:
-            process = state.process
-            snapshot[state.spec.name] = {
-                "running": process is not None and process.poll() is None,
-                "pid": getattr(process, "pid", None),
-                "restarts": state.restarts,
-                "gave_up": state.gave_up,
-                "last_returncode": state.last_returncode,
-                "next_restart_at": (
-                    state.next_restart_at if process is None else None
-                ),
-            }
+        with self._state_lock:
+            for state in self._states:
+                process = state.process
+                running = process is not None and process.poll() is None
+                if self._stopping.is_set():
+                    lifecycle = "stopped"
+                elif running:
+                    lifecycle = "running"
+                elif state.gave_up:
+                    lifecycle = "gave_up"
+                elif not state.ever_started and not state.ever_failed:
+                    lifecycle = "starting"
+                else:
+                    lifecycle = "restarting"
+                snapshot[state.spec.name] = {
+                    "state": lifecycle,
+                    "running": running,
+                    "pid": getattr(process, "pid", None),
+                    "restarts": state.restarts,
+                    "gave_up": state.gave_up,
+                    "last_returncode": state.last_returncode,
+                    "next_restart_at": (
+                        state.next_restart_at if process is None else None
+                    ),
+                    "retry_in_seconds": (
+                        max(0.0, state.next_restart_at - now)
+                        if process is None
+                        and lifecycle in ("restarting", "gave_up")
+                        else None
+                    ),
+                }
         return snapshot
 
     def _spawn(self, state: _ChildState, now: float) -> None:
         state.process = self._spawn_fn(state.spec)
+        state.ever_started = True
         state.started_at = now
         state.last_pid = getattr(state.process, "pid", None)
         self._health_log(
@@ -851,6 +930,10 @@ class ChildSupervisor:
         return delay
 
     def start_all(self) -> None:
+        with self._state_lock:
+            self._start_all_locked()
+
+    def _start_all_locked(self) -> None:
         now = self._clock()
         for state in self._states:
             try:
@@ -870,6 +953,10 @@ class ChildSupervisor:
                     )
 
     def poll_once(self, now: float | None = None) -> None:
+        with self._state_lock:
+            self._poll_once_locked(now)
+
+    def _poll_once_locked(self, now: float | None = None) -> None:
         if self._stopping.is_set():
             return
         now = self._clock() if now is None else now
@@ -942,9 +1029,14 @@ class ChildSupervisor:
 
     def stop(self, timeout: float = 10.0) -> None:
         self._stopping.set()
-        processes = [
-            state.process for state in self._states if state.process is not None
-        ]
+        # Snapshot under the lock, wait outside it: health() readers
+        # must not block behind a 10s child teardown.
+        with self._state_lock:
+            processes = [
+                state.process
+                for state in self._states
+                if state.process is not None
+            ]
         for process in processes:
             if process.poll() is None:
                 process.terminate()
@@ -955,13 +1047,14 @@ class ChildSupervisor:
                 process.kill()
                 with contextlib.suppress(Exception):
                     process.wait(timeout=timeout)
-        for state in self._states:
-            if state.process is not None:
-                state.last_pid = getattr(
-                    state.process, "pid", state.last_pid
-                )
-            state.process = None
-            self._health_log("stopped", state, pid=state.last_pid)
+        with self._state_lock:
+            for state in self._states:
+                if state.process is not None:
+                    state.last_pid = getattr(
+                        state.process, "pid", state.last_pid
+                    )
+                state.process = None
+                self._health_log("stopped", state, pid=state.last_pid)
 
 
 # Win32 process access rights. WaitForSingleObject requires the
@@ -1390,6 +1483,23 @@ def serve(data_dir: Path, port: int) -> int:
             # crash-cap state must be answerable from the data dir.
             health_log_path=data_dir / "logs" / "supervisor.log",
         )
+        # Worker visibility: /health carries the sanitized supervisor
+        # snapshot so a gave-up worker surfaces in the UI, not only
+        # in supervisor.log. Local import (module stays stdlib-only;
+        # the desktop env is already applied) and best-effort:
+        # visibility must never block the API from starting.
+        try:
+            from app.services.worker_health import (
+                register_worker_health_provider,
+            )
+
+            register_worker_health_provider(supervisor.health)
+        except Exception as exc:
+            _log_stderr(
+                "Worker health visibility unavailable "
+                f"({type(exc).__name__}: {exc}); supervisor.log remains"
+            )
+
         def start_workers_later() -> None:
             # API-first startup: three frozen worker/beat processes
             # importing the full ML stack concurrently starved uvicorn
@@ -1435,11 +1545,61 @@ def serve(data_dir: Path, port: int) -> int:
 
         import uvicorn
 
-        uvicorn.run("app.main:app", host="127.0.0.1", port=port, workers=1, access_log=False, proxy_headers=False)
+        # Graceful shutdown channel (Batch 03): the shell POSTs
+        # /health/shutdown with the per-launch secret instead of
+        # force-killing the tree on every window close. Flipping
+        # should_exit drains the API (bounded by
+        # timeout_graceful_shutdown so a held keep-alive connection
+        # cannot hang the close); serve's finally then stops the
+        # supervised children in order and releases the lock. The
+        # shell still force-kills after its own bounded grace if
+        # this path never finishes, so no orphan survives either
+        # way.
+        server = uvicorn.Server(
+            uvicorn.Config(
+                "app.main:app",
+                host="127.0.0.1",
+                port=port,
+                workers=1,
+                access_log=False,
+                proxy_headers=False,
+                timeout_graceful_shutdown=5,
+            )
+        )
+        try:
+            from app.services.desktop_shutdown import (
+                register_shutdown_handler,
+            )
+
+            def _request_graceful_shutdown() -> None:
+                print(
+                    "Desktop shutdown requested by shell; draining API",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                server.should_exit = True
+
+            register_shutdown_handler(_request_graceful_shutdown)
+        except Exception as exc:
+            _log_stderr(
+                "Desktop shutdown handler unavailable "
+                f"({type(exc).__name__}: {exc}); shell will force-kill"
+            )
+        server.run()
     finally:
         stop_monitor.set()
         if supervisor is not None:
             supervisor.stop()
+        with contextlib.suppress(Exception):
+            from app.services.desktop_shutdown import (
+                register_shutdown_handler,
+            )
+            from app.services.worker_health import (
+                register_worker_health_provider,
+            )
+
+            register_shutdown_handler(None)
+            register_worker_health_provider(None)
         lock.release()
     return 0
 
@@ -1524,6 +1684,394 @@ def smoke_light_task(
     }
 
 
+def smoke_desktop_token(data_dir: Path, port: int) -> dict:
+    """Mint a local session token from data-dir access (smoke only).
+
+    The installed-app smoke can no longer call desktop-session over
+    HTTP: that endpoint now requires the per-launch secret only the
+    shell and webview know, by design. This CLI is the local
+    equivalent for diagnostics: it requires read access to the
+    per-user data dir (secrets.env + database), which is exactly
+    the same-user trust boundary the data itself already has, and
+    it adds no HTTP auth path. Another local user cannot read the
+    victim's data dir, so this grants them nothing. The token is
+    printed as JSON for the smoke process to hold in memory; it
+    must never be logged.
+    """
+    apply_desktop_env(data_dir, port)
+    from fastapi import Response
+
+    from app.api.routes.auth import _issue_login_tokens, _provision_desktop_user
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as db:
+        user = _provision_desktop_user(db)
+        access_token, _refresh_token = _issue_login_tokens(
+            db, Response(), user
+        )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+def _probe_frozen_layout() -> str:
+    if not getattr(sys, "frozen", False):
+        return "not frozen (dev interpreter)"
+    meipass = Path(getattr(sys, "_MEIPASS", ""))
+    exe_dir = Path(sys.executable).resolve().parent
+    if not meipass.is_dir():
+        raise RuntimeError(f"_MEIPASS missing: {meipass}")
+    # Onedir contract: _internal sits beside the sidecar executable
+    # inside the install dir (Tauri resource layout). Anything else
+    # means the bundle depends on files outside the install dir.
+    if meipass.resolve().parent != exe_dir:
+        raise RuntimeError(
+            f"_internal not beside sidecar: _MEIPASS={meipass} exe_dir={exe_dir}"
+        )
+    return f"frozen onedir at {exe_dir}"
+
+
+def _probe_metadata() -> str:
+    # Variable-argument importlib.metadata lookups are invisible to
+    # PyInstaller's literal-call collection; the spec copy_metadata()s
+    # these distributions explicitly. Missing dist-info must fail
+    # here, not after a user's first training run.
+    from importlib.metadata import version
+
+    distributions = (
+        "scikit-learn", "numpy", "scipy", "joblib", "torch",
+        "torchvision", "fastapi", "uvicorn", "celery", "kombu",
+        "sqlalchemy", "alembic", "litellm", "playwright", "pandas",
+        "optuna", "pillow", "matplotlib", "onnx", "onnxruntime", "six",
+    )
+    found = {name: version(name) for name in distributions}
+    return f"{len(found)} distributions with metadata"
+
+
+def _probe_api_stack() -> str:
+    import uvicorn
+    from fastapi import FastAPI
+    from pydantic import create_model
+
+    # create_model, not a local class: this module uses postponed
+    # annotations, so FastAPI cannot resolve a local forward ref.
+    _Item = create_model("_Item", name=(str, ...))
+
+    app = FastAPI()
+
+    assert _Item(name="x").name == "x"
+
+    @app.post("/items")
+    def _create(item: dict):  # local model refs break under postponed annotations
+        return item
+
+    schema = app.openapi()
+    assert "/items" in schema["paths"]
+    # Uvicorn protocol/loop/lifespan classes are selected by string.
+    for module in (
+        "uvicorn.logging", "uvicorn.loops.auto",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets.auto", "uvicorn.lifespan.on",
+    ):
+        __import__(module)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0)
+    assert config.host == "127.0.0.1"
+    import multipart  # noqa: F401  (python-multipart form parsing)
+    import sse_starlette  # noqa: F401
+
+    return "fastapi/pydantic/uvicorn/multipart/sse"
+
+
+def _probe_task_stack() -> str:
+    import celery.fixups  # noqa: F401
+    from celery import Celery
+    from kombu import Connection
+
+    # Transports/backends are selected by URL scheme at runtime
+    # (desktop: sqla+sqlite broker, db+sqlite results).
+    for module in (
+        "kombu.transport.sqlalchemy", "celery.backends.database",
+        "celery.backends.redis",
+    ):
+        __import__(module)
+    app = Celery("self-check", broker="sqla+sqlite://", backend="db+sqlite://")
+    assert app.conf.broker_url.startswith("sqla+sqlite")
+    connection = Connection("sqla+sqlite://")
+    assert connection.transport_cls is not None
+    import redis  # noqa: F401
+
+    return "celery/kombu transports + redis client"
+
+
+def _probe_database_stack() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT 1")).scalar() == 1
+    # Migrations ship as data beside the frozen executable; a bundle
+    # without them cannot create or upgrade the desktop database.
+    script_dir = _backend_root() / "alembic"
+    if not (script_dir / "env.py").is_file():
+        raise RuntimeError(f"alembic migrations missing: {script_dir}")
+    cfg = Config()
+    cfg.set_main_option("script_location", str(script_dir))
+    heads = ScriptDirectory.from_config(cfg).get_heads()
+    assert heads, "alembic script directory has no heads"
+    return f"sqlalchemy sqlite + alembic heads={len(heads)}"
+
+
+def _probe_ml_stack() -> str:
+    import joblib
+    import numpy as np
+    import scipy.sparse
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.tree import DecisionTreeClassifier
+
+    x = np.array([[0.0], [1.0], [2.0], [3.0]])
+    y = np.array([0, 0, 1, 1])
+    tree = DecisionTreeClassifier(random_state=0).fit(x, y)
+    assert list(tree.predict(x)) == list(y)
+    forest = RandomForestClassifier(n_estimators=4, random_state=0).fit(x, y)
+    assert forest.predict(x).shape == (4,)
+    assert scipy.sparse.csr_matrix(x).shape == (4, 1)
+    import io
+
+    buffer = io.BytesIO()
+    joblib.dump({"ok": True}, buffer)
+    buffer.seek(0)
+    assert joblib.load(buffer) == {"ok": True}
+    return "sklearn/numpy/scipy/joblib fit+predict+dump"
+
+
+def _probe_torch_stack() -> str:
+    import io
+
+    import torch
+    from PIL import Image
+    from torchvision.models import mobilenet_v3_small
+
+    assert float((torch.ones(2, 2) @ torch.ones(2, 2)).sum()) == 8.0
+    # The exact architecture family the installed E2E trains; built
+    # with weights=None so no download is involved.
+    model = mobilenet_v3_small(weights=None, num_classes=2)
+    model.eval()
+    with torch.no_grad():
+        output = model(torch.zeros(1, 3, 32, 32))
+    assert tuple(output.shape) == (1, 2)
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buffer, format="PNG")
+    buffer.seek(0)
+    assert Image.open(buffer).size == (8, 8)
+    return f"torch {torch.__version__} + torchvision + PIL PNG"
+
+
+def _probe_data_stack() -> str:
+    import io
+
+    import pandas as pd
+
+    frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+    buffer = io.BytesIO()
+    # Excel engines are loaded by name (openpyxl write, xlrd read);
+    # a frozen bundle missing them fails only on user upload.
+    frame.to_excel(buffer, index=False)
+    buffer.seek(0)
+    assert list(pd.read_excel(buffer)["a"]) == [1, 2]
+    import xlrd  # noqa: F401
+
+    return "pandas + openpyxl round trip + xlrd"
+
+
+def _probe_viz_stack() -> str:
+    import io
+    import os
+    import tempfile
+
+    os.environ.setdefault(
+        "MPLCONFIGDIR", tempfile.mkdtemp(prefix="melyron-mpl-")
+    )
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import seaborn  # noqa: F401
+
+    figure, axis = plt.subplots()
+    axis.plot([0, 1], [0, 1])
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format="png")
+    plt.close(figure)
+    assert buffer.getvalue().startswith(b"\x89PNG")
+    return "matplotlib Agg PNG render + seaborn"
+
+
+def _probe_llm_stack() -> str:
+    import litellm
+
+    # Cost-map/tokenizer JSON ships as package data; a bundle without
+    # it dies at first provider call, not at import.
+    assert isinstance(litellm.model_cost, dict) and litellm.model_cost
+    import tiktoken
+
+    # tiktoken encodings resolve through the tiktoken_ext namespace
+    # package; constructing the registry entry must not need network
+    # for the bundled cl100k_base definition lookup itself.
+    assert tiktoken.get_encoding  # registry importable
+    import httpx
+    import requests
+
+    assert httpx.URL("http://127.0.0.1/").host == "127.0.0.1"
+    assert requests.utils.get_environ_proxies("http://127.0.0.1") is not None
+    return "litellm cost map + tiktoken + httpx/requests"
+
+
+def _probe_pdf_stack() -> str:
+    from playwright._impl._driver import compute_driver_executable
+
+    # Playwright >=1.5x returns (executable, cli) tuple here.
+    _driver = compute_driver_executable()
+    driver = Path(_driver[0] if isinstance(_driver, tuple) else _driver)
+    if not driver.is_file():
+        raise RuntimeError(f"playwright driver missing: {driver}")
+    from jinja2 import Template
+
+    assert Template("hi {{ name }}").render(name="x") == "hi x"
+    return f"playwright driver {driver.name} + jinja2"
+
+
+def _probe_onnx_optuna() -> str:
+    import onnx
+    import onnxruntime as ort
+    import optuna
+    from onnx import helper, TensorProto
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "self-check",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    onnx.checker.check_model(helper.make_model(graph))
+    assert "CPUExecutionProvider" in ort.get_available_providers()
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="minimize")
+    study.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=2)
+    assert study.best_value is not None
+    return "onnx checker + onnxruntime CPU + optuna study"
+
+
+def _probe_connectors_auth() -> str:
+    import bcrypt
+    import certifi
+    import dns.resolver  # noqa: F401
+    import jwt
+    from cryptography.fernet import Fernet
+    from email_validator import validate_email
+    import contextlib
+    import io as _io
+
+    # kaggle prints an auth banner to stdout at import when no token
+    # is configured; the self-check JSON must stay machine-readable.
+    with contextlib.redirect_stdout(_io.StringIO()):
+        from kaggle.api.kaggle_api_extended import KaggleApi  # noqa: F401
+    from ucimlrepo import fetch_ucirepo  # noqa: F401
+
+    token = jwt.encode({"sub": "1"}, "self-check-secret-key-0123456789", algorithm="HS256")
+    assert jwt.decode(
+        token, "self-check-secret-key-0123456789", algorithms=["HS256"]
+    )["sub"] == "1"
+    fernet = Fernet(Fernet.generate_key())
+    assert fernet.decrypt(fernet.encrypt(b"ok")) == b"ok"
+    hashed = bcrypt.hashpw(b"pw", bcrypt.gensalt(rounds=4))
+    assert bcrypt.checkpw(b"pw", hashed)
+    assert validate_email("a@example.com", check_deliverability=False)
+    assert Path(certifi.where()).is_file()
+    import resend  # noqa: F401
+    from zoneinfo import ZoneInfo
+
+    # Windows has no system tz database: tzdata package data is the
+    # only source, and it is invisible to static analysis.
+    assert ZoneInfo("Asia/Hebron") is not None
+    return "kaggle/ucimlrepo/jwt/cryptography/bcrypt/certifi/tzdata/resend"
+
+
+def _probe_app_modules(data_dir: Path | None, port: int) -> str:
+    if data_dir is None:
+        return "skipped (no --data-dir)"
+    apply_desktop_env(data_dir, port)
+    from app.core.artifact_manifest import dependency_version_snapshot
+    from app.core.model_catalog import ESTIMATOR_CATALOG
+    from app.main import app as fastapi_app
+    from app.worker.worker import celery_app
+
+    snapshot = dependency_version_snapshot()
+    missing = [
+        key for key in ("scikit_learn", "numpy", "scipy", "joblib")
+        if key not in snapshot
+    ]
+    if missing:
+        raise RuntimeError(f"dependency versions missing: {missing}")
+    # Router inclusion is lazy in current FastAPI: app.routes stays
+    # near-empty until the schema is built, so count OpenAPI paths.
+    routes = len(fastapi_app.openapi()["paths"])
+    assert routes > 50, f"only {routes} API paths registered"
+    # Task modules load by name from the worker include list; force
+    # that import here so a bundle missing a task module fails now.
+    celery_app.loader.import_default_modules()
+    tasks = [name for name in celery_app.tasks if not name.startswith("celery.")]
+    assert len(tasks) > 5, f"only {len(tasks)} celery tasks registered"
+    assert len(ESTIMATOR_CATALOG) > 10
+    return f"app routes={routes} tasks={len(tasks)} estimators={len(ESTIMATOR_CATALOG)}"
+
+
+def self_check(data_dir: Path | None = None, port: int = 8100) -> dict:
+    """Frozen-bundle completeness probe (Batch 08).
+
+    Every subsystem the desktop sidecar can reach at runtime is
+    imported and exercised with a tiny operation, so a PyInstaller
+    bundle missing a dynamically loaded module, package data file,
+    dist-info tree, or native library fails loudly in CI / runtime
+    smoke instead of on a user's first training run. Probes never
+    touch the network and never need a real provider key. With
+    --data-dir the real app + Celery task registry are imported
+    under the forced desktop profile as well.
+    """
+    probes = (
+        ("frozen-layout", _probe_frozen_layout),
+        ("distribution-metadata", _probe_metadata),
+        ("api-stack", _probe_api_stack),
+        ("task-stack", _probe_task_stack),
+        ("database-stack", _probe_database_stack),
+        ("ml-stack", _probe_ml_stack),
+        ("torch-stack", _probe_torch_stack),
+        ("data-stack", _probe_data_stack),
+        ("viz-stack", _probe_viz_stack),
+        ("llm-stack", _probe_llm_stack),
+        ("pdf-stack", _probe_pdf_stack),
+        ("onnx-optuna", _probe_onnx_optuna),
+        ("connectors-auth", _probe_connectors_auth),
+        ("app-modules", lambda: _probe_app_modules(data_dir, port)),
+    )
+    checks = []
+    for name, probe in probes:
+        try:
+            detail = probe()
+        except Exception as exc:  # report every failure, not just first
+            checks.append({
+                "name": name, "ok": False,
+                "detail": f"{type(exc).__name__}: {exc}",
+            })
+        else:
+            checks.append({"name": name, "ok": True, "detail": detail})
+    return {
+        "ok": all(check["ok"] for check in checks),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "version": VERSION,
+        "checks": checks,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     # First, before argparse: multiprocessing/joblib workers in the
     # frozen Windows sidecar re-execute this binary; freeze_support
@@ -1533,7 +2081,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="melyron-backend")
     parser.add_argument("--version", action="store_true")
     sub = parser.add_subparsers(dest="command")
-    for name in ("serve", "worker", "beat", "smoke-light-task"):
+    for name in ("serve", "worker", "beat", "smoke-light-task", "smoke-desktop-token"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--data-dir", required=True, type=Path)
         cmd.add_argument("--port", type=int, default=8100)
@@ -1543,6 +2091,9 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--pool", default="solo")
         if name == "smoke-light-task":
             cmd.add_argument("--timeout", type=float, default=120.0)
+    check_cmd = sub.add_parser("self-check")
+    check_cmd.add_argument("--data-dir", type=Path, default=None)
+    check_cmd.add_argument("--port", type=int, default=8100)
     args = parser.parse_args(argv)
     if args.version:
         print(f"melyron-backend {VERSION}")
@@ -1565,6 +2116,25 @@ def main(argv: list[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
+            return 0
+        if args.command == "smoke-desktop-token":
+            print(
+                json.dumps(
+                    smoke_desktop_token(args.data_dir, args.port),
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if args.command == "self-check":
+            report = self_check(args.data_dir, args.port)
+            print(json.dumps(report, sort_keys=True))
+            if not report["ok"]:
+                failed = [c["name"] for c in report["checks"] if not c["ok"]]
+                print(
+                    f"self-check FAILED: {', '.join(failed)}",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
     except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)

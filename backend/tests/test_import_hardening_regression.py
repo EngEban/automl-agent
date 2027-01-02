@@ -311,10 +311,12 @@ def test_recovery_sweeper_handles_stale_states(store, monkeypatch):
         counts = dataset_import_service.recover_stale_import_jobs(
             db, user_id=owner_id, dispatch=dispatched.append
         )
-        assert counts == {"redispatched": 1, "failed": 1, "cancelled": 1}
-        assert dispatched == [str(queued.id)]
-        assert db.get(DatasetImportJob, running.id).status == "failed"
-        assert db.get(DatasetImportJob, running.id).error_code == "stale_running"
+        # Batch 03: a dead-heartbeat running job is requeued and
+        # re-dispatched for restart (attempt cap not reached), not
+        # failed outright; cancelling finalises promptly.
+        assert counts == {"redispatched": 2, "failed": 0, "cancelled": 1}
+        assert set(dispatched) == {str(queued.id), str(running.id)}
+        assert db.get(DatasetImportJob, running.id).status == "queued"
         assert db.get(DatasetImportJob, cancelling.id).status == "cancelled"
         assert db.get(DatasetImportJob, fresh.id).status == "queued"
         # The redispatched job is fresh now: a second sweep is a no-op.

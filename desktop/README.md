@@ -56,8 +56,20 @@ All user data lives in the OS app-data directory (never the install
 dir): `melyron.db`, `broker.db`, `results.db`, `state.db`,
 `storage/`, `logs/`, `backups/`, and `secrets.env` (generated on first
 run — losing its encryption keys makes stored provider credentials
-unreadable; back it up with the data dir). Uninstall leaves the data
-dir in place.
+unreadable; back it up with the data dir).
+
+Install/upgrade/uninstall policy (Windows NSIS): installing or
+upgrading never touches the data dir, and downgrading over a newer
+version is refused (uninstall first if you really want the older
+version; data is kept either way). Uninstall removes the program,
+shortcuts and registry entry but leaves the data dir in place, so
+reinstalling restores your workspace; the uninstaller's
+delete-app-data checkbox is the only path that deletes it, and only
+when you check it. To remove everything manually, delete
+`%LOCALAPPDATA%\com.melyron.desktop` after uninstalling. Setup is
+fail-closed: if Melyron is still running, files are locked, or a
+step cannot be verified, it stops with an explanation instead of
+reporting success over a half-installed app.
 
 ## Size
 

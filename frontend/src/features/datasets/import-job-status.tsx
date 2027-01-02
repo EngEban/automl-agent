@@ -57,6 +57,9 @@ export function ImportJobStatus({
     const controller = new AbortController();
     const loop = createPollLoop({
       intervalMs: 4000,
+      // Batch 07: outlast a sidecar restart (cap 32s; 30 failures
+      // ≈ 13 minutes) and report honestly instead of freezing.
+      maxConsecutiveErrors: 30,
       run: async () => {
         const next = await getDatasetImportJob(token, jobId, controller.signal);
         setCurrent(next);
@@ -70,6 +73,13 @@ export function ImportJobStatus({
             err instanceof ApiError
               ? err.message
               : "Import status could not be refreshed.",
+          );
+        }
+      },
+      onGiveUp: () => {
+        if (!controller.signal.aborted) {
+          setError(
+            "Import status could not be refreshed for an extended period, so live updates stopped. The import itself was not cancelled; reopen this dataset to check its current status.",
           );
         }
       },

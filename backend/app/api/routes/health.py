@@ -5,20 +5,24 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from app import __version__
 from app.api.deps import CurrentUser, DB
 from app.config.settings import settings
 from app.schemas.agent import AgentConfig, ReportAgentAvailability
+from app.services.desktop_launch import HEALTH_NONCE_HEADER, health_payload
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
 @router.get("/", response_model=dict)
-def health() -> dict:
-    return {"status": "healthy", "version": __version__}
+def health(request: Request) -> dict:
+    # Same identity contract as the root /health the shell probes.
+    return health_payload(
+        settings, __version__, request.headers.get(HEALTH_NONCE_HEADER)
+    )
 
 
 @router.get("/agent/config", response_model=AgentConfig)

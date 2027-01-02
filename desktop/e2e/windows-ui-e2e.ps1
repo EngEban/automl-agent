@@ -161,6 +161,27 @@ try {
         "Installer exited with code $($installer.ExitCode)"
     Assert-True (Test-Path $AppPath) "Installed app missing: $AppPath"
 
+    # Batch 05 (A): first-launch entry points. Both shortcuts must
+    # exist and resolve to the installed exe. tauri-driver needs
+    # the exe path directly, so launching *via* the shortcut is
+    # not drivable here; target resolution is the proven part and
+    # COVERAGE.md records the rest as unverified.
+    $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Melyron.lnk'
+    $startMenuCandidates = @(
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Melyron.lnk'),
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Melyron\Melyron.lnk')
+    )
+    $startMenuShortcut = $startMenuCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    Assert-True (Test-Path $desktopShortcut) "Desktop shortcut missing: $desktopShortcut"
+    Assert-True ($null -ne $startMenuShortcut) 'Start Menu shortcut missing'
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($shortcut in @($desktopShortcut, $startMenuShortcut)) {
+        $target = $shell.CreateShortcut($shortcut).TargetPath
+        Assert-True ($target -eq $AppPath) `
+            "Shortcut $shortcut targets '$target', expected '$AppPath'"
+    }
+    Write-Step 'Desktop + Start Menu shortcuts proven (exist, target installed exe)'
+
     # Diagnostics first: a DevToolsActivePort session failure is
     # only diagnosable with the exact Edge / WebView2 / driver
     # versions and the elevation state in the log.

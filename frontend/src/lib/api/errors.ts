@@ -1,5 +1,9 @@
 import { isRecord } from "../shared.ts";
-import { desktopAwareSessionMessage } from "../runtime.ts";
+import {
+  desktopAwareNetworkMessage,
+  desktopAwareSessionMessage,
+  desktopAwareTimeoutMessage,
+} from "../runtime.ts";
 
 export interface ApiErrorEnvelope {
   code?: string;
@@ -197,16 +201,16 @@ export class ApiError extends Error {
 export class ApiTimeoutError extends Error {
   readonly timeoutMs: number;
 
-  constructor(timeoutMs: number) {
-    super("The request took longer than expected.");
+  constructor(timeoutMs: number, desktop?: boolean) {
+    super(desktopAwareTimeoutMessage(desktop));
     this.name = "ApiTimeoutError";
     this.timeoutMs = timeoutMs;
   }
 }
 
 export class ApiNetworkError extends Error {
-  constructor() {
-    super("The service could not be reached. Check your connection and try again.");
+  constructor(desktop?: boolean) {
+    super(desktopAwareNetworkMessage(desktop));
     this.name = "ApiNetworkError";
   }
 }

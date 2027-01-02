@@ -6,7 +6,7 @@ import {
   parseRetryAfter,
 } from "@/lib/api/errors";
 import { truncateFilename } from "@/lib/download";
-import { desktopApiBaseUrl, getCsrfToken, isDesktopRuntime, setCsrfToken } from "@/lib/runtime";
+import { desktopApiBaseUrl, getCsrfToken, isDesktopRuntime, resolveCsrfToken, setCsrfToken } from "@/lib/runtime";
 import { canRetryAfterAuthRefresh } from "@/lib/api/request-policy";
 import { xhrUpload } from "@/lib/api/upload-transport";
 import type { UploadProgress } from "@/lib/api/upload-transport";
@@ -365,25 +365,11 @@ export async function apiRequest<TResponse, TBody = never>(
     typeof document !== "undefined"
     && ["POST", "PUT", "PATCH", "DELETE"].includes((requestInit.method ?? "GET").toUpperCase())
   ) {
-    const storedCsrf = getCsrfToken();
-    if (storedCsrf) {
-      headers.set("X-CSRF-Token", storedCsrf);
-    } else {
-      const csrfCookie = document.cookie
-        .split(";")
-        .map((part) => part.trim())
-        .find((part) => part.startsWith("automl_csrf="));
-      if (csrfCookie) {
-        const csrfToken = csrfCookie.slice(csrfCookie.indexOf("=") + 1);
-        if (csrfToken) {
-          try {
-            headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
-          } catch {
-            headers.set("X-CSRF-Token", csrfToken);
-          }
-        }
-      }
-    }
+    // Cookie first (web: always current, even after a cross-tab
+    // rotation), in-memory header capture as the desktop fallback.
+    // See resolveCsrfToken in lib/runtime.ts (Batch 07).
+    const csrfToken = resolveCsrfToken(document.cookie, getCsrfToken());
+    if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
   }
 
   let requestBody: BodyInit | undefined;

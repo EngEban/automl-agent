@@ -6,9 +6,13 @@
 //! spawns the sidecar with explicit --data-dir and --port arguments and
 //! a sanitized environment, injects the API base URL into the webview
 //! before any app code runs, shows a visible splash over
-//! workspace.html until GET /health returns the expected body, and
-//! kills the sidecar on exit. Automatic restarts are capped so a
-//! crashing backend cannot loop forever; the budget resets only after
+//! workspace.html until GET /health returns a signed proof for this
+//! launch (per-launch secret + instance id, see below), and
+//! kills the sidecar on exit. A sidecar that proved healthy and
+//! then stops answering signed health probes is treated as hung
+//! and replaced through the same capped restart path. Automatic
+//! restarts are capped so a crashing backend cannot loop forever;
+//! the budget resets only after
 //! a sustained healthy period, and a banner explains restart /
 //! exhausted-budget states instead of leaving a silently dead app. If
 //! the old port is busy at restart time (a foreign process or an
@@ -16,8 +20,38 @@
 //! reinjects the API base into the frontend, reloading it in place so
 //! the baked-in initialization script cannot resurrect the dead port.
 //!
+//! Per-launch credentials: the shell generates a fresh launch
+//! secret and instance id for every app launch, passes them to the
+//! sidecar via its environment, and injects the secret into the
+//! webview in memory only. The sidecar requires the secret for
+//! desktop-session (forgeable loopback headers alone no longer
+//! mint a session for another local user) and signs health
+//! responses with it (HMAC over a fresh shell nonce), so a foreign
+//! process or a previous launch's orphan on the port is never
+//! mistaken for this launch's backend. Neither value is logged or
+//! written to disk; a sidecar restart within the same app launch
+//! reuses the pair, the next app launch rotates both.
+//!
 //! Single instance: a second launch focuses the running window
 //! instead of spawning a second sidecar against the same data dir.
+//!
+//! Shutdown policy (Batch 03): closing the window stops the
+//! sidecar tree -- work does not continue in the background. When
+//! the signed health body reports active work (training runs,
+//! dataset imports, benchmarks), the close is intercepted and a
+//! native dialog warns that closing stops it and it may not
+//! resume; no active work (or an unreachable/dead backend, which
+//! must never trap the user) closes immediately. A confirmed
+//! close first asks the sidecar to shut down gracefully
+//! (POST /health/shutdown with the per-launch secret: API drains,
+//! supervisor stops worker/beat children in order), waits a
+//! bounded grace for the process to exit, and only then
+//! force-kills the tree, so no orphan survives either path. Hung
+//! recovery stays force-only. Windows logoff/shutdown arrives as
+//! the same window close request; if the user does not answer the
+//! dialog, Windows eventually force-terminates the app and crash
+//! recovery reconciles the interrupted work on next launch --
+//! the shell cannot (and must not) block logoff indefinitely.
 //!
 //! External links never navigate the webview away from the app: only
 //! allowlisted Kaggle / Colab https URLs and mailto: links are handed
@@ -36,11 +70,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri::{
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 /// Health wait budget before the startup banner replaces the splash.
 /// PyInstaller onedir cold start plus Alembic migrations on an
@@ -54,12 +93,123 @@ const MAX_RESTARTS: u32 = 3;
 /// Resetting on the first healthy response would let a backend that
 /// crashes seconds after every start loop forever.
 const STABLE_HEALTH_RESET: Duration = Duration::from_secs(30);
+/// Continuous unhealthy time, after the sidecar has already proven
+/// healthy in this generation, before it is treated as hung and
+/// replaced. A live-but-unresponsive sidecar never fires the
+/// termination handler, so without this the app sat behind a banner
+/// forever with a dead backend holding the database. Sixty seconds
+/// of failed signed probes (each probe itself time-boxed) is far
+/// beyond a training-saturated laptop delaying a trivial health
+/// response, and recovery spends the same capped restart budget as
+/// a crash, so a repeatedly hanging backend cannot loop forever.
+/// Startup is excluded (ever-healthy required): killing a sidecar
+/// mid-migration on a slow first launch would be worse than waiting.
+const HUNG_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Consecutive failed probes also required for hung recovery, so
+/// a wall-clock jump the monotonic clock absorbed (laptop suspend
+/// between probes) cannot condemn a sidecar on one post-wake probe:
+/// it must keep failing, awake, probe after probe.
+const HUNG_MIN_FAILED_PROBES: u32 = 6;
+
+/// Whether a sidecar generation is due hung recovery: it proved
+/// healthy at least once, then stayed unhealthy continuously for
+/// the full hung timeout across repeated failed probes.
+fn hung_recovery_due(
+    ever_healthy: bool,
+    unhealthy_for: Duration,
+    failed_probes: u32,
+) -> bool {
+    ever_healthy
+        && unhealthy_for >= HUNG_HEALTH_TIMEOUT
+        && failed_probes >= HUNG_MIN_FAILED_PROBES
+}
+/// Sanitized active-work counts from the signed desktop health
+/// body (backend app.services.desktop_active_work). Counts only:
+/// the shell needs "is anything running, and roughly what", never
+/// ids or names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveWork {
+    runs: u32,
+    imports: u32,
+    benchmarks: u32,
+    total: u32,
+}
+
+/// What a window close request should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseDecision {
+    /// Close now: already confirmed, nothing active, or the
+    /// backend could not be probed (dead/hung/unknown counts must
+    /// never trap the user in the app).
+    Allow,
+    /// A close probe/dialog is already in flight; prevent this
+    /// request silently instead of stacking dialogs.
+    Wait,
+    /// Active work would be stopped: warn before closing.
+    Prompt(ActiveWork),
+}
+
+fn close_decision(
+    confirmed: bool,
+    prompt_open: bool,
+    probe: Option<ActiveWork>,
+) -> CloseDecision {
+    if confirmed {
+        return CloseDecision::Allow;
+    }
+    if prompt_open {
+        return CloseDecision::Wait;
+    }
+    match probe {
+        Some(work) if work.total > 0 => CloseDecision::Prompt(work),
+        _ => CloseDecision::Allow,
+    }
+}
+
+/// Native-dialog text for closing over active work. Says plainly
+/// that the work stops and may not resume; never claims it keeps
+/// running in the background.
+fn close_warning_message(work: ActiveWork) -> String {
+    fn part(count: u32, singular: &str, plural: &str) -> Option<String> {
+        match count {
+            0 => None,
+            1 => Some(format!("1 {singular}")),
+            n => Some(format!("{n} {plural}")),
+        }
+    }
+    let parts: Vec<String> = [
+        part(work.runs, "training run", "training runs"),
+        part(work.imports, "dataset import", "dataset imports"),
+        part(
+            work.benchmarks,
+            "feature-selection benchmark",
+            "feature-selection benchmarks",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!(
+        "Work is still in progress: {}.\n\nClosing Melyron now will stop it. \
+         It will not keep running in the background, and it may not resume \
+         when you reopen Melyron.",
+        parts.join(", ")
+    )
+}
+
 const SIDECAR_NAME: &str = "melyron-backend";
 
 struct SidecarState {
     child: Option<CommandChild>,
     restarts: u32,
     shutting_down: bool,
+    /// User confirmed closing despite active work (or no warning
+    /// was needed): the next CloseRequested is allowed through.
+    close_confirmed: bool,
+    /// A close probe/dialog is already in flight: further close
+    /// requests are prevented silently instead of stacking dialogs.
+    close_prompt_open: bool,
     port: u16,
     /// Port the frontend was last injected with. Differs from `port`
     /// after a busy-port restart until the health monitor reinjects
@@ -69,6 +219,10 @@ struct SidecarState {
     /// Incremented on every spawn so a health monitor belonging to a
     /// previous sidecar generation can tell it is stale and exit.
     generation: u64,
+    /// Per-launch credentials generated once per app launch (see
+    /// module docs). Never logged or persisted.
+    launch_secret: String,
+    instance_id: String,
 }
 
 struct AppState(Arc<Mutex<SidecarState>>);
@@ -99,6 +253,35 @@ fn free_loopback_port() -> std::io::Result<u16> {
     let port = listener.local_addr()?.port();
     drop(listener);
     Ok(port)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Fresh OS-random hex token. Failure is fatal to setup: falling
+/// back to a predictable secret would silently reopen the
+/// forgeable-header hole this exists to close.
+fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer)
+        .map_err(|error| format!("cannot generate launch credentials: {error}"))?;
+    Ok(hex_encode(&buffer))
+}
+
+/// (launch secret, instance id) for one app launch: 32-byte secret
+/// (64 hex chars), 16-byte instance id (32 hex chars).
+fn generate_launch_credentials() -> Result<(String, String), String> {
+    Ok((random_hex(32)?, random_hex(16)?))
+}
+
+/// Expected health proof for one probe nonce. Mirrors
+/// backend/app/services/desktop_launch.py exactly.
+fn health_proof(launch_secret: &str, instance_id: &str, nonce: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(launch_secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("melyron-health-v1:{instance_id}:{nonce}").as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
 }
 
 /// Whether nothing currently holds `port` on loopback. A false
@@ -219,23 +402,38 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Validate a raw /health response: HTTP 200 *and* the expected JSON
-/// body (`{"status":"healthy","version":...}`). Status alone would
-/// accept any foreign process that won the port race.
-fn health_response_ok(response: &[u8]) -> bool {
+/// Validate a raw /health response: HTTP 200, the expected JSON
+/// body, this launch's instance id, and the HMAC proof for the
+/// nonce this probe sent. Status/body alone would accept any
+/// foreign process (or a previous launch's orphan) that won the
+/// port race; the proof cannot be forged without the launch
+/// secret and cannot be replayed against a fresh nonce.
+fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proof: &str) -> bool {
+    health_response_body(response, expected_instance_id, expected_proof).is_some()
+}
+
+/// Validated, whitespace-compacted health body, or None. The body
+/// is only trusted after the instance id + HMAC proof check, so
+/// active-work counts parsed from it cannot be forged by a foreign
+/// process on the port.
+fn health_response_body(
+    response: &[u8],
+    expected_instance_id: &str,
+    expected_proof: &str,
+) -> Option<String> {
     let text = String::from_utf8_lossy(response);
     let (head, body) = match text.split_once("\r\n\r\n") {
         Some(parts) => parts,
         None => match text.split_once("\n\n") {
             Some(parts) => parts,
-            None => return false,
+            None => return None,
         },
     };
     let status_line = head.lines().next().unwrap_or_default();
     let status_ok =
         status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200");
     if !status_ok {
-        return false;
+        return None;
     }
     let body_bytes: Vec<u8> = if head
         .to_ascii_lowercase()
@@ -243,7 +441,7 @@ fn health_response_ok(response: &[u8]) -> bool {
     {
         match decode_chunked(body.as_bytes()) {
             Some(decoded) => decoded,
-            None => return false,
+            None => return None,
         }
     } else {
         body.as_bytes().to_vec()
@@ -252,27 +450,72 @@ fn health_response_ok(response: &[u8]) -> bool {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    compact.contains("\"status\":\"healthy\"") && compact.contains("\"version\":")
+    let valid = compact.contains("\"status\":\"healthy\"")
+        && compact.contains("\"version\":")
+        && compact.contains(&format!("\"instance_id\":\"{expected_instance_id}\""))
+        && compact.contains(&format!("\"proof\":\"{expected_proof}\""));
+    if valid {
+        Some(compact)
+    } else {
+        None
+    }
+}
+
+/// Parse the sanitized active-work counts out of a validated,
+/// compacted health body. Missing/malformed/inconsistent counts
+/// read as unknown (None): the close path then closes without
+/// warning rather than trapping the user on a parse failure.
+fn parse_active_work(compact_body: &str) -> Option<ActiveWork> {
+    let start = compact_body.find("\"active_work\":{")?;
+    let section = &compact_body[start..];
+    let end = section.find('}')?;
+    let section = &section[..end];
+    let field = |name: &str| -> Option<u32> {
+        let needle = format!("\"{name}\":");
+        let at = section.find(&needle)? + needle.len();
+        let digits: String = section[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse().ok()
+    };
+    let work = ActiveWork {
+        runs: field("runs")?,
+        imports: field("imports")?,
+        benchmarks: field("benchmarks")?,
+        total: field("total")?,
+    };
+    if work.total != work.runs + work.imports + work.benchmarks {
+        return None;
+    }
+    Some(work)
 }
 
 /// One plain-HTTP health probe against the sidecar. No HTTP client
-/// dependency for a single loopback GET.
-fn health_ok(port: u16) -> bool {
-    let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
-        Ok(addr) => addr,
-        Err(_) => return false,
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
-    };
+/// dependency for a single loopback GET. Each probe carries a
+/// fresh random nonce; the response must prove possession of this
+/// launch's secret for exactly that nonce.
+fn health_ok(port: u16, launch_secret: &str, instance_id: &str) -> bool {
+    health_body(port, launch_secret, instance_id).is_some()
+}
+
+/// One signed health probe returning the validated compact body.
+/// None on any transport/identity failure: callers treat that as
+/// "backend unreachable or not ours", never as proof of no work
+/// beyond the close path's documented close-anyway policy.
+fn health_body(port: u16, launch_secret: &str, instance_id: &str) -> Option<String> {
+    let nonce = random_hex(16).ok()?;
+    let expected_proof = health_proof(launch_secret, instance_id, &nonce);
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let request = format!(
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Melyron-Health-Nonce: {nonce}\r\nConnection: close\r\n\r\n"
     );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
+    stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::with_capacity(512);
     let mut buf = [0u8; 1024];
     loop {
@@ -289,7 +532,89 @@ fn health_ok(port: u16) -> bool {
             Err(_) => break,
         }
     }
-    health_response_ok(&response)
+    health_response_body(&response, instance_id, &expected_proof)
+}
+
+/// Active-work counts for the close warning, from one signed
+/// health probe. None = unknown (backend dead/hung, counts
+/// omitted): the close decision closes without warning.
+fn probe_active_work(
+    port: u16,
+    launch_secret: &str,
+    instance_id: &str,
+) -> Option<ActiveWork> {
+    let body = health_body(port, launch_secret, instance_id)?;
+    parse_active_work(&body)
+}
+
+/// Ask the sidecar to shut down gracefully (Batch 03): POST
+/// /health/shutdown with the per-launch secret. True only on the
+/// backend's 202; any failure means the caller force-kills after
+/// its bounded grace instead of waiting in vain. This replaces
+/// taskkill-without-/F, which posts WM_CLOSE to top-level windows
+/// the sidecar tree does not have (CREATE_NO_WINDOW children), so
+/// it would never reach the backend.
+fn request_graceful_shutdown(port: u16, launch_secret: &str) -> bool {
+    let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
+        Ok(addr) => addr,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request = format!(
+        "POST /health/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         X-Melyron-Desktop-Launch-Secret: {launch_secret}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = Vec::with_capacity(256);
+    let mut buf = [0u8; 512];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                if response.len() > 4096 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    let status_line = text.lines().next().unwrap_or_default();
+    status_line.starts_with("HTTP/1.1 202") || status_line.starts_with("HTTP/1.0 202")
+}
+
+/// Whether a pid still exists. Used only to bound the graceful
+/// shutdown wait; a wrong answer degrades to the force-kill path,
+/// never to an orphan (the tree kill runs regardless).
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) => {
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("\",\"{pid}\",\""))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
 }
 
 /// Environment keys that must never leak from the user's shell into
@@ -302,6 +627,7 @@ fn health_ok(port: u16) -> bool {
 fn is_sanitized_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("PYTHON")
+        || upper.starts_with("MELYRON_DESKTOP_")
         || upper.starts_with("WEBVIEW2_")
         || upper.starts_with("JWT_")
         || upper.ends_with("_ENCRYPTION_KEY")
@@ -422,8 +748,11 @@ fn hide_startup(app: &AppHandle) {
 /// `__MELYRON_DESKTOP__` update is kept and a reload that would
 /// revert the port is skipped.
 fn api_reinject_script(port: u16) -> String {
+    // The launch secret survives the port swap in memory only; it
+    // is deliberately never written to sessionStorage (the baked
+    // initialization script re-injects it after the reload).
     format!(
-        r#"(function(){{var url='http://127.0.0.1:{port}';var stored=false;try{{sessionStorage.setItem('melyron-api-base-url',url);stored=sessionStorage.getItem('melyron-api-base-url')===url;}}catch(e){{}}window.__MELYRON_DESKTOP__={{apiBaseUrl:url}};if(stored)window.location.reload();}})();"#
+        r#"(function(){{var url='http://127.0.0.1:{port}';var stored=false;try{{sessionStorage.setItem('melyron-api-base-url',url);stored=sessionStorage.getItem('melyron-api-base-url')===url;}}catch(e){{}}var prev=window.__MELYRON_DESKTOP__||{{}};window.__MELYRON_DESKTOP__={{apiBaseUrl:url,launchSecret:prev.launchSecret}};if(stored)window.location.reload();}})();"#
     )
 }
 
@@ -570,10 +899,16 @@ fn spawn_health_monitor(
     port: u16,
     data_dir: PathBuf,
     initial_banner: Option<String>,
+    launch_secret: String,
+    instance_id: String,
 ) {
     std::thread::spawn(move || {
         let mut healthy_since: Option<Instant> = None;
         let mut unhealthy_since: Option<Instant> = None;
+        // Hung recovery only for a generation that already proved
+        // healthy; a slow first start (migrations) is never killed.
+        let mut ever_healthy = false;
+        let mut failed_probes: u32 = 0;
         let mut banner_message = initial_banner;
         let mut banner_escalated = false;
         let mut tick: u64 = 0;
@@ -598,7 +933,9 @@ fn spawn_health_monitor(
             // generation's port before anything else, even while the
             // sidecar is still starting.
             maybe_reinject_frontend(&app, generation, port, &data_dir);
-            if health_ok(port) {
+            if health_ok(port, &launch_secret, &instance_id) {
+                ever_healthy = true;
+                failed_probes = 0;
                 if healthy_since.is_none() {
                     healthy_since = Some(Instant::now());
                     unhealthy_since = None;
@@ -636,7 +973,15 @@ fn spawn_health_monitor(
                 }
             } else {
                 healthy_since = None;
+                failed_probes = failed_probes.saturating_add(1);
                 let since = *unhealthy_since.get_or_insert_with(Instant::now);
+                if hung_recovery_due(ever_healthy, since.elapsed(), failed_probes)
+                    && recover_hung_sidecar(&app, generation, &data_dir)
+                {
+                    // This generation is fenced and being replaced;
+                    // its monitor must not keep probing or banner.
+                    return;
+                }
                 if since.elapsed() >= HEALTH_TIMEOUT && !banner_escalated {
                     banner_escalated = true;
                     let message = if banner_message.is_some() {
@@ -676,8 +1021,11 @@ fn spawn_health_monitor(
 /// The sidecar receives only the data dir and port as arguments; it
 /// derives DATABASE_URL / STORAGE_DIR / broker URLs from the data dir
 /// (backend/desktop.env.example documents the profile). No secrets are
-/// passed on the command line, and the inherited environment is
-/// sanitized so shell variables cannot override the desktop profile.
+/// passed on the command line: the per-launch secret/instance id go
+/// through the environment (inherited copies are sanitized out
+/// first, so a preset value can never substitute a known secret),
+/// and the inherited environment is sanitized so shell variables
+/// cannot override the desktop profile.
 /// `restart_banner` is Some(message) on the restart path: the message
 /// already shown to the user, handed to the health monitor so it is
 /// preserved (not overwritten) while the new sidecar starts. A
@@ -685,7 +1033,7 @@ fn spawn_health_monitor(
 /// when it is busy; the initial spawn trusts the just-picked port.
 fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), String> {
     let is_restart = restart_banner.is_some();
-    let (mut port, data_dir) = {
+    let (mut port, data_dir, launch_secret, instance_id) = {
         let mutex = state_mutex(app);
         let guard = mutex.lock().map_err(|_| "state lock poisoned")?;
         // Refuse up front: a restart thread racing app exit must not
@@ -699,7 +1047,12 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         if guard.child.is_some() {
             return Err("sidecar spawn refused: already running".to_string());
         }
-        (guard.port, guard.data_dir.clone())
+        (
+            guard.port,
+            guard.data_dir.clone(),
+            guard.launch_secret.clone(),
+            guard.instance_id.clone(),
+        )
     };
 
     if is_restart {
@@ -778,6 +1131,8 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         .env_clear()
         .envs(sanitized_sidecar_env())
         .env("ENVIRONMENT", "desktop")
+        .env("MELYRON_DESKTOP_LAUNCH_SECRET", launch_secret.clone())
+        .env("MELYRON_DESKTOP_INSTANCE_ID", instance_id.clone())
         // Unbuffered so sidecar logs reach shell.log promptly instead
         // of sitting in a pipe buffer when the process dies; UTF-8 so
         // Windows code pages cannot mangle log lines / paths.
@@ -841,7 +1196,15 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         &format!("sidecar started pid={child_pid} port={port}"),
     );
 
-    spawn_health_monitor(app.clone(), generation, port, data_dir.clone(), restart_banner);
+    spawn_health_monitor(
+        app.clone(),
+        generation,
+        port,
+        data_dir.clone(),
+        restart_banner,
+        launch_secret,
+        instance_id,
+    );
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -862,7 +1225,7 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                     }
                 }
                 CommandEvent::Terminated(payload) => {
-                    let (should_restart, shutting_down, restarts_used, data_dir) = {
+                    let (should_restart, shutting_down, current_generation, restarts_used, data_dir) = {
                         let mutex = state_mutex(&app_handle);
                         let guard = mutex.lock();
                         match guard {
@@ -884,11 +1247,12 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                                 (
                                     restart,
                                     guard.shutting_down,
+                                    current,
                                     guard.restarts,
                                     guard.data_dir.clone(),
                                 )
                             }
-                            Err(_) => (false, true, 0, PathBuf::new()),
+                            Err(_) => (false, true, false, 0, PathBuf::new()),
                         }
                     };
                     log_line(
@@ -926,8 +1290,11 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                                 );
                             }
                         });
-                    } else if !shutting_down {
+                    } else if current_generation && !shutting_down {
                         // Budget exhausted: say so in the window, not
+                        // A stale termination (hung-recovery kill of a
+                        // fenced generation) must not flash this banner
+                        // over the restarting message.
                         // just the log -- the app must not look alive
                         // with a permanently dead backend.
                         show_banner(
@@ -947,39 +1314,164 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
     Ok(())
 }
 
+/// Bounded wait for the sidecar to exit after a graceful
+/// shutdown request: API drain (5s backend cap) plus supervisor
+/// child teardown. Past this the tree is force-killed.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn kill_sidecar(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
     let mutex = state.0.clone();
-    let child = match mutex.lock() {
+    let (child, port, launch_secret, data_dir) = match mutex.lock() {
         Ok(mut guard) => {
             guard.shutting_down = true;
-            guard.child.take()
+            (
+                guard.child.take(),
+                guard.port,
+                guard.launch_secret.clone(),
+                guard.data_dir.clone(),
+            )
         }
-        Err(_) => None,
+        Err(_) => (None, 0, String::new(), PathBuf::new()),
     };
-    if let Some(child) = child {
-        // On Windows, terminate the whole tree (serve + worker/beat
-        // children share the sidecar image) so no orphan keeps the
-        // database or install files locked. The workers also have a
-        // parent watchdog, but an installer / immediate relaunch
-        // cannot wait for it to notice.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &child.pid().to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+    let Some(child) = child else {
+        return;
+    };
+    // Graceful first (Batch 03): signed shutdown request, bounded
+    // wait for the process to exit on its own (API drain +
+    // supervisor stops worker/beat in order + lock released),
+    // force-kill only as the last resort. A sidecar that is dead,
+    // hung, or too old to answer falls straight through to the
+    // force path, so close never waits on a shutdown that will
+    // not happen. Hung recovery does not use this path: it
+    // force-kills immediately via kill_child_tree.
+    let pid = child.pid();
+    if request_graceful_shutdown(port, &launch_secret) {
+        log_line(
+            &data_dir,
+            "graceful sidecar shutdown requested; waiting for exit",
+        );
+        let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let _ = child.kill();
+        if !pid_alive(pid) {
+            log_line(&data_dir, "sidecar exited gracefully");
+            // Reap any straggler children the supervisor could not
+            // stop; the tree kill is a no-op for a dead pid.
+            kill_child_tree(child);
+            return;
+        }
+        log_line(
+            &data_dir,
+            "sidecar did not exit within graceful timeout; force-killing tree",
+        );
     }
+    kill_child_tree(child);
+}
+
+/// Kill one sidecar child and, on Windows, its whole tree (serve +
+/// worker/beat children share the sidecar image) so no orphan keeps
+/// the database or install files locked. The workers also have a
+/// parent watchdog, but an installer / immediate relaunch / hung
+/// replacement cannot wait for it to notice.
+fn kill_child_tree(child: CommandChild) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.pid().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// Replace a hung-but-alive sidecar generation. Claims the restart
+/// under the state lock (only the current generation, not shutting
+/// down, child still registered), fences the old generation by
+/// incrementing it so the killed child's termination event and its
+/// health monitor both read as stale and cannot double-count the
+/// restart budget or double-spawn, then kills the tree outside the
+/// lock and respawns through the normal restart path (busy-port
+/// probe + frontend reinjection included). Spends the same capped
+/// budget as a crash; with the budget exhausted the hung child is
+/// still killed (it holds the database locks) and the banner says
+/// to reopen. Returns true when this call claimed the generation.
+fn recover_hung_sidecar(app: &AppHandle, generation: u64, data_dir: &Path) -> bool {
+    let (child, restarts_used, budget_left) = {
+        let mutex = state_mutex(app);
+        let locked = mutex.lock();
+        match locked {
+            Ok(mut guard) => {
+                if guard.generation != generation
+                    || guard.shutting_down
+                    || guard.child.is_none()
+                {
+                    return false;
+                }
+                let budget_left = guard.restarts < MAX_RESTARTS;
+                if budget_left {
+                    guard.restarts += 1;
+                }
+                guard.generation = guard.generation.wrapping_add(1);
+                (guard.child.take(), guard.restarts, budget_left)
+            }
+            Err(_) => return false,
+        }
+    };
+    log_line(
+        data_dir,
+        &format!(
+            "sidecar hung (no signed health for {}s after being healthy); \
+             replacing it, restart={budget_left}",
+            HUNG_HEALTH_TIMEOUT.as_secs()
+        ),
+    );
+    if let Some(child) = child {
+        kill_child_tree(child);
+    }
+    if budget_left {
+        let restart_message = format!(
+            "The Melyron backend stopped responding and is restarting (attempt {restarts_used} of {MAX_RESTARTS})…"
+        );
+        show_banner(app, &restart_message);
+        let restart_handle = app.clone();
+        let restart_data_dir = data_dir.to_path_buf();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if let Err(error) = spawn_sidecar(&restart_handle, Some(restart_message)) {
+                log_line(
+                    &restart_data_dir,
+                    &format!("hung sidecar restart failed: {error}"),
+                );
+                show_banner(
+                    &restart_handle,
+                    &format!(
+                        "The Melyron backend could not restart. Logs: {}",
+                        restart_data_dir.join("logs").display()
+                    ),
+                );
+            }
+        });
+    } else {
+        show_banner(
+            app,
+            &format!(
+                "The Melyron backend stopped responding and could not be restarted. Please reopen Melyron. Logs: {}",
+                data_dir.join("logs").display()
+            ),
+        );
+    }
+    true
 }
 
 /// Initialization script: injected before any app code runs, on every
-/// navigation. Sets the desktop API base (a sessionStorage override
+/// navigation. Sets the desktop API base and the per-launch secret
+/// (memory only, never storage; a sessionStorage override
 /// left by a busy-port restart wins over the port baked in here, so
 /// reloading after reinjection cannot resurrect the dead port),
 /// paints the startup splash (once per session, until the shell
@@ -989,7 +1481,8 @@ fn kill_sidecar(app: &AppHandle) {
 /// reloads, until the backend recovers), and neutralizes the shell
 /// plugin's injected _blank click handler for external links so the
 /// native new-window handler -- with its allowlist -- decides.
-fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
+fn initialization_script(port: u16, launch_secret: &str, spawn_error: Option<&str>) -> String {
+    let launch_secret_js = js_string_literal(launch_secret);
     let spawn_error_js = match spawn_error {
         Some(message) => js_string_literal(message),
         None => "null".to_string(),
@@ -1003,7 +1496,7 @@ fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
     var match = override && override.match(/^http:\/\/127\.0\.0\.1:([0-9]+)$/);
     if (match && +match[1] >= 1 && +match[1] <= 65535) apiBaseUrl = override;
   }} catch (e) {{}}
-  window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: apiBaseUrl }};
+  window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: apiBaseUrl, launchSecret: {launch_secret_js} }};
 }})();
 (function () {{
   var SPLASH_ID = "melyron-splash";
@@ -1128,14 +1621,21 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
     }
 
     let port = free_loopback_port().map_err(|e| format!("cannot pick a loopback port: {e}"))?;
+    // Fresh per app launch; failure aborts setup rather than
+    // running with a predictable or missing secret.
+    let (launch_secret, instance_id) = generate_launch_credentials()?;
     app.manage(AppState(Arc::new(Mutex::new(SidecarState {
         child: None,
         restarts: 0,
         shutting_down: false,
+        close_confirmed: false,
+        close_prompt_open: false,
         port,
         frontend_port: port,
         data_dir: data_dir.clone(),
         generation: 0,
+        launch_secret: launch_secret.clone(),
+        instance_id,
     }))));
 
     // Spawn before creating the window so the injected API base URL
@@ -1154,7 +1654,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
         )
     });
 
-    let init_script = initialization_script(port, spawn_error_banner.as_deref());
+    let init_script = initialization_script(port, &launch_secret, spawn_error_banner.as_deref());
     let nav_app = app.handle().clone();
     let new_window_app = app.handle().clone();
     let window = WebviewWindowBuilder::new(
@@ -1199,13 +1699,124 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
     .build()
     .map_err(|e| format!("cannot create main window: {e}"))?;
 
+    // Close policy (Batch 03): intercept the window close so
+    // active work is warned about before the sidecar tree stops.
+    // The handler itself only prevents the close and hands off to
+    // a probe thread (a signed health probe must not block the
+    // main thread); a confirmed close re-requests the close and
+    // is allowed straight through.
+    let close_app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api } = event {
+            if close_already_confirmed(&close_app) {
+                return;
+            }
+            api.prevent_close();
+            begin_close_probe(close_app.clone());
+        }
+    });
+
     let _ = window.show();
     let _ = window.set_focus();
     Ok(())
 }
 
+fn close_already_confirmed(app: &AppHandle) -> bool {
+    let mutex = state_mutex(app);
+    let locked = mutex.lock();
+    match locked {
+        Ok(guard) => guard.close_confirmed || guard.shutting_down,
+        // Poisoned state must never trap the user in the app.
+        Err(_) => true,
+    }
+}
+
+fn set_close_state(app: &AppHandle, confirmed: bool, prompt_open: bool) {
+    let mutex = state_mutex(app);
+    let locked = mutex.lock();
+    if let Ok(mut guard) = locked {
+        guard.close_confirmed = confirmed;
+        guard.close_prompt_open = prompt_open;
+    }
+}
+
+fn close_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.close();
+    }
+}
+
+/// Probe active work off the main thread and resolve a prevented
+/// close request: allow it (nothing active / backend unreachable),
+/// or warn with a native dialog and let the user decide. Repeated
+/// close requests while a probe/dialog is in flight are ignored
+/// (the handler already prevented them).
+fn begin_close_probe(app: AppHandle) {
+    let (port, launch_secret, instance_id, data_dir) = {
+        let mutex = state_mutex(&app);
+        let locked = mutex.lock();
+        match locked {
+            Ok(mut guard) => {
+                if guard.close_prompt_open {
+                    return;
+                }
+                guard.close_prompt_open = true;
+                (
+                    guard.port,
+                    guard.launch_secret.clone(),
+                    guard.instance_id.clone(),
+                    guard.data_dir.clone(),
+                )
+            }
+            Err(_) => {
+                // Cannot track the prompt; close rather than trap.
+                close_main_window(&app);
+                return;
+            }
+        }
+    };
+    std::thread::spawn(move || {
+        let probe = probe_active_work(port, &launch_secret, &instance_id);
+        match close_decision(false, false, probe) {
+            CloseDecision::Allow => {
+                set_close_state(&app, true, false);
+                close_main_window(&app);
+            }
+            CloseDecision::Wait => {
+                set_close_state(&app, false, false);
+            }
+            CloseDecision::Prompt(work) => {
+                log_line(
+                    &data_dir,
+                    &format!(
+                        "close requested with active work (runs={} imports={} benchmarks={}); warning user",
+                        work.runs, work.imports, work.benchmarks
+                    ),
+                );
+                let dialog_app = app.clone();
+                app.dialog()
+                    .message(close_warning_message(work))
+                    .title("Melyron")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "Close anyway".to_string(),
+                        "Keep working".to_string(),
+                    ))
+                    .show(move |confirmed| {
+                        if confirmed {
+                            set_close_state(&dialog_app, true, false);
+                            close_main_window(&dialog_app);
+                        } else {
+                            set_close_state(&dialog_app, false, false);
+                        }
+                    });
+            }
+        }
+    });
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Single instance must be registered first: a second launch
         // focuses the running window and exits before it can spawn a
         // competing sidecar against the same data dir.
@@ -1256,13 +1867,39 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Melyron desktop")
-        .run(|app_handle, event| {
-            if let RunEvent::Exit = event {
-                kill_sidecar(app_handle);
-            }
-        });
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            // The common cause on Windows is a missing or corrupt
+            // WebView2 runtime (offline install where the download
+            // bootstrapper could not fetch it, or a damaged Edge
+            // WebView install). A panic here is a silent crash:
+            // release builds have no console. Show a native dialog
+            // (rfd needs no webview) naming the likely cause and the
+            // remedy, then exit non-zero.
+            eprintln!("[melyron-desktop] failed to build shell: {error}");
+            let _ = rfd::MessageDialog::new()
+                .set_title("Melyron could not start")
+                .set_description(startup_error_message(&error.to_string()))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(1);
+        }
+    };
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            kill_sidecar(app_handle);
+        }
+    });
+}
+
+/// User-facing text for a shell build failure. Pure so the wording
+/// (WebView2 remedy first, raw error last) is unit-tested.
+fn startup_error_message(error: &str) -> String {
+    format!(
+        "Melyron could not start.\n\n         On Windows this usually means the Microsoft Edge WebView2          Runtime is missing or damaged. Connect to the internet and          run the Melyron installer again (it downloads WebView2), or          install the WebView2 Runtime from Microsoft, then start          Melyron again.\n\nDetails: {error}"
+    )
 }
 
 #[cfg(test)]
@@ -1313,6 +1950,17 @@ mod tests {
     }
 
     #[test]
+    fn startup_error_names_webview2_remedy() {
+        // Missing/corrupt WebView2 must never be a silent crash:
+        // the dialog names the runtime, the remedy, and keeps the
+        // raw error for support.
+        let message = startup_error_message("webview creation failed");
+        assert!(message.contains("WebView2 Runtime is missing or damaged"));
+        assert!(message.contains("run the Melyron installer again"));
+        assert!(message.contains("Details: webview creation failed"));
+    }
+
+    #[test]
     fn internal_navigation_stays_in_app() {
         assert!(is_internal_url(&url(
             "https://tauri.localhost/workspace.html"
@@ -1326,15 +1974,174 @@ mod tests {
 
     #[test]
     fn health_body_is_validated() {
-        let ok = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 38\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
-        assert!(health_response_ok(ok));
+        let secret = "a".repeat(64);
+        let instance = "b".repeat(32);
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let proof = health_proof(&secret, &instance, nonce);
+        let body = format!(
+            "{{\"status\":\"healthy\",\"version\":\"0.1.0\",\"instance_id\":\"{instance}\",\"proof\":\"{proof}\"}}"
+        );
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert!(health_response_ok(ok.as_bytes(), &instance, &proof));
         // Foreign process on the port: 200 but wrong body.
         let foreign = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
-        assert!(!health_response_ok(foreign));
-        let unhealthy = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
-        assert!(!health_response_ok(unhealthy));
-        let chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n25\r\n{\"status\": \"healthy\", \"version\": \"1\"}\r\n0\r\n\r\n";
-        assert!(health_response_ok(chunked));
+        assert!(!health_response_ok(foreign, &instance, &proof));
+        // Healthy body without this launch's identity/proof (the
+        // old contract, e.g. a previous launch's orphan) is refused.
+        let unsigned = b"HTTP/1.1 200 OK\r\ncontent-length: 38\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
+        assert!(!health_response_ok(unsigned, &instance, &proof));
+        // Right shape, wrong instance or wrong proof: refused.
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &"c".repeat(32),
+            &proof
+        ));
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &instance,
+            &"0".repeat(64)
+        ));
+        let unhealthy = format!(
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n{body}"
+        );
+        assert!(!health_response_ok(
+            unhealthy.as_bytes(),
+            &instance,
+            &proof
+        ));
+        // Chunked encoding of the same signed body still validates.
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        assert!(health_response_ok(chunked.as_bytes(), &instance, &proof));
+        // Proof binds the nonce: a captured proof does not verify
+        // against a fresh probe.
+        let other_proof = health_proof(&secret, &instance, &"f".repeat(32));
+        assert_ne!(proof, other_proof);
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &instance,
+            &other_proof
+        ));
+    }
+
+    #[test]
+    fn hung_recovery_requires_prior_health_and_full_timeout() {
+        // Never healthy (slow first start / migrations): never kill.
+        assert!(!hung_recovery_due(false, Duration::from_secs(3600), 99));
+        // Healthy before, brief outage: not hung yet.
+        assert!(!hung_recovery_due(
+            true,
+            HUNG_HEALTH_TIMEOUT - Duration::from_secs(1),
+            99
+        ));
+        // Long elapsed but few probes (suspend absorbed the gap):
+        // one post-wake failure must not condemn the sidecar.
+        assert!(!hung_recovery_due(true, Duration::from_secs(3600), 1));
+        // Healthy before, full continuous outage: replace it.
+        assert!(hung_recovery_due(
+            true,
+            HUNG_HEALTH_TIMEOUT,
+            HUNG_MIN_FAILED_PROBES
+        ));
+        assert!(hung_recovery_due(true, Duration::from_secs(3600), 99));
+    }
+
+    #[test]
+    fn close_decision_warns_only_for_active_work() {
+        let active = ActiveWork {
+            runs: 1,
+            imports: 0,
+            benchmarks: 2,
+            total: 3,
+        };
+        let idle = ActiveWork {
+            runs: 0,
+            imports: 0,
+            benchmarks: 0,
+            total: 0,
+        };
+        // Active work: warn before stopping it.
+        assert_eq!(
+            close_decision(false, false, Some(active)),
+            CloseDecision::Prompt(active)
+        );
+        // Nothing active: close immediately, as before.
+        assert_eq!(
+            close_decision(false, false, Some(idle)),
+            CloseDecision::Allow
+        );
+        // Backend dead/hung or counts unknown: never trap the user.
+        assert_eq!(close_decision(false, false, None), CloseDecision::Allow);
+        // Already confirmed: allow even if work is still active.
+        assert_eq!(
+            close_decision(true, false, Some(active)),
+            CloseDecision::Allow
+        );
+        // A probe/dialog is already in flight: no stacked dialogs.
+        assert_eq!(
+            close_decision(false, true, Some(active)),
+            CloseDecision::Wait
+        );
+    }
+
+    #[test]
+    fn active_work_counts_parse_from_signed_health_body() {
+        let body = "{\"status\":\"healthy\",\"version\":\"0.1.0\",\
+                    \"active_work\":{\"runs\":1,\"imports\":2,\"benchmarks\":0,\"total\":3}}";
+        assert_eq!(
+            parse_active_work(body),
+            Some(ActiveWork {
+                runs: 1,
+                imports: 2,
+                benchmarks: 0,
+                total: 3,
+            })
+        );
+        // Omitted (database failure backend-side): unknown.
+        assert_eq!(parse_active_work("{\"status\":\"healthy\"}"), None);
+        // Inconsistent counts are not trusted.
+        let inconsistent =
+            "{\"active_work\":{\"runs\":1,\"imports\":0,\"benchmarks\":0,\"total\":9}}";
+        assert_eq!(parse_active_work(inconsistent), None);
+        // Malformed numbers: unknown, never a panic.
+        let malformed =
+            "{\"active_work\":{\"runs\":\"x\",\"imports\":0,\"benchmarks\":0,\"total\":0}}";
+        assert_eq!(parse_active_work(malformed), None);
+    }
+
+    #[test]
+    fn close_warning_says_work_stops_and_may_not_resume() {
+        let message = close_warning_message(ActiveWork {
+            runs: 1,
+            imports: 2,
+            benchmarks: 0,
+            total: 3,
+        });
+        assert!(message.contains("1 training run"));
+        assert!(message.contains("2 dataset imports"));
+        assert!(!message.contains("benchmark"));
+        assert!(message.contains("will stop it"));
+        assert!(message.contains("will not keep running in the background"));
+        assert!(message.contains("may not resume"));
+    }
+
+    #[test]
+    fn launch_credentials_are_random_hex() {
+        let (secret, instance) =
+            generate_launch_credentials().expect("OS randomness available");
+        assert_eq!(secret.len(), 64);
+        assert_eq!(instance.len(), 32);
+        assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(instance.chars().all(|c| c.is_ascii_hexdigit()));
+        let (secret2, instance2) =
+            generate_launch_credentials().expect("OS randomness available");
+        assert_ne!(secret, secret2);
+        assert_ne!(instance, instance2);
     }
 
     #[test]
@@ -1351,6 +2158,8 @@ mod tests {
             "ENVIRONMENT",
             "CELERY_BROKER_URL",
             "VIRTUAL_ENV",
+            "MELYRON_DESKTOP_LAUNCH_SECRET",
+            "melyron_desktop_instance_id",
         ] {
             assert!(is_sanitized_env_key(key), "must drop {key}");
         }
@@ -1388,7 +2197,9 @@ mod tests {
         let script = api_reinject_script(45678);
         assert!(script.contains("sessionStorage.setItem('melyron-api-base-url'"));
         assert!(script.contains("http://127.0.0.1:45678"));
-        assert!(script.contains("window.__MELYRON_DESKTOP__={apiBaseUrl:url}"));
+        assert!(script.contains("launchSecret:prev.launchSecret"));
+        // The secret must never be persisted to web storage.
+        assert!(!script.contains("setItem('melyron-launch-secret'"));
         assert!(script.contains("if(stored)window.location.reload()"));
         // No format! brace escapes may leak into the evaluated JS.
         assert!(!script.contains("{{") && !script.contains("}}"));
@@ -1396,7 +2207,9 @@ mod tests {
 
     #[test]
     fn initialization_script_honours_override_and_sticky_dismissal() {
-        let script = initialization_script(45678, None);
+        let script = initialization_script(45678, &"a".repeat(64), None);
+        assert!(script.contains("launchSecret: '"));
+        assert!(script.contains(&"a".repeat(64)));
         assert!(script.contains("http://127.0.0.1:45678"));
         assert!(script.contains("sessionStorage.getItem(\"melyron-api-base-url\")"));
         assert!(script.contains("sessionStorage.getItem(\"melyron-banner-dismissed\")"));
