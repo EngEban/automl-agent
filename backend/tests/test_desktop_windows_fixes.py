@@ -953,11 +953,14 @@ def test_sidecar_spec_ships_dependency_metadata():
         Path(__file__).resolve().parents[2]
         / "desktop" / "melyron-backend.spec"
     ).read_text(encoding="utf-8")
+    # Batch 08: metadata ships via the _METADATA_DISTRIBUTIONS loop
+    # (copy_metadata raises on a wrong name at build time).
+    assert "copy_metadata(_distribution)" in spec
     for distribution in (
         *_DEPENDENCY_DISTRIBUTIONS.values(), "torch", "torchvision",
     ):
-        assert f'copy_metadata("{distribution}")' in spec, distribution
-    assert 'collect_submodules("sklearn")' in spec
+        assert f'"{distribution}"' in spec, distribution
+    assert '_collect("sklearn", 50)' in spec
 
 
 def test_dataloader_workers_zero_on_desktop(tmp_path, monkeypatch):

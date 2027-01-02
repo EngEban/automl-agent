@@ -122,6 +122,24 @@ trade-off record — do not silently switch.
   it, adding ~150 MB, or degrade report rendering with a clear state),
   native wheels (psycopg2 is not needed on desktop/SQLite and should be
   excluded), and Alembic migrations running from inside the bundle.
+- **Bundle completeness (Batch 08):** the spec explicitly collects
+  every runtime-loaded subsystem (Celery/Kombu transports, SQLAlchemy
+  dialects, sklearn estimators, pandas Excel engines, matplotlib
+  backends, PIL plugins, tiktoken encodings, LiteLLM providers,
+  Alembic/Optuna/Kaggle/UCI/ONNX), package data (LiteLLM JSON,
+  Playwright driver, matplotlib fonts, certifi, tzdata, botocore
+  service models), native libs (ONNX Runtime), and dist-info metadata
+  for every direct dependency; each collect is asserted non-trivial
+  at build time. `melyron-backend self-check [--data-dir <dir>]`
+  imports and exercises each subsystem (tiny fit/predict, torch
+  forward pass, Excel round trip, Agg PNG render, Alembic heads,
+  Playwright driver presence, app routes + Celery task registry) and
+  exits non-zero naming every failed probe. `build-sidecar.py` runs
+  it against the built exe with a scrubbed environment (no
+  PYTHONPATH/PYTHONHOME/VIRTUAL_ENV) and the Windows runtime smoke
+  runs it again on the installed app, so a missing module fails CI
+  instead of a user's first run. Library caches (matplotlib, HF,
+  torch) are forced into the data dir, never the install dir.
 - Migrations: on startup, copy the SQLite file to a timestamped backup in
   the data dir, then run Alembic upgrade in a transaction; a failed
   migration must leave the previous database untouched and surface a plain
@@ -235,7 +253,17 @@ Installer size ≠ installed size — report both per platform.
 - **WebView2**: `downloadBootstrapper` (small; downloads the runtime at
   install time). The offline/fixed-runtime modes add roughly 127–180 MB
   and are only justified if offline installation becomes a real
-  requirement.
+  requirement. **Decision still open (Batch 08):** if offline first
+  install is a real requirement, switch to `offlineInstaller`/
+  `embedBootstrapper` and accept the size; until then the failure
+  modes are explicit, never silent -- the NSIS hooks detect a missing
+  runtime before install (warns that setup will download it and needs
+  internet) and after install (warns the app cannot start yet, with
+  the remedy), the runtime smoke asserts the runtime is registered
+  after install, and a shell that cannot build (missing/corrupt
+  WebView2) shows a native dialog naming the runtime and remedy
+  instead of panicking with no console. Corrupt-runtime repair is
+  Microsoft's installer/Edge repair, not ours; the dialog says so.
 - **Updater**: Tauri updater plugin with signed artifacts
   (`bundle.createUpdaterArtifacts`), `plugins.updater.pubkey` +
   HTTPS `plugins.updater.endpoints`. **Generating the signing key pair is

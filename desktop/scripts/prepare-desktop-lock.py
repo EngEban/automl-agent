@@ -32,17 +32,59 @@ PYREADLINE3_STANZA = (
 
 
 def strip_stanza(lines: list[str], package: str) -> list[str]:
+    """Remove one package stanza including its trailing comment lines.
+
+    A pip-compile stanza is the ``name==version \\`` line, its
+    ``--hash`` continuation lines, then indented ``# via ...``
+    comments. The previous version stopped at the last hash line
+    and left an orphan ``# via uvicorn`` comment behind -- harmless
+    to pip, but it made the generated lock lie about its contents.
+    """
     out: list[str] = []
     skip = False
     for line in lines:
         if line.startswith(f"{package}=="):
             skip = True
-        if skip:
-            if not line.rstrip().endswith("\\"):
-                skip = False
             continue
+        if skip:
+            if line.startswith((" ", "\t")):
+                # Hash continuations and the stanza's # via comments.
+                continue
+            skip = False
         out.append(line)
     return out
+
+
+def validate_lock(lines: list[str], *, windows: bool) -> None:
+    """Fail loudly if hash pinning did not survive the transform.
+
+    Every package stanza must carry at least one --hash (the
+    desktop install uses --require-hashes; an unhashed stanza is
+    either a transform bug or a lock regenerated without hashes,
+    and both must stop the build here, not at pip time on a
+    runner). On Windows uvloop must be gone and pyreadline3 pinned
+    exactly once.
+    """
+    packages: dict[str, int] = {}
+    current: str | None = None
+    for line in lines:
+        if line and not line[0].isspace() and "==" in line:
+            current = line.split("==", 1)[0].strip().lower()
+            if current in packages:
+                raise SystemExit(f"duplicate stanza in desktop lock: {current}")
+            packages[current] = 0
+        elif current and "--hash=sha256:" in line:
+            packages[current] += 1
+    unhashed = [name for name, count in packages.items() if count == 0]
+    if unhashed:
+        raise SystemExit(
+            "desktop lock stanzas without hashes: " + ", ".join(sorted(unhashed))
+        )
+    if windows:
+        if "uvloop" in packages:
+            raise SystemExit("uvloop stanza survived the Windows transform")
+        if packages.get("pyreadline3", 0) == 0:
+            raise SystemExit("pyreadline3 stanza missing from Windows lock")
 
 
 def main() -> int:
@@ -57,7 +99,8 @@ def main() -> int:
         if not any(line.startswith("pyreadline3==") for line in lines):
             if lines and not lines[-1].endswith("\n"):
                 lines[-1] += "\n"
-            lines.append(PYREADLINE3_STANZA)
+            lines.extend(PYREADLINE3_STANZA.splitlines(True))
+    validate_lock(lines, windows=is_windows)
     dst.write_text("".join(lines))
     print(f"wrote {dst} ({'windows' if is_windows else 'linux'} adjustments)")
     return 0

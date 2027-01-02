@@ -1816,7 +1816,7 @@ fn begin_close_probe(app: AppHandle) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Single instance must be registered first: a second launch
         // focuses the running window and exits before it can spawn a
         // competing sidecar against the same data dir.
@@ -1867,13 +1867,39 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Melyron desktop")
-        .run(|app_handle, event| {
-            if let RunEvent::Exit = event {
-                kill_sidecar(app_handle);
-            }
-        });
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            // The common cause on Windows is a missing or corrupt
+            // WebView2 runtime (offline install where the download
+            // bootstrapper could not fetch it, or a damaged Edge
+            // WebView install). A panic here is a silent crash:
+            // release builds have no console. Show a native dialog
+            // (rfd needs no webview) naming the likely cause and the
+            // remedy, then exit non-zero.
+            eprintln!("[melyron-desktop] failed to build shell: {error}");
+            let _ = rfd::MessageDialog::new()
+                .set_title("Melyron could not start")
+                .set_description(startup_error_message(&error.to_string()))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(1);
+        }
+    };
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            kill_sidecar(app_handle);
+        }
+    });
+}
+
+/// User-facing text for a shell build failure. Pure so the wording
+/// (WebView2 remedy first, raw error last) is unit-tested.
+fn startup_error_message(error: &str) -> String {
+    format!(
+        "Melyron could not start.\n\n         On Windows this usually means the Microsoft Edge WebView2          Runtime is missing or damaged. Connect to the internet and          run the Melyron installer again (it downloads WebView2), or          install the WebView2 Runtime from Microsoft, then start          Melyron again.\n\nDetails: {error}"
+    )
 }
 
 #[cfg(test)]
@@ -1921,6 +1947,17 @@ mod tests {
                 "must reject {value}"
             );
         }
+    }
+
+    #[test]
+    fn startup_error_names_webview2_remedy() {
+        // Missing/corrupt WebView2 must never be a silent crash:
+        // the dialog names the runtime, the remedy, and keeps the
+        // raw error for support.
+        let message = startup_error_message("webview creation failed");
+        assert!(message.contains("WebView2 Runtime is missing or damaged"));
+        assert!(message.contains("run the Melyron installer again"));
+        assert!(message.contains("Details: webview creation failed"));
     }
 
     #[test]

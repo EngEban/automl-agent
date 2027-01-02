@@ -74,7 +74,38 @@
   ${labelPrefix}_guard_ok:
 !macroend
 
+; WebView2 runtime presence (Batch 08). The bundle uses Tauri's
+; downloadBootstrapper: small installer, runtime fetched at install
+; time. That means an offline first install on a machine without
+; WebView2 cannot produce a working app -- the user must hear that
+; from the installer, not discover a silent crash at first launch.
+; Presence is the EdgeUpdate client registration (per-machine under
+; WOW6432Node for this 32-bit installer, or per-user). $R9 = "1"
+; when present. Offline/fixed-runtime bundling (+127-180 MB) stays
+; a product decision, not a silent mode switch (see
+; docs/desktop-architecture.md section 7).
+!macro MelyronWebView2Present labelPrefix
+  StrCpy $R9 ""
+  ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  StrCmp $R9 "" 0 ${labelPrefix}_webview2_done
+  ReadRegStr $R9 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  StrCmp $R9 "" 0 ${labelPrefix}_webview2_done
+  ReadRegStr $R9 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${labelPrefix}_webview2_done:
+  ; EdgeUpdate registers pv=0.0.0.0 for a client that is not
+  ; actually installed; that is absence, not a version.
+  StrCmp $R9 "0.0.0.0" 0 ${labelPrefix}_webview2_present
+    StrCpy $R9 ""
+  ${labelPrefix}_webview2_present:
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro MelyronWebView2Present preinstall
+  StrCmp $R9 "" 0 melyron_preinstall_webview2_ok
+    DetailPrint "Microsoft Edge WebView2 Runtime not detected; setup will download it (internet connection required)."
+    IfSilent melyron_preinstall_webview2_ok
+    MessageBox MB_ICONINFORMATION|MB_OK "Melyron needs the Microsoft Edge WebView2 Runtime, which was not detected on this computer.$\r$\n$\r$\nSetup will download it now, so an internet connection is required. If you are offline, install the WebView2 Runtime from Microsoft first, then run setup again."
+  melyron_preinstall_webview2_ok:
   !insertmacro MelyronGuard preinstall_precheck precheck
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro MelyronGuard preinstall_guard preinstall
@@ -114,6 +145,17 @@
     SetErrorLevel 1
     Abort
   melyron_postinstall_ok:
+  ; If the bootstrapper could not fetch WebView2 (offline, blocked
+  ; download), the payload is installed but the app cannot open a
+  ; window. Say exactly that instead of reporting plain success;
+  ; re-running setup online (or installing the runtime) fixes it
+  ; without touching user data.
+  !insertmacro MelyronWebView2Present postinstall
+  StrCmp $R9 "" 0 melyron_postinstall_webview2_ok
+    DetailPrint "WARNING: Microsoft Edge WebView2 Runtime is still not detected; Melyron cannot start until it is installed."
+    IfSilent melyron_postinstall_webview2_ok
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Melyron was installed, but the Microsoft Edge WebView2 Runtime could not be downloaded, so Melyron cannot start yet.$\r$\n$\r$\nConnect to the internet and run this setup again, or install the WebView2 Runtime from Microsoft, then start Melyron. Your data was not touched."
+  melyron_postinstall_webview2_ok:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

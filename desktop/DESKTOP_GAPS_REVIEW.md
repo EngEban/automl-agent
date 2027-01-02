@@ -156,3 +156,39 @@ origins in feature code; desktop expiry re-mints, web goes to
 login. Tests: frontend/tests/desktop-api-lifecycle.test.mjs.
 Backend-restart recovery remains shell/smoke-proven; on-runner
 proof pending next Windows CI run.
+
+Fixed in Batch 08 (feature/windows-full-hardening): packaging
+completeness. The PyInstaller spec now explicitly collects every
+runtime-loaded subsystem (Alembic, Optuna, PIL plugins, pandas
+Excel engines/openpyxl/xlrd, tiktoken + tiktoken_ext, Kaggle, UCI,
+ONNX, SQLAlchemy dialects, matplotlib backends, seaborn, Jinja2,
+email/DNS), package data (LiteLLM, Playwright driver, matplotlib,
+certifi, tzdata, botocore, sklearn), ONNX Runtime native libs, and
+dist-info metadata for every direct dependency, with each collect
+asserted non-trivial at build time. New `melyron-backend
+self-check` probe (14 subsystem checks incl. tiny fit/predict,
+torch forward pass, Excel round trip, Alembic heads, app routes +
+Celery registry) runs in build-sidecar.py against the built exe
+with a scrubbed environment and again on the installed app in the
+Windows runtime smoke; missing module/data/DLL fails CI loudly.
+Library caches (matplotlib/HF/torch) forced into the data dir.
+WebView2: downloadBootstrapper kept (offline bundling +127-180 MB
+remains an open product decision); installer now warns before
+install when the runtime is absent (download needs internet) and
+after install if it is still absent (app cannot start yet, remedy
+named); smoke asserts runtime registration; shell build failure
+(missing/corrupt WebView2) shows a native dialog instead of a
+silent panic. Tauri least privilege re-audited: sole webview
+permission is scoped opener (mailto glob tightened to *@*.*;
+residual mailto-header risk via direct invoke documented in the
+capability), shell/dialog/single-instance Rust-only, no custom
+commands, CSP gained worker/manifest/form-action directives and a
+separate devCsp. prepare-desktop-lock: orphan "# via" comment
+removed, hash-pinning/duplicate/uvloop/pyreadline3 validation
+fails loudly. Still unproven: frozen Windows bundle self-check
+and WebView2-absent installer paths on a real Windows machine
+(CI runner has WebView2; on-runner proof pending workflow
+upload). Cargo.lock (444 packages) and desktop package-lock.json
+now tracked; corrected desktop.yml (npm ci, cargo test --locked,
+pinned PyInstaller, Cargo.lock cache key) prepared locally pending
+browser upload -- workflow files cannot push via the connector.

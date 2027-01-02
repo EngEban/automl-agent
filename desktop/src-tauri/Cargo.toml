@@ -26,6 +26,12 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
+# Native error dialog when the shell itself cannot build (missing/
+# corrupt WebView2): the dialog plugin needs an app handle, which
+# does not exist yet on that path. Same rfd the dialog plugin uses;
+# default-features off because the plugin already enables the
+# platform backend (gtk3 on Linux) via feature unification.
+rfd = { version = "0.18", default-features = false }
 # Per-launch desktop credentials: OS randomness for the launch
 # secret/instance id/nonces, HMAC-SHA256 for signed health proofs.
 getrandom = "0.3"

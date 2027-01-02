@@ -1003,6 +1003,79 @@ function Uninstall-App {
     Write-Step 'Uninstall proven; payload/shortcuts/registry removed, per-user data preserved by policy'
 }
 
+function Assert-WebView2Runtime {
+    # Batch 08: the installer uses the WebView2 download
+    # bootstrapper. After a successful install the runtime must be
+    # registered (per-machine or per-user EdgeUpdate client, pv
+    # other than 0.0.0.0); if it is not, the app cannot open a
+    # window and the install must not be reported as proven.
+    $guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $paths = @(
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$guid",
+        "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$guid",
+        "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$guid"
+    )
+    foreach ($path in $paths) {
+        $pv = $null
+        try { $pv = (Get-ItemProperty -Path $path -Name pv -ErrorAction Stop).pv } catch { }
+        if ($pv -and $pv -ne '0.0.0.0') {
+            $script:Evidence['webview2_runtime'] = $pv
+            Write-Step "WebView2 Runtime present: $pv"
+            return
+        }
+    }
+    throw 'WebView2 Runtime not registered after install (bootstrapper download failed?)'
+}
+
+function Invoke-SidecarSelfCheck {
+    # Batch 08 frozen-bundle completeness: run the INSTALLED
+    # sidecar's self-check (every subsystem imported + exercised)
+    # with Python environment variables scrubbed, so it cannot
+    # silently fall back to a developer Python on the runner.
+    # A throwaway data dir keeps the probe out of the real one.
+    $stdout = Join-Path $DiagnosticsDir 'sidecar-self-check.stdout.txt'
+    $stderr = Join-Path $DiagnosticsDir 'sidecar-self-check.stderr.txt'
+    # Outside DiagnosticsDir: the probe generates a secrets.env in
+    # its data dir, which must never enter the diagnostics artifact.
+    $checkDataDir = Join-Path $env:TEMP "melyron-selfcheck-$PID"
+    $saved = @{}
+    foreach ($name in @('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV')) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    try {
+        $process = Start-Process $script:SidecarPath -ArgumentList @(
+            'self-check', '--data-dir', $checkDataDir
+        ) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if (-not $process.WaitForExit(600000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw 'Sidecar self-check timed out'
+        }
+    } finally {
+        foreach ($name in $saved.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+        Remove-Item $checkDataDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $output = if (Test-Path $stdout) { Get-Content $stdout -Raw } else { '' }
+    if ($process.ExitCode -ne 0) {
+        $errorOutput = if (Test-Path $stderr) { Get-Content $stderr -Raw } else { '' }
+        throw "Sidecar self-check failed, exit=$($process.ExitCode): $errorOutput $output"
+    }
+    $jsonLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') })[-1]
+    $report = $jsonLine | ConvertFrom-Json
+    Assert-True ($report.ok -eq $true) 'Sidecar self-check reported not ok'
+    Assert-True ($report.frozen -eq $true) 'Sidecar self-check ran unfrozen'
+    $failed = @($report.checks | Where-Object { -not $_.ok })
+    Assert-True ($failed.Count -eq 0) "Sidecar self-check failed probes: $($failed.name -join ', ')"
+    $script:Evidence['sidecar_self_check'] = [ordered]@{
+        probes = @($report.checks).Count
+        frozen = $report.frozen
+        version = $report.version
+    }
+    Write-Step "Sidecar self-check proven on installed app: $(@($report.checks).Count) probes, frozen"
+}
+
 try {
     Assert-True (-not (Get-BackendProcesses)) 'Backend process already running before smoke test'
     Assert-True (-not (Get-Process Melyron -ErrorAction SilentlyContinue)) `
@@ -1021,6 +1094,9 @@ try {
         # -PreviousInstallerPath with a genuinely older build).
         $script:Evidence['upgrade_proof'] = 'simulated-payload-change'
     }
+
+    Assert-WebView2Runtime
+    Invoke-SidecarSelfCheck
 
     $first = Start-AppGeneration 'first'
     # Batch 06 single-instance proof: a second launch while the app

@@ -6,6 +6,7 @@ Subcommands:
   beat   --data-dir <dir>              Celery beat (maintenance clock)
   smoke-light-task --data-dir <dir>    real light-queue round trip
   smoke-desktop-token --data-dir <dir> local session token (smoke)
+  self-check [--data-dir <dir>]        frozen-bundle completeness probe
 
 Stdlib-only at module level on purpose: the desktop profile must be in
 the environment *before* any app module imports Settings. The profile
@@ -154,6 +155,12 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         # across upgrades and work offline after the first fetch.
         "MELYRON_PRETRAINED_DOWNLOAD": "allow",
         "TORCH_HOME": str(data_dir / "torch"),
+        # Library caches must land in the data dir, never the install
+        # dir (read-only for other users, wiped on upgrade) or a
+        # profile dir that may not exist in a locked-down account:
+        # matplotlib font cache, Hugging Face/tokenizer downloads.
+        "MPLCONFIGDIR": str(data_dir / "matplotlib"),
+        "HF_HOME": str(data_dir / "huggingface"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
         # UTF-8 mode for worker/beat children too (the shell sets it
@@ -1705,6 +1712,366 @@ def smoke_desktop_token(data_dir: Path, port: int) -> dict:
     return {"access_token": access_token, "token_type": "bearer"}
 
 
+def _probe_frozen_layout() -> str:
+    if not getattr(sys, "frozen", False):
+        return "not frozen (dev interpreter)"
+    meipass = Path(getattr(sys, "_MEIPASS", ""))
+    exe_dir = Path(sys.executable).resolve().parent
+    if not meipass.is_dir():
+        raise RuntimeError(f"_MEIPASS missing: {meipass}")
+    # Onedir contract: _internal sits beside the sidecar executable
+    # inside the install dir (Tauri resource layout). Anything else
+    # means the bundle depends on files outside the install dir.
+    if meipass.resolve().parent != exe_dir:
+        raise RuntimeError(
+            f"_internal not beside sidecar: _MEIPASS={meipass} exe_dir={exe_dir}"
+        )
+    return f"frozen onedir at {exe_dir}"
+
+
+def _probe_metadata() -> str:
+    # Variable-argument importlib.metadata lookups are invisible to
+    # PyInstaller's literal-call collection; the spec copy_metadata()s
+    # these distributions explicitly. Missing dist-info must fail
+    # here, not after a user's first training run.
+    from importlib.metadata import version
+
+    distributions = (
+        "scikit-learn", "numpy", "scipy", "joblib", "torch",
+        "torchvision", "fastapi", "uvicorn", "celery", "kombu",
+        "sqlalchemy", "alembic", "litellm", "playwright", "pandas",
+        "optuna", "pillow", "matplotlib", "onnx", "onnxruntime", "six",
+    )
+    found = {name: version(name) for name in distributions}
+    return f"{len(found)} distributions with metadata"
+
+
+def _probe_api_stack() -> str:
+    import uvicorn
+    from fastapi import FastAPI
+    from pydantic import create_model
+
+    # create_model, not a local class: this module uses postponed
+    # annotations, so FastAPI cannot resolve a local forward ref.
+    _Item = create_model("_Item", name=(str, ...))
+
+    app = FastAPI()
+
+    assert _Item(name="x").name == "x"
+
+    @app.post("/items")
+    def _create(item: dict):  # local model refs break under postponed annotations
+        return item
+
+    schema = app.openapi()
+    assert "/items" in schema["paths"]
+    # Uvicorn protocol/loop/lifespan classes are selected by string.
+    for module in (
+        "uvicorn.logging", "uvicorn.loops.auto",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets.auto", "uvicorn.lifespan.on",
+    ):
+        __import__(module)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0)
+    assert config.host == "127.0.0.1"
+    import multipart  # noqa: F401  (python-multipart form parsing)
+    import sse_starlette  # noqa: F401
+
+    return "fastapi/pydantic/uvicorn/multipart/sse"
+
+
+def _probe_task_stack() -> str:
+    import celery.fixups  # noqa: F401
+    from celery import Celery
+    from kombu import Connection
+
+    # Transports/backends are selected by URL scheme at runtime
+    # (desktop: sqla+sqlite broker, db+sqlite results).
+    for module in (
+        "kombu.transport.sqlalchemy", "celery.backends.database",
+        "celery.backends.redis",
+    ):
+        __import__(module)
+    app = Celery("self-check", broker="sqla+sqlite://", backend="db+sqlite://")
+    assert app.conf.broker_url.startswith("sqla+sqlite")
+    connection = Connection("sqla+sqlite://")
+    assert connection.transport_cls is not None
+    import redis  # noqa: F401
+
+    return "celery/kombu transports + redis client"
+
+
+def _probe_database_stack() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT 1")).scalar() == 1
+    # Migrations ship as data beside the frozen executable; a bundle
+    # without them cannot create or upgrade the desktop database.
+    script_dir = _backend_root() / "alembic"
+    if not (script_dir / "env.py").is_file():
+        raise RuntimeError(f"alembic migrations missing: {script_dir}")
+    cfg = Config()
+    cfg.set_main_option("script_location", str(script_dir))
+    heads = ScriptDirectory.from_config(cfg).get_heads()
+    assert heads, "alembic script directory has no heads"
+    return f"sqlalchemy sqlite + alembic heads={len(heads)}"
+
+
+def _probe_ml_stack() -> str:
+    import joblib
+    import numpy as np
+    import scipy.sparse
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.tree import DecisionTreeClassifier
+
+    x = np.array([[0.0], [1.0], [2.0], [3.0]])
+    y = np.array([0, 0, 1, 1])
+    tree = DecisionTreeClassifier(random_state=0).fit(x, y)
+    assert list(tree.predict(x)) == list(y)
+    forest = RandomForestClassifier(n_estimators=4, random_state=0).fit(x, y)
+    assert forest.predict(x).shape == (4,)
+    assert scipy.sparse.csr_matrix(x).shape == (4, 1)
+    import io
+
+    buffer = io.BytesIO()
+    joblib.dump({"ok": True}, buffer)
+    buffer.seek(0)
+    assert joblib.load(buffer) == {"ok": True}
+    return "sklearn/numpy/scipy/joblib fit+predict+dump"
+
+
+def _probe_torch_stack() -> str:
+    import io
+
+    import torch
+    from PIL import Image
+    from torchvision.models import mobilenet_v3_small
+
+    assert float((torch.ones(2, 2) @ torch.ones(2, 2)).sum()) == 8.0
+    # The exact architecture family the installed E2E trains; built
+    # with weights=None so no download is involved.
+    model = mobilenet_v3_small(weights=None, num_classes=2)
+    model.eval()
+    with torch.no_grad():
+        output = model(torch.zeros(1, 3, 32, 32))
+    assert tuple(output.shape) == (1, 2)
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buffer, format="PNG")
+    buffer.seek(0)
+    assert Image.open(buffer).size == (8, 8)
+    return f"torch {torch.__version__} + torchvision + PIL PNG"
+
+
+def _probe_data_stack() -> str:
+    import io
+
+    import pandas as pd
+
+    frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+    buffer = io.BytesIO()
+    # Excel engines are loaded by name (openpyxl write, xlrd read);
+    # a frozen bundle missing them fails only on user upload.
+    frame.to_excel(buffer, index=False)
+    buffer.seek(0)
+    assert list(pd.read_excel(buffer)["a"]) == [1, 2]
+    import xlrd  # noqa: F401
+
+    return "pandas + openpyxl round trip + xlrd"
+
+
+def _probe_viz_stack() -> str:
+    import io
+    import os
+    import tempfile
+
+    os.environ.setdefault(
+        "MPLCONFIGDIR", tempfile.mkdtemp(prefix="melyron-mpl-")
+    )
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import seaborn  # noqa: F401
+
+    figure, axis = plt.subplots()
+    axis.plot([0, 1], [0, 1])
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format="png")
+    plt.close(figure)
+    assert buffer.getvalue().startswith(b"\x89PNG")
+    return "matplotlib Agg PNG render + seaborn"
+
+
+def _probe_llm_stack() -> str:
+    import litellm
+
+    # Cost-map/tokenizer JSON ships as package data; a bundle without
+    # it dies at first provider call, not at import.
+    assert isinstance(litellm.model_cost, dict) and litellm.model_cost
+    import tiktoken
+
+    # tiktoken encodings resolve through the tiktoken_ext namespace
+    # package; constructing the registry entry must not need network
+    # for the bundled cl100k_base definition lookup itself.
+    assert tiktoken.get_encoding  # registry importable
+    import httpx
+    import requests
+
+    assert httpx.URL("http://127.0.0.1/").host == "127.0.0.1"
+    assert requests.utils.get_environ_proxies("http://127.0.0.1") is not None
+    return "litellm cost map + tiktoken + httpx/requests"
+
+
+def _probe_pdf_stack() -> str:
+    from playwright._impl._driver import compute_driver_executable
+
+    # Playwright >=1.5x returns (executable, cli) tuple here.
+    _driver = compute_driver_executable()
+    driver = Path(_driver[0] if isinstance(_driver, tuple) else _driver)
+    if not driver.is_file():
+        raise RuntimeError(f"playwright driver missing: {driver}")
+    from jinja2 import Template
+
+    assert Template("hi {{ name }}").render(name="x") == "hi x"
+    return f"playwright driver {driver.name} + jinja2"
+
+
+def _probe_onnx_optuna() -> str:
+    import onnx
+    import onnxruntime as ort
+    import optuna
+    from onnx import helper, TensorProto
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "self-check",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    onnx.checker.check_model(helper.make_model(graph))
+    assert "CPUExecutionProvider" in ort.get_available_providers()
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="minimize")
+    study.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=2)
+    assert study.best_value is not None
+    return "onnx checker + onnxruntime CPU + optuna study"
+
+
+def _probe_connectors_auth() -> str:
+    import bcrypt
+    import certifi
+    import dns.resolver  # noqa: F401
+    import jwt
+    from cryptography.fernet import Fernet
+    from email_validator import validate_email
+    import contextlib
+    import io as _io
+
+    # kaggle prints an auth banner to stdout at import when no token
+    # is configured; the self-check JSON must stay machine-readable.
+    with contextlib.redirect_stdout(_io.StringIO()):
+        from kaggle.api.kaggle_api_extended import KaggleApi  # noqa: F401
+    from ucimlrepo import fetch_ucirepo  # noqa: F401
+
+    token = jwt.encode({"sub": "1"}, "self-check-secret-key-0123456789", algorithm="HS256")
+    assert jwt.decode(
+        token, "self-check-secret-key-0123456789", algorithms=["HS256"]
+    )["sub"] == "1"
+    fernet = Fernet(Fernet.generate_key())
+    assert fernet.decrypt(fernet.encrypt(b"ok")) == b"ok"
+    hashed = bcrypt.hashpw(b"pw", bcrypt.gensalt(rounds=4))
+    assert bcrypt.checkpw(b"pw", hashed)
+    assert validate_email("a@example.com", check_deliverability=False)
+    assert Path(certifi.where()).is_file()
+    import resend  # noqa: F401
+    from zoneinfo import ZoneInfo
+
+    # Windows has no system tz database: tzdata package data is the
+    # only source, and it is invisible to static analysis.
+    assert ZoneInfo("Asia/Hebron") is not None
+    return "kaggle/ucimlrepo/jwt/cryptography/bcrypt/certifi/tzdata/resend"
+
+
+def _probe_app_modules(data_dir: Path | None, port: int) -> str:
+    if data_dir is None:
+        return "skipped (no --data-dir)"
+    apply_desktop_env(data_dir, port)
+    from app.core.artifact_manifest import dependency_version_snapshot
+    from app.core.model_catalog import ESTIMATOR_CATALOG
+    from app.main import app as fastapi_app
+    from app.worker.worker import celery_app
+
+    snapshot = dependency_version_snapshot()
+    missing = [
+        key for key in ("scikit_learn", "numpy", "scipy", "joblib")
+        if key not in snapshot
+    ]
+    if missing:
+        raise RuntimeError(f"dependency versions missing: {missing}")
+    # Router inclusion is lazy in current FastAPI: app.routes stays
+    # near-empty until the schema is built, so count OpenAPI paths.
+    routes = len(fastapi_app.openapi()["paths"])
+    assert routes > 50, f"only {routes} API paths registered"
+    # Task modules load by name from the worker include list; force
+    # that import here so a bundle missing a task module fails now.
+    celery_app.loader.import_default_modules()
+    tasks = [name for name in celery_app.tasks if not name.startswith("celery.")]
+    assert len(tasks) > 5, f"only {len(tasks)} celery tasks registered"
+    assert len(ESTIMATOR_CATALOG) > 10
+    return f"app routes={routes} tasks={len(tasks)} estimators={len(ESTIMATOR_CATALOG)}"
+
+
+def self_check(data_dir: Path | None = None, port: int = 8100) -> dict:
+    """Frozen-bundle completeness probe (Batch 08).
+
+    Every subsystem the desktop sidecar can reach at runtime is
+    imported and exercised with a tiny operation, so a PyInstaller
+    bundle missing a dynamically loaded module, package data file,
+    dist-info tree, or native library fails loudly in CI / runtime
+    smoke instead of on a user's first training run. Probes never
+    touch the network and never need a real provider key. With
+    --data-dir the real app + Celery task registry are imported
+    under the forced desktop profile as well.
+    """
+    probes = (
+        ("frozen-layout", _probe_frozen_layout),
+        ("distribution-metadata", _probe_metadata),
+        ("api-stack", _probe_api_stack),
+        ("task-stack", _probe_task_stack),
+        ("database-stack", _probe_database_stack),
+        ("ml-stack", _probe_ml_stack),
+        ("torch-stack", _probe_torch_stack),
+        ("data-stack", _probe_data_stack),
+        ("viz-stack", _probe_viz_stack),
+        ("llm-stack", _probe_llm_stack),
+        ("pdf-stack", _probe_pdf_stack),
+        ("onnx-optuna", _probe_onnx_optuna),
+        ("connectors-auth", _probe_connectors_auth),
+        ("app-modules", lambda: _probe_app_modules(data_dir, port)),
+    )
+    checks = []
+    for name, probe in probes:
+        try:
+            detail = probe()
+        except Exception as exc:  # report every failure, not just first
+            checks.append({
+                "name": name, "ok": False,
+                "detail": f"{type(exc).__name__}: {exc}",
+            })
+        else:
+            checks.append({"name": name, "ok": True, "detail": detail})
+    return {
+        "ok": all(check["ok"] for check in checks),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "version": VERSION,
+        "checks": checks,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     # First, before argparse: multiprocessing/joblib workers in the
     # frozen Windows sidecar re-execute this binary; freeze_support
@@ -1724,6 +2091,9 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--pool", default="solo")
         if name == "smoke-light-task":
             cmd.add_argument("--timeout", type=float, default=120.0)
+    check_cmd = sub.add_parser("self-check")
+    check_cmd.add_argument("--data-dir", type=Path, default=None)
+    check_cmd.add_argument("--port", type=int, default=8100)
     args = parser.parse_args(argv)
     if args.version:
         print(f"melyron-backend {VERSION}")
@@ -1754,6 +2124,17 @@ def main(argv: list[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
+            return 0
+        if args.command == "self-check":
+            report = self_check(args.data_dir, args.port)
+            print(json.dumps(report, sort_keys=True))
+            if not report["ok"]:
+                failed = [c["name"] for c in report["checks"] if not c["ok"]]
+                print(
+                    f"self-check FAILED: {', '.join(failed)}",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
     except (RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
