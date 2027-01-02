@@ -1,6 +1,6 @@
 /* Dashboard layout and glass surfaces. */
-.app-page-content:has(.dashboard-stack) > .app-content-inner { width: 100%; max-width: none; padding: 22px 32px 48px; }
-.dashboard-stack { display: grid; gap: 16px; min-width: 0; animation: none; }
+.app-page-content:has(.dashboard-stack) > .app-content-inner { width: 100%; max-width: none; padding: 16px 32px 28px; }
+.dashboard-stack { display: grid; gap: 12px; min-width: 0; animation: none; }
 .dashboard-stack > * { animation: dashboard-enter 650ms cubic-bezier(.2,.7,.2,1) both; }
 .dashboard-stack > :nth-child(2) { animation-delay: 60ms; }
 .dashboard-stack > :nth-child(3) { animation-delay: 120ms; }
@@ -8,11 +8,11 @@
 .dashboard-stack > :nth-child(5) { animation-delay: 240ms; }
 .dashboard-stack > :nth-child(6) { animation-delay: 300ms; }
 @keyframes dashboard-enter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.dashboard-stack .card { position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); box-shadow: var(--shadow-soft); backdrop-filter: blur(8px) saturate(1.2); transition: border-color .3s, transform .3s; }
+.dashboard-stack .card { position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: 18px; background: var(--surface-overlay); box-shadow: var(--shadow-soft); transition: border-color .3s, transform .3s; }
 .dashboard-stack .card::after { position: absolute; inset: 0; border-radius: inherit; background: radial-gradient(300px circle at var(--mx, 50%) var(--my, 50%), color-mix(in srgb, var(--brand-lemon) 12%, transparent), transparent 70%); opacity: 0; transition: opacity .3s; content: ""; pointer-events: none; }
 .dashboard-stack .card:hover::after { opacity: 1; }
 .dashboard-stack .card:hover { border-color: color-mix(in srgb, var(--brand-orange) 65%, var(--border)); }
-.dashboard-stack .dashboard-hero { padding: 26px 30px; border-color: color-mix(in srgb, var(--brand-lemon) 30%, var(--border)); background: linear-gradient(105deg, var(--surface), color-mix(in srgb, var(--surface) 12%, transparent)); backdrop-filter: none; }
+.dashboard-stack .dashboard-hero { padding: 26px 30px; border-color: color-mix(in srgb, var(--brand-lemon) 30%, var(--border)); background: linear-gradient(105deg, var(--surface-overlay), color-mix(in srgb, var(--surface-overlay) 88%, transparent)); }
 .dashboard-eyebrow { margin: 0; color: var(--accent-text); font: 600 12px/1.5 var(--font-family-mono); letter-spacing: .1em; text-transform: uppercase; }
 .dashboard-hero h1 { margin: 6px 0 8px; color: var(--text-primary); font: 800 clamp(30px, 4vw, 46px)/1.05 var(--font-family-display); letter-spacing: -.045em; }
 .dashboard-hero h1 em { background: linear-gradient(90deg, var(--brand-lemon), var(--brand-orange), var(--brand-lemon)); background-size: 200% 100%; color: transparent; background-clip: text; font-style: normal; animation: dashboard-shimmer 5s linear infinite; }
@@ -40,7 +40,15 @@
 .dashboard-analysis-grid, .dashboard-two-column { display: grid; min-width: 0; gap: 16px; }
 .dashboard-analysis-grid { grid-template-columns: minmax(0, 1fr) minmax(285px, 380px); }
 .dashboard-two-column { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.dashboard-stack .dashboard-panel { display: grid; align-content: start; gap: 16px; min-height: 0; padding: 18px; }
+/* Onboarding card disappears once complete; Activity must then
+   take the full row instead of sitting half-width beside empty
+   space (user screenshot). */
+.dashboard-two-column:has(> :only-child) { grid-template-columns: minmax(0, 1fr); }
+.dashboard-stack .dashboard-panel { display: grid; align-content: start; gap: 12px; min-height: 0; padding: 16px 18px; }
+/* Compact empty states: tall illustration blocks stacked down the
+   dashboard forced needless page scroll on desktop. */
+.dashboard-stack .empty-state { padding: 14px 12px; }
+.dashboard-stack .empty-state img { width: 92px; }
 .dashboard-panel-heading, .dashboard-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dashboard-panel-heading h2, .dashboard-section-heading h2 { margin: 0; color: var(--text-primary); font-size: 19px; font-weight: 700; letter-spacing: -.035em; }
 .dashboard-panel-heading p, .dashboard-muted { margin: 3px 0 0; color: var(--text-muted); font-size: 12px; }
