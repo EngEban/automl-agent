@@ -33,6 +33,24 @@ clean for it.
 | 17 | Clustering mode | Switch task, **Start Clustering** | Terminal success within 15 min |
 | 18 | Anomaly detection mode | Switch task, **Start Anomaly Detection** | Terminal success within 15 min |
 | 19 | Dimensionality reduction mode | Switch task, **Start Dimensionality Reduction** | Terminal success within 15 min |
+| 20 | Image ZIP: corrupt rejected (Batch 05b) | **Add image dataset**, runtime-generated ZIP with a non-PNG `.png` entry, submit | "Import failed … corrupted or not a valid" in dialog; nothing created |
+| 21 | Image ZIP: preview + import | Generated fixture ZIP (2 classes × 12 unique 32×32 PNGs + 1 exact duplicate), **Preview layout**, submit | Preview "24 images · circles 12, squares 12" (after dedupe); created notice |
+| 22 | Image details | Row **Details** | 24 images / 2 classes / class distribution / preview thumbnails / "Duplicates: 1" |
+| 23 | Image training | MobileNetV3 Small, 1 epoch, 32px, batch 8, CPU, pretrained asserted OFF, **Start training** | Terminal completed bound to a **new run id** + ≥1 epoch recorded (`imageRunOutcome`) within 15 min |
+| 24 | Image prediction | Playground **Image** mode, model version, fixture PNG, **Predict** | "1/1 succeeded", predicted circles/squares class + confidence |
+| 25 | Image cancel | Second run (100 epochs), **Cancel run** | Terminal cancelled bound to its own new run id within 5 min |
+| 26 | Provider profile vs local stub | **Add provider** → Ollama, model `qwen3:e2e-stub`, Base URL = in-process loopback stub, **Test connection**, activate | "Connection test passed" (chat/tool/JSON probes); profile Active for Pipeline |
+| 27 | Pipeline Agent execution | **Start with Agent** on penguins | Terminal success bound to new run id; stub saw inspect → rerun_pipeline → final |
+| 28 | Pipeline Agent failure | Stub switched to HTTP 500, **Start with Agent** again | New run terminally Failed with understandable provider error |
+| 29 | Restart persistence | Delete WebDriver session (closes app), fresh session, same install/data | No name prompt; image dataset, image model (Playground), provider profile all still present |
+
+Batch 05b added-CI-time estimate: image import/preview/details
+~1 min, 1-epoch 32px training ~1–3 min, prediction <1 min,
+cancel <2 min, provider setup/probes <1 min, Agent rerun
+pipeline ~2–6 min (same penguins workload class as Standard),
+failure run <1 min, restart ~1–2 min. Total ≈ **+8–15 min**
+on the Windows job; evidence JSON records the measured image
+training and Agent seconds per run.
 
 Screenshots of every stage (and the failure state) plus
 `windows-ui-e2e-evidence.json` are uploaded with the existing
@@ -63,8 +81,8 @@ in the evidence JSON:
 | Feature | Why not in this gate | Covered elsewhere |
 |---------|----------------------|-------------------|
 | Import from URL / UCI / Kaggle | Needs external network and third-party availability; would make the desktop gate flaky for reasons unrelated to the app | Backend import tests in CI |
-| Agent run with AI provider | Needs a real provider API key; secrets never enter CI | Provider settings page render (step 13); agent backend tests |
-| Image classification training | CPU training of the image pipeline is long and timing-sensitive on shared runners; upload dialog path is shared with tabular | Image parity/backend tests; API runtime smoke proves workers |
+| Agent run with a real cloud provider | Needs a real provider API key; secrets never enter CI | Local Ollama-profile stub execution (steps 26–28); agent backend tests |
+| Image training at production scale | Large datasets/epochs/pretrained downloads are long and network-dependent on shared runners | Tiny-fixture journey (steps 20–25); image parity/backend tests |
 | Login / register / account & security | Intentionally absent on desktop (name-only local entry) | Step 14 asserts the account link stays hidden; web auth covered by frontend/backend tests |
 | Google sign-in | Web-only by product decision | Web auth tests |
 | Batch CSV prediction, notebook export, model bundle download | Secondary downloads on top of the proven report download path | Backend/results tests; report PDF download proven in step 7 |
@@ -91,12 +109,12 @@ AutoML success alone does not close this batch.
 | A First launch | Cold launch, name-only entry, dashboard (steps 1–2); desktop + Start Menu shortcuts exist and target the installed exe (ps1, Batch 05) | Desktop-session tests (`test_desktop_session.py`) | Launching *via* the shortcut (tauri-driver needs the exe path) |
 | B Dataset import | Small CSV upload via dialog, target set, session created (step 4); reopen listed (step 8) | Empty/header-only, encodings, duplicates/missing (`test_data_loader.py`, `test_session_uploads.py`, `test_dataset_versioning_phase1.py`, `test_dataset_lifecycle.py`); URL-import failure (`test_url_import_preview.py`, `test_import_hardening_regression.py`) | Large CSV, corrupt file, cancel-upload, delete-protection in installed UI |
 | C Tabular | Classification Standard AutoML bound to new run id (Batch 05), models/results/runs pages, PDF report | Regression/Optuna/leakage/feature-selection/evaluation/registry/export (`test_standard_automl.py`, `test_tabular_workflow.py`, feature-selection suites, `test_model_registry.py`) | Regression, comparison, batch prediction, model export in installed UI |
-| D Image classification | — | ZIP ingestion, corrupt/duplicate, distribution, CPU training, cancel, prediction, persistence (image phase suites: `test_image_dataset_phase2.py`, `test_image_training_phase4.py`, `test_image_e2e_phase12.py`, parity suites); preview object-URL lifecycle (`image-preview-urls.test.mjs`, Batch 05 fix) | Entire image journey in installed UI (upload→train→predict); no auto pretrained download is unit-level only |
+| D Image classification | Full journey (Batch 05b, steps 20–25, 29): corrupt ZIP rejected, preview counts, duplicate counted, details/distribution/previews, 1-epoch CPU training (pretrained OFF asserted) bound to new run id + recorded epochs, prediction with class+confidence, cancel bound to new run id, restart persistence. Fixture generated at runtime (`image-fixture.mjs`, no committed binaries), oracle unit-tested (`windows-e2e-image-agent.test.mjs`) | ZIP ingestion, corrupt/duplicate, distribution, CPU training, cancel, prediction, persistence (image phase suites: `test_image_dataset_phase2.py`, `test_image_training_phase4.py`, `test_image_e2e_phase12.py`, parity suites); preview object-URL lifecycle (`image-preview-urls.test.mjs`, Batch 05 fix) | Production-scale training, pretrained-weight download path, batch prediction, Grad-CAM/ONNX/adaptive search in installed UI |
 | E Clustering/Anomaly/DimRed | All three modes, each bound to a new run id + terminal success + finished time (Batch 05; old-run text cannot pass, `windows-e2e-run-outcome.test.mjs`) | Failure/cancel/timeout paths (`test_clustering_core.py`, `test_anomaly_detection.py`, dimred suites) | Artifact content asserted in UI (only run binding + terminal state) |
 | F Playground | Single prediction hard-required: model select → Predict one record → Predicted species; missing button/model/result = FAIL (Batch 05) | Comparison/batch/invalid/incompatible/history (`test_model_playground.py`, `test_batch_csv_prediction.py`, `test_prediction_history.py`, playground state tests) | Comparison, batch, invalid-file, history, download in installed UI |
 | G Reports | PDF download: new file, `%PDF-`, stable size, no partial sibling, bound to Standard run id in evidence (Batch 05) | HTML+PDF generation, contract (`test_report_generator.py`, `test_report_api_contract.py`, `test_standard_report_service.py`) | HTML download, cancel export, Edge-failure path in installed UI |
 | H Notebook export | — | Colab/Kaggle/download content, no secrets/local paths (`test_portable_notebook_export.py`, `test_notebook_handoff.py`, `notebook-export.test.mjs`) | Desktop notebook behaviour in installed UI |
-| I Pipeline Agent | Provider settings render, no key (step 13); Standard/manual proven provider-independent (step 6) | Mock-provider create/execute/failure/timeout/retry/invalid/cancel (`test_pipeline_agent_task12.py`, `test_provider_runtime.py`, `test_e2e_agent.py`) | Agent execution in installed UI (needs mock provider wired into packaged profile) |
+| I Pipeline Agent | Execution in installed UI (Batch 05b, steps 26–29): real Ollama local-provider profile created/tested/activated in UI against an in-process loopback OpenAI-compatible stub (`provider-stub.mjs`; shipped loopback path, no app change/backdoor/key), Agent run inspect→rerun_pipeline→final bound to new run id, forced-500 failure run terminally Failed with provider error, profile persists across restart; Standard/manual proven provider-independent (step 6) | Mock-provider create/execute/failure/timeout/retry/invalid/cancel (`test_pipeline_agent_task12.py`, `test_provider_runtime.py`, `test_e2e_agent.py`); stub decision logic unit-tested (`windows-e2e-image-agent.test.mjs`) | Real cloud provider, chat/planning surfaces, agent cancel/timeout in installed UI |
 | J Model bundle | — | Export/manifest/integrity/corrupt-incompatible rejection (`test_artifact_manifest.py`, `test_model_registry.py`, `test_dependency_compatibility.py`) | Bundle download/reload in installed UI |
 
 Batch 05 defects fixed: (1) E2E false-pass oracles — Standard
@@ -110,3 +128,13 @@ real single prediction. (3) PDF proof accepted any non-empty
 fetch never aborted); fixed via `preview-urls.ts` with lifecycle
 tests. (5) Shortcut existence/target was only asserted at
 uninstall in the smoke; now asserted at install in the UI E2E.
+
+Batch 05b: the two biggest Batch 05 gaps closed in the installed
+UI (pending the next Windows CI run for on-runner proof; fixture
+and stub were verified locally against the real backend preview/
+validation/runtime code, and their pure logic is unit-tested).
+Image journey uses a runtime-generated fixture — no committed
+binaries. Agent execution uses the shipped Ollama loopback
+provider path pointed at an in-process stub — no app code change,
+no test backdoor, no key; loopback providers remain refused in
+remote/hosted posture by the existing endpoint security.

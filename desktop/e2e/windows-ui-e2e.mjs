@@ -10,10 +10,22 @@
 //
 // No npm dependencies: Node 24 fetch + the WebDriver HTTP protocol.
 
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { uploadOutcomeFromText } from "./upload-outcome.mjs";
-import { isStablePdf, parseRunIds, runOutcome } from "./run-outcome.mjs";
+import {
+  imageRunOutcome,
+  isStablePdf,
+  parseRunIds,
+  runOutcome,
+} from "./run-outcome.mjs";
+import {
+  corruptImageDatasetZip,
+  imageDatasetZip,
+  predictionPng,
+} from "./image-fixture.mjs";
+import { startProviderStub } from "./provider-stub.mjs";
 
 const DRIVER = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const APP_PATH = required("MELYRON_APP_PATH");
@@ -404,9 +416,564 @@ async function main() {
 
   await featureTour();
   await extraAnalysisModes();
+  await imageJourney();
+  await agentJourney();
+  await restartPersistence();
 
   evidence.result = "passed";
   log("Windows UI E2E passed");
+}
+
+// --- Batch 05b helpers -------------------------------------------------
+// Exact-text button (the contains-match buttonByText would also
+// match e.g. "Predict one record" when looking for "Predict"),
+// optionally scoped to the open <dialog> (the image/provider
+// dialogs reuse page-level labels like "Add image dataset").
+const exactButton = (text, { inDialog = false } = {}) =>
+  findByXpath(
+    `${inDialog ? "//dialog[@open]" : ""}//button[normalize-space(.)=${JSON.stringify(text)} and not(@disabled)]`,
+  );
+
+const waitForExactButton = (text, timeoutSeconds = 120, options) =>
+  waitFor(`button "${text}"`, timeoutSeconds, () => exactButton(text, options));
+
+// Finder script for a labelled field (TextInput/SelectField render
+// <label htmlFor> + control; CheckboxField wraps its input).
+const fieldFinder = (label) =>
+  `(() => {
+     const wanted = ${JSON.stringify(label)};
+     const labels = [...document.querySelectorAll('label')];
+     const match = labels.find((l) =>
+       l.textContent.trim().replace(/\\s*\\*$/, '') === wanted);
+     if (!match) return null;
+     if (match.htmlFor) {
+       const byId = document.getElementById(match.htmlFor);
+       if (byId) return byId;
+     }
+     return match.querySelector('input, select, textarea')
+       ?? match.closest('.field')?.querySelector('input, select, textarea')
+       ?? null;
+   })()`;
+
+async function setLabelledField(label, value) {
+  await waitFor(`field "${label}"`, 120, async () => {
+    const found = await exec(`return Boolean(${fieldFinder(label)});`);
+    return found ? true : null;
+  });
+  await setFieldValue(`field "${label}"`, fieldFinder(label), value);
+}
+
+async function labelledFieldValue(label) {
+  return exec(
+    `const el = ${fieldFinder(label)};
+     return el ? (el.type === 'checkbox' ? el.checked : el.value) : null;`,
+  );
+}
+
+// Tag a labelled file input so WebDriver can address it exactly
+// (several file inputs can share a page).
+async function fileInputByLabel(label) {
+  const tag = `e2e-${label.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-")}`;
+  await waitFor(`file input "${label}"`, 120, async () => {
+    const tagged = await exec(
+      `const el = ${fieldFinder(label)};
+       if (!el) return false;
+       el.dataset.e2eTag = ${JSON.stringify(tag)};
+       return true;`,
+    );
+    return tagged ? true : null;
+  });
+  return findByXpath(`//input[@data-e2e-tag='${tag}']`);
+}
+
+async function selectFileByLabel(label, path) {
+  const input = await fileInputByLabel(label);
+  log(`Selecting file for "${label}": ${path}`);
+  await wd("POST", `/session/${sessionId}/element/${input}/value`, { text: path });
+}
+
+async function closeOpenDialog() {
+  const close = await findByXpath(
+    "//dialog[@open]//button[contains(@aria-label, 'Close')]",
+  );
+  if (close) {
+    await click(close, "Close dialog");
+    await waitFor("dialog closed", 30, async () => {
+      const stillOpen = await findByXpath("//dialog[@open]");
+      return stillOpen ? null : true;
+    });
+  }
+}
+
+// Snapshot the image training card only (heading-anchored), so
+// generic "completed" text elsewhere in the details dialog can
+// never satisfy the image oracle.
+async function imagePanelSnapshot() {
+  const snap = await exec(
+    `const heading = [...document.querySelectorAll('h3')]
+       .find((h) => h.textContent.trim() === 'Train image classifier');
+     // The training panel is a <section class="card">; scoping to
+     // it keeps the session-reference code title and other panels'
+     // status words out of the oracle.
+     const root = heading?.closest('section.card') ?? document.body;
+     return {
+       panelText: root.innerText ?? '',
+       codeTitles: [...root.querySelectorAll('code[title]')]
+         .map((el) => el.getAttribute('title')),
+       hrefs: [],
+     };`,
+  );
+  return { panelText: snap.panelText, runIds: parseRunIds(snap) };
+}
+
+async function waitForImageOutcome(beforeIds, expect, label, timeoutSeconds) {
+  const outcome = await waitFor(
+    `${label} terminal outcome (new run id)`,
+    timeoutSeconds,
+    async () => {
+      const snap = await imagePanelSnapshot();
+      return imageRunOutcome({
+        beforeIds,
+        currentIds: snap.runIds,
+        panelText: snap.panelText,
+        expect,
+      });
+    },
+  );
+  if (outcome.kind !== "success") {
+    throw new Error(`${label} run ${outcome.runId} did not reach ${expect}: ${outcome.detail}`);
+  }
+  log(`${label} proven for run ${outcome.runId} (${outcome.epochCount} epoch(s) recorded)`);
+  return outcome;
+}
+
+// Batch 05b (D): the full image-classification journey in the
+// installed window — corrupt ZIP rejected, preview counts,
+// duplicate counted, extraction/class distribution/preview in the
+// details dialog, smallest CPU training (MobileNetV3 Small,
+// 1 epoch, 32px, pretrained OFF asserted before start), terminal
+// completion bound to a new run id with recorded epochs,
+// prediction on a fixture image, then a second run cancelled
+// through the UI. Fixture is generated at runtime (image-fixture
+// .mjs): 2 classes x 12 unique 32x32 PNGs + 1 duplicate copy.
+async function imageJourney() {
+  const dir = await mkdtemp(join(tmpdir(), "melyron-e2e-image-"));
+  const goodZip = join(dir, "e2e-shapes.zip");
+  const corruptZip = join(dir, "e2e-shapes-corrupt.zip");
+  const predictPath = join(dir, "predict-circle.png");
+  await writeFile(goodZip, imageDatasetZip());
+  await writeFile(corruptZip, corruptImageDatasetZip());
+  await writeFile(predictPath, predictionPng());
+
+  await gotoRoute("/workspace/datasets", "Datasets (image)", /Add image dataset/i);
+  await click(await waitForExactButton("Add image dataset"), "Add image dataset");
+  await waitForText(/Add image classification dataset/, 60, "image upload dialog");
+
+  // Corrupt image: backend import rejects the whole archive, so
+  // the UI must show the import error and create nothing.
+  await setLabelledField("Dataset name", "e2e-shapes-corrupt");
+  await selectFileByLabel("Image ZIP archive", corruptZip);
+  await click(
+    await waitForExactButton("Add image dataset", 60, { inDialog: true }),
+    "Add image dataset (corrupt ZIP)",
+  );
+  await waitForText(
+    /Import failed[\s\S]*corrupted or not a valid/i,
+    120,
+    "corrupt image import error",
+  );
+  log("Corrupt image ZIP rejected in UI with explicit error");
+  await screenshot("15-image-corrupt-rejected.png");
+
+  // Good fixture: preview first (counts after dedupe), then import.
+  await setLabelledField("Dataset name", "e2e-shapes");
+  await selectFileByLabel("Image ZIP archive", goodZip);
+  await click(
+    await waitForExactButton("Preview layout", 60, { inDialog: true }),
+    "Preview layout",
+  );
+  await waitForText(
+    /24 images · circles 12, squares 12/,
+    120,
+    "archive preview counts (24 images, circles 12, squares 12)",
+  );
+  log("Image archive preview proven: 24 images, circles 12, squares 12");
+  await click(
+    await waitForExactButton("Add image dataset", 60, { inDialog: true }),
+    "Add image dataset (good ZIP)",
+  );
+  await waitForText(
+    /“e2e-shapes” was added to your dataset sessions/,
+    180,
+    "image dataset created notice",
+  );
+  log("Image dataset import proven through the real UI");
+
+  // Details dialog: extraction counts, classes, preview, duplicate.
+  const details = await waitFor("e2e-shapes Details button", 120, () =>
+    findByXpath(
+      "//tr[contains(., 'e2e-shapes')]//button[normalize-space(.)='Details']",
+    ),
+  );
+  await click(details, "e2e-shapes Details");
+  await waitForText(/Train image classifier/, 180, "image training panel");
+  const dialogText = await exec(
+    "return document.querySelector('dialog[open]')?.innerText ?? ''",
+  );
+  for (const [pattern, label] of [
+    [/Images\s*\n?24/, "24 images extracted"],
+    [/Classes\s*\n?2/, "2 classes"],
+    [/circles/, "circles class listed"],
+    [/squares/, "squares class listed"],
+    [/Duplicates: 1/, "duplicate copy counted (Duplicates: 1)"],
+    [/Cross-class duplicates: 0/, "no cross-class duplicates"],
+  ]) {
+    if (!pattern.test(dialogText)) {
+      throw new Error(`Image details missing ${label}: ${dialogText.slice(0, 2000)}`);
+    }
+  }
+  const previewCount = await exec(
+    `return [...document.querySelectorAll('dialog[open] img')]
+       .filter((img) => /Example from class/.test(img.alt)).length;`,
+  );
+  if (!(previewCount > 0)) {
+    throw new Error("Image preview thumbnails did not render in details dialog");
+  }
+  log(`Image details proven: counts/classes/duplicate + ${previewCount} previews`);
+  await screenshot("16-image-details.png");
+
+  // Smallest CPU training the UI allows: MobileNetV3 Small
+  // (desktop default for <500 images), 1 epoch, 32px, batch 8,
+  // device CPU, pretrained OFF (asserted: no weights download).
+  const architecture = await labelledFieldValue("Architecture");
+  if (architecture !== "mobilenet_v3_small") {
+    await setLabelledField("Architecture", "mobilenet_v3_small");
+  }
+  await setLabelledField("Epochs (passes over your images)", "1");
+  const summary = await findByXpath(
+    "//dialog[@open]//summary[contains(normalize-space(.), 'Advanced training settings')]",
+  );
+  if (summary) await click(summary, "Advanced training settings");
+  await setLabelledField("Image size", "32");
+  await setLabelledField("Batch size", "8");
+  await setLabelledField("Device", "cpu");
+  const pretrained = await labelledFieldValue(
+    "Use pretrained weights (explicit download)",
+  );
+  if (pretrained !== false) {
+    throw new Error(
+      `Pretrained weights must default OFF on desktop, got ${pretrained}`,
+    );
+  }
+  log("Image config proven: mobilenet_v3_small, 1 epoch, 32px, CPU, pretrained OFF");
+
+  const beforeImage = (await imagePanelSnapshot()).runIds;
+  const imageStartedAt = Date.now();
+  await click(
+    await waitForExactButton("Start training", 60, { inDialog: true }),
+    "Start training (image)",
+  );
+  const imageOutcome = await waitForImageOutcome(
+    beforeImage,
+    "completed",
+    "Image training",
+    900,
+  );
+  evidence.image = {
+    runId: imageOutcome.runId,
+    epochCount: imageOutcome.epochCount,
+    trainingSeconds: Math.round((Date.now() - imageStartedAt) / 1000),
+    storedImages: 24,
+    classes: ["circles", "squares"],
+    duplicateCopies: 1,
+    pretrained: false,
+  };
+  await screenshot("17-image-training-complete.png");
+  await closeOpenDialog();
+
+  // Prediction on a fixture image through the Playground image mode.
+  await gotoRoute("/workspace/playground", "Playground (image)", /playground|predict/i);
+  const imageMode = await waitFor("Playground Image modality switch", 60, () =>
+    findByXpath(
+      "//div[@role='group' and @aria-label='Playground modality']" +
+        "//button[normalize-space(.)='Image']",
+    ),
+  );
+  await click(imageMode, "Playground Image mode");
+  await waitForText(/Image model version/, 120, "image playground panel");
+  const imageModelId = await waitFor("registered image model option", 120, async () => {
+    const value = await exec(
+      `const label = [...document.querySelectorAll('label')]
+         .find((l) => l.textContent.trim() === 'Image model version');
+       const select = label?.htmlFor
+         ? document.getElementById(label.htmlFor) : null;
+       if (!select) return null;
+       const option = [...select.options].find((o) => o.value && !o.disabled);
+       if (!option) return null;
+       const setter = Object.getOwnPropertyDescriptor(
+         window.HTMLSelectElement.prototype, 'value').set;
+       setter.call(select, option.value);
+       select.dispatchEvent(new Event('input', { bubbles: true }));
+       select.dispatchEvent(new Event('change', { bubbles: true }));
+       return option.value;`,
+    );
+    return value || null;
+  });
+  await selectFileByLabel("Image file", predictPath);
+  await click(await waitForExactButton("Predict", 60), "Predict (image)");
+  await waitFor("image prediction result", 180, async () => {
+    const text = await bodyText();
+    if (/Could not predict|Prediction failed/i.test(text)) {
+      throw new Error(`Image prediction failed: ${text.slice(0, 1500)}`);
+    }
+    return /1\/1 succeeded/.test(text) &&
+      /Predicted\s*(circles|squares)/.test(text) &&
+      /confidence\s*\d/.test(text)
+      ? true
+      : null;
+  });
+  evidence.image.modelVersionId = imageModelId;
+  evidence.image.prediction = true;
+  log(`Image prediction proven with model ${imageModelId}`);
+  await screenshot("18-image-prediction.png");
+
+  // Cancel path: a second, long run cancelled through the UI,
+  // bound to its own new run id. 100 epochs of 24 tiny images
+  // cannot finish before the cancel click lands; if cancel were
+  // broken this would time out instead of passing.
+  await gotoRoute("/workspace/datasets", "Datasets (image cancel)", /e2e-shapes/i);
+  const detailsAgain = await waitFor("e2e-shapes Details button (cancel)", 120, () =>
+    findByXpath(
+      "//tr[contains(., 'e2e-shapes')]//button[normalize-space(.)='Details']",
+    ),
+  );
+  await click(detailsAgain, "e2e-shapes Details (cancel run)");
+  await waitForText(/Train image classifier/, 180, "image training panel (cancel)");
+  await setLabelledField("Epochs (passes over your images)", "100");
+  const beforeCancel = (await imagePanelSnapshot()).runIds;
+  await click(
+    await waitForExactButton("Start training", 60, { inDialog: true }),
+    "Start training (image, to cancel)",
+  );
+  await click(
+    await waitForExactButton("Cancel run", 180, { inDialog: true }),
+    "Cancel run (image)",
+  );
+  const cancelOutcome = await waitForImageOutcome(
+    beforeCancel,
+    "cancelled",
+    "Image training cancel",
+    300,
+  );
+  evidence.image.cancelledRunId = cancelOutcome.runId;
+  await screenshot("19-image-cancelled.png");
+  await closeOpenDialog();
+}
+
+// Batch 05b (I): Pipeline Agent execution through a real local
+// provider profile pointed at an in-process OpenAI-compatible
+// stub (provider-stub.mjs). No app code change, no backdoor, no
+// real key: this is the shipped Ollama loopback path. Success
+// run (inspect -> rerun_pipeline -> final) is bound to a new run
+// id by the same monitor oracle; then the stub is switched to
+// HTTP 500 and the failure must surface as a failed run with an
+// understandable provider error, not a hang or fake success.
+async function agentJourney() {
+  const stub = await startProviderStub();
+  try {
+    await gotoRoute(
+      "/workspace/settings/ai-providers",
+      "AI Providers (stub)",
+      /provider/i,
+    );
+    const addButton =
+      (await exactButton("Add your first provider")) ??
+      (await waitForExactButton("Add provider"));
+    await click(addButton, "Add provider");
+    await waitForText(/Add provider profile/, 60, "provider profile dialog");
+    await setLabelledField("Provider", "ollama");
+    await setLabelledField("Profile name", "E2E local stub");
+    // qwen3 family: a model identifier the backend accepts for
+    // native tool calling; the stub answers for any model.
+    await setLabelledField("Model ID", "qwen3:e2e-stub");
+    await setLabelledField("Base URL", stub.baseUrl);
+    await click(
+      await waitForExactButton("Add provider", 60, { inDialog: true }),
+      "Add provider (submit stub profile)",
+    );
+    await waitForText(/E2E local stub/, 120, "stub provider profile listed");
+    log(`Stub provider profile created against ${stub.baseUrl}`);
+
+    await click(await waitForExactButton("Test connection", 60), "Test connection");
+    await waitForText(/Connection test passed/, 180, "stub connection test passed");
+    log("Provider connection + capability probes passed against stub");
+
+    const activate = await exactButton("Activate for Pipeline");
+    if (activate) {
+      await click(activate, "Activate for Pipeline");
+      await waitForText(/Pipeline provider activated|Active for Pipeline/, 120, "stub activated");
+    } else {
+      await waitForText(/Active for Pipeline/, 60, "stub already active for Pipeline");
+    }
+    await screenshot("20-provider-stub.png");
+
+    // Agent success run on the penguins dataset.
+    await gotoRoute("/workspace/agent", "Agent Workspace (agent run)", /Train without|ANALYSIS STUDIO/i, 180);
+    await selectUploadedDataset();
+    await setSpeciesTarget();
+    const beforeAgent = (await monitorSnapshot()).runIds;
+    const agentStartedAt = Date.now();
+    await click(
+      await waitForButton("Start with Agent", 120),
+      "Start with Agent (stub provider)",
+    );
+    const agentRunId = await waitForRunOutcome(beforeAgent, "Pipeline Agent");
+    const kinds = stub.requests.map((request) => request.kind);
+    for (const required of ["probe-chat", "probe-tools", "probe-json", "agent-inspect", "agent-rerun", "agent-final"]) {
+      if (!kinds.includes(required)) {
+        throw new Error(
+          `Stub never saw ${required}; saw: ${kinds.join(", ")}`,
+        );
+      }
+    }
+    evidence.agent = {
+      runId: agentRunId,
+      seconds: Math.round((Date.now() - agentStartedAt) / 1000),
+      stubRequestKinds: kinds,
+    };
+    log(`Pipeline Agent execution proven for run ${agentRunId} via local stub`);
+    await screenshot("21-agent-complete.png");
+
+    // Failure path: stub returns HTTP 500; the run must fail
+    // terminally with a provider error the user can understand.
+    stub.setMode("error");
+    const beforeFailure = (await monitorSnapshot()).runIds;
+    await click(
+      await waitForButton("Start with Agent", 120),
+      "Start with Agent (stub forced error)",
+    );
+    const failure = await waitFor(
+      "agent failure outcome (new run id)",
+      300,
+      async () => {
+        const snap = await monitorSnapshot();
+        return runOutcome({
+          beforeIds: beforeFailure,
+          currentIds: snap.runIds,
+          monitorText: snap.monitorText,
+        });
+      },
+    );
+    if (failure.kind !== "error") {
+      throw new Error(
+        `Forced provider error unexpectedly succeeded: ${JSON.stringify(failure)}`,
+      );
+    }
+    const pageText = await bodyText();
+    if (!/provider|Ollama|connection|failed/i.test(pageText)) {
+      throw new Error("Agent failure showed no understandable provider error");
+    }
+    evidence.agent.failureRunId = failure.runId;
+    evidence.agent.failureDetail = failure.detail.slice(0, 500);
+    log(`Pipeline Agent failure path proven for run ${failure.runId}`);
+    await screenshot("22-agent-failure.png");
+    stub.setMode("ok");
+  } finally {
+    await stub.close().catch(() => {});
+  }
+}
+
+async function setSpeciesTarget() {
+  const hasSpecies = await exec(
+    `return [...document.querySelectorAll('select option')]
+       .some((o) => o.value === 'species');`,
+  );
+  if (hasSpecies) {
+    await setFieldValue(
+      "target column select",
+      `[...document.querySelectorAll('select')].find((s) =>
+         [...s.options].some((o) => o.value === 'species'))`,
+      "species",
+    );
+  }
+}
+
+// Persistence across a real app restart: delete the WebDriver
+// session (closes the installed app) and create a fresh one
+// against the same install + data directory. The name prompt
+// must not return, and the image dataset, its model, and the
+// stub provider profile must still be there.
+async function restartPersistence() {
+  log("Restarting installed app for persistence proof");
+  await wd("DELETE", `/session/${sessionId}`).catch(() => {});
+  sessionId = null;
+  // Graceful sidecar shutdown + single-instance release can take
+  // a while; retry session creation instead of racing it.
+  let session = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < 24 && !session; attempt += 1) {
+    await sleep(5000);
+    try {
+      session = await wd("POST", "/session", {
+        capabilities: {
+          alwaysMatch: {
+            browserName: "wry",
+            "tauri:options": { application: APP_PATH },
+          },
+        },
+      });
+    } catch (error) {
+      lastError = error;
+      log(`Restart session attempt ${attempt + 1} not ready: ${error.message.slice(0, 200)}`);
+    }
+  }
+  if (!session) {
+    throw new Error(`App did not relaunch after restart: ${lastError?.message}`);
+  }
+  sessionId = session.sessionId;
+  if (!sessionId) throw new Error("tauri-driver returned no sessionId on restart");
+  await waitForText(/Import dataset|Dashboard|Melyron/, 300, "app shell after restart");
+  const namePrompt = await findByXpath("//input[@placeholder='Your name']");
+  if (namePrompt) {
+    throw new Error("First-run name prompt returned after restart; entry not persisted");
+  }
+  await gotoRoute("/workspace/datasets", "Datasets (after restart)", /e2e-shapes/i, 180);
+  // Image model persistence via the Playground image mode (the
+  // registry list paginates; the playground lists every ready
+  // image model version).
+  await gotoRoute("/workspace/playground", "Playground (after restart)", /playground|predict/i, 180);
+  const imageMode = await waitFor("Playground Image modality switch (restart)", 60, () =>
+    findByXpath(
+      "//div[@role='group' and @aria-label='Playground modality']" +
+        "//button[normalize-space(.)='Image']",
+    ),
+  );
+  await click(imageMode, "Playground Image mode (after restart)");
+  await waitFor("image model option after restart", 120, async () => {
+    const found = await exec(
+      `const label = [...document.querySelectorAll('label')]
+         .find((l) => l.textContent.trim() === 'Image model version');
+       const select = label?.htmlFor
+         ? document.getElementById(label.htmlFor) : null;
+       return select && [...select.options].some((o) => o.value && !o.disabled)
+         ? true : null;`,
+    );
+    return found ? true : null;
+  });
+  await gotoRoute(
+    "/workspace/settings/ai-providers",
+    "AI Providers (after restart)",
+    /E2E local stub/,
+    180,
+  );
+  evidence.restartPersistence = {
+    imageDataset: true,
+    imageModel: true,
+    providerProfile: true,
+    namePromptReturned: false,
+  };
+  log("Restart persistence proven: dataset, image model, provider profile");
+  await screenshot("23-after-restart.png");
 }
 
 // Design + performance audit for one screen: horizontal overflow

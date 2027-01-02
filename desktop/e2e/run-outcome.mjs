@@ -69,6 +69,41 @@ export function runOutcome({ beforeIds, currentIds, monitorText }) {
   return null;
 }
 
+/**
+ * Image-training panel outcome (Batch 05b). The training panel
+ * renders `Run <code title="<full run id>"> · <pct>% · <n>
+ * epoch(s) recorded` plus a status badge; it is not the
+ * run-monitor panel, so it needs its own oracle with the same
+ * discipline: success requires a NEW run id (not present before
+ * the Start click), the panel's terminal "completed" status, and
+ * at least one recorded epoch. A previous run's completed panel
+ * can never pass. `expect` is "completed" or "cancelled" (the
+ * cancel-path assertion); the opposite terminal state is an
+ * error, not a pass.
+ */
+export function imageRunOutcome({ beforeIds, currentIds, panelText, expect = "completed" }) {
+  const fresh = newRunIds(beforeIds, currentIds);
+  if (fresh.length === 0) return null;
+  const runId = fresh[0];
+  const text = String(panelText ?? "");
+  const epochs = /(\d+)\s+epoch\(s\) recorded/.exec(text);
+  const epochCount = epochs ? Number(epochs[1]) : 0;
+  const failed = /\b(failed|partially completed)\b/i.test(text);
+  if (failed) return { kind: "error", runId, detail: text.slice(0, 2000) };
+  const terminal = expect === "cancelled" ? /\bcancelled\b/i : /\bcompleted\b/i;
+  const opposite = expect === "cancelled" ? /\bcompleted\b/i : /\bcancelled\b/i;
+  if (opposite.test(text) && !terminal.test(text)) {
+    return {
+      kind: "error",
+      runId,
+      detail: `expected ${expect} but panel shows the opposite terminal state: ${text.slice(0, 1000)}`,
+    };
+  }
+  if (!terminal.test(text)) return null;
+  if (expect === "completed" && epochCount < 1) return null;
+  return { kind: "success", runId, epochCount };
+}
+
 /** A downloaded report is proven only as a stable, real PDF. */
 export function isStablePdf({ sizeBefore, sizeAfter, header }) {
   return (

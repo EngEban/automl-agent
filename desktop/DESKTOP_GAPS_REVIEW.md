@@ -84,3 +84,33 @@ mock provider, notebook/bundle downloads, regression/comparison/
 batch prediction, HTML report, large/corrupt/cancel dataset
 paths, launch via shortcut. Standard AutoML success alone does
 not close product E2E coverage.
+
+Fixed in Batch 05b (feature/windows-full-hardening): the two
+biggest Batch 05 installed-UI gaps. (D) Image classification
+journey in the installed window: runtime-generated tiny fixture
+(2 classes x 12 unique 32x32 PNGs + 1 duplicate, no committed
+binaries), corrupt ZIP rejected with explicit error, preview
+counts after dedupe, details/distribution/previews/duplicate
+count, smallest CPU training (MobileNetV3 Small, 1 epoch, 32px,
+pretrained OFF asserted) bound to a new run id with recorded
+epochs, prediction with class + confidence, second run cancelled
+through the UI bound to its own run id. (I) Pipeline Agent
+execution: real Ollama local-provider profile created, tested
+(chat/tool/JSON probes) and activated in the UI against an
+in-process loopback OpenAI-compatible stub — the shipped
+local-provider path, no app change, no backdoor, no key — then
+inspect -> rerun_pipeline -> final bound to a new run id, plus a
+forced-HTTP-500 failure run that must terminally fail with a
+provider error. Restart persistence (dataset, image model,
+provider profile, no name prompt) proven by recreating the
+WebDriver session against the same install/data. Estimated added
+Windows CI time +8-15 min; evidence JSON records measured image
+training and Agent seconds. On-runner proof pending the next
+Windows CI run (workflow upload still outstanding, item 2);
+fixture/stub verified locally against real backend preview,
+provider validation, and provider runtime code, with unit tests
+for fixture, stub decisions, and the image run oracle. Still
+unproven in installed UI: production-scale/pretrained image
+training, batch image prediction, Grad-CAM/ONNX/adaptive search,
+real cloud provider, agent chat/planning/cancel, notebook/bundle
+downloads, launch via shortcut.
