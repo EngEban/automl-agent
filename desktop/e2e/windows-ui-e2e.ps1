@@ -63,6 +63,83 @@ function Wait-Until {
     throw "Timed out after ${TimeoutSeconds}s waiting for: $Description"
 }
 
+function Get-VersionMajor([string]$Text) {
+    if ($Text -match '(\d+)\.\d+\.\d+\.\d+') { return [int]$Matches[1] }
+    return $null
+}
+
+# msedgedriver must match the WebView2 *runtime* major, not the
+# Edge browser major: on GitHub-hosted runners the browser can be
+# a major ahead of the runtime (observed Edge/driver 159 vs
+# runtime 158), and a mismatched driver fails session creation
+# with the opaque "DevToolsActivePort file doesn't exist". The
+# workflow downloads a driver before this script runs; if it does
+# not match the installed runtime, fetch the matching one here so
+# the fix does not depend on a workflow-file upload.
+function Resolve-MatchingEdgeDriver {
+    param(
+        [string]$CurrentDriverPath,
+        [string]$RuntimeVersion,
+        [string]$WorkDir
+    )
+    $runtimeMajor = Get-VersionMajor $RuntimeVersion
+    if ($null -eq $runtimeMajor) {
+        Write-Warning "WebView2 runtime version unknown; keeping provided msedgedriver"
+        return $CurrentDriverPath
+    }
+    $currentVersion = (& $CurrentDriverPath --version 2>&1 | Out-String).Trim()
+    if ((Get-VersionMajor $currentVersion) -eq $runtimeMajor) {
+        Write-Step "msedgedriver major matches WebView2 runtime $RuntimeVersion"
+        return $CurrentDriverPath
+    }
+    Write-Step ("msedgedriver '$currentVersion' does not match WebView2 " +
+        "runtime $RuntimeVersion; downloading a matching driver")
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor
+        [Net.SecurityProtocolType]::Tls12
+    $candidates = @($RuntimeVersion)
+    try {
+        # LATEST_RELEASE_<major>_WINDOWS returns UTF-16LE with BOM.
+        $latestFile = Join-Path $WorkDir 'edgedriver-latest.txt'
+        Invoke-WebRequest -UseBasicParsing `
+            -Uri "https://msedgedriver.microsoft.com/LATEST_RELEASE_${runtimeMajor}_WINDOWS" `
+            -OutFile $latestFile
+        $latestText = [IO.File]::ReadAllText(
+            $latestFile, [Text.Encoding]::Unicode)
+        if ($latestText -match '(\d+\.\d+\.\d+\.\d+)') {
+            if ($Matches[1] -ne $RuntimeVersion) {
+                $candidates += $Matches[1]
+            }
+        }
+    } catch {
+        Write-Warning "Could not query latest $runtimeMajor driver: $_"
+    }
+    foreach ($candidate in $candidates) {
+        try {
+            $zip = Join-Path $WorkDir "edgedriver-$candidate.zip"
+            Invoke-WebRequest -UseBasicParsing `
+                -Uri "https://msedgedriver.microsoft.com/$candidate/edgedriver_win64.zip" `
+                -OutFile $zip
+            $extractDir = Join-Path $WorkDir "edgedriver-$candidate"
+            Expand-Archive $zip -DestinationPath $extractDir -Force
+            $downloaded = Get-ChildItem $extractDir -Recurse `
+                -Filter msedgedriver.exe | Select-Object -First 1
+            if (-not $downloaded) { continue }
+            $downloadedVersion = (& $downloaded.FullName --version 2>&1 |
+                Out-String).Trim()
+            Write-Step "Downloaded msedgedriver: $downloadedVersion"
+            if ((Get-VersionMajor $downloadedVersion) -eq $runtimeMajor) {
+                return $downloaded.FullName
+            }
+            Write-Warning "Downloaded driver still mismatched: $downloadedVersion"
+        } catch {
+            Write-Warning "Driver $candidate download failed: $_"
+        }
+    }
+    throw ("No msedgedriver matching WebView2 runtime $RuntimeVersion " +
+        "could be obtained (provided driver: $currentVersion)")
+}
+
 try {
     Assert-True (-not (Get-Process Melyron -ErrorAction SilentlyContinue)) `
         'Melyron already running before UI E2E'
@@ -90,16 +167,23 @@ try {
     $edgeDriverPath = Join-Path $EdgeDriverDir 'msedgedriver.exe'
     $driverVersion = (& $edgeDriverPath --version 2>&1 | Out-String).Trim()
     Write-Step "msedgedriver: $driverVersion"
+    $runtimeVersion = $null
     foreach ($regPath in @(
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     )) {
         $props = Get-ItemProperty $regPath -ErrorAction SilentlyContinue
         $pv = if ($props -and $props.PSObject.Properties['pv']) {
             $props.pv
         } else { $null }
-        if ($pv) { Write-Step "WebView2 runtime version: $pv"; break }
+        if ($pv) { $runtimeVersion = $pv; break }
     }
+    Write-Step "WebView2 runtime version: $runtimeVersion"
+    $edgeDriverPath = Resolve-MatchingEdgeDriver `
+        -CurrentDriverPath $edgeDriverPath `
+        -RuntimeVersion $runtimeVersion `
+        -WorkDir $DiagnosticsDir
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]$identity
     $isElevated = $principal.IsInRole(
