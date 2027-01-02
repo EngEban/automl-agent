@@ -301,7 +301,11 @@ fn health_ok(port: u16) -> bool {
 /// can break or hijack the frozen interpreter and its imports.
 fn is_sanitized_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    if upper.starts_with("PYTHON") || upper.ends_with("_ENCRYPTION_KEY") {
+    if upper.starts_with("PYTHON")
+        || upper.starts_with("WEBVIEW2_")
+        || upper.starts_with("JWT_")
+        || upper.ends_with("_ENCRYPTION_KEY")
+    {
         return true;
     }
     matches!(
@@ -339,6 +343,12 @@ fn is_sanitized_env_key(key: &str) -> bool {
             | "__PYVENV_LAUNCHER__"
             | "TCL_LIBRARY"
             | "TK_LIBRARY"
+            | "LD_PRELOAD"
+            | "DYLD_INSERT_LIBRARIES"
+            | "SSL_CERT_FILE"
+            | "REQUESTS_CA_BUNDLE"
+            | "OPENSSL_CONF"
+            | "REQUIRE_SIGNED_ARTIFACTS"
     )
 }
 
@@ -652,7 +662,12 @@ fn spawn_health_monitor(
                 }
             }
             tick = tick.wrapping_add(1);
-            std::thread::sleep(Duration::from_secs(1));
+            // Stable health: probe every 5s, not 1Hz forever (CPU +
+            // access-log flood while training saturates the laptop).
+            let stable = healthy_since
+                .map(|since| since.elapsed() >= STABLE_HEALTH_RESET)
+                .unwrap_or(false);
+            std::thread::sleep(Duration::from_secs(if stable { 5 } else { 1 }));
         }
     });
 }

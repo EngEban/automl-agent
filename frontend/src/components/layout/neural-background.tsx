@@ -135,7 +135,9 @@ export function NeuralBackground() {
       cancelAnimationFrame(frame);
       last = 0;
       pointerX = pointerY = -1000;
-      if (!motion.matches && !document.hidden && focused) {
+      // Desktop: static frame only. Animated canvas under translucent
+      // cards forces full-window recompositing in WebView2 (scroll lag).
+      if (!isDesktopRuntime() && !motion.matches && !document.hidden && focused) {
         frame = requestAnimationFrame(tick);
       } else draw();
     }

@@ -235,14 +235,15 @@ function RunDurationLabel({ run, isActive }: { run: AnalysisRunStatus; isActive:
   return <>{formatRunDuration(duration)}</>;
 }
 
-function RunEtaLabel({ run, progress }: { run: AnalysisRunStatus; progress: number | null }) {
+function RunEtaLabel({ run, progress, isActive }: { run: AnalysisRunStatus; progress: number | null; isActive: boolean }) {
   const [now, setNow] = useState(0);
   useEffect(() => {
+    if (!isActive) return;
     const update = () => setNow(Date.now());
     const initial = window.setTimeout(update, 0);
     const interval = window.setInterval(update, 5_000);
     return () => { window.clearTimeout(initial); window.clearInterval(interval); };
-  }, []);
+  }, [isActive]);
   const etaMs = now > 0
     ? estimatedRemainingMilliseconds(runDurationMilliseconds(run.started_at, null, now), progress)
     : null;
@@ -382,7 +383,7 @@ export function RunMonitorPanel({
           <div className="run-progress-block">
             <div><span>Progress</span><strong>{progress}%</strong></div>
             <progress max={100} value={progress} aria-label={`Run progress ${progress} percent`} />
-            {isActive && run && <RunEtaLabel run={run} progress={progress} />}
+            {isActive && run && <RunEtaLabel run={run} progress={progress} isActive={isActive} />}
           </div>
         )}
         <div className="run-monitor-actions">

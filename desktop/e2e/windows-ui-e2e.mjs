@@ -587,13 +587,20 @@ async function extraAnalysisModes() {
     if (!switched) {
       throw new Error(`Could not switch Analysis Studio to ${mode.label}`);
     }
+    const beforeText = await bodyText();
     await click(await waitForButton(mode.start, 120), mode.start);
+    let sawActive = false;
     const outcome = await waitFor(`${mode.label} completion`, 900, async () => {
       const text = await bodyText();
-      if (/could not be completed|run failed|partially_completed/i.test(text)) {
+      if (/\b(queued|running|training|in progress)\b/i.test(text) && text !== beforeText) {
+        sawActive = true;
+      }
+      if (/could not be completed|run failed|partially_completed/i.test(text) && text !== beforeText) {
         return `error: ${text.slice(0, 2000)}`;
       }
-      if (/\b(completed|succeeded)\b/i.test(text)) return "success";
+      // Never accept the previous run's restored "Completed" copy:
+      // require an observed active phase for THIS run first.
+      if (sawActive && /\b(completed|succeeded)\b/i.test(text)) return "success";
       return null;
     });
     if (outcome !== "success") {
