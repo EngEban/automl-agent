@@ -44,6 +44,8 @@ def _desktop_config(tmp_path, **overrides):
             ).decode(),
             "ARTIFACT_SIGNING_KEY": "a" * 48,
             "REFRESH_RESPONSE_ENCRYPTION_KEY": "r" * 48,
+            "MELYRON_DESKTOP_LAUNCH_SECRET": "l" * 64,
+            "MELYRON_DESKTOP_INSTANCE_ID": "i" * 32,
         }
     )
     values.update(overrides)
@@ -509,6 +511,39 @@ def test_apply_desktop_env_forces_profile_and_secrets(tmp_path, monkeypatch):
     assert os.environ["SECRET_KEY"] == first_secret  # never regenerated
 
 
+def test_launch_credentials_preserve_shell_values(tmp_path, monkeypatch):
+    shell_secret = "a" * 64
+    shell_instance = "b" * 32
+    monkeypatch.setenv("MELYRON_DESKTOP_LAUNCH_SECRET", shell_secret)
+    monkeypatch.setenv("MELYRON_DESKTOP_INSTANCE_ID", shell_instance)
+    desktop_entry.apply_desktop_env(tmp_path, 54321)
+    # Shell-generated per-launch values pass through untouched: the
+    # webview was injected with exactly this secret.
+    assert os.environ["MELYRON_DESKTOP_LAUNCH_SECRET"] == shell_secret
+    assert os.environ["MELYRON_DESKTOP_INSTANCE_ID"] == shell_instance
+
+
+def test_launch_credentials_generated_without_shell(tmp_path, monkeypatch):
+    monkeypatch.delenv("MELYRON_DESKTOP_LAUNCH_SECRET", raising=False)
+    monkeypatch.delenv("MELYRON_DESKTOP_INSTANCE_ID", raising=False)
+    desktop_entry.apply_desktop_env(tmp_path, 54321)
+    secret = os.environ["MELYRON_DESKTOP_LAUNCH_SECRET"]
+    instance = os.environ["MELYRON_DESKTOP_INSTANCE_ID"]
+    assert len(secret) == 64 and len(instance) == 32
+    # Second call in the same process tree keeps the same pair
+    # (worker/beat children inherit serve's launch).
+    desktop_entry.apply_desktop_env(tmp_path, 54321)
+    assert os.environ["MELYRON_DESKTOP_LAUNCH_SECRET"] == secret
+    assert os.environ["MELYRON_DESKTOP_INSTANCE_ID"] == instance
+    # Malformed inherited values are replaced, never trusted.
+    monkeypatch.setenv("MELYRON_DESKTOP_LAUNCH_SECRET", "short")
+    monkeypatch.setenv("MELYRON_DESKTOP_INSTANCE_ID", "bad value!")
+    desktop_entry.ensure_launch_credentials()
+    assert os.environ["MELYRON_DESKTOP_LAUNCH_SECRET"] != "short"
+    assert len(os.environ["MELYRON_DESKTOP_LAUNCH_SECRET"]) == 64
+    assert len(os.environ["MELYRON_DESKTOP_INSTANCE_ID"]) == 32
+
+
 def test_ensure_secrets_completes_partial_and_rejects_malformed(tmp_path):
     first = desktop_entry.ensure_secrets(tmp_path)
     path = tmp_path / "secrets.env"
@@ -543,6 +578,22 @@ def test_desktop_validation_requires_generated_secrets(tmp_path):
             _desktop_config(
                 tmp_path, CELERY_BROKER_URL="redis://localhost:6379/0"
             )
+        )
+    # Per-launch credentials are mandatory in the desktop profile.
+    with pytest.raises(RuntimeError, match="LAUNCH_SECRET"):
+        validate_security_settings(
+            _desktop_config(tmp_path, MELYRON_DESKTOP_LAUNCH_SECRET="")
+        )
+    with pytest.raises(RuntimeError, match="LAUNCH_SECRET"):
+        validate_security_settings(
+            _desktop_config(
+                tmp_path,
+                MELYRON_DESKTOP_LAUNCH_SECRET="s" * 48,
+            )
+        )
+    with pytest.raises(RuntimeError, match="INSTANCE_ID"):
+        validate_security_settings(
+            _desktop_config(tmp_path, MELYRON_DESKTOP_INSTANCE_ID="")
         )
 
 

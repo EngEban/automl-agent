@@ -8,9 +8,12 @@ JWT_*, LD_PRELOAD/DYLD, TLS bundle overrides), E2E targetless-mode
 false-pass (must observe active phase of the new run), ETA timer
 stops for terminal runs.
 
+Fixed in Batch 01 (feature/windows-full-hardening): per-launch
+secret for desktop-session (other local users can no longer forge
+loopback headers into a session) + signed /health identity
+(instance id + HMAC nonce proof verified by the shell).
+
 Remaining, prioritized:
-1. Launch secret for desktop-session (other local users can forge
-   loopback headers) + signed /health. HIGH.
 2. E2E workflow not yet in CI (pending desktop.yml upload); image
    classification + agent/provider stub + export families unproven
    in installed UI. HIGH.

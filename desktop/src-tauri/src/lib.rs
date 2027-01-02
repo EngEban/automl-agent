@@ -6,7 +6,8 @@
 //! spawns the sidecar with explicit --data-dir and --port arguments and
 //! a sanitized environment, injects the API base URL into the webview
 //! before any app code runs, shows a visible splash over
-//! workspace.html until GET /health returns the expected body, and
+//! workspace.html until GET /health returns a signed proof for this
+//! launch (per-launch secret + instance id, see below), and
 //! kills the sidecar on exit. Automatic restarts are capped so a
 //! crashing backend cannot loop forever; the budget resets only after
 //! a sustained healthy period, and a banner explains restart /
@@ -15,6 +16,18 @@
 //! orphaned worker grabbed it), the restart picks a fresh port and
 //! reinjects the API base into the frontend, reloading it in place so
 //! the baked-in initialization script cannot resurrect the dead port.
+//!
+//! Per-launch credentials: the shell generates a fresh launch
+//! secret and instance id for every app launch, passes them to the
+//! sidecar via its environment, and injects the secret into the
+//! webview in memory only. The sidecar requires the secret for
+//! desktop-session (forgeable loopback headers alone no longer
+//! mint a session for another local user) and signs health
+//! responses with it (HMAC over a fresh shell nonce), so a foreign
+//! process or a previous launch's orphan on the port is never
+//! mistaken for this launch's backend. Neither value is logged or
+//! written to disk; a sidecar restart within the same app launch
+//! reuses the pair, the next app launch rotates both.
 //!
 //! Single instance: a second launch focuses the running window
 //! instead of spawning a second sidecar against the same data dir.
@@ -41,6 +54,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 /// Health wait budget before the startup banner replaces the splash.
 /// PyInstaller onedir cold start plus Alembic migrations on an
@@ -69,6 +85,10 @@ struct SidecarState {
     /// Incremented on every spawn so a health monitor belonging to a
     /// previous sidecar generation can tell it is stale and exit.
     generation: u64,
+    /// Per-launch credentials generated once per app launch (see
+    /// module docs). Never logged or persisted.
+    launch_secret: String,
+    instance_id: String,
 }
 
 struct AppState(Arc<Mutex<SidecarState>>);
@@ -99,6 +119,35 @@ fn free_loopback_port() -> std::io::Result<u16> {
     let port = listener.local_addr()?.port();
     drop(listener);
     Ok(port)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Fresh OS-random hex token. Failure is fatal to setup: falling
+/// back to a predictable secret would silently reopen the
+/// forgeable-header hole this exists to close.
+fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer)
+        .map_err(|error| format!("cannot generate launch credentials: {error}"))?;
+    Ok(hex_encode(&buffer))
+}
+
+/// (launch secret, instance id) for one app launch: 32-byte secret
+/// (64 hex chars), 16-byte instance id (32 hex chars).
+fn generate_launch_credentials() -> Result<(String, String), String> {
+    Ok((random_hex(32)?, random_hex(16)?))
+}
+
+/// Expected health proof for one probe nonce. Mirrors
+/// backend/app/services/desktop_launch.py exactly.
+fn health_proof(launch_secret: &str, instance_id: &str, nonce: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(launch_secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("melyron-health-v1:{instance_id}:{nonce}").as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
 }
 
 /// Whether nothing currently holds `port` on loopback. A false
@@ -219,10 +268,13 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Validate a raw /health response: HTTP 200 *and* the expected JSON
-/// body (`{"status":"healthy","version":...}`). Status alone would
-/// accept any foreign process that won the port race.
-fn health_response_ok(response: &[u8]) -> bool {
+/// Validate a raw /health response: HTTP 200, the expected JSON
+/// body, this launch's instance id, and the HMAC proof for the
+/// nonce this probe sent. Status/body alone would accept any
+/// foreign process (or a previous launch's orphan) that won the
+/// port race; the proof cannot be forged without the launch
+/// secret and cannot be replayed against a fresh nonce.
+fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proof: &str) -> bool {
     let text = String::from_utf8_lossy(response);
     let (head, body) = match text.split_once("\r\n\r\n") {
         Some(parts) => parts,
@@ -252,12 +304,22 @@ fn health_response_ok(response: &[u8]) -> bool {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    compact.contains("\"status\":\"healthy\"") && compact.contains("\"version\":")
+    compact.contains("\"status\":\"healthy\"")
+        && compact.contains("\"version\":")
+        && compact.contains(&format!("\"instance_id\":\"{expected_instance_id}\""))
+        && compact.contains(&format!("\"proof\":\"{expected_proof}\""))
 }
 
 /// One plain-HTTP health probe against the sidecar. No HTTP client
-/// dependency for a single loopback GET.
-fn health_ok(port: u16) -> bool {
+/// dependency for a single loopback GET. Each probe carries a
+/// fresh random nonce; the response must prove possession of this
+/// launch's secret for exactly that nonce.
+fn health_ok(port: u16, launch_secret: &str, instance_id: &str) -> bool {
+    let nonce = match random_hex(16) {
+        Ok(nonce) => nonce,
+        Err(_) => return false,
+    };
+    let expected_proof = health_proof(launch_secret, instance_id, &nonce);
     let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
         Ok(addr) => addr,
         Err(_) => return false,
@@ -268,7 +330,7 @@ fn health_ok(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let request = format!(
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Melyron-Health-Nonce: {nonce}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
@@ -289,7 +351,7 @@ fn health_ok(port: u16) -> bool {
             Err(_) => break,
         }
     }
-    health_response_ok(&response)
+    health_response_ok(&response, instance_id, &expected_proof)
 }
 
 /// Environment keys that must never leak from the user's shell into
@@ -302,6 +364,7 @@ fn health_ok(port: u16) -> bool {
 fn is_sanitized_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("PYTHON")
+        || upper.starts_with("MELYRON_DESKTOP_")
         || upper.starts_with("WEBVIEW2_")
         || upper.starts_with("JWT_")
         || upper.ends_with("_ENCRYPTION_KEY")
@@ -422,8 +485,11 @@ fn hide_startup(app: &AppHandle) {
 /// `__MELYRON_DESKTOP__` update is kept and a reload that would
 /// revert the port is skipped.
 fn api_reinject_script(port: u16) -> String {
+    // The launch secret survives the port swap in memory only; it
+    // is deliberately never written to sessionStorage (the baked
+    // initialization script re-injects it after the reload).
     format!(
-        r#"(function(){{var url='http://127.0.0.1:{port}';var stored=false;try{{sessionStorage.setItem('melyron-api-base-url',url);stored=sessionStorage.getItem('melyron-api-base-url')===url;}}catch(e){{}}window.__MELYRON_DESKTOP__={{apiBaseUrl:url}};if(stored)window.location.reload();}})();"#
+        r#"(function(){{var url='http://127.0.0.1:{port}';var stored=false;try{{sessionStorage.setItem('melyron-api-base-url',url);stored=sessionStorage.getItem('melyron-api-base-url')===url;}}catch(e){{}}var prev=window.__MELYRON_DESKTOP__||{{}};window.__MELYRON_DESKTOP__={{apiBaseUrl:url,launchSecret:prev.launchSecret}};if(stored)window.location.reload();}})();"#
     )
 }
 
@@ -570,6 +636,8 @@ fn spawn_health_monitor(
     port: u16,
     data_dir: PathBuf,
     initial_banner: Option<String>,
+    launch_secret: String,
+    instance_id: String,
 ) {
     std::thread::spawn(move || {
         let mut healthy_since: Option<Instant> = None;
@@ -598,7 +666,7 @@ fn spawn_health_monitor(
             // generation's port before anything else, even while the
             // sidecar is still starting.
             maybe_reinject_frontend(&app, generation, port, &data_dir);
-            if health_ok(port) {
+            if health_ok(port, &launch_secret, &instance_id) {
                 if healthy_since.is_none() {
                     healthy_since = Some(Instant::now());
                     unhealthy_since = None;
@@ -676,8 +744,11 @@ fn spawn_health_monitor(
 /// The sidecar receives only the data dir and port as arguments; it
 /// derives DATABASE_URL / STORAGE_DIR / broker URLs from the data dir
 /// (backend/desktop.env.example documents the profile). No secrets are
-/// passed on the command line, and the inherited environment is
-/// sanitized so shell variables cannot override the desktop profile.
+/// passed on the command line: the per-launch secret/instance id go
+/// through the environment (inherited copies are sanitized out
+/// first, so a preset value can never substitute a known secret),
+/// and the inherited environment is sanitized so shell variables
+/// cannot override the desktop profile.
 /// `restart_banner` is Some(message) on the restart path: the message
 /// already shown to the user, handed to the health monitor so it is
 /// preserved (not overwritten) while the new sidecar starts. A
@@ -685,7 +756,7 @@ fn spawn_health_monitor(
 /// when it is busy; the initial spawn trusts the just-picked port.
 fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), String> {
     let is_restart = restart_banner.is_some();
-    let (mut port, data_dir) = {
+    let (mut port, data_dir, launch_secret, instance_id) = {
         let mutex = state_mutex(app);
         let guard = mutex.lock().map_err(|_| "state lock poisoned")?;
         // Refuse up front: a restart thread racing app exit must not
@@ -699,7 +770,12 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         if guard.child.is_some() {
             return Err("sidecar spawn refused: already running".to_string());
         }
-        (guard.port, guard.data_dir.clone())
+        (
+            guard.port,
+            guard.data_dir.clone(),
+            guard.launch_secret.clone(),
+            guard.instance_id.clone(),
+        )
     };
 
     if is_restart {
@@ -778,6 +854,8 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         .env_clear()
         .envs(sanitized_sidecar_env())
         .env("ENVIRONMENT", "desktop")
+        .env("MELYRON_DESKTOP_LAUNCH_SECRET", launch_secret.clone())
+        .env("MELYRON_DESKTOP_INSTANCE_ID", instance_id.clone())
         // Unbuffered so sidecar logs reach shell.log promptly instead
         // of sitting in a pipe buffer when the process dies; UTF-8 so
         // Windows code pages cannot mangle log lines / paths.
@@ -841,7 +919,15 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
         &format!("sidecar started pid={child_pid} port={port}"),
     );
 
-    spawn_health_monitor(app.clone(), generation, port, data_dir.clone(), restart_banner);
+    spawn_health_monitor(
+        app.clone(),
+        generation,
+        port,
+        data_dir.clone(),
+        restart_banner,
+        launch_secret,
+        instance_id,
+    );
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -979,7 +1065,8 @@ fn kill_sidecar(app: &AppHandle) {
 }
 
 /// Initialization script: injected before any app code runs, on every
-/// navigation. Sets the desktop API base (a sessionStorage override
+/// navigation. Sets the desktop API base and the per-launch secret
+/// (memory only, never storage; a sessionStorage override
 /// left by a busy-port restart wins over the port baked in here, so
 /// reloading after reinjection cannot resurrect the dead port),
 /// paints the startup splash (once per session, until the shell
@@ -989,7 +1076,8 @@ fn kill_sidecar(app: &AppHandle) {
 /// reloads, until the backend recovers), and neutralizes the shell
 /// plugin's injected _blank click handler for external links so the
 /// native new-window handler -- with its allowlist -- decides.
-fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
+fn initialization_script(port: u16, launch_secret: &str, spawn_error: Option<&str>) -> String {
+    let launch_secret_js = js_string_literal(launch_secret);
     let spawn_error_js = match spawn_error {
         Some(message) => js_string_literal(message),
         None => "null".to_string(),
@@ -1003,7 +1091,7 @@ fn initialization_script(port: u16, spawn_error: Option<&str>) -> String {
     var match = override && override.match(/^http:\/\/127\.0\.0\.1:([0-9]+)$/);
     if (match && +match[1] >= 1 && +match[1] <= 65535) apiBaseUrl = override;
   }} catch (e) {{}}
-  window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: apiBaseUrl }};
+  window.__MELYRON_DESKTOP__ = {{ apiBaseUrl: apiBaseUrl, launchSecret: {launch_secret_js} }};
 }})();
 (function () {{
   var SPLASH_ID = "melyron-splash";
@@ -1128,6 +1216,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
     }
 
     let port = free_loopback_port().map_err(|e| format!("cannot pick a loopback port: {e}"))?;
+    // Fresh per app launch; failure aborts setup rather than
+    // running with a predictable or missing secret.
+    let (launch_secret, instance_id) = generate_launch_credentials()?;
     app.manage(AppState(Arc::new(Mutex::new(SidecarState {
         child: None,
         restarts: 0,
@@ -1136,6 +1227,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
         frontend_port: port,
         data_dir: data_dir.clone(),
         generation: 0,
+        launch_secret: launch_secret.clone(),
+        instance_id,
     }))));
 
     // Spawn before creating the window so the injected API base URL
@@ -1154,7 +1247,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
         )
     });
 
-    let init_script = initialization_script(port, spawn_error_banner.as_deref());
+    let init_script = initialization_script(port, &launch_secret, spawn_error_banner.as_deref());
     let nav_app = app.handle().clone();
     let new_window_app = app.handle().clone();
     let window = WebviewWindowBuilder::new(
@@ -1326,15 +1419,73 @@ mod tests {
 
     #[test]
     fn health_body_is_validated() {
-        let ok = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 38\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
-        assert!(health_response_ok(ok));
+        let secret = "a".repeat(64);
+        let instance = "b".repeat(32);
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let proof = health_proof(&secret, &instance, nonce);
+        let body = format!(
+            "{{\"status\":\"healthy\",\"version\":\"0.1.0\",\"instance_id\":\"{instance}\",\"proof\":\"{proof}\"}}"
+        );
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert!(health_response_ok(ok.as_bytes(), &instance, &proof));
         // Foreign process on the port: 200 but wrong body.
         let foreign = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
-        assert!(!health_response_ok(foreign));
-        let unhealthy = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
-        assert!(!health_response_ok(unhealthy));
-        let chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n25\r\n{\"status\": \"healthy\", \"version\": \"1\"}\r\n0\r\n\r\n";
-        assert!(health_response_ok(chunked));
+        assert!(!health_response_ok(foreign, &instance, &proof));
+        // Healthy body without this launch's identity/proof (the
+        // old contract, e.g. a previous launch's orphan) is refused.
+        let unsigned = b"HTTP/1.1 200 OK\r\ncontent-length: 38\r\n\r\n{\"status\":\"healthy\",\"version\":\"0.1.0\"}";
+        assert!(!health_response_ok(unsigned, &instance, &proof));
+        // Right shape, wrong instance or wrong proof: refused.
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &"c".repeat(32),
+            &proof
+        ));
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &instance,
+            &"0".repeat(64)
+        ));
+        let unhealthy = format!(
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n{body}"
+        );
+        assert!(!health_response_ok(
+            unhealthy.as_bytes(),
+            &instance,
+            &proof
+        ));
+        // Chunked encoding of the same signed body still validates.
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        assert!(health_response_ok(chunked.as_bytes(), &instance, &proof));
+        // Proof binds the nonce: a captured proof does not verify
+        // against a fresh probe.
+        let other_proof = health_proof(&secret, &instance, &"f".repeat(32));
+        assert_ne!(proof, other_proof);
+        assert!(!health_response_ok(
+            ok.as_bytes(),
+            &instance,
+            &other_proof
+        ));
+    }
+
+    #[test]
+    fn launch_credentials_are_random_hex() {
+        let (secret, instance) =
+            generate_launch_credentials().expect("OS randomness available");
+        assert_eq!(secret.len(), 64);
+        assert_eq!(instance.len(), 32);
+        assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(instance.chars().all(|c| c.is_ascii_hexdigit()));
+        let (secret2, instance2) =
+            generate_launch_credentials().expect("OS randomness available");
+        assert_ne!(secret, secret2);
+        assert_ne!(instance, instance2);
     }
 
     #[test]
@@ -1351,6 +1502,8 @@ mod tests {
             "ENVIRONMENT",
             "CELERY_BROKER_URL",
             "VIRTUAL_ENV",
+            "MELYRON_DESKTOP_LAUNCH_SECRET",
+            "melyron_desktop_instance_id",
         ] {
             assert!(is_sanitized_env_key(key), "must drop {key}");
         }
@@ -1388,7 +1541,9 @@ mod tests {
         let script = api_reinject_script(45678);
         assert!(script.contains("sessionStorage.setItem('melyron-api-base-url'"));
         assert!(script.contains("http://127.0.0.1:45678"));
-        assert!(script.contains("window.__MELYRON_DESKTOP__={apiBaseUrl:url}"));
+        assert!(script.contains("launchSecret:prev.launchSecret"));
+        // The secret must never be persisted to web storage.
+        assert!(!script.contains("setItem('melyron-launch-secret'"));
         assert!(script.contains("if(stored)window.location.reload()"));
         // No format! brace escapes may leak into the evaluated JS.
         assert!(!script.contains("{{") && !script.contains("}}"));
@@ -1396,7 +1551,9 @@ mod tests {
 
     #[test]
     fn initialization_script_honours_override_and_sticky_dismissal() {
-        let script = initialization_script(45678, None);
+        let script = initialization_script(45678, &"a".repeat(64), None);
+        assert!(script.contains("launchSecret: '"));
+        assert!(script.contains(&"a".repeat(64)));
         assert!(script.contains("http://127.0.0.1:45678"));
         assert!(script.contains("sessionStorage.getItem(\"melyron-api-base-url\")"));
         assert!(script.contains("sessionStorage.getItem(\"melyron-banner-dismissed\")"));

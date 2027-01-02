@@ -22,6 +22,7 @@ from app.schemas.user import EmailRequest, PasswordResetRequest, PushSubscriptio
 from app.services import account_service, auth_service, email_outbox
 from app.services.audit import record_audit
 from app.config.settings import is_desktop_local, is_remote_deployment, settings
+from app.services.desktop_launch import LAUNCH_SECRET_HEADER, launch_secret_matches
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -917,11 +918,14 @@ def desktop_session(request: Request, response: Response, db: DB):
 
     Guards, all required: desktop-local profile (never remote),
     loopback TCP peer, loopback Host (DNS-rebinding), a configured
-    Tauri webview Origin, and a custom header (forces CORS
-    preflight, so cross-site browser calls fail before reaching
-    here). A non-browser local process could forge Origin/header,
-    but it already runs as the user with access to the data dir;
-    that is the desktop trust boundary, same as the DB file itself.
+    Tauri webview Origin, a custom header (forces CORS preflight,
+    so cross-site browser calls fail before reaching here), and
+    the per-launch secret the shell generated for this launch and
+    injected into the webview in memory only. Origin/header values
+    are forgeable by any local process; the launch secret is not,
+    so another local user who can reach the loopback port still
+    cannot mint a session as the desktop owner. Fails closed when
+    no secret is configured for this launch.
     """
     if not _is_desktop_local():
         raise HTTPException(status_code=404, detail="Not found")
@@ -939,6 +943,12 @@ def desktop_session(request: Request, response: Response, db: DB):
         raise HTTPException(status_code=403, detail="Desktop session header required")
     if not _desktop_origin_trusted(request.headers.get("origin")):
         raise HTTPException(status_code=403, detail="Untrusted desktop origin")
+    if not launch_secret_matches(
+        settings, request.headers.get(LAUNCH_SECRET_HEADER)
+    ):
+        raise HTTPException(
+            status_code=403, detail="Desktop launch secret required"
+        )
     user = _provision_desktop_user(db)
     access_token, _refresh_token = _issue_login_tokens(db, response, user)
     return {"access_token": access_token, "token_type": "bearer", "user": user}

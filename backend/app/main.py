@@ -8,7 +8,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
@@ -31,6 +31,7 @@ from app.services.rate_limit import (
     request_identities,
 )
 from app.services.session_service import reconcile_abandoned_uploads
+from app.services.desktop_launch import HEALTH_NONCE_HEADER, health_payload
 from app.utils.logging import configure_logging, request_id_var
 
 configure_logging()
@@ -226,6 +227,10 @@ app.add_middleware(
         "Idempotency-Key",
         "X-Refresh-Idempotency-Key", "X-Request-ID", "Last-Event-ID",
         "X-Melyron-Desktop-Session",
+        # Per-launch desktop session secret (shell-injected, memory
+        # only). Omitting it here would fail the webview preflight
+        # exactly like the Idempotency-Key omission did.
+        "X-Melyron-Desktop-Launch-Secret",
     ],
     expose_headers=["Content-Disposition", "X-Request-ID", "Retry-After", "X-CSRF-Token"],
 )
@@ -289,9 +294,17 @@ async def metrics():
 
 
 @app.get("/health")
-async def health() -> dict:
-    """Liveness only; use /ready for dependency readiness."""
-    return {"status": "healthy", "version": __version__}
+async def health(request: Request) -> dict:
+    """Liveness only; use /ready for dependency readiness.
+
+    On desktop the body also carries the per-launch instance id
+    and, for a shell nonce, its HMAC proof, so the shell can tell
+    its own sidecar from a foreign process on the port (see
+    app.services.desktop_launch). Web health is unchanged.
+    """
+    return health_payload(
+        settings, __version__, request.headers.get(HEALTH_NONCE_HEADER)
+    )
 
 
 # BE-M3: readiness probes run on a small dedicated executor, never

@@ -5,6 +5,7 @@ Subcommands:
   worker --data-dir <dir> --queues <csv> --concurrency <n> --pool <p>
   beat   --data-dir <dir>              Celery beat (maintenance clock)
   smoke-light-task --data-dir <dir>    real light-queue round trip
+  smoke-desktop-token --data-dir <dir> local session token (smoke)
 
 Stdlib-only at module level on purpose: the desktop profile must be in
 the environment *before* any app module imports Settings. The profile
@@ -265,6 +266,34 @@ def ensure_secrets(data_dir: Path) -> dict[str, str]:
     return values
 
 
+_LAUNCH_SECRET_ENV = "MELYRON_DESKTOP_LAUNCH_SECRET"
+_INSTANCE_ID_ENV = "MELYRON_DESKTOP_INSTANCE_ID"
+_LAUNCH_VALUE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def ensure_launch_credentials() -> None:
+    """Per-launch secret + instance id for this process tree.
+
+    The Tauri shell generates both for every app launch and passes
+    them through the sidecar environment; valid shell values are
+    preserved verbatim (worker/beat children inherit serve's, and
+    the webview was injected with the same secret). When the
+    sidecar is run without the shell (manual serve, worker/beat or
+    smoke CLIs), ephemeral values are generated here instead: the
+    profile still boots and health still carries an identity, but
+    nobody else knows the secret, so desktop-session stays closed
+    rather than falling back to forgeable loopback headers.
+    Malformed inherited values are replaced, never trusted.
+    Values are never logged or written to disk.
+    """
+    secret = os.environ.get(_LAUNCH_SECRET_ENV, "").strip()
+    if len(secret) < 32 or not _LAUNCH_VALUE_RE.match(secret):
+        os.environ[_LAUNCH_SECRET_ENV] = secrets.token_hex(32)
+    instance = os.environ.get(_INSTANCE_ID_ENV, "").strip()
+    if len(instance) < 16 or not _LAUNCH_VALUE_RE.match(instance):
+        os.environ[_INSTANCE_ID_ENV] = secrets.token_hex(16)
+
+
 def apply_desktop_env(data_dir: Path, port: int) -> Path:
     """Force the desktop profile + stored secrets into the environment.
 
@@ -290,6 +319,7 @@ def apply_desktop_env(data_dir: Path, port: int) -> Path:
         os.environ[key] = value
     for key, value in ensure_secrets(data_dir).items():
         os.environ[key] = value
+    ensure_launch_credentials()
     return data_dir
 
 
@@ -1524,6 +1554,34 @@ def smoke_light_task(
     }
 
 
+def smoke_desktop_token(data_dir: Path, port: int) -> dict:
+    """Mint a local session token from data-dir access (smoke only).
+
+    The installed-app smoke can no longer call desktop-session over
+    HTTP: that endpoint now requires the per-launch secret only the
+    shell and webview know, by design. This CLI is the local
+    equivalent for diagnostics: it requires read access to the
+    per-user data dir (secrets.env + database), which is exactly
+    the same-user trust boundary the data itself already has, and
+    it adds no HTTP auth path. Another local user cannot read the
+    victim's data dir, so this grants them nothing. The token is
+    printed as JSON for the smoke process to hold in memory; it
+    must never be logged.
+    """
+    apply_desktop_env(data_dir, port)
+    from fastapi import Response
+
+    from app.api.routes.auth import _issue_login_tokens, _provision_desktop_user
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as db:
+        user = _provision_desktop_user(db)
+        access_token, _refresh_token = _issue_login_tokens(
+            db, Response(), user
+        )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
 def main(argv: list[str] | None = None) -> int:
     # First, before argparse: multiprocessing/joblib workers in the
     # frozen Windows sidecar re-execute this binary; freeze_support
@@ -1533,7 +1591,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="melyron-backend")
     parser.add_argument("--version", action="store_true")
     sub = parser.add_subparsers(dest="command")
-    for name in ("serve", "worker", "beat", "smoke-light-task"):
+    for name in ("serve", "worker", "beat", "smoke-light-task", "smoke-desktop-token"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--data-dir", required=True, type=Path)
         cmd.add_argument("--port", type=int, default=8100)
@@ -1562,6 +1620,14 @@ def main(argv: list[str] | None = None) -> int:
                         args.port,
                         timeout_seconds=args.timeout,
                     ),
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if args.command == "smoke-desktop-token":
+            print(
+                json.dumps(
+                    smoke_desktop_token(args.data_dir, args.port),
                     sort_keys=True,
                 )
             )

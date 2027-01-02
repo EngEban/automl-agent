@@ -32,7 +32,7 @@ import {
   shouldApplyAuthSessionInvalidation,
 } from "@/features/auth/auth-session-state";
 import { assertFields } from "@/lib/api/response-validation";
-import { isDesktopRuntime } from "@/lib/runtime";
+import { desktopLaunchSecret, isDesktopRuntime } from "@/lib/runtime";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
 import type {
   AuthTokenResponse,
@@ -304,7 +304,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Desktop has no login: bootstrap the auto local session
       // (loopback sidecar provisions/adopts the single local user).
       // The custom header forces a CORS preflight so arbitrary
-      // websites cannot mint desktop sessions. Retry with backoff:
+      // websites cannot mint desktop sessions, and the per-launch
+      // secret (shell-injected, memory only) stops other local
+      // processes/users forging those headers. Retry with backoff:
       // the sidecar may still be starting on first paint.
       let result: AuthTokenResponse;
       if (isDesktopRuntime()) {
@@ -326,9 +328,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
           if (!epochRef.current.isCurrent(epoch)) return false;
           try {
+            const launchSecret = desktopLaunchSecret();
             result = await apiRequest<AuthTokenResponse>("/auth/desktop-session", {
               method: "POST",
-              headers: { "X-Melyron-Desktop-Session": "1" },
+              headers: {
+                "X-Melyron-Desktop-Session": "1",
+                ...(launchSecret
+                  ? { "X-Melyron-Desktop-Launch-Secret": launchSecret }
+                  : {}),
+              },
               timeoutMs: 5_000,
               _allowRefresh: false,
             });

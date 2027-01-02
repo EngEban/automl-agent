@@ -48,6 +48,8 @@ def desktop_settings(tmp_path: Path, **overrides) -> Settings:
             ).decode(),
             "ARTIFACT_SIGNING_KEY": "a" * 48,
             "REFRESH_RESPONSE_ENCRYPTION_KEY": "r" * 48,
+            "MELYRON_DESKTOP_LAUNCH_SECRET": "l" * 64,
+            "MELYRON_DESKTOP_INSTANCE_ID": "i" * 32,
         }
     )
     values.update(overrides)

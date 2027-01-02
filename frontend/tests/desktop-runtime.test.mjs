@@ -6,7 +6,8 @@ const root = new URL("../", import.meta.url);
 const read = (rel) => readFileSync(new URL(rel, root), "utf8");
 
 const {
-  isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, getCsrfToken, setCsrfToken,
+  isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, desktopLaunchSecret,
+  getCsrfToken, setCsrfToken,
   openExternalUrl, desktopAwareSessionMessage,
 } = await import("../src/lib/runtime.ts");
 
@@ -134,6 +135,8 @@ test("desktop has no login: auto local session, auth surfaces hidden", () => {
   const auth = read("src/features/auth/auth-provider.tsx");
   assert.match(auth, /\/auth\/desktop-session/);
   assert.match(auth, /X-Melyron-Desktop-Session/);
+  assert.match(auth, /X-Melyron-Desktop-Launch-Secret/);
+  assert.match(auth, /desktopLaunchSecret\(\)/);
   const delays = auth.match(/const delaysMs = \[([\d,\s]+)\]/)[1]
     .split(",").map((value) => Number(value.trim())).filter(Boolean);
   assert.ok(delays.reduce((sum, value) => sum + value, 0) >= 120_000,
@@ -317,4 +320,26 @@ test("internal plain anchor is a client-side Link", () => {
   const dialog = read("src/features/datasets/dataset-import-dialog.tsx");
   assert.match(dialog, /<Link href="\/workspace\/datasets\?add=image">/);
   assert.doesNotMatch(dialog, /<a href="\/workspace/);
+});
+
+test("per-launch desktop secret is read from shell injection only", () => {
+  const secret = "a".repeat(64);
+  assert.equal(
+    desktopLaunchSecret({ __MELYRON_DESKTOP__: { launchSecret: secret } }),
+    secret,
+  );
+  // Web / missing / malformed values yield null (sidecar fails closed).
+  assert.equal(desktopLaunchSecret(undefined), null);
+  assert.equal(desktopLaunchSecret({}), null);
+  assert.equal(desktopLaunchSecret({ __MELYRON_DESKTOP__: {} }), null);
+  for (const bad of ["short", "has spaces in it padding padding", 42, null]) {
+    assert.equal(
+      desktopLaunchSecret({ __MELYRON_DESKTOP__: { launchSecret: bad } }),
+      null,
+      String(bad),
+    );
+  }
+  // The secret is never persisted by the runtime adapter.
+  const runtime = read("src/lib/runtime.ts");
+  assert.doesNotMatch(runtime, /sessionStorage|localStorage/);
 });

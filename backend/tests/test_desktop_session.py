@@ -22,9 +22,12 @@ from app.db.session import get_db
 from app.main import app
 from app.services import auth_service
 
+LAUNCH_SECRET = "test-launch-secret-" + "a" * 48
+INSTANCE_ID = "test-instance-" + "b" * 32
 DESKTOP_HEADERS = {
     "Origin": "http://tauri.localhost",
     "X-Melyron-Desktop-Session": "1",
+    "X-Melyron-Desktop-Launch-Secret": LAUNCH_SECRET,
 }
 
 
@@ -57,6 +60,8 @@ def desktop_client(monkeypatch, tmp_path):
             "http://127.0.0.1:8100",
         ],
     )
+    monkeypatch.setattr(settings, "MELYRON_DESKTOP_LAUNCH_SECRET", LAUNCH_SECRET)
+    monkeypatch.setattr(settings, "MELYRON_DESKTOP_INSTANCE_ID", INSTANCE_ID)
     monkeypatch.setattr(settings, "REGISTRATION_MODE", "closed")
     monkeypatch.setattr(settings, "DEPLOYMENT_MODE", "auto")
     # Desktop state profile: rate limiting uses the SQLite store,
@@ -142,7 +147,7 @@ def test_desktop_session_guards(desktop_client):
     # Linux webview origin is trusted too.
     assert client.post(
         "/api/auth/desktop-session",
-        headers={"Origin": "tauri://localhost", "X-Melyron-Desktop-Session": "1"},
+        headers={**DESKTOP_HEADERS, "Origin": "tauri://localhost"},
     ).status_code == 200
 
 
@@ -267,3 +272,71 @@ def test_desktop_name_only_profile(desktop_client):
     )
     assert response.status_code == 200, response.text
     assert response.json()["display_name"] == "Eban Tbail"
+
+
+def test_desktop_session_requires_per_launch_secret(desktop_client, monkeypatch):
+    client, _db = desktop_client
+    # Forgeable headers alone (the old contract) no longer mint.
+    without = {k: v for k, v in DESKTOP_HEADERS.items()
+               if k != "X-Melyron-Desktop-Launch-Secret"}
+    assert client.post(
+        "/api/auth/desktop-session", headers=without
+    ).status_code == 403
+    # Wrong secret (another launch / another local user guessing).
+    assert client.post(
+        "/api/auth/desktop-session",
+        headers={**DESKTOP_HEADERS,
+                 "X-Melyron-Desktop-Launch-Secret": "wrong-" + "c" * 48},
+    ).status_code == 403
+    # Correct secret for this launch mints.
+    assert client.post(
+        "/api/auth/desktop-session", headers=DESKTOP_HEADERS
+    ).status_code == 200
+    # Unconfigured launch secret fails closed, never falls back.
+    monkeypatch.setattr(settings, "MELYRON_DESKTOP_LAUNCH_SECRET", "")
+    assert client.post(
+        "/api/auth/desktop-session", headers=DESKTOP_HEADERS
+    ).status_code == 403
+
+
+def test_desktop_health_identity_and_signed_proof(desktop_client):
+    import hashlib
+    import hmac
+
+    client, _db = desktop_client
+    body = client.get("/health").json()
+    assert body["status"] == "healthy"
+    assert body["instance_id"] == INSTANCE_ID
+    assert "proof" not in body
+    nonce = "0123456789abcdef" * 2
+    signed = client.get(
+        "/health", headers={"X-Melyron-Health-Nonce": nonce}
+    ).json()
+    expected = hmac.new(
+        LAUNCH_SECRET.encode(),
+        f"melyron-health-v1:{INSTANCE_ID}:{nonce}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    assert signed["proof"] == expected
+    # A different nonce yields a different proof (no replay), and a
+    # malformed nonce gets no proof at all.
+    other = client.get(
+        "/health", headers={"X-Melyron-Health-Nonce": "f" * 32}
+    ).json()
+    assert other["proof"] != expected
+    assert "proof" not in client.get(
+        "/health", headers={"X-Melyron-Health-Nonce": "not-a-nonce"}
+    ).json()
+    # The secret itself never appears in health output.
+    assert LAUNCH_SECRET not in str(signed)
+
+
+def test_web_health_has_no_desktop_identity(desktop_client, monkeypatch):
+    client, _db = desktop_client
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    body = client.get(
+        "/health", headers={"X-Melyron-Health-Nonce": "a" * 32}
+    ).json()
+    assert body["status"] == "healthy"
+    assert "instance_id" not in body
+    assert "proof" not in body

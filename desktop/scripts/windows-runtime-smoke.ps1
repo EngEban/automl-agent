@@ -18,6 +18,7 @@ $script:ShellLog = Join-Path $script:DataDir 'logs/shell.log'
 $script:SupervisorLog = Join-Path $script:DataDir 'logs/supervisor.log'
 $script:AppProcess = $null
 $script:Generation = $null
+$script:HealthInstanceId = $null
 $script:Evidence = [ordered]@{}
 $script:CurrentStep = 'starting'
 $script:StartedAt = Get-Date
@@ -201,7 +202,15 @@ function Start-AppGeneration([string]$Phase) {
         }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($sidecar.Port)/health" -TimeoutSec 3
-            return ($health.status -eq 'healthy')
+            # Per-launch health identity must be present; the shell
+            # additionally verifies the signed nonce proof before it
+            # hides the splash, which this script cannot forge.
+            if ($health.status -eq 'healthy' -and
+                -not [string]::IsNullOrWhiteSpace([string]$health.instance_id)) {
+                $script:HealthInstanceId = [string]$health.instance_id
+                return $true
+            }
+            return $false
         } catch {
             return $false
         }
@@ -212,6 +221,7 @@ function Start-AppGeneration([string]$Phase) {
         App = $app
         ServePid = $sidecar.Pid
         Port = $sidecar.Port
+        InstanceId = $script:HealthInstanceId
         StartedAt = $startedAt
         ShellOffset = $shellOffset
         SupervisorOffset = $supervisorOffset
@@ -377,19 +387,67 @@ function Wait-Workers($Generation) {
     Write-Step "All supervised children proven ($($Generation.Phase))"
 }
 
-function Get-DesktopHeaders($Generation) {
-    try {
-        $response = Invoke-RestMethod -Method Post `
-            -Uri "http://127.0.0.1:$($Generation.Port)/api/auth/desktop-session" `
-            -Headers @{
-                Origin = 'http://tauri.localhost'
-                'X-Melyron-Desktop-Session' = '1'
-            } -TimeoutSec 30
-    } catch {
-        throw "Desktop session request failed: $(Get-HttpErrorText $_)"
+function Assert-LaunchSecretGuards($Generation) {
+    # Forgeable loopback headers alone must no longer mint a
+    # session: no secret and a wrong secret both get 403. Only the
+    # shell/webview know this launch's secret.
+    foreach ($headers in @(
+        @{ Origin = 'http://tauri.localhost'; 'X-Melyron-Desktop-Session' = '1' },
+        @{ Origin = 'http://tauri.localhost'; 'X-Melyron-Desktop-Session' = '1';
+           'X-Melyron-Desktop-Launch-Secret' = ('0' * 64) }
+    )) {
+        $status = $null
+        try {
+            Invoke-RestMethod -Method Post `
+                -Uri "http://127.0.0.1:$($Generation.Port)/api/auth/desktop-session" `
+                -Headers $headers -TimeoutSec 30 | Out-Null
+        } catch {
+            if ($_.Exception.Response) {
+                $status = [int]$_.Exception.Response.StatusCode
+            }
+        }
+        Assert-True ($status -eq 403) `
+            "Desktop session without the launch secret must be 403, got $status"
     }
+    # Health identity is per-launch and carries no secret.
+    $health = Invoke-RestMethod `
+        -Uri "http://127.0.0.1:$($Generation.Port)/health" -TimeoutSec 10
+    Assert-True ($health.instance_id -eq $Generation.InstanceId) `
+        'Health instance_id changed within one launch'
+    Write-Step "Launch-secret guards proven ($($Generation.Phase)): session 403 without secret, health instance present"
+}
+
+function Get-DesktopHeaders($Generation) {
+    Assert-LaunchSecretGuards $Generation
+    # The smoke cannot call desktop-session over HTTP anymore (by
+    # design: it does not know the per-launch secret). It mints its
+    # token through the sidecar's local CLI instead, which requires
+    # read access to the per-user data dir -- the same-user trust
+    # boundary the data already has, and no new HTTP auth path.
+    $stdout = Join-Path $DiagnosticsDir "smoke-token-$($Generation.Phase).stdout.txt"
+    $stderr = Join-Path $DiagnosticsDir "smoke-token-$($Generation.Phase).stderr.txt"
+    $process = Start-Process $script:SidecarPath -ArgumentList @(
+        'smoke-desktop-token',
+        '--data-dir', $script:DataDir,
+        '--port', [string]$Generation.Port
+    ) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if (-not $process.WaitForExit(180000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        Remove-Item $stdout -Force -ErrorAction SilentlyContinue
+        throw 'Smoke desktop token CLI timed out'
+    }
+    $output = if (Test-Path $stdout) { Get-Content $stdout -Raw } else { '' }
+    # The stdout file holds a live access token: remove it before
+    # any diagnostics upload can include it.
+    Remove-Item $stdout -Force -ErrorAction SilentlyContinue
+    if ($process.ExitCode -ne 0) {
+        $errorOutput = if (Test-Path $stderr) { Get-Content $stderr -Raw } else { '' }
+        throw "Smoke desktop token CLI failed, exit=$($process.ExitCode): $errorOutput"
+    }
+    $jsonLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') })[-1]
+    $response = $jsonLine | ConvertFrom-Json
     Assert-True (-not [string]::IsNullOrWhiteSpace($response.access_token)) `
-        'Desktop session did not return an access token'
+        'Smoke desktop token CLI did not return an access token'
     # The token is used only in-memory for this smoke process and is
     # never written to diagnostics.
     return @{ Authorization = "Bearer $($response.access_token)" }
@@ -482,7 +540,7 @@ function Invoke-AutoMlRun($Generation, $Headers) {
             -Headers @{
                 Origin = 'http://tauri.localhost'
                 'Access-Control-Request-Method' = 'POST'
-                'Access-Control-Request-Headers' = 'authorization,content-type,idempotency-key,x-csrf-token'
+                'Access-Control-Request-Headers' = 'authorization,content-type,idempotency-key,x-csrf-token,x-melyron-desktop-session,x-melyron-desktop-launch-secret'
                 'Access-Control-Request-Private-Network' = 'true'
             } -TimeoutSec 30
     } catch {
@@ -493,6 +551,8 @@ function Invoke-AutoMlRun($Generation, $Headers) {
     $allowHeaders = [string]$preflight.Headers['Access-Control-Allow-Headers']
     Assert-True ($allowHeaders -match 'idempotency-key') `
         "Upload CORS preflight does not allow Idempotency-Key: $allowHeaders"
+    Assert-True ($allowHeaders -match 'x-melyron-desktop-launch-secret') `
+        "CORS preflight does not allow the launch-secret header: $allowHeaders"
     Write-Step 'Upload CORS preflight proven (Idempotency-Key allowed)'
 
     $uploadHeaders = @{
@@ -822,6 +882,8 @@ try {
     Stop-AppGeneration $first
 
     $second = Start-AppGeneration 'restart'
+    Assert-True ($second.InstanceId -ne $first.InstanceId) `
+        'Health instance_id did not rotate across app launches'
     Wait-Workers $second
     $headers = Get-DesktopHeaders $second
     Assert-PersistedRun $second $headers $automl

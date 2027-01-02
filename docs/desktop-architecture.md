@@ -466,12 +466,38 @@ the web keeps Arabic and full credential/Google auth unchanged.
   404 + full web auth), loopback TCP peer, loopback Host
   (DNS-rebinding), configured Tauri Origin only, and a custom
   header forcing CORS preflight so arbitrary websites cannot mint
-  sessions. It adopts the earliest active account (installs that
+  sessions, and the per-launch secret (below). It adopts the
+  earliest active account (installs that
   registered under the old flow keep their data) or provisions
   `local@melyron.desktop` with an unknown random password, then
   issues the normal cookie/CSRF session. Credential endpoints
   (register/login/Google/reset/verify) return 404 in the
   desktop-local profile; registration mode is `closed` there.
+- **Per-launch secret + signed health (Batch 01 hardening):** the
+  shell generates a fresh launch secret (32 bytes) and instance id
+  (16 bytes) from OS randomness for every app launch, passes them
+  to the sidecar via its environment (inherited copies are
+  sanitized out first), and injects the secret into the webview
+  in memory only — never storage, disk, logs, or the command
+  line. `desktop-session` requires it
+  (`X-Melyron-Desktop-Launch-Secret`, constant-time compare, fail
+  closed when unconfigured), so another local user who can reach
+  the loopback port cannot forge Origin/header values into a
+  session as the owner. `GET /health` on desktop reports the
+  instance id and, for a fresh shell nonce
+  (`X-Melyron-Health-Nonce`), an HMAC-SHA256 proof keyed by the
+  launch secret; the shell only accepts health with this launch's
+  instance id and a valid proof for its nonce, so a foreign
+  process or a previous launch's orphan on the port is never
+  mistaken for this launch's backend and proofs cannot be
+  replayed. A sidecar restart inside one app launch reuses the
+  pair; the next app launch rotates both. Running the sidecar
+  without the shell generates ephemeral credentials in the
+  entrypoint (profile boots, session stays closed). The Windows
+  smoke mints its API token via the sidecar's local
+  `smoke-desktop-token` CLI (data-dir access, same-user boundary)
+  and asserts 403 without/with a wrong secret plus instance-id
+  rotation across launches.
 - **Frontend:** the auth provider bootstraps the desktop session
   with retry/backoff instead of restoring a login session;
   `/login` and `/register` redirect to `/workspace` on desktop;

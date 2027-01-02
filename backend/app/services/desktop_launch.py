@@ -1,0 +1,90 @@
+"""Per-launch desktop credentials: session secret + health identity.
+
+The Tauri shell generates a fresh launch secret and instance id for
+every app launch and passes them to the sidecar through its
+environment (never the command line, never a file). The launch
+secret is injected into the webview in memory only and must be
+presented to ``POST /auth/desktop-session``; loopback reachability
+plus forgeable Origin/header values are no longer enough, so another
+local user who can reach the loopback port cannot mint a session as
+the desktop owner.
+
+Health identity is challenge-response, not a static banner: the
+shell probes ``GET /health`` with a fresh random nonce and the
+sidecar answers with its instance id plus
+``HMAC-SHA256(launch_secret, "melyron-health-v1:<instance>:<nonce>")``.
+A foreign process that won the port race (or an orphan from a
+previous launch, which has different credentials) cannot produce
+that proof, and a captured proof cannot be replayed against a new
+nonce. The instance id and proof reveal nothing about the secret.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+
+from app.config.settings import Settings, is_desktop_local
+
+LAUNCH_SECRET_HEADER = "x-melyron-desktop-launch-secret"
+HEALTH_NONCE_HEADER = "x-melyron-health-nonce"
+
+# Shell-generated values are hex (32-byte secret, 16-byte instance).
+# The backend also accepts the URL-safe alphabet so a manually
+# provisioned secret of the same strength is not rejected for
+# formatting alone; length is the security property.
+_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
+_INSTANCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_NONCE_RE = re.compile(r"^[0-9a-f]{32,128}$")
+
+
+def valid_launch_secret(value: str | None) -> bool:
+    return bool(value) and bool(_SECRET_RE.match(value.strip()))
+
+
+def valid_instance_id(value: str | None) -> bool:
+    return bool(value) and bool(_INSTANCE_RE.match(value.strip()))
+
+
+def launch_secret_matches(config: Settings, presented: str | None) -> bool:
+    """Constant-time check; fails closed when unconfigured."""
+    configured = (config.MELYRON_DESKTOP_LAUNCH_SECRET or "").strip()
+    if not valid_launch_secret(configured) or not presented:
+        return False
+    return secrets.compare_digest(configured, presented.strip())
+
+
+def health_proof(config: Settings, nonce: str | None) -> str | None:
+    secret = (config.MELYRON_DESKTOP_LAUNCH_SECRET or "").strip()
+    instance = (config.MELYRON_DESKTOP_INSTANCE_ID or "").strip()
+    if (
+        not valid_launch_secret(secret)
+        or not valid_instance_id(instance)
+        or not nonce
+        or not _NONCE_RE.match(nonce.strip().lower())
+    ):
+        return None
+    message = f"melyron-health-v1:{instance}:{nonce.strip().lower()}"
+    return hmac.new(
+        secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def health_payload(config: Settings, version: str, nonce: str | None) -> dict:
+    """Liveness body; identity fields only in the desktop profile.
+
+    Web/hosted health stays exactly ``{status, version}`` so no
+    deployment fingerprint is added there. On desktop the instance
+    id is always reported (it is not a credential) and the signed
+    proof is added only for a well-formed shell nonce.
+    """
+    payload: dict = {"status": "healthy", "version": version}
+    if is_desktop_local(config):
+        instance = (config.MELYRON_DESKTOP_INSTANCE_ID or "").strip()
+        if valid_instance_id(instance):
+            payload["instance_id"] = instance
+            proof = health_proof(config, nonce)
+            if proof is not None:
+                payload["proof"] = proof
+    return payload

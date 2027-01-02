@@ -12,6 +12,7 @@
 
 export interface DesktopRuntimeConfig {
   apiBaseUrl?: unknown;
+  launchSecret?: unknown;
   openExternalUrl?: unknown;
 }
 
@@ -76,6 +77,23 @@ export function desktopApiBaseUrl(
   return path && path !== "/"
     ? `${parsed.protocol}//${parsed.host}${path}`
     : `${parsed.protocol}//${parsed.host}`;
+}
+
+/**
+ * Per-launch desktop session secret injected by the shell in
+ * memory only (never persisted to storage). The sidecar requires
+ * it for POST /auth/desktop-session, so forgeable loopback
+ * Origin/header values alone cannot mint a session. Returns null
+ * on the web or when the injected value is malformed; the caller
+ * then sends no secret and the sidecar fails closed.
+ */
+export function desktopLaunchSecret(
+  source: unknown = typeof window !== "undefined" ? window : undefined,
+): string | null {
+  const raw = globals(source).__MELYRON_DESKTOP__?.launchSecret;
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  return /^[A-Za-z0-9_-]{32,256}$/.test(value) ? value : null;
 }
 
 /**
