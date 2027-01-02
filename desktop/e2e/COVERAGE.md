@@ -197,3 +197,49 @@ bundled; run completion is surfaced in-app. Real Windows DPI
 scaling (100/125/150%) is **unverified** on CI; only the zoom
 equivalence above is proven. On-runner proof of this batch is
 pending the next Windows CI run.
+
+## Batch 07 (Frontend Runtime & API Lifecycle)
+
+Audit of `lib/runtime.ts`, `lib/api/client.ts`, `app-shell.tsx`,
+the auth provider, and every feature API client. Confirmed clean:
+no hardcoded API origins in feature code (all requests resolve
+through `getApiBaseUrl()`/`desktopApiBaseUrl()` per request,
+desktop fails closed without a loopback injection), refresh is
+single-flight with same-subject/same-session retry guards, desktop
+session expiry re-mints transparently via ProtectedRoute (web goes
+to login), run-event cursor/gap recovery and identity-keyed state
+are intact, and 401/403/404/422/429/5xx/invalid-JSON/empty-body all
+surface as safe user-understandable errors (no silent success).
+
+Defects fixed (unit + source-contract tests in
+`frontend/tests/desktop-api-lifecycle.test.mjs`): (1) CSRF
+stale-token shadowing — the in-memory token was preferred over the
+readable cookie, so a cross-tab session rotation permanently
+403'd renewal/mutations in the other tab until reload; cookie now
+wins, in-memory is the desktop-only fallback, and invalidation
+clears the copy. (2) Session restore was not single-flight —
+overlapping triggers minted duplicate desktop sessions and could
+park the UI on a spurious unverified screen; concurrent callers
+now share one attempt. (3) Long-running polls (image training,
+import jobs, report progress, benchmark) gave up after ~3 minutes
+of errors, freezing live work through a slow sidecar restart;
+budgets raised (≈7–15 min at capped backoff) with honest give-up
+messages, and the versions/imports poll now aborts on
+unmount/token switch. (4) Worker-health banner kept a stale
+notice through a backend outage/restart and could overlap probes;
+failed probes now clear it and probes are single-flight. (5) Run
+event stream reset its reconnect budget on the first frame, so a
+flapping backend reconnected forever at minimum delay; only a
+sustained (≥30s) connection resets the budget. (6) Desktop
+network/timeout errors blamed the user's internet connection;
+they now name the local backend/restart honestly (web copy
+unchanged).
+
+Backend-restart-mid-session recovery itself (busy-port reinjection
++ reload, same-port supervisor restart) is shell/smoke territory:
+proven by `windows-runtime-smoke.ps1` and the Rust supervisor
+tests, not by a new UI E2E step — killing the sidecar mid-journey
+from WebDriver would hang the session on the shell banner. The
+frontend half (poll survival, banner accuracy, honest errors,
+session re-mint) is unit-proven above. On-runner proof pending
+the next Windows CI run.

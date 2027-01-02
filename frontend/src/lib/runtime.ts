@@ -135,6 +135,63 @@ export function getCsrfToken(): string | null {
 }
 
 /**
+ * Which CSRF token a mutation should send (Batch 07).
+ *
+ * A readable `automl_csrf` cookie always wins: on the web it is the
+ * current double-submit value, including after another tab rotated
+ * the session (refresh re-issues the cookie). Preferring the
+ * in-memory copy there shadowed the fresh cookie with a stale
+ * token, so every later refresh/mutation failed CSRF (403) until a
+ * reload — a routine cross-tab rotation permanently broke renewal
+ * in the other tab. The in-memory copy is only the fallback for
+ * desktop, where the cookie belongs to the loopback API origin and
+ * document.cookie cannot see it.
+ */
+export function resolveCsrfToken(
+  cookieHeader: string | null | undefined,
+  storedToken: string | null,
+): string | null {
+  if (cookieHeader) {
+    const cookie = cookieHeader
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("automl_csrf="));
+    if (cookie) {
+      const raw = cookie.slice(cookie.indexOf("=") + 1);
+      if (raw) {
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          return raw;
+        }
+      }
+    }
+  }
+  return storedToken && storedToken.trim() ? storedToken : null;
+}
+
+/**
+ * Transport-failure copy that is honest on desktop (Batch 07):
+ * there is no internet connection to check — the loopback backend
+ * sidecar is down, restarting, or wedged. Web copy is unchanged.
+ */
+export function desktopAwareNetworkMessage(
+  desktop: boolean = isDesktopRuntime(),
+): string {
+  return desktop
+    ? "The local Melyron backend could not be reached. It may be restarting; wait a moment and try again. If this keeps happening, restart Melyron."
+    : "The service could not be reached. Check your connection and try again.";
+}
+
+export function desktopAwareTimeoutMessage(
+  desktop: boolean = isDesktopRuntime(),
+): string {
+  return desktop
+    ? "The local Melyron backend did not respond in time. It may still be working or restarting; wait a moment and try again."
+    : "The request took longer than expected.";
+}
+
+/**
  * 401 copy that is honest on desktop: there is no sign-in page or
  * credential to re-enter there, only the auto local session. Web
  * callers keep their exact existing message.

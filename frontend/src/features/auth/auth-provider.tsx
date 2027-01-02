@@ -28,11 +28,12 @@ import {
   broadcastAuthSessionInvalidation,
   clearConfirmedInvalidSession,
   createAuthEpoch,
+  createSingleFlight,
   handleConfirmedInvalidSessionStatus,
   shouldApplyAuthSessionInvalidation,
 } from "@/features/auth/auth-session-state";
 import { assertFields } from "@/lib/api/response-validation";
-import { desktopLaunchSecret, isDesktopRuntime } from "@/lib/runtime";
+import { desktopLaunchSecret, isDesktopRuntime, setCsrfToken } from "@/lib/runtime";
 import type { SessionVerification } from "@/features/auth/protected-route-state";
 import type {
   AuthTokenResponse,
@@ -160,6 +161,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
     epochRef.current.begin();
     sessionActiveRef.current = false;
+    // Batch 07: the in-memory CSRF copy belongs to the dead
+    // session; keeping it would shadow the next session's cookie
+    // on desktop (where the cookie is unreadable) and 403 renewal.
+    setCsrfToken(null);
     currentTokenRef.current = null;
     identityTokenRef.current = null;
     userRef.current = null;
@@ -298,7 +303,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return null;
   }, [adoptToken, invalidateConfirmedSession]);
 
-  const restoreSession = useCallback(async (): Promise<boolean> => {
+  const restoreSessionOnce = useCallback(async (): Promise<boolean> => {
     const epoch = epochRef.current.begin();
     try {
       // Desktop has no login: bootstrap the auto local session
@@ -390,6 +395,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return false;
     }
   }, [adoptToken, refreshSession]);
+
+  // Batch 07: concurrent restore triggers (mount, ProtectedRoute,
+  // desktop login/logout re-bootstrap) share one attempt instead
+  // of minting duplicate desktop sessions and superseding each
+  // other's epoch verdict.
+  const restoreFlightRef = useRef<{
+    run: () => Promise<boolean>;
+    flight: () => Promise<boolean>;
+  } | null>(null);
+  const restoreSession = useCallback((): Promise<boolean> => {
+    if (
+      !restoreFlightRef.current
+      || restoreFlightRef.current.run !== restoreSessionOnce
+    ) {
+      restoreFlightRef.current = {
+        run: restoreSessionOnce,
+        flight: createSingleFlight(restoreSessionOnce),
+      };
+    }
+    return restoreFlightRef.current.flight();
+  }, [restoreSessionOnce]);
 
   useEffect(() => {
     const restoreTimer = window.setTimeout(() => {

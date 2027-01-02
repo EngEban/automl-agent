@@ -33,6 +33,7 @@ import {
 } from "./feature-selection-benchmark-api";
 import {
   BENCHMARK_METHODS,
+  BENCHMARK_POLL_MAX_ERRORS,
   benchmarkCandidateRows,
   benchmarkErrorMessage,
   benchmarkHoldoutLabel,
@@ -405,8 +406,9 @@ export function FeatureSelectionBenchmarkPanel({
       )}
       {pollErrors > 0 && active && (
         <p className="analysis-studio-note" role="status">
-          Live status updates are retrying after a connection problem
-          ({pollErrors} failed {pollErrors === 1 ? "attempt" : "attempts"}).
+          {pollErrors >= BENCHMARK_POLL_MAX_ERRORS
+            ? "Live status updates stopped after repeated connection problems. The benchmark itself was not cancelled; reopen this dataset to check its current status."
+            : `Live status updates are retrying after a connection problem (${pollErrors} failed ${pollErrors === 1 ? "attempt" : "attempts"}).`}
         </p>
       )}
 

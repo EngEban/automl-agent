@@ -85,16 +85,32 @@ export function DatasetVersionsImportsPanel({
   const hasActiveJob = (jobs ?? []).some(isActiveImportJob);
   useEffect(() => {
     if (!hasActiveJob) return;
+    // Batch 07: abort the in-flight poll on unmount/token switch
+    // (it previously ran to completion and could overlap the next
+    // loop), outlast a sidecar restart, and report give-up
+    // instead of silently freezing the job list.
+    const controller = new AbortController();
     const loop = createPollLoop({
       intervalMs: 5000,
+      maxConsecutiveErrors: 30,
       run: async () => {
-        const nextJobs = await listDatasetImportJobs(token);
+        const nextJobs = await listDatasetImportJobs(token, controller.signal);
         if (mounted.current) setJobs(nextJobs);
         return nextJobs.some(isActiveImportJob);
       },
+      onGiveUp: () => {
+        if (mounted.current && !controller.signal.aborted) {
+          setError(
+            "Import job status could not be refreshed for an extended period, so live updates stopped. Reopen this dataset to check the current status.",
+          );
+        }
+      },
     });
     loop.start();
-    return () => loop.stop();
+    return () => {
+      loop.stop();
+      controller.abort();
+    };
   }, [token, hasActiveJob]);
 
   async function run(action: string, fn: () => Promise<void>) {

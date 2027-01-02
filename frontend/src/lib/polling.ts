@@ -13,6 +13,24 @@
  * visible again, instead of burning quota in background tabs and
  * showing stale state on return. Visibility is injectable for tests.
  */
+/**
+ * Batch 07: whether a dropped live stream earns its reconnect
+ * budget back. Resetting on the first delivered frame let a
+ * flapping backend (connect, one frame, drop) reconnect forever at
+ * the minimum delay, each cycle also refetching status/history —
+ * an unbounded retry storm. Only a connection that stayed up for a
+ * sustained period proves recovery and resets the budget; brief
+ * connections count toward the cap like outright failures.
+ */
+export const RECONNECT_BUDGET_RESET_MS = 30_000;
+
+export function shouldResetReconnectBudget(
+  connectedMs: number,
+  thresholdMs: number = RECONNECT_BUDGET_RESET_MS,
+): boolean {
+  return Number.isFinite(connectedMs) && connectedMs >= thresholdMs;
+}
+
 export interface PollLoopOptions {
   intervalMs: number;
   maxIntervalMs?: number;

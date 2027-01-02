@@ -184,6 +184,36 @@ export function authTokenIdentityMismatch(
  * after a fresh login in another tab) and must not sign this tab
  * out. Untagged broadcasts (older tabs) keep the legacy behaviour.
  */
+/**
+ * Batch 07: single-flight wrapper for session restoration.
+ *
+ * Restore is triggered from several places that can overlap (mount
+ * effect, ProtectedRoute verification, desktop login/logout
+ * re-bootstrap). Without sharing, each caller minted its own
+ * desktop session (extra refresh-session rows) and bumped the auth
+ * epoch, so the earlier caller resolved as superseded/false and
+ * could park the UI on a spurious "could not verify" screen even
+ * though the later restore authenticated. Concurrent callers now
+ * share one in-flight attempt and its verdict; the next call after
+ * it settles starts fresh.
+ */
+export function createSingleFlight<T>(
+  run: () => Promise<T>,
+): () => Promise<T> {
+  let inFlight: Promise<T> | null = null;
+  return () => {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      try {
+        return await run();
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+}
+
 export function shouldApplyAuthSessionInvalidation(
   message: unknown,
   currentToken: string | null | undefined,

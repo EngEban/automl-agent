@@ -737,10 +737,22 @@ export function ImageTrainingPanel({
     };
     const loop = createPollLoop({
       intervalMs: 3000,
+      // Batch 07: survive a full sidecar restart on a slow laptop
+      // (backoff caps at 24s; 40 consecutive failures ≈ 15 minutes)
+      // instead of silently freezing a live training run after
+      // ~3 minutes, and say so honestly if even that is exhausted.
+      maxConsecutiveErrors: 40,
       run: readOnce,
       onError: (err) => {
         if (isCurrent() && !isApiCancelled(err)) {
           setError(errorMessage(err, "Training status could not be refreshed."));
+        }
+      },
+      onGiveUp: () => {
+        if (isCurrent()) {
+          setError(
+            "Training status could not be refreshed for an extended period, so live updates stopped. The run itself was not cancelled; reopen this dataset to check its current status.",
+          );
         }
       },
     });

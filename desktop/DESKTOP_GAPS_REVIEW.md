@@ -137,3 +137,22 @@ the runtime smoke. Decisions documented in e2e/COVERAGE.md: no
 file associations (no own document type), no notifications
 plugin, external links allowlist unchanged (OS browser, Rust
 unit tests). On-runner proof pending next Windows CI run.
+
+Fixed in Batch 07 (feature/windows-full-hardening): frontend
+runtime/API lifecycle audit. CSRF cookie-first resolution (stale
+in-memory token no longer shadows a cross-tab-rotated cookie and
+permanently 403s renewal; in-memory remains the desktop fallback,
+cleared on invalidation), single-flight session restore (no
+duplicate desktop-session mints or spurious unverified screen
+from overlapping triggers), long-running poll budgets raised to
+outlast a sidecar restart with honest give-up messages (image
+training, import jobs, report progress, benchmark; versions poll
+now aborts on unmount/token switch), worker-health banner clears
+on failed probe and never overlaps, run-stream reconnect budget
+resets only after a sustained connection (no flapping-backend
+retry storm), desktop network/timeout copy names the local
+backend instead of the user's connection. No hardcoded API
+origins in feature code; desktop expiry re-mints, web goes to
+login. Tests: frontend/tests/desktop-api-lifecycle.test.mjs.
+Backend-restart recovery remains shell/smoke-proven; on-runner
+proof pending next Windows CI run.

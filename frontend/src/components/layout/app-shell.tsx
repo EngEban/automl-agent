@@ -348,19 +348,34 @@ function DesktopWorkerHealthBanner() {
   useEffect(() => {
     if (!onDesktop) return;
     let cancelled = false;
+    let inFlight = false;
     const load = async () => {
+      // Batch 07: visibility toggles must not stack overlapping
+      // probes whose responses can land out of order.
+      if (inFlight) return;
       const base = desktopApiBaseUrl();
-      if (!base) return;
+      if (!base) {
+        if (!cancelled) setNotice(null);
+        return;
+      }
+      inFlight = true;
       try {
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 3000);
         const response = await fetch(`${base}/health`, { signal: controller.signal });
         window.clearTimeout(timer);
-        if (!response.ok) return;
+        if (!response.ok) throw new Error(`health ${response.status}`);
         const payload: unknown = await response.json();
         if (!cancelled) setNotice(workerHealthNotice(payload));
       } catch {
-        // Probe failure is the shell banner's territory, not this one.
+        // Batch 07: a failed probe means the worker state is
+        // unknown (backend down/restarting — the shell banner owns
+        // that state). Keeping the last worker notice up would
+        // claim a specific worker failure that may already have
+        // recovered during the restart.
+        if (!cancelled) setNotice(null);
+      } finally {
+        inFlight = false;
       }
     };
     void load();

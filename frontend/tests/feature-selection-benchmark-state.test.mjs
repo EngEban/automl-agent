@@ -355,7 +355,9 @@ test("polling, cancellation, and update acceptance follow lifecycle states", () 
   assert.equal(canCancelBenchmark(benchmark()), false);
   assert.deepEqual(benchmarkPollDecision(running, 0), { poll: true, delayMs: 2000 });
   assert.deepEqual(benchmarkPollDecision(running, 2), { poll: true, delayMs: 8000 });
-  assert.equal(benchmarkPollDecision(running, 10).poll, false);
+  // Batch 07: budget raised so a sidecar restart does not freeze polling.
+  assert.equal(benchmarkPollDecision(running, 10).poll, true);
+  assert.equal(benchmarkPollDecision(running, 30).poll, false);
   assert.equal(benchmarkPollDecision(benchmark(), 0).poll, false);
   assert.equal(shouldAcceptBenchmarkUpdate(running, benchmark({ status: "running", progress_percent: 30 })), false);
   assert.equal(shouldAcceptBenchmarkUpdate(running, benchmark({ status: "running", progress_percent: 50 })), true);
