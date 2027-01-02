@@ -519,6 +519,43 @@ the web keeps Arabic and full credential/Google auth unchanged.
   first launch mid-migration keeps the existing banner-and-wait
   behaviour — and an exhausted budget still kills the hung child
   (it holds the database locks) and tells the user to reopen.
+- **Shutdown & recovery (Batch 03 hardening):** closing the
+  window stops the sidecar tree; work never continues in the
+  background. Desktop `GET /health` carries sanitized
+  `active_work` counts (queued/running/cancelling runs, imports,
+  benchmarks; omitted when the count fails, never breaking
+  liveness), and the shell intercepts `CloseRequested`: active
+  work gets a native warning dialog stating the work will stop
+  and may not resume ("Close anyway" / "Keep working"), no active
+  work closes immediately, and an unreachable backend or unknown
+  counts also close immediately so the user is never trapped. A
+  confirmed close shuts down gracefully first: the shell POSTs
+  `/health/shutdown` with the per-launch secret (desktop-local,
+  loopback peer/Host, constant-time secret check; 404 off
+  desktop), serve flips uvicorn `should_exit` (5s drain cap) and
+  its `finally` stops worker/beat children in order and releases
+  the data-dir lock; the shell waits up to 10s for the process to
+  exit, then force-kills the tree as the last resort, so no
+  orphan survives either path. `taskkill` without `/F` is not
+  used: it posts WM_CLOSE to top-level windows the sidecar tree
+  does not have. Hung-sidecar recovery (Batch 02) remains
+  force-only. Windows logoff/shutdown arrives as the same close
+  request; an unanswered dialog cannot block logoff forever --
+  Windows eventually force-terminates and startup reconciliation
+  recovers what it can on next launch. Recovery audit fixes in
+  the same batch: benchmarks orphaned by a lost broker message
+  are re-dispatched by a bounded maintenance sweeper (lease
+  fencing makes over-dispatch safe; previously only an idempotent
+  replay could recover them, holding the active quota forever),
+  and imports carry an execution heartbeat (30s touch under the
+  claim token) so a running import whose worker died is reclaimed
+  and restarted by the next delivery/sweeper within minutes,
+  attempt-capped at 3 with manual retry after, instead of
+  sitting non-terminal until the Celery hard time limit;
+  cancelling imports likewise finalise on a stale heartbeat.
+  Report PDF rendering needs no separate recovery on desktop:
+  `REPORT_RENDER_MODE=local` is forced, so rendering runs inside
+  the run task and is covered by run recovery.
 - **Frontend:** the auth provider bootstraps the desktop session
   with retry/backoff instead of restoring a login session;
   `/login` and `/register` redirect to `/workspace` on desktop;

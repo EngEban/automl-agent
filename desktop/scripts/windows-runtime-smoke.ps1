@@ -781,10 +781,30 @@ finally:
     return [pscustomobject]@{ SessionId = $session.id; RunId = $accepted.run_id }
 }
 
-function Stop-AppGeneration($Generation) {
-    Write-Step "Force-closing Tauri shell and verifying no orphans ($($Generation.Phase))"
-    if (-not $Generation.App.HasExited) {
-        Stop-Process -Id $Generation.App.Id -Force
+function Stop-AppGeneration($Generation, [switch]$Graceful) {
+    if ($Graceful) {
+        # Batch 03 shutdown policy: with no active work the window
+        # close must go through immediately (no warning dialog)
+        # and the shell must shut the sidecar down gracefully --
+        # no orphans, SQLite unlocked, data persisted (asserted by
+        # the restart generation). CloseMainWindow is the real
+        # user close path (WM_CLOSE), unlike Stop-Process -Force.
+        Write-Step "Gracefully closing Tauri window and verifying no orphans ($($Generation.Phase))"
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$($Generation.Port)/health" -TimeoutSec 5
+        Assert-True ($null -ne $health.active_work) 'Health active_work counts missing on desktop'
+        Assert-True ([int]$health.active_work.total -eq 0) "Expected no active work before graceful close, got $($health.active_work | ConvertTo-Json -Compress)"
+        if (-not $Generation.App.HasExited) {
+            $closed = $Generation.App.CloseMainWindow()
+            Assert-True $closed 'CloseMainWindow found no main window to close'
+        }
+        Wait-Until -TimeoutSeconds 60 -Description "app process exit after graceful close ($($Generation.Phase))" -Condition {
+            return $Generation.App.HasExited
+        } | Out-Null
+    } else {
+        Write-Step "Force-closing Tauri shell and verifying no orphans ($($Generation.Phase))"
+        if (-not $Generation.App.HasExited) {
+            Stop-Process -Id $Generation.App.Id -Force
+        }
     }
     Wait-Until -TimeoutSeconds 60 -Description "all backend processes to exit ($($Generation.Phase))" -Condition {
         return (-not (Get-BackendProcesses))
@@ -879,7 +899,9 @@ try {
     $automl = Invoke-AutoMlRun $first $headers
     Assert-NoSupervisorFailures $first
     $secretsHash = Get-SecretsHash
-    Stop-AppGeneration $first
+    # First generation closes gracefully (Batch 03 policy); the
+    # restart/upgrade generations keep the force-close crash path.
+    Stop-AppGeneration $first -Graceful
 
     $second = Start-AppGeneration 'restart'
     Assert-True ($second.InstanceId -ne $first.InstanceId) `

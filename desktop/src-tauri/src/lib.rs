@@ -35,6 +35,24 @@
 //! Single instance: a second launch focuses the running window
 //! instead of spawning a second sidecar against the same data dir.
 //!
+//! Shutdown policy (Batch 03): closing the window stops the
+//! sidecar tree -- work does not continue in the background. When
+//! the signed health body reports active work (training runs,
+//! dataset imports, benchmarks), the close is intercepted and a
+//! native dialog warns that closing stops it and it may not
+//! resume; no active work (or an unreachable/dead backend, which
+//! must never trap the user) closes immediately. A confirmed
+//! close first asks the sidecar to shut down gracefully
+//! (POST /health/shutdown with the per-launch secret: API drains,
+//! supervisor stops worker/beat children in order), waits a
+//! bounded grace for the process to exit, and only then
+//! force-kills the tree, so no orphan survives either path. Hung
+//! recovery stays force-only. Windows logoff/shutdown arrives as
+//! the same window close request; if the user does not answer the
+//! dialog, Windows eventually force-terminates the app and crash
+//! recovery reconciles the interrupted work on next launch --
+//! the shell cannot (and must not) block logoff indefinitely.
+//!
 //! External links never navigate the webview away from the app: only
 //! allowlisted Kaggle / Colab https URLs and mailto: links are handed
 //! to the OS via the opener plugin (from Rust); everything else is
@@ -52,8 +70,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri::{
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
@@ -104,12 +124,92 @@ fn hung_recovery_due(
         && unhealthy_for >= HUNG_HEALTH_TIMEOUT
         && failed_probes >= HUNG_MIN_FAILED_PROBES
 }
+/// Sanitized active-work counts from the signed desktop health
+/// body (backend app.services.desktop_active_work). Counts only:
+/// the shell needs "is anything running, and roughly what", never
+/// ids or names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveWork {
+    runs: u32,
+    imports: u32,
+    benchmarks: u32,
+    total: u32,
+}
+
+/// What a window close request should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseDecision {
+    /// Close now: already confirmed, nothing active, or the
+    /// backend could not be probed (dead/hung/unknown counts must
+    /// never trap the user in the app).
+    Allow,
+    /// A close probe/dialog is already in flight; prevent this
+    /// request silently instead of stacking dialogs.
+    Wait,
+    /// Active work would be stopped: warn before closing.
+    Prompt(ActiveWork),
+}
+
+fn close_decision(
+    confirmed: bool,
+    prompt_open: bool,
+    probe: Option<ActiveWork>,
+) -> CloseDecision {
+    if confirmed {
+        return CloseDecision::Allow;
+    }
+    if prompt_open {
+        return CloseDecision::Wait;
+    }
+    match probe {
+        Some(work) if work.total > 0 => CloseDecision::Prompt(work),
+        _ => CloseDecision::Allow,
+    }
+}
+
+/// Native-dialog text for closing over active work. Says plainly
+/// that the work stops and may not resume; never claims it keeps
+/// running in the background.
+fn close_warning_message(work: ActiveWork) -> String {
+    fn part(count: u32, singular: &str, plural: &str) -> Option<String> {
+        match count {
+            0 => None,
+            1 => Some(format!("1 {singular}")),
+            n => Some(format!("{n} {plural}")),
+        }
+    }
+    let parts: Vec<String> = [
+        part(work.runs, "training run", "training runs"),
+        part(work.imports, "dataset import", "dataset imports"),
+        part(
+            work.benchmarks,
+            "feature-selection benchmark",
+            "feature-selection benchmarks",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!(
+        "Work is still in progress: {}.\n\nClosing Melyron now will stop it. \
+         It will not keep running in the background, and it may not resume \
+         when you reopen Melyron.",
+        parts.join(", ")
+    )
+}
+
 const SIDECAR_NAME: &str = "melyron-backend";
 
 struct SidecarState {
     child: Option<CommandChild>,
     restarts: u32,
     shutting_down: bool,
+    /// User confirmed closing despite active work (or no warning
+    /// was needed): the next CloseRequested is allowed through.
+    close_confirmed: bool,
+    /// A close probe/dialog is already in flight: further close
+    /// requests are prevented silently instead of stacking dialogs.
+    close_prompt_open: bool,
     port: u16,
     /// Port the frontend was last injected with. Differs from `port`
     /// after a busy-port restart until the health monitor reinjects
@@ -309,19 +409,31 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
 /// port race; the proof cannot be forged without the launch
 /// secret and cannot be replayed against a fresh nonce.
 fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proof: &str) -> bool {
+    health_response_body(response, expected_instance_id, expected_proof).is_some()
+}
+
+/// Validated, whitespace-compacted health body, or None. The body
+/// is only trusted after the instance id + HMAC proof check, so
+/// active-work counts parsed from it cannot be forged by a foreign
+/// process on the port.
+fn health_response_body(
+    response: &[u8],
+    expected_instance_id: &str,
+    expected_proof: &str,
+) -> Option<String> {
     let text = String::from_utf8_lossy(response);
     let (head, body) = match text.split_once("\r\n\r\n") {
         Some(parts) => parts,
         None => match text.split_once("\n\n") {
             Some(parts) => parts,
-            None => return false,
+            None => return None,
         },
     };
     let status_line = head.lines().next().unwrap_or_default();
     let status_ok =
         status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200");
     if !status_ok {
-        return false;
+        return None;
     }
     let body_bytes: Vec<u8> = if head
         .to_ascii_lowercase()
@@ -329,7 +441,7 @@ fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proo
     {
         match decode_chunked(body.as_bytes()) {
             Some(decoded) => decoded,
-            None => return false,
+            None => return None,
         }
     } else {
         body.as_bytes().to_vec()
@@ -338,10 +450,48 @@ fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proo
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    compact.contains("\"status\":\"healthy\"")
+    let valid = compact.contains("\"status\":\"healthy\"")
         && compact.contains("\"version\":")
         && compact.contains(&format!("\"instance_id\":\"{expected_instance_id}\""))
-        && compact.contains(&format!("\"proof\":\"{expected_proof}\""))
+        && compact.contains(&format!("\"proof\":\"{expected_proof}\""));
+    if valid {
+        Some(compact)
+    } else {
+        None
+    }
+}
+
+/// Parse the sanitized active-work counts out of a validated,
+/// compacted health body. Missing/malformed/inconsistent counts
+/// read as unknown (None): the close path then closes without
+/// warning rather than trapping the user on a parse failure.
+fn parse_active_work(compact_body: &str) -> Option<ActiveWork> {
+    let start = compact_body.find("\"active_work\":{")?;
+    let section = &compact_body[start..];
+    let end = section.find('}')?;
+    let section = &section[..end];
+    let field = |name: &str| -> Option<u32> {
+        let needle = format!("\"{name}\":");
+        let at = section.find(&needle)? + needle.len();
+        let digits: String = section[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse().ok()
+    };
+    let work = ActiveWork {
+        runs: field("runs")?,
+        imports: field("imports")?,
+        benchmarks: field("benchmarks")?,
+        total: field("total")?,
+    };
+    if work.total != work.runs + work.imports + work.benchmarks {
+        return None;
+    }
+    Some(work)
 }
 
 /// One plain-HTTP health probe against the sidecar. No HTTP client
@@ -349,26 +499,23 @@ fn health_response_ok(response: &[u8], expected_instance_id: &str, expected_proo
 /// fresh random nonce; the response must prove possession of this
 /// launch's secret for exactly that nonce.
 fn health_ok(port: u16, launch_secret: &str, instance_id: &str) -> bool {
-    let nonce = match random_hex(16) {
-        Ok(nonce) => nonce,
-        Err(_) => return false,
-    };
+    health_body(port, launch_secret, instance_id).is_some()
+}
+
+/// One signed health probe returning the validated compact body.
+/// None on any transport/identity failure: callers treat that as
+/// "backend unreachable or not ours", never as proof of no work
+/// beyond the close path's documented close-anyway policy.
+fn health_body(port: u16, launch_secret: &str, instance_id: &str) -> Option<String> {
+    let nonce = random_hex(16).ok()?;
     let expected_proof = health_proof(launch_secret, instance_id, &nonce);
-    let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
-        Ok(addr) => addr,
-        Err(_) => return false,
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
-    };
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let request = format!(
         "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Melyron-Health-Nonce: {nonce}\r\nConnection: close\r\n\r\n"
     );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
+    stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::with_capacity(512);
     let mut buf = [0u8; 1024];
     loop {
@@ -385,7 +532,89 @@ fn health_ok(port: u16, launch_secret: &str, instance_id: &str) -> bool {
             Err(_) => break,
         }
     }
-    health_response_ok(&response, instance_id, &expected_proof)
+    health_response_body(&response, instance_id, &expected_proof)
+}
+
+/// Active-work counts for the close warning, from one signed
+/// health probe. None = unknown (backend dead/hung, counts
+/// omitted): the close decision closes without warning.
+fn probe_active_work(
+    port: u16,
+    launch_secret: &str,
+    instance_id: &str,
+) -> Option<ActiveWork> {
+    let body = health_body(port, launch_secret, instance_id)?;
+    parse_active_work(&body)
+}
+
+/// Ask the sidecar to shut down gracefully (Batch 03): POST
+/// /health/shutdown with the per-launch secret. True only on the
+/// backend's 202; any failure means the caller force-kills after
+/// its bounded grace instead of waiting in vain. This replaces
+/// taskkill-without-/F, which posts WM_CLOSE to top-level windows
+/// the sidecar tree does not have (CREATE_NO_WINDOW children), so
+/// it would never reach the backend.
+fn request_graceful_shutdown(port: u16, launch_secret: &str) -> bool {
+    let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
+        Ok(addr) => addr,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request = format!(
+        "POST /health/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         X-Melyron-Desktop-Launch-Secret: {launch_secret}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = Vec::with_capacity(256);
+    let mut buf = [0u8; 512];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                if response.len() > 4096 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    let status_line = text.lines().next().unwrap_or_default();
+    status_line.starts_with("HTTP/1.1 202") || status_line.starts_with("HTTP/1.0 202")
+}
+
+/// Whether a pid still exists. Used only to bound the graceful
+/// shutdown wait; a wrong answer degrades to the force-kill path,
+/// never to an orphan (the tree kill runs regardless).
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) => {
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("\",\"{pid}\",\""))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
 }
 
 /// Environment keys that must never leak from the user's shell into
@@ -1085,21 +1314,62 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
     Ok(())
 }
 
+/// Bounded wait for the sidecar to exit after a graceful
+/// shutdown request: API drain (5s backend cap) plus supervisor
+/// child teardown. Past this the tree is force-killed.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn kill_sidecar(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
     let mutex = state.0.clone();
-    let child = match mutex.lock() {
+    let (child, port, launch_secret, data_dir) = match mutex.lock() {
         Ok(mut guard) => {
             guard.shutting_down = true;
-            guard.child.take()
+            (
+                guard.child.take(),
+                guard.port,
+                guard.launch_secret.clone(),
+                guard.data_dir.clone(),
+            )
         }
-        Err(_) => None,
+        Err(_) => (None, 0, String::new(), PathBuf::new()),
     };
-    if let Some(child) = child {
-        kill_child_tree(child);
+    let Some(child) = child else {
+        return;
+    };
+    // Graceful first (Batch 03): signed shutdown request, bounded
+    // wait for the process to exit on its own (API drain +
+    // supervisor stops worker/beat in order + lock released),
+    // force-kill only as the last resort. A sidecar that is dead,
+    // hung, or too old to answer falls straight through to the
+    // force path, so close never waits on a shutdown that will
+    // not happen. Hung recovery does not use this path: it
+    // force-kills immediately via kill_child_tree.
+    let pid = child.pid();
+    if request_graceful_shutdown(port, &launch_secret) {
+        log_line(
+            &data_dir,
+            "graceful sidecar shutdown requested; waiting for exit",
+        );
+        let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !pid_alive(pid) {
+            log_line(&data_dir, "sidecar exited gracefully");
+            // Reap any straggler children the supervisor could not
+            // stop; the tree kill is a no-op for a dead pid.
+            kill_child_tree(child);
+            return;
+        }
+        log_line(
+            &data_dir,
+            "sidecar did not exit within graceful timeout; force-killing tree",
+        );
     }
+    kill_child_tree(child);
 }
 
 /// Kill one sidecar child and, on Windows, its whole tree (serve +
@@ -1358,6 +1628,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
         child: None,
         restarts: 0,
         shutting_down: false,
+        close_confirmed: false,
+        close_prompt_open: false,
         port,
         frontend_port: port,
         data_dir: data_dir.clone(),
@@ -1427,9 +1699,120 @@ fn setup_app(app: &mut tauri::App) -> Result<(), String> {
     .build()
     .map_err(|e| format!("cannot create main window: {e}"))?;
 
+    // Close policy (Batch 03): intercept the window close so
+    // active work is warned about before the sidecar tree stops.
+    // The handler itself only prevents the close and hands off to
+    // a probe thread (a signed health probe must not block the
+    // main thread); a confirmed close re-requests the close and
+    // is allowed straight through.
+    let close_app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api } = event {
+            if close_already_confirmed(&close_app) {
+                return;
+            }
+            api.prevent_close();
+            begin_close_probe(close_app.clone());
+        }
+    });
+
     let _ = window.show();
     let _ = window.set_focus();
     Ok(())
+}
+
+fn close_already_confirmed(app: &AppHandle) -> bool {
+    let mutex = state_mutex(app);
+    let locked = mutex.lock();
+    match locked {
+        Ok(guard) => guard.close_confirmed || guard.shutting_down,
+        // Poisoned state must never trap the user in the app.
+        Err(_) => true,
+    }
+}
+
+fn set_close_state(app: &AppHandle, confirmed: bool, prompt_open: bool) {
+    let mutex = state_mutex(app);
+    let locked = mutex.lock();
+    if let Ok(mut guard) = locked {
+        guard.close_confirmed = confirmed;
+        guard.close_prompt_open = prompt_open;
+    }
+}
+
+fn close_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.close();
+    }
+}
+
+/// Probe active work off the main thread and resolve a prevented
+/// close request: allow it (nothing active / backend unreachable),
+/// or warn with a native dialog and let the user decide. Repeated
+/// close requests while a probe/dialog is in flight are ignored
+/// (the handler already prevented them).
+fn begin_close_probe(app: AppHandle) {
+    let (port, launch_secret, instance_id, data_dir) = {
+        let mutex = state_mutex(&app);
+        let locked = mutex.lock();
+        match locked {
+            Ok(mut guard) => {
+                if guard.close_prompt_open {
+                    return;
+                }
+                guard.close_prompt_open = true;
+                (
+                    guard.port,
+                    guard.launch_secret.clone(),
+                    guard.instance_id.clone(),
+                    guard.data_dir.clone(),
+                )
+            }
+            Err(_) => {
+                // Cannot track the prompt; close rather than trap.
+                close_main_window(&app);
+                return;
+            }
+        }
+    };
+    std::thread::spawn(move || {
+        let probe = probe_active_work(port, &launch_secret, &instance_id);
+        match close_decision(false, false, probe) {
+            CloseDecision::Allow => {
+                set_close_state(&app, true, false);
+                close_main_window(&app);
+            }
+            CloseDecision::Wait => {
+                set_close_state(&app, false, false);
+            }
+            CloseDecision::Prompt(work) => {
+                log_line(
+                    &data_dir,
+                    &format!(
+                        "close requested with active work (runs={} imports={} benchmarks={}); warning user",
+                        work.runs, work.imports, work.benchmarks
+                    ),
+                );
+                let dialog_app = app.clone();
+                app.dialog()
+                    .message(close_warning_message(work))
+                    .title("Melyron")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "Close anyway".to_string(),
+                        "Keep working".to_string(),
+                    ))
+                    .show(move |confirmed| {
+                        if confirmed {
+                            set_close_state(&dialog_app, true, false);
+                            close_main_window(&dialog_app);
+                        } else {
+                            set_close_state(&dialog_app, false, false);
+                        }
+                    });
+            }
+        }
+    });
 }
 
 pub fn run() {
@@ -1629,6 +2012,85 @@ mod tests {
             HUNG_MIN_FAILED_PROBES
         ));
         assert!(hung_recovery_due(true, Duration::from_secs(3600), 99));
+    }
+
+    #[test]
+    fn close_decision_warns_only_for_active_work() {
+        let active = ActiveWork {
+            runs: 1,
+            imports: 0,
+            benchmarks: 2,
+            total: 3,
+        };
+        let idle = ActiveWork {
+            runs: 0,
+            imports: 0,
+            benchmarks: 0,
+            total: 0,
+        };
+        // Active work: warn before stopping it.
+        assert_eq!(
+            close_decision(false, false, Some(active)),
+            CloseDecision::Prompt(active)
+        );
+        // Nothing active: close immediately, as before.
+        assert_eq!(
+            close_decision(false, false, Some(idle)),
+            CloseDecision::Allow
+        );
+        // Backend dead/hung or counts unknown: never trap the user.
+        assert_eq!(close_decision(false, false, None), CloseDecision::Allow);
+        // Already confirmed: allow even if work is still active.
+        assert_eq!(
+            close_decision(true, false, Some(active)),
+            CloseDecision::Allow
+        );
+        // A probe/dialog is already in flight: no stacked dialogs.
+        assert_eq!(
+            close_decision(false, true, Some(active)),
+            CloseDecision::Wait
+        );
+    }
+
+    #[test]
+    fn active_work_counts_parse_from_signed_health_body() {
+        let body = "{\"status\":\"healthy\",\"version\":\"0.1.0\",\
+                    \"active_work\":{\"runs\":1,\"imports\":2,\"benchmarks\":0,\"total\":3}}";
+        assert_eq!(
+            parse_active_work(body),
+            Some(ActiveWork {
+                runs: 1,
+                imports: 2,
+                benchmarks: 0,
+                total: 3,
+            })
+        );
+        // Omitted (database failure backend-side): unknown.
+        assert_eq!(parse_active_work("{\"status\":\"healthy\"}"), None);
+        // Inconsistent counts are not trusted.
+        let inconsistent =
+            "{\"active_work\":{\"runs\":1,\"imports\":0,\"benchmarks\":0,\"total\":9}}";
+        assert_eq!(parse_active_work(inconsistent), None);
+        // Malformed numbers: unknown, never a panic.
+        let malformed =
+            "{\"active_work\":{\"runs\":\"x\",\"imports\":0,\"benchmarks\":0,\"total\":0}}";
+        assert_eq!(parse_active_work(malformed), None);
+    }
+
+    #[test]
+    fn close_warning_says_work_stops_and_may_not_resume() {
+        let message = close_warning_message(ActiveWork {
+            runs: 1,
+            imports: 2,
+            benchmarks: 0,
+            total: 3,
+        });
+        assert!(message.contains("1 training run"));
+        assert!(message.contains("2 dataset imports"));
+        assert!(!message.contains("benchmark"));
+        assert!(message.contains("will stop it"));
+        assert!(message.contains("will not keep running in the background"));
+        assert!(message.contains("may not resume"));
     }
 
     #[test]

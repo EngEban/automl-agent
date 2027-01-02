@@ -1538,16 +1538,60 @@ def serve(data_dir: Path, port: int) -> int:
 
         import uvicorn
 
-        uvicorn.run("app.main:app", host="127.0.0.1", port=port, workers=1, access_log=False, proxy_headers=False)
+        # Graceful shutdown channel (Batch 03): the shell POSTs
+        # /health/shutdown with the per-launch secret instead of
+        # force-killing the tree on every window close. Flipping
+        # should_exit drains the API (bounded by
+        # timeout_graceful_shutdown so a held keep-alive connection
+        # cannot hang the close); serve's finally then stops the
+        # supervised children in order and releases the lock. The
+        # shell still force-kills after its own bounded grace if
+        # this path never finishes, so no orphan survives either
+        # way.
+        server = uvicorn.Server(
+            uvicorn.Config(
+                "app.main:app",
+                host="127.0.0.1",
+                port=port,
+                workers=1,
+                access_log=False,
+                proxy_headers=False,
+                timeout_graceful_shutdown=5,
+            )
+        )
+        try:
+            from app.services.desktop_shutdown import (
+                register_shutdown_handler,
+            )
+
+            def _request_graceful_shutdown() -> None:
+                print(
+                    "Desktop shutdown requested by shell; draining API",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                server.should_exit = True
+
+            register_shutdown_handler(_request_graceful_shutdown)
+        except Exception as exc:
+            _log_stderr(
+                "Desktop shutdown handler unavailable "
+                f"({type(exc).__name__}: {exc}); shell will force-kill"
+            )
+        server.run()
     finally:
         stop_monitor.set()
         if supervisor is not None:
             supervisor.stop()
         with contextlib.suppress(Exception):
+            from app.services.desktop_shutdown import (
+                register_shutdown_handler,
+            )
             from app.services.worker_health import (
                 register_worker_health_provider,
             )
 
+            register_shutdown_handler(None)
             register_worker_health_provider(None)
         lock.release()
     return 0

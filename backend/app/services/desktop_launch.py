@@ -104,4 +104,14 @@ def health_payload(config: Settings, version: str, nonce: str | None) -> dict:
         if workers is not None:
             payload["workers"] = workers
             payload["workers_degraded"] = workers_degraded(workers)
+        # Sanitized active-work counts so the shell can warn before
+        # closing the window stops a training run / import /
+        # benchmark (Batch 03). Omitted when the count is unknown
+        # (database failure): the shell then closes without warning
+        # rather than trapping the user, and liveness is unaffected.
+        from app.services.desktop_active_work import active_work_counts
+
+        active_work = active_work_counts()
+        if active_work is not None:
+            payload["active_work"] = active_work
     return payload

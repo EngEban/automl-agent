@@ -70,6 +70,7 @@ in the evidence JSON:
 | Batch CSV prediction, notebook export, model bundle download | Secondary downloads on top of the proven report download path | Backend/results tests; report PDF download proven in step 7 |
 | Upgrade reinstall, uninstall, restart persistence, orphan cleanup | Lifecycle, not UI journey | `windows-runtime-smoke.ps1` (runs right after this gate) |
 | Linux desktop | Postponed until Windows is proven (existing decision) | — |
+| Close-during-training warning dialog | Native OS dialog: WebDriver drives the webview only and cannot click it; a scripted window close mid-run would hang the session on the prompt | Rust unit tests for the close decision/message; backend active-work tests; graceful no-work close in `windows-runtime-smoke.ps1`. The dialog interaction itself is **unverified** on Windows |
 
 ## Failure evidence
 

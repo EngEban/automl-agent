@@ -31,7 +31,12 @@ from app.services.rate_limit import (
     request_identities,
 )
 from app.services.session_service import reconcile_abandoned_uploads
-from app.services.desktop_launch import HEALTH_NONCE_HEADER, health_payload
+from app.services.desktop_launch import (
+    HEALTH_NONCE_HEADER,
+    LAUNCH_SECRET_HEADER,
+    health_payload,
+    launch_secret_matches,
+)
 from app.utils.logging import configure_logging, request_id_var
 
 configure_logging()
@@ -294,17 +299,60 @@ async def metrics():
 
 
 @app.get("/health")
-async def health(request: Request) -> dict:
+def health(request: Request) -> dict:
     """Liveness only; use /ready for dependency readiness.
 
     On desktop the body also carries the per-launch instance id
     and, for a shell nonce, its HMAC proof, so the shell can tell
     its own sidecar from a foreign process on the port (see
-    app.services.desktop_launch). Web health is unchanged.
+    app.services.desktop_launch), plus sanitized worker/active-work
+    summaries. Web health is unchanged. Sync handler on purpose:
+    the desktop payload does small database counts, which belong in
+    the threadpool, not on the event loop.
     """
     return health_payload(
         settings, __version__, request.headers.get(HEALTH_NONCE_HEADER)
     )
+
+
+@app.post("/health/shutdown", status_code=202)
+def desktop_shutdown(request: Request) -> dict:
+    """Graceful sidecar shutdown for the desktop shell (Batch 03).
+
+    Desktop-local profile only (404 elsewhere, like
+    desktop-session), loopback peer and Host, and the per-launch
+    secret: another local user who can reach the port must not be
+    able to stop the owner's backend. On success serve drains the
+    API and stops its worker/beat children in order; the shell
+    waits a bounded grace and force-kills the tree only if this
+    path does not finish. 503 when no shutdown handler is
+    registered (serve not started through desktop_entry), so the
+    shell falls back immediately instead of waiting in vain.
+    """
+    from fastapi import HTTPException
+    from urllib.parse import urlsplit
+
+    from app.services.desktop_shutdown import request_shutdown
+
+    if not is_desktop_local(settings):
+        raise HTTPException(status_code=404, detail="Not found")
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    client_host = request.client.host if request.client else None
+    if client_host not in loopback:
+        raise HTTPException(status_code=403, detail="Shutdown is loopback-only")
+    try:
+        host_name = urlsplit(f"//{request.headers.get('host', '')}").hostname
+    except ValueError:
+        host_name = None
+    if (host_name or "").lower() not in loopback:
+        raise HTTPException(status_code=403, detail="Shutdown is loopback-only")
+    if not launch_secret_matches(
+        settings, request.headers.get(LAUNCH_SECRET_HEADER)
+    ):
+        raise HTTPException(status_code=403, detail="Desktop launch secret required")
+    if not request_shutdown():
+        raise HTTPException(status_code=503, detail="Shutdown handler unavailable")
+    return {"status": "shutting_down"}
 
 
 # BE-M3: readiness probes run on a small dedicated executor, never

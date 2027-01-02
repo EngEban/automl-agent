@@ -20,6 +20,19 @@ status unchanged) and hung sidecar replaced (healthy-then-60s-
 unhealthy generation fenced, tree killed, capped restart path;
 startup/migrations never killed).
 
+Fixed in Batch 03 (feature/windows-full-hardening): shutdown
+policy (close warns over active runs/imports/benchmarks via
+signed-health active-work counts + native dialog, immediate close
+otherwise, graceful signed shutdown request with bounded wait
+then force-kill; hung recovery stays force-only), benchmark
+recovery sweeper (lost broker message no longer waits forever for
+an idempotent replay), import execution heartbeat + reclaim
+(dead-worker running import restarts within minutes, attempt
+capped, instead of sitting non-terminal until the Celery hard
+limit). Close-during-training dialog interaction unverified on
+Windows (native dialog, WebDriver cannot click it); graceful
+no-work close added to the runtime smoke.
+
 Remaining, prioritized:
 2. E2E workflow not yet in CI (pending desktop.yml upload); image
    classification + agent/provider stub + export families unproven
