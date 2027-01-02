@@ -47,7 +47,7 @@ export function NeuralBackground() {
         previous.forEach((from) => current.forEach((to) => edges.push([from, to])));
         previous = current;
       });
-      pulses = Array.from({ length: 44 }, (_, index) => ({
+      pulses = Array.from({ length: 24 }, (_, index) => ({
         edge: Math.floor(Math.random() * edges.length),
         progress: Math.random(),
         speed: 0.003 + Math.random() * 0.006,
@@ -65,8 +65,8 @@ export function NeuralBackground() {
         x: node.x + Math.sin(time + node.phase) * 7,
         y: node.y + Math.cos(time + node.phase) * 8,
       }));
-      context.globalAlpha = light ? 0.5 : 1;
-      context.strokeStyle = light ? "rgba(120,90,0,.20)" : "rgba(245,226,74,.17)";
+      context.globalAlpha = light ? 0.4 : 0.65;
+      context.strokeStyle = light ? "rgba(120,90,0,.10)" : "rgba(245,226,74,.08)";
       context.lineWidth = 1;
       context.beginPath();
       edges.forEach(([from, to]) => {
@@ -88,7 +88,7 @@ export function NeuralBackground() {
         const proximity = Math.max(0, 1 - Math.hypot(point.x - pointerX, point.y - pointerY) / 150);
         context.fillStyle = proximity > 0 ? "#FF7A1A" : "#F5E24A";
         context.beginPath();
-        context.arc(point.x, point.y, 3.8 + proximity * 6, 0, Math.PI * 2);
+        context.arc(point.x, point.y, 3 + proximity * 5, 0, Math.PI * 2);
         context.fill();
         if (proximity > 0) {
           context.strokeStyle = "#FF7A1A";
@@ -135,7 +135,9 @@ export function NeuralBackground() {
       cancelAnimationFrame(frame);
       last = 0;
       pointerX = pointerY = -1000;
-      if (!motion.matches && !document.hidden && focused) {
+      // Desktop: static frame only. Animated canvas under translucent
+      // cards forces full-window recompositing in WebView2 (scroll lag).
+      if (!isDesktopRuntime() && !motion.matches && !document.hidden && focused) {
         frame = requestAnimationFrame(tick);
       } else draw();
     }

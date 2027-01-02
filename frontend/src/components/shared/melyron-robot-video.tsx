@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import styles from "./melyron-robot-video.module.css";
 
@@ -16,6 +16,23 @@ const POSTER_SRC = "/images/identity/melyron-robot-poster.webp";
  */
 export function MelyronRobotVideo({ variant = "hero" }: { variant?: "hero" | "workspace" }) {
   const [motionOk, setMotionOk] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    let visible = true;
+    const sync = () => {
+      if (visible && !document.hidden) void video.play().catch(() => {});
+      else video.pause();
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      sync();
+    });
+    observer.observe(video);
+    document.addEventListener("visibilitychange", sync);
+    return () => { observer.disconnect(); document.removeEventListener("visibilitychange", sync); };
+  }, [motionOk]);
 
   useEffect(() => {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -52,7 +69,7 @@ export function MelyronRobotVideo({ variant = "hero" }: { variant?: "hero" | "wo
       loop
       playsInline
       preload="auto"
-      ref={(node) => { if (node) node.playbackRate = 1.3; }}
+      ref={(node) => { videoRef.current = node; if (node) node.playbackRate = 1.3; }}
       aria-hidden="true"
       tabIndex={-1}
       data-variant={variant}

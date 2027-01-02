@@ -138,6 +138,11 @@ def desktop_env(data_dir: Path, port: int) -> dict[str, str]:
         # estimators on desktop; freeze_support() in main() is the
         # other half of this guard.
         "ESTIMATOR_MAX_JOBS": "1",
+        # Leave cores for WebView2/API: BLAS saturating every core
+        # reads as UI lag during training on CPU-only laptops.
+        "OMP_NUM_THREADS": str(max(1, (os.cpu_count() or 4) - 2)),
+        "MKL_NUM_THREADS": str(max(1, (os.cpu_count() or 4) - 2)),
+        "OPENBLAS_NUM_THREADS": str(max(1, (os.cpu_count() or 4) - 2)),
         "TARGETLESS_MAX_ESTIMATOR_JOBS": "1",
         "AUTH_COOKIE_SAMESITE": "none",
         "AUTH_COOKIE_SECURE": "true",
@@ -1430,7 +1435,7 @@ def serve(data_dir: Path, port: int) -> int:
 
         import uvicorn
 
-        uvicorn.run("app.main:app", host="127.0.0.1", port=port, workers=1)
+        uvicorn.run("app.main:app", host="127.0.0.1", port=port, workers=1, access_log=False, proxy_headers=False)
     finally:
         stop_monitor.set()
         if supervisor is not None:

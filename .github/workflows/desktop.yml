@@ -26,7 +26,7 @@ jobs:
   build:
     name: desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +96,52 @@ jobs:
             npm run build -- --bundles appimage,deb
           fi
 
+      # 4. True UI E2E: drive the installed window through
+      # tauri-driver (WebDriver -> msedgedriver -> WebView2):
+      # first-run name, CSV upload, Standard AutoML, PDF report
+      # download, every workspace page, and the other Analysis
+      # Studio modes. See desktop/e2e/COVERAGE.md. This gate
+      # exists because the API-level smoke below cannot see
+      # webview-origin failures (e.g. CORS preflight on upload).
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: runner.os == 'Windows'
+        with:
+          path: ~/.cargo/bin/tauri-driver.exe
+          key: tauri-driver-${{ runner.os }}-v2
+      - name: Install tauri-driver and msedgedriver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:USERPROFILE\.cargo\bin\tauri-driver.exe")) {
+            cargo install tauri-driver --locked
+          }
+          $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          $version = (Get-Item $edge).VersionInfo.ProductVersion
+          Write-Host "Edge version: $version"
+          $zip = "$env:RUNNER_TEMP\edgedriver.zip"
+          try {
+            Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile $zip
+          } catch {
+            $latest = (Invoke-WebRequest 'https://msedgedriver.microsoft.com/LATEST_STABLE').Content.Trim()
+            Write-Host "Exact driver unavailable; using LATEST_STABLE $latest"
+            Invoke-WebRequest "https://msedgedriver.microsoft.com/$latest/edgedriver_win64.zip" -OutFile $zip
+          }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\edgedriver" -Force
+          Get-ChildItem "$env:RUNNER_TEMP\edgedriver" -Recurse -Filter msedgedriver.exe
+      - name: Windows UI E2E (installed app journey)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe |
+            Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found" }
+          $edgeDriver = Get-ChildItem "$env:RUNNER_TEMP\edgedriver" -Recurse `
+            -Filter msedgedriver.exe | Select-Object -First 1
+          ./desktop/e2e/windows-ui-e2e.ps1 `
+            -InstallerPath $installer.FullName `
+            -DiagnosticsDir "$env:RUNNER_TEMP/melyron-windows-diagnostics" `
+            -TauriDriverPath "$env:USERPROFILE\.cargo\bin\tauri-driver.exe" `
+            -EdgeDriverDir $edgeDriver.DirectoryName
       - name: Windows runtime verification (workers, Celery, AutoML, lifecycle)
         if: runner.os == 'Windows'
         shell: pwsh
