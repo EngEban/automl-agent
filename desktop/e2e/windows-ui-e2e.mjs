@@ -152,6 +152,42 @@ async function setFieldValue(selectorDescription, finderScript, value) {
   log(`Set ${selectorDescription} = ${value}`);
 }
 
+// The Agent Workspace does not auto-select a freshly uploaded
+// dataset, and its session control is the DatasetPicker search +
+// result buttons, not a <select>. Until the user picks the
+// session there, Analysis Studio renders but every start button
+// stays disabled (the exact timeout this journey hit in CI:
+// "Train without an AI key" text present, button never enabled).
+// Select it the way a user does: search the picker, click the
+// penguins result, then require the Train button to enable.
+async function selectUploadedDataset() {
+  const alreadySelected = await findByXpath(
+    "//div[contains(@class,'dataset-picker')]//button[@aria-pressed='true' and contains(normalize-space(.), 'penguins')]",
+  );
+  if (alreadySelected) {
+    log("Uploaded dataset already selected in DatasetPicker");
+    return;
+  }
+  const searchInput = await waitFor("dataset picker search input", 120, () =>
+    findByXpath("//input[@placeholder='Search all owned datasets']"),
+  );
+  await type(searchInput, "penguins", "dataset picker search");
+  const result = await waitFor("penguins dataset picker result", 120, () =>
+    findByXpath(
+      "//div[contains(@class,'dataset-picker')]//button[contains(normalize-space(.), 'penguins') and not(@disabled)]",
+    ),
+  );
+  await click(result, "Select penguins dataset session");
+  await waitFor("dataset session selected (Train button enabled)", 120, async () => {
+    const pressed = await findByXpath(
+      "//div[contains(@class,'dataset-picker')]//button[@aria-pressed='true' and contains(normalize-space(.), 'penguins')]",
+    );
+    const train = await buttonByText("Train without an AI key");
+    return pressed && train ? true : null;
+  });
+  log("Uploaded dataset selected through DatasetPicker");
+}
+
 async function main() {
   log(`Creating WebDriver session for installed app: ${APP_PATH}`);
   const session = await wd("POST", "/session", {
@@ -255,24 +291,16 @@ async function main() {
   await click(agentLink, "Agent Workspace");
   await waitForText(/Train without an AI key/, 180, "Analysis Studio");
 
-  // Pick the uploaded session and target if selectors are shown.
-  await exec(
-    `for (const select of document.querySelectorAll('select')) {
-       const option = [...select.options].find((o) =>
-         /penguins/i.test(o.textContent));
-       if (option && select.value !== option.value) {
-         const setter = Object.getOwnPropertyDescriptor(
-           window.HTMLSelectElement.prototype, 'value').set;
-         setter.call(select, option.value);
-         select.dispatchEvent(new Event('change', { bubbles: true }));
-       }
-     }
-     return true;`,
-  );
-  const hasSpeciesOption = await exec(
-    `return [...document.querySelectorAll('select option')]
-       .some((o) => o.value === 'species' || o.textContent.trim() === 'species');`,
-  );
+  // Pick the uploaded session through the DatasetPicker (search +
+  // result button); without this the Train button stays disabled.
+  await selectUploadedDataset();
+  const hasSpeciesOption = await waitFor("species target option", 120, async () => {
+    const found = await exec(
+      `return [...document.querySelectorAll('select option')]
+         .some((o) => o.value === 'species' || o.textContent.trim() === 'species');`,
+    );
+    return found ? true : null;
+  });
   if (hasSpeciesOption) {
     await setFieldValue(
       "target column select",
@@ -315,12 +343,20 @@ async function main() {
   await screenshot("05-training-complete.png");
 
   // Reports page: a real PDF report must be listed and downloadable.
-  const reportsLink = await waitFor("Reports nav link", 60, () =>
-    findByXpath("//a[contains(@href, '/workspace/reports')]"),
+  // There is no Reports item in the main navigation (it is reached
+  // from the run monitor / results), so fall back to navigating
+  // directly instead of timing out on a link that may not render.
+  const reportsLink = await findByXpath(
+    "//a[contains(@href, '/workspace/reports')]",
   );
-  await click(reportsLink, "Reports");
+  if (reportsLink) {
+    await click(reportsLink, "Reports");
+  } else {
+    log("No Reports link rendered; navigating to /workspace/reports");
+    await exec(`window.location.assign('/workspace/reports'); return true;`);
+  }
   await waitForText(/report/i, 120, "reports page");
-  const downloadButton = await waitForButton("Download", 120);
+  const downloadButton = await waitForButton("Download PDF", 120);
   await screenshot("06-reports.png");
 
   if (DOWNLOADS_DIR) {
@@ -557,35 +593,50 @@ async function featureTour() {
 // instead of being silently skipped.
 async function extraAnalysisModes() {
   const modes = [
-    { task: /cluster/i, start: "Start Clustering", label: "Clustering" },
-    { task: /anomaly/i, start: "Start Anomaly Detection", label: "Anomaly detection" },
+    { value: "clustering", start: "Start Clustering", label: "Clustering" },
     {
-      task: /reduction|dimensionality/i,
+      value: "anomaly_detection",
+      start: "Start Anomaly Detection",
+      label: "Anomaly detection",
+    },
+    {
+      value: "dimensionality_reduction",
       start: "Start Dimensionality Reduction",
       label: "Dimensionality reduction",
     },
   ];
   for (const mode of modes) {
     await gotoRoute("/workspace/agent", "Agent Workspace", /ANALYSIS STUDIO|Train without/i, 180);
-    const switched = await exec(
-      `const pattern = new RegExp(${JSON.stringify(mode.task.source)}, 'i');
-       for (const select of document.querySelectorAll('select')) {
-         const option = [...select.options].find((o) => pattern.test(o.textContent));
-         if (option) {
-           const setter = Object.getOwnPropertyDescriptor(
-             window.HTMLSelectElement.prototype, 'value').set;
-           setter.call(select, option.value);
-           select.dispatchEvent(new Event('change', { bubbles: true }));
-           return true;
-         }
-       }
-       const button = [...document.querySelectorAll('button')]
-         .find((b) => pattern.test(b.textContent));
-       if (button) { button.click(); return true; }
-       return false;`,
+    // The session may or may not be restored on return; ensure the
+    // uploaded dataset is selected or every control stays disabled.
+    await selectUploadedDataset();
+    // Simple mode hides the Workflow selector entirely; the
+    // unsupervised workflows live under Advanced, exactly as a
+    // user reaches them.
+    const advanced = await waitFor("Advanced mode toggle", 60, () =>
+      findByXpath(
+        "//button[@role='radio' and normalize-space(.)='Advanced' and not(@disabled)]",
+      ),
     );
-    if (!switched) {
-      throw new Error(`Could not switch Analysis Studio to ${mode.label}`);
+    await click(advanced, "Advanced analysis mode");
+    await waitFor("Workflow selector", 60, async () => {
+      const found = await exec(
+        `return [...document.querySelectorAll('select option')]
+           .some((o) => o.value === ${JSON.stringify(mode.value)});`,
+      );
+      return found ? true : null;
+    });
+    await setFieldValue(
+      "workflow select",
+      `[...document.querySelectorAll('select')].find((s) =>
+         [...s.options].some((o) => o.value === ${JSON.stringify(mode.value)}))`,
+      mode.value,
+    );
+    // Clustering starts with no feature columns selected, so its
+    // start button stays disabled until the user selects features.
+    const selectAll = await buttonByText("Select all eligible features");
+    if (selectAll) {
+      await click(selectAll, "Select all eligible features");
     }
     const beforeText = await bodyText();
     await click(await waitForButton(mode.start, 120), mode.start);
