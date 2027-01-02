@@ -3,7 +3,17 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$InstallerPath,
     [Parameter(Mandatory = $true)]
-    [string]$DiagnosticsDir
+    [string]$DiagnosticsDir,
+    # Optional true two-version upgrade proof: when a previous
+    # release's installer is supplied, the clean install uses it,
+    # real data is created on that version, and the upgrade phase
+    # installs -InstallerPath over it. CI builds only one version,
+    # so the default run simulates the payload change instead
+    # (stale _internal files + corrupted payload + data checks)
+    # and records in evidence exactly which proof ran. A schema
+    # migration from a genuinely older database is only proven
+    # with -PreviousInstallerPath pointing at an older build.
+    [string]$PreviousInstallerPath
 )
 
 Set-StrictMode -Version Latest
@@ -26,6 +36,10 @@ $script:StartedAt = Get-Date
 New-Item -ItemType Directory -Force -Path $DiagnosticsDir | Out-Null
 $DiagnosticsDir = (Resolve-Path $DiagnosticsDir).Path
 $InstallerPath = (Resolve-Path $InstallerPath).Path
+if ($PreviousInstallerPath) {
+    $PreviousInstallerPath = (Resolve-Path $PreviousInstallerPath).Path
+}
+$script:OtherNameProcess = $null
 
 function Write-Step([string]$Message) {
     $script:CurrentStep = $Message
@@ -64,7 +78,16 @@ function Get-NewLines([string]$Path, [int]$Offset) {
 }
 
 function Get-BackendProcesses {
-    return @(Get-CimInstance Win32_Process -Filter "Name = 'melyron-backend.exe'" -ErrorAction SilentlyContinue)
+    # Scoped to THIS install dir, like the installer guard: a
+    # same-named process from another install/directory (the smoke
+    # starts one on purpose) is not an orphan of this app and must
+    # neither fail nor be killed by these checks.
+    $prefix = $script:InstallDir.TrimEnd('\') + '\'
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'melyron-backend.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ExecutablePath -and
+            $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+        })
 }
 
 function Get-ProcessById([int]$ProcessId) {
@@ -152,9 +175,9 @@ function Copy-Diagnostics {
     }
 }
 
-function Install-App([string]$Phase) {
-    Write-Step "Installing NSIS package ($Phase): $InstallerPath"
-    $process = Start-Process $InstallerPath -ArgumentList '/S' -PassThru -Wait
+function Install-App([string]$Phase, [string]$Path = $InstallerPath) {
+    Write-Step "Installing NSIS package ($Phase): $Path"
+    $process = Start-Process $Path -ArgumentList '/S' -PassThru -Wait
     if ($process.ExitCode -ne 0) {
         throw "Installer ($Phase) exited with code $($process.ExitCode)"
     }
@@ -162,6 +185,58 @@ function Install-App([string]$Phase) {
     Assert-True (Test-Path $script:SidecarPath) "Installed sidecar missing: $script:SidecarPath"
     Assert-True (Test-Path (Join-Path $script:InstallDir '_internal')) 'Installed _internal missing'
     Get-ChildItem $script:InstallDir | Select-Object Name, Length | Format-Table | Out-Host
+}
+
+function Invoke-InstallerRaw([string]$Phase) {
+    # Installer runs that are EXPECTED to be refused (downgrade,
+    # locked payload) or whose refusal is an acceptable outcome
+    # (upgrade while the app is running): return the exit code and
+    # let the caller assert the invariant for either outcome.
+    Write-Step "Running NSIS package expecting possible refusal ($Phase)"
+    $process = Start-Process $InstallerPath -ArgumentList '/S' -PassThru -Wait
+    Write-Step "Installer ($Phase) exited with code $($process.ExitCode)"
+    return $process.ExitCode
+}
+
+function Get-InstallDirProcesses {
+    $prefix = $script:InstallDir.TrimEnd('\') + '\'
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ExecutablePath -and
+            $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+}
+
+function Get-DisplayVersion {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Melyron'
+    try {
+        return [string](Get-ItemProperty -Path $key -ErrorAction Stop).DisplayVersion
+    } catch {
+        return $null
+    }
+}
+
+function Start-OtherNameProcess {
+    # A same-named backend process from a DIFFERENT directory (a
+    # renamed ping.exe): the installer must never kill by image
+    # name, so this process has to survive every install/uninstall
+    # below. The old kill-by-name hooks would have terminated it.
+    $otherDir = Join-Path $DiagnosticsDir 'other-install'
+    New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+    $dummyPath = Join-Path $otherDir 'melyron-backend.exe'
+    Copy-Item (Join-Path $env:SystemRoot 'System32\ping.exe') $dummyPath -Force
+    $script:OtherNameProcess = Start-Process $dummyPath `
+        -ArgumentList @('-t', '127.0.0.1') -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 2
+    Assert-True (-not $script:OtherNameProcess.HasExited) `
+        'Other-directory same-name dummy exited immediately'
+    Write-Step "Other-directory melyron-backend.exe dummy running: pid=$($script:OtherNameProcess.Id)"
+}
+
+function Assert-OtherNameProcessAlive([string]$Phase) {
+    Assert-True ($null -ne $script:OtherNameProcess) 'Other-name dummy was never started'
+    Assert-True (-not $script:OtherNameProcess.HasExited) `
+        "Installer killed a same-named process from another directory ($Phase)"
 }
 
 function Start-AppGeneration([string]$Phase) {
@@ -869,6 +944,18 @@ function Uninstall-App {
     Write-Step 'Uninstalling and verifying install removal with user data preserved'
     $uninstaller = Join-Path $script:InstallDir 'uninstall.exe'
     Assert-True (Test-Path $uninstaller) "Uninstaller missing: $uninstaller"
+    # Shortcuts must exist before uninstall so their removal below
+    # is a real assertion, not a vacuous one.
+    $shortcutPaths = @(
+        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Melyron.lnk'),
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Melyron.lnk'),
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Melyron\Melyron.lnk')
+    )
+    $shortcutsBefore = @($shortcutPaths | Where-Object { Test-Path $_ })
+    Assert-True ($shortcutsBefore.Count -ge 1) `
+        'No Melyron shortcut existed before uninstall; removal cannot be proven'
+    Assert-True ($null -ne (Get-DisplayVersion)) `
+        'Uninstall registry entry missing before uninstall'
     $process = Start-Process $uninstaller -ArgumentList '/S' -PassThru -Wait
     if ($process.ExitCode -ne 0) {
         throw "Uninstaller exited with code $($process.ExitCode)"
@@ -878,11 +965,42 @@ function Uninstall-App {
     Wait-Until -TimeoutSeconds 120 -Description 'installed app removal' -Condition {
         return (-not (Test-Path $script:AppPath) -and -not (Get-BackendProcesses))
     } | Out-Null
+    Assert-True (-not (Test-Path $script:SidecarPath)) `
+        'Sidecar remained after uninstall'
+    Assert-True (-not (Test-Path (Join-Path $script:InstallDir '_internal'))) `
+        '_internal remained after uninstall'
+    Assert-True (-not (Test-Path $uninstaller)) `
+        'Uninstaller remained after uninstall (repeated uninstall must be impossible)'
+    Assert-True (-not (Get-InstallDirProcesses)) `
+        'Processes from the install dir survived uninstall'
+    foreach ($shortcut in $shortcutPaths) {
+        Assert-True (-not (Test-Path $shortcut)) `
+            "Shortcut survived uninstall: $shortcut"
+    }
+    Assert-True ($null -eq (Get-DisplayVersion)) `
+        'Uninstall registry entry survived uninstall'
+    # The app creates no service or scheduled task; assert none
+    # exists after uninstall so a future addition cannot silently
+    # leave one orphaned.
+    $services = @(Get-Service -Name 'Melyron*' -ErrorAction SilentlyContinue)
+    Assert-True ($services.Count -eq 0) 'A Melyron service remained after uninstall'
+    $tasks = @(Get-ScheduledTask -TaskName 'Melyron*' -ErrorAction SilentlyContinue)
+    Assert-True ($tasks.Count -eq 0) 'A Melyron scheduled task remained after uninstall'
+    # Data policy: silent uninstall never deletes user data. Only
+    # the GUI delete-app-data checkbox may, and only when checked.
     Assert-True (Test-Path (Join-Path $script:DataDir 'melyron.db')) `
         'User database was deleted by uninstall'
     Assert-True (Test-Path (Join-Path $script:DataDir 'secrets.env')) `
         'User secrets were deleted by uninstall'
-    Write-Step 'Uninstall proven; per-user data preserved by policy'
+    Assert-True (Test-Path (Join-Path $script:DataDir 'smoke-user-data-marker.txt')) `
+        'User data marker was deleted by uninstall'
+    $script:Evidence['uninstall'] = [ordered]@{
+        shortcuts_removed = $shortcutsBefore.Count
+        registry_entry_removed = $true
+        services_or_tasks_remaining = 0
+        user_data_preserved = $true
+    }
+    Write-Step 'Uninstall proven; payload/shortcuts/registry removed, per-user data preserved by policy'
 }
 
 try {
@@ -890,7 +1008,19 @@ try {
     Assert-True (-not (Get-Process Melyron -ErrorAction SilentlyContinue)) `
         'Melyron app already running before smoke test'
 
-    Install-App 'clean'
+    if ($PreviousInstallerPath) {
+        Install-App 'clean-previous-version' $PreviousInstallerPath
+        $script:Evidence['upgrade_proof'] = 'two-version'
+        $script:Evidence['previous_display_version'] = Get-DisplayVersion
+    } else {
+        Install-App 'clean'
+        # Honest label: same-version reinstall with a simulated
+        # payload change. It proves stale-file removal, payload
+        # replacement and data preservation, NOT a schema
+        # migration from an older release (that needs
+        # -PreviousInstallerPath with a genuinely older build).
+        $script:Evidence['upgrade_proof'] = 'simulated-payload-change'
+    }
 
     $first = Start-AppGeneration 'first'
     Wait-Workers $first
@@ -899,6 +1029,9 @@ try {
     $automl = Invoke-AutoMlRun $first $headers
     Assert-NoSupervisorFailures $first
     $secretsHash = Get-SecretsHash
+    # User-data marker outside the database: must survive upgrade
+    # and uninstall (data policy), like models/reports/settings do.
+    'user data' | Set-Content (Join-Path $script:DataDir 'smoke-user-data-marker.txt') -Encoding ascii
     # First generation closes gracefully (Batch 03 policy); the
     # restart/upgrade generations keep the force-close crash path.
     Stop-AppGeneration $first -Graceful
@@ -912,19 +1045,70 @@ try {
     Assert-True ((Get-SecretsHash) -eq $secretsHash) 'Secrets changed across restart'
     Invoke-LightTask $second 'restart'
     Assert-NoSupervisorFailures $second
-    Stop-AppGeneration $second
 
-    # Upgrade safety: a stale file inside the old PyInstaller tree
-    # must be removed by the NSIS preinstall hook, while user data
-    # and secrets survive the reinstall.
+    # Upgrade safety, with the app still RUNNING: stale files in
+    # the old PyInstaller tree must be removed, a corrupted payload
+    # file must be replaced, user data/secrets must survive, and a
+    # same-named process from another directory must not be killed.
+    # The installer may either close the app and succeed, or refuse
+    # with a non-zero exit; what it must never do is report success
+    # while the old backend is alive over a half-replaced payload.
     $staleMarker = Join-Path $script:InstallDir '_internal/stale-melyron-smoke.txt'
     'stale' | Set-Content $staleMarker -Encoding ascii
-    Install-App 'upgrade'
+    $staleNestedDir = Join-Path $script:InstallDir '_internal/stale-melyron-smoke-dir'
+    New-Item -ItemType Directory -Force -Path $staleNestedDir | Out-Null
+    'stale' | Set-Content (Join-Path $staleNestedDir 'nested.txt') -Encoding ascii
+    $payloadFile = Get-ChildItem (Join-Path $script:InstallDir '_internal') `
+        -Recurse -File -Filter '*.txt' | Select-Object -First 1
+    Assert-True ($null -ne $payloadFile) 'No _internal .txt payload file found to corrupt'
+    $payloadHashBefore = (Get-FileHash $payloadFile.FullName -Algorithm SHA256).Hash
+    Add-Content $payloadFile.FullName 'melyron-smoke-corruption' -Encoding ascii
+    Start-OtherNameProcess
+    $upgradeExit = Invoke-InstallerRaw 'upgrade-while-running'
+    $script:Evidence['upgrade_while_running_exit'] = $upgradeExit
+    Assert-OtherNameProcessAlive 'upgrade-while-running'
+    if ($upgradeExit -eq 0) {
+        Wait-Until -TimeoutSeconds 60 -Description 'old app processes to exit after upgrade' -Condition {
+            return (-not (Get-InstallDirProcesses))
+        } | Out-Null
+        $script:AppProcess = $null
+        Write-Step 'Upgrade while running succeeded; old processes are gone'
+    } else {
+        # Refusal is acceptable only with the payload intact.
+        Assert-True (Test-Path $script:AppPath) `
+            'Refused upgrade-while-running still removed the app payload'
+        Assert-True (Test-Path $script:SidecarPath) `
+            'Refused upgrade-while-running still removed the sidecar'
+        Write-Step 'Upgrade while running was refused cleanly; closing app and retrying'
+        Stop-AppGeneration $second
+        Install-App 'upgrade'
+    }
+    Assert-OtherNameProcessAlive 'upgrade'
     Assert-True (-not (Test-Path $staleMarker)) `
         'Stale _internal marker survived upgrade reinstall'
+    Assert-True (-not (Test-Path $staleNestedDir)) `
+        'Stale nested _internal directory survived upgrade reinstall'
+    if (-not $PreviousInstallerPath) {
+        # Same-version reinstall: the corrupted file must be back
+        # to its exact original bytes. Across two real versions
+        # the file content may legitimately differ, so only its
+        # existence is asserted there (Install-App already did).
+        Assert-True ((Get-FileHash $payloadFile.FullName -Algorithm SHA256).Hash -eq $payloadHashBefore) `
+            'Corrupted payload file was not replaced by upgrade'
+    }
     Assert-True ((Get-SecretsHash) -eq $secretsHash) 'Secrets changed across upgrade'
     Assert-True (Test-Path (Join-Path $script:DataDir 'melyron.db')) `
         'User database missing after upgrade'
+    Assert-True (Test-Path (Join-Path $script:DataDir 'smoke-user-data-marker.txt')) `
+        'User data marker missing after upgrade'
+    $displayVersion = Get-DisplayVersion
+    Assert-True (-not [string]::IsNullOrWhiteSpace($displayVersion)) `
+        'DisplayVersion missing after upgrade'
+    if ($PreviousInstallerPath) {
+        Assert-True ($displayVersion -ne $script:Evidence['previous_display_version']) `
+            'DisplayVersion did not change across the two-version upgrade'
+    }
+    $script:Evidence['display_version_after_upgrade'] = $displayVersion
 
     $third = Start-AppGeneration 'upgrade'
     Wait-Workers $third
@@ -934,7 +1118,65 @@ try {
     Assert-NoSupervisorFailures $third
     Stop-AppGeneration $third
 
+    # Downgrade refusal: pretend a much newer version is installed.
+    # The installer must refuse BEFORE deleting anything (the stale
+    # marker planted here must survive the refused run).
+    'stale' | Set-Content $staleMarker -Encoding ascii
+    $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Melyron'
+    Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value '99.0.0'
+    try {
+        $downgradeExit = Invoke-InstallerRaw 'downgrade-refusal'
+    } finally {
+        Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $displayVersion
+    }
+    Assert-True ($downgradeExit -ne 0) `
+        'Installer accepted a downgrade over a newer installed version'
+    Assert-True (Test-Path $staleMarker) `
+        'Refused downgrade still deleted payload files'
+    Assert-True (Test-Path $script:AppPath) 'Refused downgrade removed the app'
+    Assert-OtherNameProcessAlive 'downgrade-refusal'
+    $script:Evidence['downgrade_refusal_exit'] = $downgradeExit
+
+    # Locked payload refusal: hold a payload DLL open with no
+    # sharing. The installer must refuse before deleting anything,
+    # then succeed once the lock is released (repeated install).
+    $lockedFile = Get-ChildItem (Join-Path $script:InstallDir '_internal') `
+        -Recurse -File -Filter '*.dll' | Select-Object -First 1
+    Assert-True ($null -ne $lockedFile) 'No _internal .dll payload file found to lock'
+    $lockStream = [System.IO.File]::Open(
+        $lockedFile.FullName,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::None
+    )
+    try {
+        $lockedExit = Invoke-InstallerRaw 'locked-payload-refusal'
+    } finally {
+        $lockStream.Dispose()
+    }
+    Assert-True ($lockedExit -ne 0) `
+        'Installer reported success over a locked payload file'
+    Assert-True (Test-Path $staleMarker) `
+        'Refused locked-payload install still deleted payload files'
+    Assert-True (Test-Path $script:AppPath) `
+        'Refused locked-payload install removed the app'
+    Assert-OtherNameProcessAlive 'locked-payload-refusal'
+    $script:Evidence['locked_payload_refusal_exit'] = $lockedExit
+
+    Install-App 'repair-after-refusals'
+    Assert-True (-not (Test-Path $staleMarker)) `
+        'Stale marker survived the repair install after refusals'
+    Assert-True ((Get-SecretsHash) -eq $secretsHash) `
+        'Secrets changed across refusal/repair installs'
+    $fourth = Start-AppGeneration 'repair'
+    $headers = Get-DesktopHeaders $fourth
+    Assert-PersistedRun $fourth $headers $automl
+    Assert-NoSupervisorFailures $fourth
+    Stop-AppGeneration $fourth -Graceful
+    Assert-OtherNameProcessAlive 'repair'
+
     Uninstall-App
+    Assert-OtherNameProcessAlive 'uninstall'
     $script:Evidence['result'] = 'passed'
     Write-Step 'Windows runtime verification passed'
 } catch {
@@ -991,6 +1233,9 @@ try {
         }
     } catch {
         Write-Warning $_
+    }
+    if ($script:OtherNameProcess -and -not $script:OtherNameProcess.HasExited) {
+        Stop-Process -Id $script:OtherNameProcess.Id -Force -ErrorAction SilentlyContinue
     }
     Copy-Diagnostics
 }

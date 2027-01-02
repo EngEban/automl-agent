@@ -33,6 +33,26 @@ limit). Close-during-training dialog interaction unverified on
 Windows (native dialog, WebDriver cannot click it); graceful
 no-work close added to the runtime smoke.
 
+Fixed in Batch 04 (feature/windows-full-hardening): NSIS
+fail-open installer (kill-by-name with ignored failures, fixed
+wait, deletion under a possibly-live backend) replaced by a
+fail-closed embedded guard: downgrade refusal before anything is
+closed (plus allowDowngrades=false and the backend schema-too-new
+startup refusal), path-scoped backend stop with verified exit,
+payload lock proof before any deletion, abort with clear error
+and non-zero exit on any failure, post-install payload/version
+verification, post-uninstall payload-gone verification, explicit
+data policy (silent uninstall keeps data; only the GUI
+delete-app-data checkbox removes it). Smoke extended: upgrade
+while running, same-name other-directory process survival,
+downgrade + locked-payload refusals, repeated install, full
+uninstall assertions (payload/shortcuts/registry, no
+service/task, data preserved). Still unproven: true two-version
+N→N+1 upgrade with schema migration (smoke accepts
+-PreviousInstallerPath; CI builds one version, default proof is
+simulated payload change), GUI delete-app-data checkbox path,
+version still pinned 0.1.0 (release decision, Batch 09 area).
+
 Remaining, prioritized:
 2. E2E workflow not yet in CI (pending desktop.yml upload); image
    classification + agent/provider stub + export families unproven
@@ -40,8 +60,6 @@ Remaining, prioritized:
 3. AppShell remount per navigation; no nav pending feedback. MEDIUM.
 4. Bundle pruning (auth/account/design-preview/Arabic on English-only
    desktop), globals.css split, font weights. MEDIUM.
-5. NSIS kill-by-name + ignored failures; no data-deletion option on
-   uninstall; no downgrade guard; version pinned 0.1.0. MEDIUM.
 6. Permanent vs transient sidecar exit codes. MEDIUM.
    (Worker gave_up UI + hung sidecar replacement: Batch 02.)
 7. No backup/restore/export-all UI on desktop; no updater/signing

@@ -556,6 +556,44 @@ the web keeps Arabic and full credential/Google auth unchanged.
   Report PDF rendering needs no separate recovery on desktop:
   `REPORT_RENDER_MODE=local` is forced, so rendering runs inside
   the run task and is covered by run recovery.
+- **Installer, upgrade & uninstall reliability (Batch 04
+  hardening):** the NSIS hooks are fail-closed gates around the
+  Tauri template, whose own `Delete`/`RMDir`/`File` steps ignore
+  individual failures. An embedded guard script
+  (`desktop/src-tauri/windows/installer-guard.ps1`, extracted to
+  `$PLUGINSDIR` only, never installed) runs in three modes:
+  `precheck` refuses a downgrade over a newer installed version
+  (registry `DisplayVersion`, falling back to the installed
+  shell's file version) before anything is closed or touched —
+  the backend's schema-too-new startup refusal is the second
+  barrier, and `allowDowngrades: false` removes the GUI
+  downgrade path; `preinstall`/`preuninstall` stop only backend
+  processes whose executable is inside this install dir (plus
+  their descendants), never by image name, verify actual exit
+  with a bounded poll, and prove no payload file is locked
+  before any deletion. A shell still running from this install
+  is a blocker, not a kill target. Every guard failure aborts
+  with a clear message and a non-zero error level before files
+  change; the `_internal` wipe aborts if removal fails or files
+  remain; post-install verifies payload + registered version,
+  and post-uninstall verifies the payload is really gone instead
+  of reporting success over locked leftovers. Data policy:
+  install/upgrade never touch the app-data dir, silent uninstall
+  keeps it, and only the template's explicit delete-app-data
+  checkbox removes it; the uninstaller states this to the user.
+  The Windows smoke now also proves: upgrade while the app is
+  running (success only with old processes gone, or clean
+  refusal with payload intact), a same-named process from
+  another directory surviving install/uninstall, downgrade and
+  locked-payload refusals leaving the payload untouched,
+  repeated install after refusals, and uninstall removing
+  payload/shortcuts/registry with no service/task left behind
+  and user data preserved. Honest limit: CI builds one version,
+  so the default upgrade proof is a same-version reinstall with
+  simulated payload change (stale files, corrupted payload, data
+  preservation); a true N→N+1 schema-migration proof requires
+  the smoke's `-PreviousInstallerPath` with a genuinely older
+  build, which no workflow supplies yet.
 - **Frontend:** the auth provider bootstraps the desktop session
   with retry/backoff instead of restoring a login session;
   `/login` and `/register` redirect to `/workspace` on desktop;
