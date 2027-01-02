@@ -325,8 +325,10 @@ async function main() {
   await click(await waitForButton("Done", 30), "Done");
 
   // Open the Agent Workspace (Analysis Studio) for this session.
-  const agentLink = await waitFor("Agent Workspace nav link", 60, () =>
-    findByXpath("//a[contains(@href, '/workspace/agent')]"),
+  const agentLink = await waitFor("Agent Workspace sidebar link", 60, () =>
+    findByXpath(
+      "//nav[contains(@class,'sidebar-navigation')]//a[@href='/workspace/agent']",
+    ),
   );
   await click(agentLink, "Agent Workspace");
   await waitForText(/Train without an AI key/, 180, "Analysis Studio");
@@ -360,18 +362,14 @@ async function main() {
   await screenshot("05-training-complete.png");
 
   // Reports page: a real PDF report must be listed and downloadable.
-  // There is no Reports item in the main navigation (it is reached
-  // from the run monitor / results), so fall back to navigating
-  // directly instead of timing out on a link that may not render.
-  const reportsLink = await findByXpath(
-    "//a[contains(@href, '/workspace/reports')]",
+  // There is no Reports item in the sidebar; it is reached from the
+  // run monitor's result links. Batch 06 navigation honesty: that
+  // link must exist and be clicked — direct navigation is never a
+  // substitute for a missing UI element.
+  const reportsLink = await waitFor("Reports link in run monitor", 60, () =>
+    findByXpath("//a[starts-with(@href, '/workspace/reports')]"),
   );
-  if (reportsLink) {
-    await click(reportsLink, "Reports");
-  } else {
-    log("No Reports link rendered; navigating to /workspace/reports");
-    await exec(`window.location.assign('/workspace/reports'); return true;`);
-  }
+  await click(reportsLink, "Reports (run monitor link)");
   await waitForText(/report/i, 120, "reports page");
   const downloadButton = await waitForButton("Download PDF", 120);
   await screenshot("06-reports.png");
@@ -415,6 +413,7 @@ async function main() {
   }
 
   await featureTour();
+  await displayTour();
   await extraAnalysisModes();
   await imageJourney();
   await agentJourney();
@@ -1070,23 +1069,199 @@ async function designAudit(label, { expectNoPageScroll = false } = {}) {
   return audit;
 }
 
-// Navigate by clicking the real nav link when present; fall back
-// to a client-side location change for footer/legal routes.
-async function gotoRoute(href, label, expectPattern, timeoutSeconds = 120) {
-  const link = await findByXpath(`//a[contains(@href, '${href}')]`);
-  if (link) {
-    await click(link, label);
-  } else {
-    log(`No nav link for ${label}; navigating to ${href}`);
-    await exec(`window.location.assign(${JSON.stringify(href)}); return true;`);
-  }
+// Batch 06 navigation honesty. Every route in this journey is
+// reached by clicking a real, visible UI element — never by
+// location.assign as a substitute for a missing nav item. A
+// missing expected element is a FAIL, because that is exactly
+// what a user would hit. Sidebar routes must be clicked in the
+// sidebar itself (exact href; the old contains-match could click
+// Datasets when asked for Overview, since /workspace/datasets
+// contains /workspace) and must end up aria-current="page".
+const SIDEBAR_HREFS = [
+  "/workspace",
+  "/workspace/datasets",
+  "/workspace/agent",
+  "/workspace/results",
+  "/workspace/models",
+  "/workspace/playground",
+  "/workspace/runs",
+  "/workspace/settings/ai-providers",
+];
+
+async function gotoRoute(href, label, expectPattern, timeoutSeconds = 120, options = {}) {
+  const inSidebar = !options.anywhere && SIDEBAR_HREFS.includes(href);
+  const xpath = inSidebar
+    ? `//nav[contains(@class,'sidebar-navigation')]//a[@href='${href}']`
+    : `//a[@href='${href}']`;
+  const link = await waitFor(
+    `${label} ${inSidebar ? "sidebar" : ""} link (${href}) — missing nav element is a failure`,
+    60,
+    () => findByXpath(xpath),
+  );
+  await click(link, label);
   const text = await waitForText(expectPattern, timeoutSeconds, `${label} page`);
   if (/could not confirm|Something went wrong|Application error/i.test(text)) {
     throw new Error(`${label} page shows an error state: ${text.slice(0, 1500)}`);
   }
-  log(`Page proven: ${label}`);
+  const pathname = await exec("return location.pathname");
+  if (pathname !== href) {
+    throw new Error(`${label}: clicked ${href} but landed on ${pathname}`);
+  }
+  if (inSidebar) {
+    await waitFor(`${label} sidebar item aria-current=page`, 30, async () => {
+      const current = await exec(
+        `return document.querySelector(
+           '.sidebar-navigation a[href=${JSON.stringify(href)}]')
+           ?.getAttribute('aria-current') ?? null;`,
+      );
+      return current === "page" ? true : null;
+    });
+  }
+  log(`Page proven: ${label} (clicked real ${inSidebar ? "sidebar" : ""} link, pathname + active state verified)`);
   await designAudit(label);
   return text;
+}
+
+// Scroll + clipping audit for one screen (Batch 06): the page
+// bottom is reachable, the sidebar nav scrolls to its last item
+// (or fits), nested scroll regions actually scroll, and no
+// visible interactive element is clipped outside the viewport
+// horizontally (elements inside a horizontal scroll container are
+// reachable by scrolling that container, so they are exempt).
+async function scrollAudit(label) {
+  const audit = await exec(
+    `return (() => {
+       const doc = document.documentElement;
+       const pageMax = Math.max(0, doc.scrollHeight - innerHeight);
+       window.scrollTo(0, doc.scrollHeight);
+       const pageBottomReached = pageMax === 0 || scrollY >= pageMax - 2;
+       window.scrollTo(0, 0);
+       let sidebar = null;
+       const nav = document.querySelector('.sidebar-navigation');
+       if (nav) {
+         nav.scrollTop = nav.scrollHeight;
+         const links = nav.querySelectorAll('a[href]');
+         const last = links[links.length - 1];
+         const navRect = nav.getBoundingClientRect();
+         const lastRect = last ? last.getBoundingClientRect() : null;
+         sidebar = {
+           clientHeight: nav.clientHeight,
+           scrollHeight: nav.scrollHeight,
+           scrollable: nav.scrollHeight > nav.clientHeight + 1,
+           lastItemReachable: Boolean(lastRect) &&
+             lastRect.bottom <= navRect.bottom + 2 &&
+             lastRect.top >= navRect.top - 2,
+         };
+         nav.scrollTop = 0;
+       }
+       const nested = [];
+       for (const el of document.querySelectorAll('*')) {
+         const style = getComputedStyle(el);
+         if ((style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+             el.scrollHeight > el.clientHeight + 4 && el.clientHeight > 0) {
+           const before = el.scrollTop;
+           el.scrollTop = el.scrollHeight;
+           nested.push({
+             className: String(el.className).slice(0, 60),
+             clientHeight: el.clientHeight,
+             scrollHeight: el.scrollHeight,
+             scrolled: el.scrollTop > before,
+           });
+           el.scrollTop = before;
+         }
+       }
+       const inHScroller = (el) => {
+         for (let p = el.parentElement; p; p = p.parentElement) {
+           const s = getComputedStyle(p);
+           if (s.overflowX === 'auto' || s.overflowX === 'scroll') return true;
+         }
+         return false;
+       };
+       const clipped = [];
+       for (const el of document.querySelectorAll(
+         'a[href], button, input, select, textarea, [role="button"]')) {
+         const rect = el.getBoundingClientRect();
+         const style = getComputedStyle(el);
+         if (rect.width === 0 || rect.height === 0 ||
+             style.visibility === 'hidden' || style.display === 'none' ||
+             el.classList.contains('skip-link')) continue;
+         if ((rect.right > innerWidth + 2 || rect.left < -2) &&
+             !inHScroller(el)) {
+           clipped.push({
+             tag: el.tagName,
+             text: (el.textContent ?? '').trim().slice(0, 40),
+             left: Math.round(rect.left),
+             right: Math.round(rect.right),
+             innerWidth,
+           });
+         }
+       }
+       return {
+         innerWidth, innerHeight,
+         pageScrollHeight: doc.scrollHeight,
+         pageBottomReached, sidebar, nested, clipped,
+       };
+     })();`,
+  );
+  evidence.scroll ??= {};
+  evidence.scroll[label] = audit;
+  log(
+    `Scroll audit ${label}: ${audit.innerWidth}x${audit.innerHeight} ` +
+      `pageBottom=${audit.pageBottomReached} sidebar=${JSON.stringify(audit.sidebar)} ` +
+      `nested=${audit.nested.length} clipped=${audit.clipped.length}`,
+  );
+  if (!audit.pageBottomReached) {
+    throw new Error(`${label}: page bottom unreachable (scroll trap)`);
+  }
+  if (audit.sidebar && !audit.sidebar.lastItemReachable) {
+    throw new Error(`${label}: last sidebar item unreachable: ${JSON.stringify(audit.sidebar)}`);
+  }
+  const stuck = audit.nested.filter((region) => !region.scrolled);
+  if (stuck.length > 0) {
+    throw new Error(`${label}: nested scroll region(s) do not scroll: ${JSON.stringify(stuck)}`);
+  }
+  if (audit.clipped.length > 0) {
+    throw new Error(
+      `${label}: interactive element(s) clipped outside viewport: ${JSON.stringify(audit.clipped.slice(0, 8))}`,
+    );
+  }
+  return audit;
+}
+
+// Resize the real window through WebDriver to a target *inner*
+// (CSS) size, correcting for window chrome by measuring the
+// outer/inner delta. Hard-fails when the achieved inner size is
+// off by more than 24px, unless hard=false (1920x1080 may exceed
+// the CI runner's display; then the achieved size is recorded as
+// clamped/unverified instead of blaming the app).
+async function resizeWindow(innerWidth, innerHeight, { hard = true } = {}) {
+  let achieved = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const inner = await exec("return { w: innerWidth, h: innerHeight }");
+    const rect = await wd("GET", `/session/${sessionId}/window/rect`);
+    const chromeW = rect.width - inner.w;
+    const chromeH = rect.height - inner.h;
+    await wd("POST", `/session/${sessionId}/window/rect`, {
+      width: Math.round(innerWidth + chromeW),
+      height: Math.round(innerHeight + chromeH),
+    });
+    await sleep(700);
+    achieved = await exec("return { w: innerWidth, h: innerHeight }");
+    if (Math.abs(achieved.w - innerWidth) <= 4 &&
+        Math.abs(achieved.h - innerHeight) <= 4) break;
+  }
+  const ok = Math.abs(achieved.w - innerWidth) <= 24 &&
+    Math.abs(achieved.h - innerHeight) <= 24;
+  log(
+    `Window resize -> requested inner ${innerWidth}x${innerHeight}, ` +
+      `achieved ${achieved.w}x${achieved.h}${ok ? "" : " (clamped)"}`,
+  );
+  if (!ok && hard) {
+    throw new Error(
+      `Window did not resize to ${innerWidth}x${innerHeight} (achieved ${achieved.w}x${achieved.h})`,
+    );
+  }
+  return { requested: [innerWidth, innerHeight], achieved: [achieved.w, achieved.h], ok };
 }
 
 // Every workspace page and read-only feature, exercised after a
@@ -1095,18 +1270,65 @@ async function gotoRoute(href, label, expectPattern, timeoutSeconds = 120) {
 // (external import sources, AI-provider agent, account pages that
 // are intentionally hidden on desktop).
 async function featureTour() {
-  // Landing: exactly one screen, no page scroll, floating robot.
-  await exec(`window.location.assign('/'); return true;`);
-  await waitForText(/Melyron|AutoML/i, 120, "landing page");
-  await screenshot("06b-landing.png");
-  await designAudit("Landing", { expectNoPageScroll: true });
-  await gotoRoute("/workspace", "Overview (from landing)", /penguins|dataset|run/i, 60);
+  // Sidebar inventory (Batch 06): exactly the eight desktop items,
+  // in journey order, each a real link; Account & Security absent.
+  const sidebarHrefs = await exec(
+    `return [...document.querySelectorAll('.sidebar-navigation a[href]')]
+       .map((a) => a.getAttribute('href'));`,
+  );
+  if (JSON.stringify(sidebarHrefs) !== JSON.stringify(SIDEBAR_HREFS)) {
+    throw new Error(
+      `Sidebar inventory mismatch: ${JSON.stringify(sidebarHrefs)} != ${JSON.stringify(SIDEBAR_HREFS)}`,
+    );
+  }
+  evidence.navigation = { sidebarHrefs };
+  log(`Sidebar inventory proven: ${sidebarHrefs.join(", ")}`);
+
+  await gotoRoute("/workspace", "Overview", /penguins|dataset|run/i, 60);
+  await screenshot("06b-overview.png");
+  await scrollAudit("Overview (default size)");
 
   await gotoRoute("/workspace/datasets", "Datasets", /penguins/i);
   await screenshot("07-datasets.png");
 
   await gotoRoute("/workspace/runs", "Runs", /Standard AutoML|succeeded|completed/i);
   await screenshot("08-runs.png");
+
+  // History + refresh honesty (Batch 06): WebView2 back/forward
+  // must walk the SPA history, and a real reload of a deep route
+  // must restore the same screen with the desktop session intact
+  // (initialization script re-injects the sidecar port + launch
+  // secret; a blank page or name prompt here is an app defect).
+  await wd("POST", `/session/${sessionId}/back`, {});
+  await waitFor("back to Datasets", 60, async () => {
+    const path = await exec("return location.pathname");
+    const text = await bodyText();
+    return path === "/workspace/datasets" && /penguins/i.test(text) ? true : null;
+  });
+  await wd("POST", `/session/${sessionId}/forward`, {});
+  await waitFor("forward to Runs", 60, async () => {
+    const path = await exec("return location.pathname");
+    const text = await bodyText();
+    return path === "/workspace/runs" && /Standard AutoML|succeeded|completed/i.test(text)
+      ? true : null;
+  });
+  await wd("POST", `/session/${sessionId}/refresh`, {});
+  await waitForText(
+    /Standard AutoML|succeeded|completed/i, 180, "Runs after refresh (deep-route reload)",
+  );
+  const afterRefresh = await exec(
+    `return { pathname: location.pathname,
+              namePrompt: Boolean(document.querySelector(
+                "input[placeholder='Your name']")),
+              sidebar: Boolean(document.querySelector('.sidebar-navigation')) };`,
+  );
+  if (afterRefresh.pathname !== "/workspace/runs" ||
+      afterRefresh.namePrompt || !afterRefresh.sidebar) {
+    throw new Error(`Refresh lost the desktop session/route: ${JSON.stringify(afterRefresh)}`);
+  }
+  evidence.navigation.backForwardRefresh = afterRefresh;
+  log("Back/forward + deep-route refresh proven, desktop session intact");
+  await screenshot("08b-runs-after-refresh.png");
 
   await gotoRoute(
     "/workspace/results",
@@ -1185,15 +1407,196 @@ async function featureTour() {
   await gotoRoute("/workspace", "Overview", /penguins|dataset|run/i);
   await screenshot("13-overview.png");
 
-  // Legal/support pages reachable from the app.
+  // Legal/support + landing, reached only through real links
+  // (Batch 06): user menu -> Support, legal nav -> Terms/Privacy/
+  // Support, brand/Home -> landing, landing CTA -> workspace.
+  // Privacy/Terms have no link on workspace screens, so the old
+  // direct-navigation fallback hid that fact; this path is the
+  // one a user actually has.
+  const userMenu = await waitFor("user menu trigger", 60, () =>
+    findByXpath("//summary[contains(@class,'user-menu-trigger')]"),
+  );
+  await click(userMenu, "Open user menu");
+  const supportLink = await waitFor("Support link in user menu", 60, () =>
+    findByXpath("//nav[contains(@class,'user-menu-links')]//a[@href='/support']"),
+  );
+  await click(supportLink, "Support (user menu)");
+  await waitForText(/support|feedback|help/i, 60, "Support page");
+  await scrollAudit("Support (default size)");
   for (const [href, label, pattern] of [
-    ["/privacy", "Privacy", /privacy/i],
     ["/terms", "Terms", /terms/i],
-    ["/support", "Support", /support|feedback|help/i],
+    ["/privacy", "Privacy", /privacy/i],
+    ["/support", "Support (legal nav)", /support|feedback|help/i],
   ]) {
-    await gotoRoute(href, label, pattern, 60);
+    await gotoRoute(href, label, pattern, 60, { anywhere: true });
+    await screenshot(`13-${label.toLowerCase().replaceAll(/[^a-z]+/g, "-")}.png`);
   }
-  await gotoRoute("/workspace", "Overview (return)", /penguins|dataset|run/i, 60);
+  const homeLink = await waitFor("Home/brand link on legal page", 60, () =>
+    findByXpath("//a[@href='/']"),
+  );
+  await click(homeLink, "Home (landing)");
+  await waitForText(/Melyron|AutoML/i, 120, "landing page");
+  await screenshot("13-landing.png");
+  // Landing: exactly one screen at the default window size, no
+  // page scroll, floating square robot (designAudit checks it).
+  await designAudit("Landing", { expectNoPageScroll: true });
+  await gotoRoute(
+    "/workspace", "Overview (landing CTA)", /penguins|dataset|run/i, 60,
+    { anywhere: true },
+  );
+}
+
+// Batch 06 display tour: every main screen at the minimum window
+// (900x600 — sidebar must stay visible and clickable there, not
+// collapse into the web mobile drawer), 1280x720, an attempted
+// 1920x1080, maximize/restore/minimize, and CSS-zoom equivalence
+// for 125%/150% DPI (real DPI cannot be set on the CI runner;
+// zoom shrinks the CSS viewport the same way, and the evidence
+// labels it equivalence, not DPI proof). Screenshots per screen
+// at min + default sizes land in the diagnostics artifact.
+async function displayTour() {
+  const screens = [
+    ["/workspace", "Overview", /penguins|dataset|run/i],
+    ["/workspace/datasets", "Datasets", /penguins/i],
+    ["/workspace/agent", "Agent Workspace", /ANALYSIS STUDIO|Train without/i],
+    ["/workspace/results", "Results & reports", /score|accuracy|metric|result/i],
+    ["/workspace/models", "Models", /model/i],
+    ["/workspace/playground", "Playground", /playground|predict|model/i],
+    ["/workspace/runs", "Runs", /Standard AutoML|succeeded|completed/i],
+    ["/workspace/settings/ai-providers", "AI Providers", /provider|api key/i],
+  ];
+  evidence.display = {};
+
+  evidence.display.min900x600 = await resizeWindow(900, 600);
+  for (const [href, label, pattern] of screens) {
+    await gotoRoute(href, `${label} @900x600`, pattern, 180);
+    await scrollAudit(`${label} @900x600`);
+    await screenshot(
+      `min-${label.toLowerCase().replaceAll(/[^a-z]+/g, "-")}.png`,
+    );
+    if (href === "/workspace/datasets") {
+      // Modal scroll at minimum size: the image-dataset dialog is
+      // taller than 600px; it must scroll internally and its
+      // submit action must be reachable, never clipped away.
+      await click(
+        await waitForExactButton("Add image dataset", 60),
+        "Add image dataset (modal @900x600)",
+      );
+      await waitForText(/Add image classification dataset/, 60, "image dialog @900x600");
+      const modal = await exec(
+        `const dialog = document.querySelector('dialog[open]');
+         if (!dialog) return null;
+         const rect = dialog.getBoundingClientRect();
+         dialog.scrollTop = dialog.scrollHeight;
+         const buttons = [...dialog.querySelectorAll('button')];
+         const last = buttons[buttons.length - 1];
+         const lastRect = last?.getBoundingClientRect();
+         return {
+           width: Math.round(rect.width), innerWidth,
+           clientHeight: dialog.clientHeight,
+           scrollHeight: dialog.scrollHeight,
+           scrolled: dialog.scrollTop > 0 ||
+             dialog.scrollHeight <= dialog.clientHeight + 1,
+           lastButtonReachable: Boolean(lastRect) &&
+             lastRect.bottom <= innerHeight + 2 && lastRect.top >= -2,
+         };`,
+      );
+      evidence.display.modalAtMin = modal;
+      if (!modal || modal.width > modal.innerWidth + 2 ||
+          !modal.scrolled || !modal.lastButtonReachable) {
+        throw new Error(`Modal trapped/clipped at 900x600: ${JSON.stringify(modal)}`);
+      }
+      log(`Modal scroll @900x600 proven: ${JSON.stringify(modal)}`);
+      await screenshot("min-image-dialog.png");
+      await exec(
+        "const d = document.querySelector('dialog[open]'); if (d) d.scrollTop = 0; return true;",
+      );
+      await closeOpenDialog();
+    }
+    if (href === "/workspace/agent") {
+      // Nested regions are recorded by scrollAudit; the agent
+      // conversation scroller specifically must exist or the
+      // welcome state must fit without trapping the composer.
+      const agentScroll = evidence.scroll["Agent Workspace @900x600"];
+      evidence.display.agentNestedAtMin = agentScroll.nested;
+    }
+  }
+
+  evidence.display.size1280x720 = await resizeWindow(1280, 720);
+  await gotoRoute("/workspace", "Overview @1280x720", /penguins|dataset|run/i, 120);
+  await scrollAudit("Overview @1280x720");
+  await screenshot("size-1280x720-overview.png");
+  await gotoRoute("/workspace/agent", "Agent Workspace @1280x720", /ANALYSIS STUDIO|Train without/i, 180);
+  await scrollAudit("Agent Workspace @1280x720");
+  await screenshot("size-1280x720-agent.png");
+
+  // DPI equivalence via CSS zoom at 1280x720: 125% => ~1024x576
+  // CSS px, 150% => ~853x480. This is not real Windows DPI
+  // scaling (unverified); it proves layout/clipping behaviour at
+  // the effective viewports DPI scaling produces.
+  for (const zoom of [1.25, 1.5]) {
+    await exec(
+      `document.documentElement.style.zoom = ${JSON.stringify(String(zoom))}; return true;`,
+    );
+    await sleep(600);
+    try {
+      await scrollAudit(`Agent Workspace zoom ${zoom} (DPI equivalence)`);
+      await screenshot(`zoom-${String(zoom).replace(".", "-")}-agent.png`);
+      await gotoRoute(
+        "/workspace", `Overview zoom ${zoom} (DPI equivalence)`,
+        /penguins|dataset|run/i, 120,
+      );
+      await scrollAudit(`Overview zoom ${zoom} (DPI equivalence)`);
+      await screenshot(`zoom-${String(zoom).replace(".", "-")}-overview.png`);
+      await gotoRoute(
+        "/workspace/agent", `Agent Workspace zoom ${zoom} return`,
+        /ANALYSIS STUDIO|Train without/i, 180,
+      );
+    } finally {
+      await exec("document.documentElement.style.zoom = ''; return true;")
+        .catch(() => {});
+      await sleep(400);
+    }
+  }
+  evidence.display.dpiEquivalenceZoom = [1.25, 1.5];
+
+  evidence.display.size1920x1080 = await resizeWindow(1920, 1080, { hard: false });
+  await gotoRoute("/workspace", "Overview @1920x1080 attempt", /penguins|dataset|run/i, 120);
+  await scrollAudit("Overview @1920x1080 attempt");
+  await screenshot("size-1920x1080-overview.png");
+  if (!evidence.display.size1920x1080.ok) {
+    log("1920x1080 clamped by runner display; recorded as unverified at full size");
+  }
+
+  // Maximize / restore / minimize.
+  const beforeMax = await exec("return { w: innerWidth, h: innerHeight }");
+  await wd("POST", `/session/${sessionId}/window/maximize`, {});
+  await sleep(800);
+  const maximized = await exec("return { w: innerWidth, h: innerHeight }");
+  evidence.display.maximize = { beforeMax, maximized };
+  if (maximized.w < beforeMax.w || maximized.h < beforeMax.h) {
+    throw new Error(`Maximize shrank the window: ${JSON.stringify(evidence.display.maximize)}`);
+  }
+  await scrollAudit("Overview maximized");
+  await screenshot("maximized-overview.png");
+  evidence.display.restore1280x860 = await resizeWindow(1280, 860);
+  await gotoRoute("/workspace", "Overview restored", /penguins|dataset|run/i, 120);
+  try {
+    await wd("POST", `/session/${sessionId}/window/minimize`, {});
+    await sleep(800);
+    evidence.display.minimize = "minimized via WebDriver";
+    evidence.display.restoreAfterMinimize = await resizeWindow(1280, 860);
+    await waitForText(/penguins|dataset|run/i, 120, "Overview after minimize/restore");
+    log("Minimize + restore proven");
+  } catch (error) {
+    // A driver that cannot minimize is a harness limit, not an app
+    // pass: record it unverified and make sure the window is back.
+    evidence.display.minimize = `unverified: ${error.message.slice(0, 200)}`;
+    log(`Minimize unverified via WebDriver: ${error.message.slice(0, 200)}`);
+    await resizeWindow(1280, 860).catch(() => {});
+    await waitForText(/penguins|dataset|run/i, 120, "Overview after minimize attempt");
+  }
+  await screenshot("restored-overview.png");
 }
 
 // The other Analysis Studio modes on the same uploaded dataset:

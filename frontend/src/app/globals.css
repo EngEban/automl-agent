@@ -313,7 +313,12 @@ img, svg { display: block; }
 .workspace-chevron { color: var(--subtle); transform: rotate(90deg); }
 .is-collapsed .workspace-switcher { justify-content: center; margin-inline: 10px; padding: 6px; }
 .is-collapsed .workspace-copy, .is-collapsed .workspace-chevron { display: none; }
-.sidebar-navigation { display: grid; gap: 25px; overflow-y: auto; padding: 0 11px; }
+/* flex + min-height: 0 are load-bearing: without them this flex
+   child refuses to shrink below its content height in a short
+   window, so overflow-y never engages, the footer is pushed past
+   the sidebar's overflow: hidden edge, and the last nav items are
+   clipped with no way to scroll to them (Batch 06 audit). */
+.sidebar-navigation { display: grid; flex: 1 1 auto; min-height: 0; gap: 25px; overflow-y: auto; overscroll-behavior: contain; padding: 0 11px; scrollbar-width: thin; }
 .sidebar-group { display: grid; gap: 4px; }
 .sidebar-group-label { margin: 0 9px 4px; color: var(--text-muted); font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; }
 .is-collapsed .sidebar-group-label { overflow: hidden; height: 1px; margin: 3px 0; font-size: 0; }
@@ -341,7 +346,9 @@ a.sidebar-item:hover { background: var(--surface-muted); color: var(--text-prima
 
 .app-main-column { min-width: 0; }
 .app-header { position: sticky; z-index: var(--z-header); top: 0; display: flex; height: 68px; align-items: center; gap: 20px; padding: 0 34px; border-bottom: 1px solid var(--line); background: var(--surface-overlay); backdrop-filter: blur(12px); }
-.breadcrumbs { min-width: 0; flex: 1; }
+.breadcrumbs { min-width: 0; flex: 1; overflow: hidden; }
+.breadcrumbs li { min-width: 0; }
+.breadcrumbs a, .breadcrumbs li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .breadcrumbs ol { display: flex; align-items: center; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .breadcrumbs li { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }
 .breadcrumbs li:last-child { color: var(--text-secondary); font-weight: 600; }
@@ -370,11 +377,11 @@ a.sidebar-item:hover { background: var(--surface-muted); color: var(--text-prima
 .user-menu-panel .theme-option[aria-checked="true"] { border-color: color-mix(in srgb, var(--accent-text) 28%, var(--border)); background: var(--brand-soft); color: var(--accent-text); font-weight: 650; }
 .header-brand-mobile, .mobile-menu-button, .mobile-backdrop { display: none; }
 .app-page-content { min-width: 0; outline: none; }
-.page-heading { display: flex; min-height: 145px; align-items: center; justify-content: space-between; gap: 25px; padding: 24px 44px 22px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.page-heading { display: flex; min-height: 145px; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 25px; padding: 24px 44px 22px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .page-eyebrow, .section-overline { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; color: var(--accent-text); font-size: 11px; font-weight: 750; letter-spacing: 0.13em; line-height: 1.4; }
 .page-heading h1 { margin: 0; color: var(--ink); font-size: clamp(30px, 3vw, 34px); font-weight: var(--font-weight-bold); letter-spacing: -0.045em; line-height: var(--line-height-page-title); }
 .page-description { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
-.page-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 10px; }
+.page-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .preview-pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--accent-text) 16%, var(--border)); border-radius: 999px; background: var(--brand-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; }
 .preview-pill > span { width: 6px; height: 6px; background: var(--purple); }
 .app-content-inner { width: min(100%, var(--layout-content-max)); margin-inline: auto; padding: 28px 44px 32px; }
@@ -1076,7 +1083,7 @@ textarea.input { height: auto; min-height: 72px; padding: 10px 13px; line-height
 .agent-context-note { display: flex; align-items: flex-start; gap: 7px; padding: 0 3px; color: var(--text-muted); font-size: 11px; line-height: 1.55; }
 .agent-context-note svg { flex: 0 0 auto; margin-top: 1px; color: var(--success); }
 .agent-conversation { display: grid; grid-template-rows: auto auto minmax(280px, 1fr) auto auto; min-width: 0; min-height: 620px; padding: 0; overflow: hidden; }
-.agent-conversation-header { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 13px 16px; border-bottom: 1px solid var(--border); }
+.agent-conversation-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; padding: 13px 16px; border-bottom: 1px solid var(--border); }
 .agent-avatar { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border: 1px solid color-mix(in srgb, var(--accent-text) 22%, var(--border)); border-radius: 11px; background: var(--brand-soft); color: var(--accent-text); }
 .agent-conversation-header > div { display: grid; flex: 1; gap: 1px; min-width: 0; }
 .agent-conversation-header > div > strong { color: var(--ink); font-size: 11px; font-weight: 690; }
@@ -1118,7 +1125,7 @@ textarea.input { height: auto; min-height: 72px; padding: 10px 13px; line-height
 .agent-composer textarea { width: 100%; min-height: 54px; max-height: 180px; resize: vertical; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 12px; line-height: 1.6; }
 .agent-composer textarea::placeholder { color: var(--text-muted); }
 .agent-composer textarea:disabled { cursor: not-allowed; }
-.agent-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.agent-composer-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .agent-composer-footer > span { color: var(--text-muted); font-size: 11px; }
 .agent-composer-footer .button { min-height: 40px; padding-inline: 11px; font-size: 11px; }
 .agent-safety-note { margin: 7px 16px 11px; color: var(--text-muted); font-size: 11px; text-align: center; }
@@ -2608,4 +2615,49 @@ html[data-melyron-desktop] .landing-hero-image > * {
        card itself cannot fit. */
     overflow-y: auto;
   }
+}
+
+/* Batch 06: the desktop window's minimum inner size is 900x600
+   (min_inner_size in the Tauri shell), which lands exactly on the
+   web layout's max-width: 900px mobile breakpoint: at the smallest
+   allowed window the sidebar became an off-canvas drawer behind a
+   hamburger and every nav item was hidden. On desktop the sidebar
+   stays in flow down to 700px CSS width (below that, e.g. extreme
+   WebView zoom, the drawer layout is the honest fallback). The
+   tighter paddings from the 900px breakpoint still apply. */
+@media (min-width: 700px) and (max-width: 900px) {
+  html[data-melyron-desktop] .app-frame,
+  html[data-melyron-desktop] .app-frame.sidebar-collapsed {
+    display: grid;
+    grid-template-columns: var(--sidebar-size) minmax(0, 1fr);
+  }
+  html[data-melyron-desktop] .app-sidebar,
+  html[data-melyron-desktop] .app-sidebar.is-collapsed {
+    position: sticky;
+    top: 0;
+    width: var(--sidebar-size);
+    height: 100vh;
+    transform: none;
+    visibility: visible;
+    box-shadow: none;
+  }
+  html[data-melyron-desktop] .mobile-menu-button,
+  html[data-melyron-desktop] .header-brand-mobile,
+  html[data-melyron-desktop] .mobile-backdrop {
+    display: none;
+  }
+}
+
+/* Batch 06: short windows (600px minimum height). The agent
+   conversation card's 620px floor exceeded the whole viewport, so
+   the composer was only reachable after page scroll and the nested
+   message scroller fought the page. Let the card fit the window;
+   the message region keeps its own scroll. */
+@media (max-height: 720px) {
+  .agent-conversation {
+    grid-template-rows: auto auto minmax(180px, 1fr) auto auto;
+    min-height: 0;
+  }
+  .agent-conversation-scroll { min-height: 180px; }
+  .agent-welcome { min-height: 0; }
 }

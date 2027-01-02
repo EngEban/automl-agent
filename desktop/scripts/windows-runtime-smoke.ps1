@@ -1023,6 +1023,20 @@ try {
     }
 
     $first = Start-AppGeneration 'first'
+    # Batch 06 single-instance proof: a second launch while the app
+    # is running must exit promptly (focusing the running window)
+    # and must not spawn a competing sidecar against the same data
+    # dir. The backend process set must be unchanged afterwards.
+    $backendsBefore = @((Get-BackendProcesses) | ForEach-Object { $_.ProcessId } | Sort-Object)
+    $secondLaunch = Start-Process $script:AppPath -PassThru
+    $exited = $secondLaunch.WaitForExit(60000)
+    Assert-True $exited 'Second launch did not exit (single-instance broken)'
+    Start-Sleep -Seconds 3
+    $backendsAfter = @((Get-BackendProcesses) | ForEach-Object { $_.ProcessId } | Sort-Object)
+    Assert-True (($backendsBefore -join ',') -eq ($backendsAfter -join ',')) `
+        "Second launch changed the backend process set: $($backendsBefore -join ',') -> $($backendsAfter -join ',')"
+    Assert-True (-not $first.App.HasExited) 'First instance died after second launch'
+    Write-Step 'Single-instance proven: second launch exited, backend set unchanged'
     Wait-Workers $first
     $headers = Get-DesktopHeaders $first
     Invoke-LightTask $first 'first'

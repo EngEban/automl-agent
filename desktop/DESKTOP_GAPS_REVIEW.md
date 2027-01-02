@@ -114,3 +114,26 @@ unproven in installed UI: production-scale/pretrained image
 training, batch image prediction, Grad-CAM/ONNX/adaptive search,
 real cloud provider, agent chat/planning/cancel, notebook/bundle
 downloads, launch via shortcut.
+
+Fixed in Batch 06 (feature/windows-full-hardening): navigation
+honesty in the installed E2E (gotoRoute clicks real sidebar/nav
+elements by exact href with pathname + aria-current asserted;
+missing nav element = FAIL; no location.assign fallback anywhere,
+guarded by a source-contract test; Reports via run-monitor link,
+legal/landing via user menu/legal nav/brand/CTA; back/forward +
+deep-route refresh with desktop session intact). Scroll/layout
+traps root-fixed: sidebar nav flex/min-height:0 (could not
+shrink or scroll in short windows, last items clipped), desktop
+sidebar kept in flow at the 900x600 minimum window (web mobile
+breakpoint hid it in a drawer at exactly min_inner_size), agent
+conversation 620px floor vs 600px window, page-heading actions
+wrap instead of clip. Display tour in E2E: all main screens at
+900x600 + 1280x720 + attempted 1920x1080 (clamped recorded
+unverified), maximize/restore/minimize, modal scroll at minimum
+size, per-screen scroll/clipping audits and min+default
+screenshots, CSS-zoom 125/150% DPI equivalence (real DPI
+unverified on CI). Single-instance second-launch proof added to
+the runtime smoke. Decisions documented in e2e/COVERAGE.md: no
+file associations (no own document type), no notifications
+plugin, external links allowlist unchanged (OS browser, Rust
+unit tests). On-runner proof pending next Windows CI run.

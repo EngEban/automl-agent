@@ -138,3 +138,62 @@ binaries. Agent execution uses the shipped Ollama loopback
 provider path pointed at an in-process stub — no app code change,
 no test backdoor, no key; loopback providers remain refused in
 remote/hosted posture by the existing endpoint security.
+
+## Batch 06 (UI/UX & Windows desktop behaviour)
+
+Navigation honesty: `gotoRoute` clicks a real visible element or
+fails — direct navigation (`location.assign`) is never a
+substitute for a missing nav item, and a source-contract test
+(`frontend/tests/desktop-ui-ux.test.mjs`) guards that. Sidebar
+routes are clicked in the sidebar by exact href (the old
+contains-match could click Datasets when asked for Overview) with
+pathname + `aria-current="page"` asserted; the sidebar inventory
+is asserted to be exactly the eight desktop items. Reports is
+clicked from the run monitor, legal/support/landing through the
+user menu, legal nav, brand/Home link, and landing CTA — the
+paths a user actually has. Back/forward walk the SPA history,
+and a real WebDriver refresh of a deep route
+(`/workspace/runs`) must restore the screen with the desktop
+session intact (initialization script re-injects sidecar port +
+launch secret; no name prompt, no blank page).
+
+Defects fixed: (1) sidebar nav could not shrink/scroll in a short
+window (missing flex/min-height: 0), clipping the last items
+behind `overflow: hidden`; (2) at the 900x600 minimum window the
+web mobile breakpoint (max-width: 900px) hid the sidebar in an
+off-canvas drawer — desktop now keeps it in flow down to 700px
+CSS width; (3) agent conversation card's 620px floor exceeded a
+600px window; (4) page-heading actions could clip instead of
+wrap. Playground predict strictness (tabular + image) verified
+still hard-fail.
+
+Display tour (after the feature tour, real content present):
+every main screen at 900x600 (screenshot `min-*.png`, scroll +
+clipping audit, image-dialog modal scroll), 1280x720
+(overview/agent), attempted 1920x1080 (recorded clamped/
+unverified if the runner display is smaller), maximize/restore,
+minimize/restore (recorded unverified if the driver cannot),
+and CSS-zoom 125%/150% at 1280x720 as DPI *equivalence* only.
+Scroll audit per screen: page bottom reachable, sidebar last
+item reachable, nested scroll regions actually scroll, no
+visible interactive element clipped outside the viewport
+(horizontal-scroll-container contents exempt). Screenshots per
+main screen at minimum and default sizes are in the diagnostics
+artifact for design review; backdrop blur remains fully off on
+desktop (including CSS-module surfaces), robot square/video
+checks remain in `designAudit`.
+
+Windows integration decisions: desktop + Start Menu shortcuts
+(Batch 05), external links allowlisted to Kaggle/Colab/mailto
+and handed to the OS browser (Rust unit tests; not clicked in
+E2E, which would open a real browser on the runner), WebView2
+runtime version recorded by the wrapper, single-instance proven
+in `windows-runtime-smoke.ps1` (second launch exits, backend
+process set unchanged). File associations: **not supported by
+decision** — the app has no document type of its own (datasets
+are imported, not opened), so no association is registered.
+Notifications: **not supported** — no notification plugin is
+bundled; run completion is surfaced in-app. Real Windows DPI
+scaling (100/125/150%) is **unverified** on CI; only the zoom
+equivalence above is proven. On-runner proof of this batch is
+pending the next Windows CI run.
