@@ -8,8 +8,11 @@
 //! before any app code runs, shows a visible splash over
 //! workspace.html until GET /health returns a signed proof for this
 //! launch (per-launch secret + instance id, see below), and
-//! kills the sidecar on exit. Automatic restarts are capped so a
-//! crashing backend cannot loop forever; the budget resets only after
+//! kills the sidecar on exit. A sidecar that proved healthy and
+//! then stops answering signed health probes is treated as hung
+//! and replaced through the same capped restart path. Automatic
+//! restarts are capped so a crashing backend cannot loop forever;
+//! the budget resets only after
 //! a sustained healthy period, and a banner explains restart /
 //! exhausted-budget states instead of leaving a silently dead app. If
 //! the old port is busy at restart time (a foreign process or an
@@ -70,6 +73,37 @@ const MAX_RESTARTS: u32 = 3;
 /// Resetting on the first healthy response would let a backend that
 /// crashes seconds after every start loop forever.
 const STABLE_HEALTH_RESET: Duration = Duration::from_secs(30);
+/// Continuous unhealthy time, after the sidecar has already proven
+/// healthy in this generation, before it is treated as hung and
+/// replaced. A live-but-unresponsive sidecar never fires the
+/// termination handler, so without this the app sat behind a banner
+/// forever with a dead backend holding the database. Sixty seconds
+/// of failed signed probes (each probe itself time-boxed) is far
+/// beyond a training-saturated laptop delaying a trivial health
+/// response, and recovery spends the same capped restart budget as
+/// a crash, so a repeatedly hanging backend cannot loop forever.
+/// Startup is excluded (ever-healthy required): killing a sidecar
+/// mid-migration on a slow first launch would be worse than waiting.
+const HUNG_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Consecutive failed probes also required for hung recovery, so
+/// a wall-clock jump the monotonic clock absorbed (laptop suspend
+/// between probes) cannot condemn a sidecar on one post-wake probe:
+/// it must keep failing, awake, probe after probe.
+const HUNG_MIN_FAILED_PROBES: u32 = 6;
+
+/// Whether a sidecar generation is due hung recovery: it proved
+/// healthy at least once, then stayed unhealthy continuously for
+/// the full hung timeout across repeated failed probes.
+fn hung_recovery_due(
+    ever_healthy: bool,
+    unhealthy_for: Duration,
+    failed_probes: u32,
+) -> bool {
+    ever_healthy
+        && unhealthy_for >= HUNG_HEALTH_TIMEOUT
+        && failed_probes >= HUNG_MIN_FAILED_PROBES
+}
 const SIDECAR_NAME: &str = "melyron-backend";
 
 struct SidecarState {
@@ -642,6 +676,10 @@ fn spawn_health_monitor(
     std::thread::spawn(move || {
         let mut healthy_since: Option<Instant> = None;
         let mut unhealthy_since: Option<Instant> = None;
+        // Hung recovery only for a generation that already proved
+        // healthy; a slow first start (migrations) is never killed.
+        let mut ever_healthy = false;
+        let mut failed_probes: u32 = 0;
         let mut banner_message = initial_banner;
         let mut banner_escalated = false;
         let mut tick: u64 = 0;
@@ -667,6 +705,8 @@ fn spawn_health_monitor(
             // sidecar is still starting.
             maybe_reinject_frontend(&app, generation, port, &data_dir);
             if health_ok(port, &launch_secret, &instance_id) {
+                ever_healthy = true;
+                failed_probes = 0;
                 if healthy_since.is_none() {
                     healthy_since = Some(Instant::now());
                     unhealthy_since = None;
@@ -704,7 +744,15 @@ fn spawn_health_monitor(
                 }
             } else {
                 healthy_since = None;
+                failed_probes = failed_probes.saturating_add(1);
                 let since = *unhealthy_since.get_or_insert_with(Instant::now);
+                if hung_recovery_due(ever_healthy, since.elapsed(), failed_probes)
+                    && recover_hung_sidecar(&app, generation, &data_dir)
+                {
+                    // This generation is fenced and being replaced;
+                    // its monitor must not keep probing or banner.
+                    return;
+                }
                 if since.elapsed() >= HEALTH_TIMEOUT && !banner_escalated {
                     banner_escalated = true;
                     let message = if banner_message.is_some() {
@@ -948,7 +996,7 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                     }
                 }
                 CommandEvent::Terminated(payload) => {
-                    let (should_restart, shutting_down, restarts_used, data_dir) = {
+                    let (should_restart, shutting_down, current_generation, restarts_used, data_dir) = {
                         let mutex = state_mutex(&app_handle);
                         let guard = mutex.lock();
                         match guard {
@@ -970,11 +1018,12 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                                 (
                                     restart,
                                     guard.shutting_down,
+                                    current,
                                     guard.restarts,
                                     guard.data_dir.clone(),
                                 )
                             }
-                            Err(_) => (false, true, 0, PathBuf::new()),
+                            Err(_) => (false, true, false, 0, PathBuf::new()),
                         }
                     };
                     log_line(
@@ -1012,8 +1061,11 @@ fn spawn_sidecar(app: &AppHandle, restart_banner: Option<String>) -> Result<(), 
                                 );
                             }
                         });
-                    } else if !shutting_down {
+                    } else if current_generation && !shutting_down {
                         // Budget exhausted: say so in the window, not
+                        // A stale termination (hung-recovery kill of a
+                        // fenced generation) must not flash this banner
+                        // over the restarting message.
                         // just the log -- the app must not look alive
                         // with a permanently dead backend.
                         show_banner(
@@ -1046,22 +1098,105 @@ fn kill_sidecar(app: &AppHandle) {
         Err(_) => None,
     };
     if let Some(child) = child {
-        // On Windows, terminate the whole tree (serve + worker/beat
-        // children share the sidecar image) so no orphan keeps the
-        // database or install files locked. The workers also have a
-        // parent watchdog, but an installer / immediate relaunch
-        // cannot wait for it to notice.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &child.pid().to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
-        let _ = child.kill();
+        kill_child_tree(child);
     }
+}
+
+/// Kill one sidecar child and, on Windows, its whole tree (serve +
+/// worker/beat children share the sidecar image) so no orphan keeps
+/// the database or install files locked. The workers also have a
+/// parent watchdog, but an installer / immediate relaunch / hung
+/// replacement cannot wait for it to notice.
+fn kill_child_tree(child: CommandChild) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.pid().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// Replace a hung-but-alive sidecar generation. Claims the restart
+/// under the state lock (only the current generation, not shutting
+/// down, child still registered), fences the old generation by
+/// incrementing it so the killed child's termination event and its
+/// health monitor both read as stale and cannot double-count the
+/// restart budget or double-spawn, then kills the tree outside the
+/// lock and respawns through the normal restart path (busy-port
+/// probe + frontend reinjection included). Spends the same capped
+/// budget as a crash; with the budget exhausted the hung child is
+/// still killed (it holds the database locks) and the banner says
+/// to reopen. Returns true when this call claimed the generation.
+fn recover_hung_sidecar(app: &AppHandle, generation: u64, data_dir: &Path) -> bool {
+    let (child, restarts_used, budget_left) = {
+        let mutex = state_mutex(app);
+        let locked = mutex.lock();
+        match locked {
+            Ok(mut guard) => {
+                if guard.generation != generation
+                    || guard.shutting_down
+                    || guard.child.is_none()
+                {
+                    return false;
+                }
+                let budget_left = guard.restarts < MAX_RESTARTS;
+                if budget_left {
+                    guard.restarts += 1;
+                }
+                guard.generation = guard.generation.wrapping_add(1);
+                (guard.child.take(), guard.restarts, budget_left)
+            }
+            Err(_) => return false,
+        }
+    };
+    log_line(
+        data_dir,
+        &format!(
+            "sidecar hung (no signed health for {}s after being healthy); \
+             replacing it, restart={budget_left}",
+            HUNG_HEALTH_TIMEOUT.as_secs()
+        ),
+    );
+    if let Some(child) = child {
+        kill_child_tree(child);
+    }
+    if budget_left {
+        let restart_message = format!(
+            "The Melyron backend stopped responding and is restarting (attempt {restarts_used} of {MAX_RESTARTS})…"
+        );
+        show_banner(app, &restart_message);
+        let restart_handle = app.clone();
+        let restart_data_dir = data_dir.to_path_buf();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if let Err(error) = spawn_sidecar(&restart_handle, Some(restart_message)) {
+                log_line(
+                    &restart_data_dir,
+                    &format!("hung sidecar restart failed: {error}"),
+                );
+                show_banner(
+                    &restart_handle,
+                    &format!(
+                        "The Melyron backend could not restart. Logs: {}",
+                        restart_data_dir.join("logs").display()
+                    ),
+                );
+            }
+        });
+    } else {
+        show_banner(
+            app,
+            &format!(
+                "The Melyron backend stopped responding and could not be restarted. Please reopen Melyron. Logs: {}",
+                data_dir.join("logs").display()
+            ),
+        );
+    }
+    true
 }
 
 /// Initialization script: injected before any app code runs, on every
@@ -1472,6 +1607,28 @@ mod tests {
             &instance,
             &other_proof
         ));
+    }
+
+    #[test]
+    fn hung_recovery_requires_prior_health_and_full_timeout() {
+        // Never healthy (slow first start / migrations): never kill.
+        assert!(!hung_recovery_due(false, Duration::from_secs(3600), 99));
+        // Healthy before, brief outage: not hung yet.
+        assert!(!hung_recovery_due(
+            true,
+            HUNG_HEALTH_TIMEOUT - Duration::from_secs(1),
+            99
+        ));
+        // Long elapsed but few probes (suspend absorbed the gap):
+        // one post-wake failure must not condemn the sidecar.
+        assert!(!hung_recovery_due(true, Duration::from_secs(3600), 1));
+        // Healthy before, full continuous outage: replace it.
+        assert!(hung_recovery_due(
+            true,
+            HUNG_HEALTH_TIMEOUT,
+            HUNG_MIN_FAILED_PROBES
+        ));
+        assert!(hung_recovery_due(true, Duration::from_secs(3600), 99));
     }
 
     #[test]

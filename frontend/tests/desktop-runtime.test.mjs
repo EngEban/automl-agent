@@ -8,7 +8,7 @@ const read = (rel) => readFileSync(new URL(rel, root), "utf8");
 const {
   isDesktopRuntime, desktopApiBaseUrl, desktopDownloadUrl, desktopLaunchSecret,
   getCsrfToken, setCsrfToken,
-  openExternalUrl, desktopAwareSessionMessage,
+  openExternalUrl, desktopAwareSessionMessage, workerHealthNotice,
 } = await import("../src/lib/runtime.ts");
 
 test("web runtime is neutral: no desktop, no override, no download", () => {
@@ -342,4 +342,35 @@ test("per-launch desktop secret is read from shell injection only", () => {
   // The secret is never persisted by the runtime adapter.
   const runtime = read("src/lib/runtime.ts");
   assert.doesNotMatch(runtime, /sessionStorage|localStorage/);
+});
+
+test("worker health notice surfaces gave-up and repeated restarts only", () => {
+  // Web health / older sidecar / malformed bodies: nothing to report.
+  for (const payload of [null, undefined, {}, { status: "healthy" },
+    { workers: null }, { workers: { beat: "running" } }]) {
+    assert.equal(workerHealthNotice(payload), null);
+  }
+  // Normal startup and a single brief restart stay silent.
+  assert.equal(workerHealthNotice({ workers: {
+    "training-worker": { state: "starting", restarts: 0 },
+    "light-worker": { state: "restarting", restarts: 1 },
+    beat: { state: "running", restarts: 0 },
+  } }), null);
+  // Repeated restarts surface a softer notice.
+  assert.match(workerHealthNotice({ workers: {
+    "light-worker": { state: "restarting", restarts: 3 },
+  } }), /restarting repeatedly \(light-worker\)/);
+  // Give-up cooldown surfaces with the retry wait.
+  const notice = workerHealthNotice({ workers: {
+    "training-worker": { state: "gave_up", gave_up: true, restarts: 9, retry_in_seconds: 240 },
+    beat: { state: "running", restarts: 0 },
+  } });
+  assert.match(notice, /stopped after repeated failures \(training-worker\)/);
+  assert.match(notice, /retry automatically in about 4 minutes/);
+  assert.match(notice, /restart Melyron/);
+  // The banner is wired into the app shell, desktop-gated.
+  const shell = read("src/components/layout/app-shell.tsx");
+  assert.match(shell, /DesktopWorkerHealthBanner/);
+  assert.match(shell, /workerHealthNotice\(payload\)/);
+  assert.match(shell, /15_000/);
 });

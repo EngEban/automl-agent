@@ -1211,10 +1211,15 @@ def test_cors_preflight_allows_idempotency_key_header():
             "Origin": "http://localhost:3000",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": (
-                "authorization,content-type,idempotency-key,x-csrf-token"
+                "authorization,content-type,idempotency-key,x-csrf-token,"
+                "x-melyron-desktop-session,x-melyron-desktop-launch-secret"
             ),
         },
     )
     assert response.status_code == 200, response.text
     allowed = response.headers.get("access-control-allow-headers", "")
     assert "idempotency-key" in allowed.lower()
+    # Batch 01: the per-launch secret header must preflight too, or
+    # desktop-session minting dies as a network error in the webview.
+    assert "x-melyron-desktop-session" in allowed.lower()
+    assert "x-melyron-desktop-launch-secret" in allowed.lower()

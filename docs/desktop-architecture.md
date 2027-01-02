@@ -498,6 +498,27 @@ the web keeps Arabic and full credential/Google auth unchanged.
   `smoke-desktop-token` CLI (data-dir access, same-user boundary)
   and asserts 403 without/with a wrong secret plus instance-id
   rotation across launches.
+- **Worker health visibility + hung sidecar recovery (Batch 02
+  hardening):** the serve supervisor's per-child lifecycle
+  (`starting` / `running` / `restarting` / `gave_up` / `stopped`,
+  restart count, seconds until the next retry) rides in the
+  desktop `GET /health` body as a sanitized `workers` summary plus
+  `workers_degraded` — no pids or return codes on the
+  unauthenticated loopback endpoint, and `status` stays `healthy`
+  while a worker is down so the shell never restart-loops a live
+  API over a down worker. The app shell polls it (desktop only,
+  15s, paused while hidden) and banners a gave-up worker or
+  repeated restarts instead of leaving queued work waiting
+  silently behind a healthy-looking UI. Separately, a sidecar
+  generation that already proved healthy and then fails signed
+  health probes continuously for 60s is treated as hung: the shell
+  fences the generation (its termination event and health monitor
+  read as stale, so the restart budget cannot double-count), kills
+  the process tree, and respawns through the normal capped restart
+  path with a banner. Startup is never killed this way — a slow
+  first launch mid-migration keeps the existing banner-and-wait
+  behaviour — and an exhausted budget still kills the hung child
+  (it holds the database locks) and tells the user to reopen.
 - **Frontend:** the auth provider bootstraps the desktop session
   with retry/backoff instead of restoring a login session;
   `/login` and `/register` redirect to `/workspace` on desktop;

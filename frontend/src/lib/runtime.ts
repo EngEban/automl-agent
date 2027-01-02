@@ -212,3 +212,67 @@ export async function openExternalUrl(
     return false;
   }
 }
+
+/**
+ * Worker-health notice for the desktop banner, from a /health body.
+ *
+ * The sidecar supervisor reports each background child (training /
+ * light worker, beat) in `workers`. A child in the give-up cooldown
+ * means queued work silently waits for minutes, so it always
+ * surfaces; a child restarting repeatedly (3+ consecutive failures)
+ * surfaces as a softer notice, while a single brief restart backoff
+ * and the normal API-first startup delay stay silent. Anything
+ * malformed (web health, older sidecar, foreign body) reads as
+ * "nothing to report" — never as an outage.
+ */
+export function workerHealthNotice(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const workers = (payload as { workers?: unknown }).workers;
+  if (!workers || typeof workers !== "object") return null;
+  const gaveUp: string[] = [];
+  const restarting: string[] = [];
+  let retrySeconds: number | null = null;
+  for (const [name, raw] of Object.entries(workers)) {
+    if (!raw || typeof raw !== "object") continue;
+    const child = raw as {
+      state?: unknown;
+      gave_up?: unknown;
+      restarts?: unknown;
+      retry_in_seconds?: unknown;
+    };
+    const retry = typeof child.retry_in_seconds === "number"
+      && Number.isFinite(child.retry_in_seconds)
+      && child.retry_in_seconds >= 0
+      ? child.retry_in_seconds
+      : null;
+    if (child.state === "gave_up" || child.gave_up === true) {
+      gaveUp.push(name);
+      if (retry !== null) {
+        retrySeconds = retrySeconds === null
+          ? retry
+          : Math.min(retrySeconds, retry);
+      }
+    } else if (
+      child.state === "restarting"
+      && typeof child.restarts === "number"
+      && child.restarts >= 3
+    ) {
+      restarting.push(name);
+    }
+  }
+  if (gaveUp.length > 0) {
+    const retryText = retrySeconds === null
+      ? "Melyron will retry automatically."
+      : retrySeconds < 90
+        ? "Melyron will retry automatically in about a minute."
+        : `Melyron will retry automatically in about ${Math.round(retrySeconds / 60)} minutes.`;
+    return `Background worker stopped after repeated failures (${gaveUp.join(", ")}). `
+      + `Queued work will wait until it recovers. ${retryText} `
+      + "If this keeps happening, restart Melyron.";
+  }
+  if (restarting.length > 0) {
+    return `Background worker is restarting repeatedly (${restarting.join(", ")}). `
+      + "Queued work may be delayed.";
+  }
+  return null;
+}

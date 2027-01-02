@@ -12,6 +12,7 @@
 
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { uploadOutcomeFromText } from "./upload-outcome.mjs";
 
 const DRIVER = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const APP_PATH = required("MELYRON_APP_PATH");
@@ -264,18 +265,12 @@ async function main() {
 
   // The regression gate: the upload fetch leaves the webview
   // origin, so a CORS/preflight break surfaces here as the
-  // "could not confirm" error instead of success.
+  // "could not confirm" error instead of success. The saved-retry
+  // label is the in-flight state, not a failure (upload-outcome.mjs).
   const uploadOutcome = await waitFor(
     "upload success or explicit error",
     240,
-    async () => {
-      const text = await bodyText();
-      if (/Dataset session created/.test(text)) return "success";
-      if (/could not confirm|Upload status|Retry dataset upload/.test(text)) {
-        return `error: ${text.slice(0, 2000)}`;
-      }
-      return null;
-    },
+    async () => uploadOutcomeFromText(await bodyText()),
   );
   if (uploadOutcome !== "success") {
     throw new Error(`Dataset upload failed in the UI: ${uploadOutcome}`);

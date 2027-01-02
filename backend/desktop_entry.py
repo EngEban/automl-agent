@@ -713,6 +713,11 @@ class _ChildState:
     last_returncode: int | None = None
     last_pid: int | None = None
     ever_failed: bool = False
+    # Distinguishes "not spawned yet" (API-first startup delay) from
+    # "spawned, died, waiting out a restart backoff" in health():
+    # the former is normal startup, the latter is degradation the
+    # UI may need to surface.
+    ever_started: bool = False
 
 
 # Health log rotation ceiling, mirroring the shell's shell.log policy
@@ -770,6 +775,12 @@ class ChildSupervisor:
         )
         self._health_log_lock = threading.Lock()
         self._stopping = threading.Event()
+        # health() is read from the API thread (worker visibility in
+        # /health) while the monitor thread mutates child state; the
+        # lock keeps one snapshot internally consistent. Reentrant
+        # because poll_once/start_all hold it across helpers that
+        # also touch state.
+        self._state_lock = threading.RLock()
 
     @staticmethod
     def _default_spawn(spec: ChildSpec):
@@ -818,25 +829,56 @@ class ChildSupervisor:
         except OSError:
             pass  # health logging must not kill the supervisor
 
-    def health(self) -> dict[str, dict]:
-        """Per-child snapshot: running/pid/restarts/gave-up state."""
+    def health(self, now: float | None = None) -> dict[str, dict]:
+        """Per-child snapshot: state/running/pid/restarts/gave-up.
+
+        ``state`` is the UI-facing lifecycle: ``starting`` (not yet
+        spawned; the API-first startup delay), ``running``,
+        ``restarting`` (died or failed to spawn, backoff pending),
+        ``gave_up`` (crash cap hit, cooldown pending) or
+        ``stopped`` (supervisor shutting down).
+        ``retry_in_seconds`` is relative because ``next_restart_at``
+        is a monotonic timestamp that means nothing outside this
+        process; it is kept for the existing tests/log consumers.
+        """
+        now = self._clock() if now is None else now
         snapshot: dict[str, dict] = {}
-        for state in self._states:
-            process = state.process
-            snapshot[state.spec.name] = {
-                "running": process is not None and process.poll() is None,
-                "pid": getattr(process, "pid", None),
-                "restarts": state.restarts,
-                "gave_up": state.gave_up,
-                "last_returncode": state.last_returncode,
-                "next_restart_at": (
-                    state.next_restart_at if process is None else None
-                ),
-            }
+        with self._state_lock:
+            for state in self._states:
+                process = state.process
+                running = process is not None and process.poll() is None
+                if self._stopping.is_set():
+                    lifecycle = "stopped"
+                elif running:
+                    lifecycle = "running"
+                elif state.gave_up:
+                    lifecycle = "gave_up"
+                elif not state.ever_started and not state.ever_failed:
+                    lifecycle = "starting"
+                else:
+                    lifecycle = "restarting"
+                snapshot[state.spec.name] = {
+                    "state": lifecycle,
+                    "running": running,
+                    "pid": getattr(process, "pid", None),
+                    "restarts": state.restarts,
+                    "gave_up": state.gave_up,
+                    "last_returncode": state.last_returncode,
+                    "next_restart_at": (
+                        state.next_restart_at if process is None else None
+                    ),
+                    "retry_in_seconds": (
+                        max(0.0, state.next_restart_at - now)
+                        if process is None
+                        and lifecycle in ("restarting", "gave_up")
+                        else None
+                    ),
+                }
         return snapshot
 
     def _spawn(self, state: _ChildState, now: float) -> None:
         state.process = self._spawn_fn(state.spec)
+        state.ever_started = True
         state.started_at = now
         state.last_pid = getattr(state.process, "pid", None)
         self._health_log(
@@ -881,6 +923,10 @@ class ChildSupervisor:
         return delay
 
     def start_all(self) -> None:
+        with self._state_lock:
+            self._start_all_locked()
+
+    def _start_all_locked(self) -> None:
         now = self._clock()
         for state in self._states:
             try:
@@ -900,6 +946,10 @@ class ChildSupervisor:
                     )
 
     def poll_once(self, now: float | None = None) -> None:
+        with self._state_lock:
+            self._poll_once_locked(now)
+
+    def _poll_once_locked(self, now: float | None = None) -> None:
         if self._stopping.is_set():
             return
         now = self._clock() if now is None else now
@@ -972,9 +1022,14 @@ class ChildSupervisor:
 
     def stop(self, timeout: float = 10.0) -> None:
         self._stopping.set()
-        processes = [
-            state.process for state in self._states if state.process is not None
-        ]
+        # Snapshot under the lock, wait outside it: health() readers
+        # must not block behind a 10s child teardown.
+        with self._state_lock:
+            processes = [
+                state.process
+                for state in self._states
+                if state.process is not None
+            ]
         for process in processes:
             if process.poll() is None:
                 process.terminate()
@@ -985,13 +1040,14 @@ class ChildSupervisor:
                 process.kill()
                 with contextlib.suppress(Exception):
                     process.wait(timeout=timeout)
-        for state in self._states:
-            if state.process is not None:
-                state.last_pid = getattr(
-                    state.process, "pid", state.last_pid
-                )
-            state.process = None
-            self._health_log("stopped", state, pid=state.last_pid)
+        with self._state_lock:
+            for state in self._states:
+                if state.process is not None:
+                    state.last_pid = getattr(
+                        state.process, "pid", state.last_pid
+                    )
+                state.process = None
+                self._health_log("stopped", state, pid=state.last_pid)
 
 
 # Win32 process access rights. WaitForSingleObject requires the
@@ -1420,6 +1476,23 @@ def serve(data_dir: Path, port: int) -> int:
             # crash-cap state must be answerable from the data dir.
             health_log_path=data_dir / "logs" / "supervisor.log",
         )
+        # Worker visibility: /health carries the sanitized supervisor
+        # snapshot so a gave-up worker surfaces in the UI, not only
+        # in supervisor.log. Local import (module stays stdlib-only;
+        # the desktop env is already applied) and best-effort:
+        # visibility must never block the API from starting.
+        try:
+            from app.services.worker_health import (
+                register_worker_health_provider,
+            )
+
+            register_worker_health_provider(supervisor.health)
+        except Exception as exc:
+            _log_stderr(
+                "Worker health visibility unavailable "
+                f"({type(exc).__name__}: {exc}); supervisor.log remains"
+            )
+
         def start_workers_later() -> None:
             # API-first startup: three frozen worker/beat processes
             # importing the full ML stack concurrently starved uvicorn
@@ -1470,6 +1543,12 @@ def serve(data_dir: Path, port: int) -> int:
         stop_monitor.set()
         if supervisor is not None:
             supervisor.stop()
+        with contextlib.suppress(Exception):
+            from app.services.worker_health import (
+                register_worker_health_provider,
+            )
+
+            register_worker_health_provider(None)
         lock.release()
     return 0
 

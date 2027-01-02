@@ -78,6 +78,14 @@ def health_payload(config: Settings, version: str, nonce: str | None) -> dict:
     deployment fingerprint is added there. On desktop the instance
     id is always reported (it is not a credential) and the signed
     proof is added only for a well-formed shell nonce.
+
+    Desktop also carries the sanitized worker summary (see
+    app.services.worker_health) so a worker in the supervisor's
+    give-up cooldown is visible in the UI instead of only in
+    supervisor.log. ``status`` deliberately stays ``healthy`` while
+    a worker is down: the API process is alive, and flipping the
+    status would make the shell treat a live sidecar as hung and
+    restart-loop it. Degradation rides in ``workers_degraded``.
     """
     payload: dict = {"status": "healthy", "version": version}
     if is_desktop_local(config):
@@ -87,4 +95,13 @@ def health_payload(config: Settings, version: str, nonce: str | None) -> dict:
             proof = health_proof(config, nonce)
             if proof is not None:
                 payload["proof"] = proof
+        from app.services.worker_health import (
+            public_worker_health,
+            workers_degraded,
+        )
+
+        workers = public_worker_health()
+        if workers is not None:
+            payload["workers"] = workers
+            payload["workers_degraded"] = workers_degraded(workers)
     return payload

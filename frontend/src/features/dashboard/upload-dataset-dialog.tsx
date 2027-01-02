@@ -326,7 +326,7 @@ export function UploadDatasetDialog({
       <div className="upload-dialog-content">
         <p>Upload a CSV, TSV, JSON, JSONL, XLS, or XLSX file up to 200 MB. This creates a dataset session; training starts afterwards from the Agent Workspace with Standard AutoML (no AI key needed) or the Agent.</p>
         {pendingStateError && <Alert tone="error" title="Upload retry information unavailable">The previous upload result may be uncertain. Check your dataset list before clearing browser storage or starting another upload.</Alert>}
-        {pendingOperation && stage !== "success" && (
+        {pendingOperation && !submitting && stage !== "success" && (
           <Alert tone={pendingMatches ? "info" : "warning"} title="Saved upload retry">
             {pendingMatches
               ? "The previous upload will be retried with the same identifier."
@@ -383,7 +383,7 @@ export function UploadDatasetDialog({
               disabled={submitting || Boolean(pendingOperation)}
               onChange={(event) => { setAsyncImport(event.currentTarget.checked); setRequestError(""); }}
             />
-            {pendingOperation && (
+            {pendingOperation && !submitting && (
               <p>Background import is unavailable while a synchronous upload retry is pending.</p>
             )}
             {asyncImport && !pendingOperation && (
@@ -417,9 +417,11 @@ export function UploadDatasetDialog({
                 loading={submitting}
                 disabled={pendingStateError || conflictCanReset || Boolean(pendingOperation && !pendingMatches)}
               >
-                {pendingOperation
-                  ? "Retry dataset upload"
-                  : asyncImport ? "Start background import" : "Create dataset session"}
+                {submitting
+                  ? "Uploading dataset…"
+                  : pendingOperation
+                    ? "Retry dataset upload"
+                    : asyncImport ? "Start background import" : "Create dataset session"}
               </Button>
             </div>
           </form>
